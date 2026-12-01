@@ -84,10 +84,16 @@ export function createBrowserTool(manager: BrowserManager): HarnessTool {
         case "focus": return result(await manager.focus(id, profile));
         case "close": return result(await manager.close(id, profile));
         case "snapshot": return result(await manager.snapshot(id, profile));
-        case "navigate": return manager.withTab(profile, id, async (tab) => {
-          await tab.page.goto(required(url, "url"), { waitUntil: "domcontentloaded" });
-          return result({ targetId: tab.id, url: tab.page.url() });
-        });
+        case "navigate": {
+          const targetUrl = required(url, "url");
+          if (!id && (await manager.tabs(profile)).length === 0) {
+            return result(await manager.open(targetUrl, profile));
+          }
+          return manager.withTab(profile, id, async (tab) => {
+            await tab.page.goto(targetUrl, { waitUntil: "domcontentloaded" });
+            return result({ targetId: tab.id, url: tab.page.url() });
+          });
+        }
         case "screenshot": return manager.withTab(profile, id, async ({ page }) => {
           const image = await page.screenshot({ type: "png", path: savedPath, fullPage: params.fullPage === true });
           return {
