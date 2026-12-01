@@ -1,0 +1,201 @@
+import fs from "node:fs";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
+import type { OodaEngine } from "../core/engine.ts";
+import type { StateDb } from "../store/db.ts";
+import type { BackendKind, OodaConfig, Principal, ThinkingLevel } from "../types.ts";
+
+export interface ApiStatusProvider {
+  getExtraStatus(): Record<string, unknown>;
+}
+
+export class LocalApiServer {
+  private httpServer: http.Server | null = null;
+  private unixServer: http.Server | null = null;
+  private readonly cfg: OodaConfig;
+  private readonly engine: OodaEngine;
+  private readonly db: StateDb;
+  private readonly statusProvider?: ApiStatusProvider;
+
+  constructor(
+    cfg: OodaConfig,
+    engine: OodaEngine,
+    db: StateDb,
+    statusProvider?: ApiStatusProvider,
+  ) {
+    this.cfg = cfg;
+    this.engine = engine;
+    this.db = db;
+    this.statusProvider = statusProvider;
+  }
+
+  async start(): Promise<{ port: number | null; socketPath: string | null }> {
+    if (!this.cfg.api.enabled) {
+      return { port: null, socketPath: null };
+    }
+
+    const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
+      void this.handleRequest(req, res);
+    };
+
+    let boundPort: number | null = null;
+    if (this.cfg.api.port >= 0) {
+      this.httpServer = http.createServer(handler);
+      await new Promise<void>((resolve, reject) => {
+        this.httpServer!.once("error", reject);
+        this.httpServer!.listen(this.cfg.api.port, this.cfg.api.host, () => resolve());
+      });
+      const addr = this.httpServer.address() as AddressInfo | null;
+      boundPort = addr?.port ?? this.cfg.api.port;
+    }
+
+    let boundSocket: string | null = null;
+    if (this.cfg.api.socketPath) {
+      try {
+        fs.unlinkSync(this.cfg.api.socketPath);
+      } catch {
+        // ignore if absent
+      }
+      this.unixServer = http.createServer(handler);
+      await new Promise<void>((resolve, reject) => {
+        this.unixServer!.once("error", reject);
+        this.unixServer!.listen(this.cfg.api.socketPath!, () => {
+          try {
+            fs.chmodSync(this.cfg.api.socketPath!, 0o600);
+          } catch {
+            // ignore chmod failure on platforms without unix perms
+          }
+          resolve();
+        });
+      });
+      boundSocket = this.cfg.api.socketPath;
+    }
+
+    return { port: boundPort, socketPath: boundSocket };
+  }
+
+  async stop(): Promise<void> {
+    const closeOne = (srv: http.Server | null) =>
+      srv
+        ? new Promise<void>((resolve) => srv.close(() => resolve()))
+        : Promise.resolve();
+    await Promise.all([closeOne(this.httpServer), closeOne(this.unixServer)]);
+    this.httpServer = null;
+    this.unixServer = null;
+    if (this.cfg.api.socketPath) {
+      try {
+        fs.unlinkSync(this.cfg.api.socketPath);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private isAuthorized(req: http.IncomingMessage): boolean {
+    const token = this.cfg.api.token?.trim();
+    if (!token) return true;
+    const auth = req.headers.authorization ?? "";
+    return auth === `Bearer ${token}`;
+  }
+
+  private async readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const raw = Buffer.concat(chunks).toString("utf8").trim();
+    if (!raw) return {};
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+
+  private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+    const payload = JSON.stringify(body);
+    res.writeHead(status, {
+      "content-type": "application/json; charset=utf-8",
+      "content-length": Buffer.byteLength(payload),
+    });
+    res.end(payload);
+  }
+
+  private async handleRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    try {
+      const url = new URL(req.url ?? "/", "http://localhost");
+      if (req.method === "GET" && url.pathname === "/healthz") {
+        this.sendJson(res, 200, { ok: true, agent: this.cfg.agent.id, pid: process.pid });
+        return;
+      }
+
+      if (!this.isAuthorized(req)) {
+        this.sendJson(res, 401, { error: "unauthorized" });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/status") {
+        this.sendJson(res, 200, {
+          ok: true,
+          agent: this.cfg.agent.id,
+          backend: this.cfg.runtime.backend,
+          model: this.cfg.runtime.model,
+          activeConversations: this.engine.queue.activeKeys(),
+          sessionsCount: this.db.listSessions(1000).length,
+          cronJobsCount: this.db.listCronJobs(true).length,
+          ...(this.statusProvider?.getExtraStatus() ?? {}),
+        });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/v1/sessions") {
+        const limit = Number(url.searchParams.get("limit") ?? 50);
+        this.sendJson(res, 200, { sessions: this.db.listSessions(limit) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/turns") {
+        const body = await this.readJsonBody(req);
+        const prompt = String(body.prompt ?? "").trim();
+        if (!prompt) {
+          this.sendJson(res, 400, { error: "prompt is required" });
+          return;
+        }
+        const conversationKey = String(body.conversationKey ?? `api:${Date.now().toString(36)}`);
+        const principal: Principal = {
+          channel: "api",
+          userId: body.userId ? String(body.userId) : undefined,
+          userName: body.userName ? String(body.userName) : undefined,
+          channelId: body.channelId ? String(body.channelId) : undefined,
+          threadTs: body.threadTs ? String(body.threadTs) : undefined,
+          chatType: "internal",
+        };
+        const result = await this.engine.runTurn({
+          conversationKey,
+          prompt,
+          principal,
+          backend: body.backend ? (String(body.backend) as BackendKind) : undefined,
+          model: body.model ? String(body.model) : undefined,
+          thinkingLevel: body.thinkingLevel
+            ? (String(body.thinkingLevel) as ThinkingLevel)
+            : undefined,
+        });
+        this.sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/steer") {
+        const body = await this.readJsonBody(req);
+        const sessionId = String(body.sessionId ?? "");
+        const text = String(body.text ?? "");
+        const ok = await this.engine.steer(sessionId, text);
+        this.sendJson(res, 200, { ok });
+        return;
+      }
+
+      this.sendJson(res, 404, { error: "not_found" });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.sendJson(res, 500, { error: msg });
+    }
+  }
+}

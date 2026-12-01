@@ -1,0 +1,347 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { setImmediate as nextTick } from "node:timers/promises";
+import { test, type TestContext } from "node:test";
+import { defaultConfig } from "../src/config.ts";
+import { OodaEngine } from "../src/core/engine.ts";
+import { HarnessEventBus, type HarnessEventMap } from "../src/core/events.ts";
+import { CronScheduler } from "../src/cron/scheduler.ts";
+import { createCronTools } from "../src/cron/tools.ts";
+import { StateDb } from "../src/store/db.ts";
+import { SubagentManager } from "../src/subagents/manager.ts";
+import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
+import type { ToolCallContext, TurnRequest, TurnResult, TurnRunner } from "../src/types.ts";
+
+async function fixture(t: TestContext) {
+  const workspace = await mkdtemp(join(tmpdir(), "ooda-cron-child-test-"));
+  const cfg = defaultConfig();
+  cfg.agent.workspace = workspace;
+  cfg.agent.sessionsDir = workspace;
+  cfg.cron.heartbeat.enabled = false;
+  const db = new StateDb(":memory:");
+  const bus = new HarnessEventBus();
+  const engine = new OodaEngine(cfg, db, bus);
+  const subagents = new SubagentManager(cfg, db, engine, bus);
+  const requests: TurnRequest[] = [];
+  const steering: Array<[string, string]> = [];
+  const aborts: string[] = [];
+  let respond = async (_req: TurnRequest): Promise<{ text: string; aborted?: boolean }> => ({ text: "Agent output" });
+  const runner: TurnRunner = {
+    kind: "pi",
+    async runTurn(req): Promise<TurnResult> {
+      requests.push(req);
+      return { runId: req.runId, sessionId: req.sessionId, backend: "pi", model: req.model ?? cfg.runtime.model,
+        durationMs: 0, ...await respond(req) };
+    },
+    async steer(sessionId, text) { steering.push([sessionId, text]); return true; },
+    async abort(sessionId) { aborts.push(sessionId); return true; },
+    async dispose() {},
+  };
+  engine.registerRunner(runner);
+  const deliveries: Array<[string, string, string | undefined]> = [];
+  const scheduler = new CronScheduler(cfg, db, engine, bus, (channel, text, threadTs) => {
+    deliveries.push([channel, text, threadTs]);
+  });
+  const registry = new ToolRegistry();
+  registry.registerMany(createCronTools(scheduler, cfg));
+  registry.registerMany(createSubagentAndSessionTools(subagents, engine, db, cfg));
+  const principal = { channel: "slack", channelId: "C1", threadTs: "102.1", userId: "alice" } as const;
+  const parent = engine.getOrCreateSession({ conversationKey: "slack:C1:102.1", principal, title: "Launch planning" });
+  const ctx: ToolCallContext = { sessionId: parent.sessionId, conversationKey: parent.conversationKey,
+    runId: "parent-turn", workspace, principal };
+  const call = (name: string, params: Record<string, unknown>, userId = "alice") =>
+    registry.execute(name, params, { ...ctx, principal: { ...principal, userId } });
+  t.after(async () => {
+    scheduler.stop();
+    const live = subagents.list().filter((child) => child.status === "running");
+    await Promise.all(live.map((child) => subagents.kill(child.runId)));
+    await Promise.all(live.map((child) => subagents.wait(child.runId, 1000)));
+    await engine.dispose();
+    db.close();
+    await rm(workspace, { recursive: true, force: true });
+  });
+  return { cfg, db, bus, engine, subagents, scheduler, requests, deliveries, steering, aborts, call, parent, registry, ctx,
+    setResponse: (next: typeof respond) => { respond = next; } };
+}
+
+function gate() {
+  let release!: () => void;
+  const done = new Promise<void>((resolve) => { release = resolve; });
+  return { done, release };
+}
+
+test("cron resolves wall time and durations; an overlapping poll never repeats a one-shot turn", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const now = Date.parse("2026-01-15T14:29:50Z");
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  f.cfg.cron.pollIntervalMs = 100;
+  const agent = { payloadKind: "agentTurn", payloadText: "Review the release" } as const;
+  for (const [scheduleExpr, next] of [["30 9 * * *", "14:30:00"], ["15 30 9 * * *", "14:30:15"]]) {
+    const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "cron", scheduleExpr, timezone: "America/New_York" });
+    assert.equal(job.nextRunAt, Date.parse(`2026-01-15T${next}Z`));
+  }
+  for (const [scheduleExpr, seconds] of [["300", 300], ["5m", 300], ["1h", 3600], ["30s", 30]] as const) {
+    const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "every", scheduleExpr });
+    assert.equal(job.nextRunAt, now + seconds * 1000);
+  }
+  const pending = gate();
+  f.setResponse(async () => { await pending.done; return { text: "Shipped" }; });
+  const at = new Date(now + 1000).toISOString();
+  const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "at", scheduleExpr: at,
+    backend: "pi", model: "release-model", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
+  assert.equal(job.nextRunAt, Date.parse(at));
+  const completion = new Promise<void>((resolve) => {
+    f.bus.on("cron.reconciled", ({ jobs }) => {
+      if (jobs.some((item) => item.id === job.id && !item.enabled)) resolve();
+    });
+  });
+  f.scheduler.start();
+  t.mock.timers.tick(900);
+  assert.equal(f.scheduler.listRuns(job.id).length, 0);
+  t.mock.timers.tick(100);
+  await nextTick();
+  t.mock.timers.tick(500);
+  await assert.rejects(f.scheduler.runNow(job.id), /already running/);
+  const [running] = f.scheduler.listRuns(job.id);
+  assert.equal(running.status, "running");
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].conversationKey, `cron:${job.id}:${running.id}`);
+  assert.equal(f.requests[0].model, "release-model");
+  pending.release();
+  await completion;
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
+  assert.equal(f.scheduler.listRuns(job.id)[0].status, "ok");
+  assert.deepEqual(f.deliveries, [["C2", "Shipped", "50.2"]]);
+  t.mock.timers.tick(1000);
+  assert.equal(f.scheduler.listRuns(job.id).length, 1);
+});
+
+test("command cron executes in the workspace without a model and records failures", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "5m", payloadKind: "command",
+    payloadText: 'printf "%s" "$(basename "$PWD")"; printf warning >&2; exit 7' });
+  const run = await f.scheduler.runNow(job.id);
+  assert.equal(run.status, "error");
+  assert.deepEqual(run.command, { stdout: basename(f.cfg.agent.workspace), stderr: "warning", exitCode: 7, signal: null });
+  assert.equal(f.scheduler.listRuns(job.id)[0].summary, `${basename(f.cfg.agent.workspace)}\nwarning`);
+  assert.match(f.scheduler.listRuns(job.id)[0].error ?? "", /code 7/);
+  assert.equal(f.requests.length, 0);
+  assert.equal(run.sessionId, null);
+});
+
+test("an interval cron skips missed ticks without shifting cadence and can target an existing session", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const now = Date.parse("2026-01-15T14:29:50Z");
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
+  f.cfg.cron.pollIntervalMs = 100;
+  const pending = gate();
+  f.setResponse(async () => { await pending.done; return { text: "Finished" }; });
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1s", payloadKind: "agentTurn",
+    payloadText: "Check this thread", sessionTarget: f.parent.sessionId });
+  const ended = gate();
+  f.bus.on("cron.reconciled", ({ jobs }) => {
+    if (jobs.some((item) => item.id === job.id && item.lastStatus === "ok")) ended.release();
+  });
+  f.scheduler.start();
+  t.mock.timers.tick(1000);
+  await nextTick();
+  t.mock.timers.tick(1400);
+  pending.release();
+  await ended.done;
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 3000);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.requests[0].sessionId, f.parent.sessionId);
+  assert.equal(f.requests[0].conversationKey, f.parent.conversationKey);
+});
+
+test("heartbeat skips missing and comments-only files, runs real instructions, and uses the configured timer file", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "heartbeat",
+    sessionTarget: "main", deliveryMode: "announce", deliveryChannel: "C2" });
+  assert.equal((await f.scheduler.runNow(job.id)).status, "skipped");
+  const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
+  await writeFile(file, "# Heartbeat\n<!-- add checks\n here -->\n");
+  assert.equal((await f.scheduler.runNow(job.id)).status, "skipped");
+  assert.equal(f.requests.length, 0);
+  await writeFile(file, "Check the queue");
+  f.setResponse(async () => ({ text: " HEARTBEAT_OK\n" }));
+  assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
+  assert.equal(f.requests[0].prompt, "Check the queue");
+  assert.equal(f.requests[0].conversationKey, `cron:${job.id}:main`);
+  assert.deepEqual(f.deliveries, []);
+
+  f.cfg.cron.heartbeat = { enabled: true, everySec: 1, file: "custom-heartbeat.md", targetChannel: "C3" };
+  await writeFile(join(f.cfg.agent.workspace, f.cfg.cron.heartbeat.file), "Check the custom checklist");
+  const ready = gate();
+  f.setResponse(async () => { ready.release(); return { text: "Custom check passed" }; });
+  t.mock.timers.enable({ apis: ["Date", "setTimeout", "setInterval"], now: Date.now() });
+  f.scheduler.start();
+  t.mock.timers.tick(1000);
+  await ready.done;
+  await nextTick();
+  assert.equal(f.requests[1].prompt, "Check the custom checklist");
+  assert.deepEqual(f.deliveries, [["C3", "Custom check passed", undefined]]);
+  assert.equal(f.scheduler.listRuns().length, 4);
+});
+
+test("cron aliases share open defaults and enforce tightened management, command and ownership permissions", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const add = { action: "add", scheduleKind: "every", scheduleExpr: "300", name: "Check" };
+  const shell = { payloadKind: "command", payloadText: "printf ready" };
+  const agent = { payloadKind: "agentTurn", payloadText: "Check status" };
+  assert.equal((await f.call("automations", { ...add, ...shell, id: "open", deliveryMode: "announce" })).isError, false);
+  const open = f.scheduler.getJob("open");
+  assert.equal(open?.createdBy, "alice");
+  assert.equal(open.deliveryChannel, "C1");
+  assert.equal(open.deliveryThreadTs, "102.1");
+  assert.equal((await f.call("cron", { action: "run", jobId: "open" })).isError, false);
+  assert.deepEqual(f.deliveries, [["C1", "ready", "102.1"]]);
+  assert.equal((await f.call("automations", { action: "remove", id: "open" })).details?.removed, true);
+
+  f.cfg.permissions.cron = { allowFrom: ["alice", "bob"], allowCommandPayload: ["bob"], manageAll: [] };
+  async function rejects(tool: string, params: Record<string, unknown>, reason: RegExp, userId?: string) {
+    const res = await f.call(tool, params, userId);
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].type === "text" ? res.content[0].text : "", reason);
+  }
+  await rejects("automations", add, /allowFrom/, "charlie");
+  await rejects("cron", { ...add, ...shell }, /allowCommandPayload/);
+  assert.equal((await f.call("cron", { ...add, ...agent, id: "owned", createdBy: "bob" })).isError, false);
+  assert.equal(f.scheduler.getJob("owned")?.createdBy, "alice");
+  await rejects("cron", { action: "update", id: "owned", ...shell }, /allowCommandPayload/);
+  await rejects("automations", { action: "update", id: "owned", name: "Hijack" }, /manageAll/, "bob");
+  await rejects("cron", { action: "remove", id: "owned" }, /manageAll/, "bob");
+  assert.equal((await f.call("cron", { action: "update", id: "owned", name: "Updated" })).isError, false);
+  assert.equal(f.scheduler.getJob("owned")?.name, "Updated");
+  assert.equal((await f.call("cron", { action: "remove", id: "owned" })).details?.removed, true);
+  assert.equal((await f.call("automations", { ...add, ...shell, id: "ops" }, "bob")).isError, false);
+  await rejects("cron", { action: "run", id: "ops", ...agent }, /allowCommandPayload/);
+  const scheduled = await f.registry.execute("cron", { ...add, ...shell }, {
+    ...f.ctx, principal: { channel: "cron", userId: "alice" },
+  });
+  assert.equal(scheduled.isError, true);
+  assert.equal(f.requests.length, 0);
+});
+
+test("child tools queue at capacity, forward progress, steer active runs and persist terminal state", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 1;
+  const spawned: HarnessEventMap["child.spawned"][] = [];
+  const progress: HarnessEventMap["child.progress"][] = [];
+  const ended: HarnessEventMap["child.ended"][] = [];
+  f.bus.on("child.spawned", (event) => { spawned.push(event); });
+  f.bus.on("child.progress", (event) => { progress.push(event); });
+  f.bus.on("child.ended", (event) => { ended.push(event); });
+  f.setResponse(async (req) => {
+    req.onEvent?.({ type: "tool_end", toolCallId: "t1", toolName: "read", durationMs: 7, isError: false });
+    req.onEvent?.({ type: "status", text: "working" });
+    if (req.prompt === "hold") {
+      await new Promise<void>((resolve) => {
+        if (req.signal?.aborted) resolve();
+        else req.signal?.addEventListener("abort", () => resolve(), { once: true });
+      });
+      return { text: "", aborted: true };
+    }
+    return { text: "queued work completed" };
+  });
+  const first = await f.call("sessions_spawn", { task: "hold", label: "first", model: "child-model", thinkingLevel: "low" });
+  const second = await f.call("sessions_spawn", { task: "next" });
+  const third = await f.call("sessions_spawn", { task: "never dispatch" });
+  const runId = first.details?.runId;
+  const childSessionId = first.details?.childSessionId;
+  const queuedId = third.details?.runId;
+  assert.ok(typeof runId === "string");
+  assert.equal(typeof childSessionId, "string");
+  assert.equal(first.details?.status, "running");
+  assert.equal(second.details?.status, "running");
+  assert.equal(spawned.length, 3);
+  assert.equal(spawned[0].child.parentSessionId, f.parent.sessionId);
+  assert.deepEqual(f.requests.map((req) => req.prompt), ["hold"]);
+  assert.equal(f.requests[0].model, "child-model");
+  assert.equal(f.requests[0].thinkingLevel, "low");
+  assert.deepEqual(progress.map((event) => event.toolName ?? event.statusText), ["read", "working"]);
+  const list = await f.call("subagents", { action: "list" });
+  assert.ok(Array.isArray(list.details?.children));
+  assert.equal(list.details.children.length, 3);
+  const waiting = await f.call("subagents", { action: "wait", runId, timeoutMs: 0 });
+  assert.deepEqual(waiting.details?.child, spawned[0].child);
+  const ac = new AbortController();
+  const waitingUntilAborted = f.subagents.wait(runId, undefined, ac.signal);
+  ac.abort();
+  assert.equal((await waitingUntilAborted)?.status, "running");
+  const active = await f.call("session_status", { sessionId: childSessionId });
+  assert.equal(active.details?.running, true);
+  assert.equal(active.details?.model, "child-model");
+  assert.equal((await f.call("subagents", { action: "steer", runId, text: "Focus" })).details?.steered, true);
+  assert.equal((await f.call("sessions_send", { sessionId: childSessionId, text: "Narrow it", mode: "steer" })).details?.status, "steered");
+  assert.deepEqual(f.steering, [[childSessionId, "Focus"], [childSessionId, "Narrow it"]]);
+  assert.equal((await f.call("subagents", { action: "kill", runId: queuedId })).details?.killed, true);
+  assert.equal((await f.call("subagents", { action: "kill", runId })).details?.killed, true);
+  const all = await f.call("subagents", { action: "wait" });
+  assert.ok(Array.isArray(all.details?.children));
+  assert.equal(all.details.children.length, 3);
+  assert.deepEqual(f.aborts, [childSessionId]);
+  assert.deepEqual(f.requests.map((req) => req.prompt), ["hold", "next"]);
+  assert.deepEqual(ended.map(({ child }) => child.status), ["killed", "killed", "completed"]);
+  assert.equal(f.subagents.get(ended[2].child.runId)?.resultText, "queued work completed");
+});
+
+test("zero child concurrency limit admits multiple active turns", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const pending = gate();
+  f.setResponse(async () => { await pending.done; return { text: "Done" }; });
+  const children = [];
+  try {
+    for (let i = 0; i < 6; i++) children.push(f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: `Child ${i}` }));
+    await nextTick();
+    assert.equal(f.requests.length, children.length);
+  } finally {
+    pending.release();
+    await Promise.all(children.map((child) => f.subagents.wait(child.runId)));
+  }
+});
+
+test("session tools read Pi JSONL, search old messages and metadata, and send prompts to persisted keys", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const { parent } = f;
+  const timestamp = "2026-01-15T14:30:00.000Z";
+  const messages = Array.from({ length: 65 }, (_, i) => ({ type: "message", id: `u${i}`, parentId: i ? `u${i - 1}` : null,
+    timestamp, message: { role: "user", content: i ? `Prompt ${i}` : "Find the aubergine rollout", timestamp: 10 } }));
+  const entries = [{ type: "session", version: 3, id: parent.sessionId, cwd: f.cfg.agent.workspace, timestamp }, ...messages,
+    { type: "model_change", id: "m1", parentId: "u64", timestamp, provider: "custom", modelId: "latest-model" },
+    { type: "message", id: "a1", parentId: "m1", timestamp, message: { role: "assistant", model: "latest-model",
+      content: [{ type: "text", text: "Checking" }, { type: "toolCall", name: "lookup", arguments: { topic: "rollout" } }] } },
+    { type: "message", id: "t1", parentId: "a1", timestamp,
+      message: { role: "toolResult", toolName: "lookup", content: [{ type: "text", text: "Ready" }] } }];
+  await writeFile(parent.sessionFile, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n{unfinished");
+  const history = await f.call("sessions_history", { limit: 60 });
+  assert.ok(Array.isArray(history.details?.entries));
+  assert.equal(history.details.entries.length, 60);
+  assert.deepEqual(history.details.entries.at(-1), { role: "tool", toolName: "lookup", text: "Ready", timestamp });
+  assert.deepEqual(history.details.entries.at(-2)?.toolCalls, [{ name: "lookup", arguments: { topic: "rollout" } }]);
+  const search = await f.call("sessions_search", { query: "AUBERGINE", limit: 1 });
+  assert.deepEqual(search.details?.results, [{ session: parent, matchedMetadata: false,
+    entries: [{ role: "user", text: "Find the aubergine rollout", timestamp }] }]);
+  const metadata = await f.call("sessions_search", { query: "launch planning" });
+  assert.deepEqual(metadata.details?.results, [{ session: parent, matchedMetadata: true, entries: [] }]);
+  const list = await f.call("sessions_list", { channel: "slack", limit: 1 });
+  assert.deepEqual(list.details?.sessions, [{ ...parent, running: false }]);
+  const pending = gate();
+  f.setResponse(async () => { await pending.done; return { text: "Sent" }; });
+  try {
+    const send = await f.call("sessions_send", { conversationKey: parent.conversationKey, text: "Follow up" });
+    assert.equal(send.details?.status, "queued");
+    const status = await f.call("session_status", {});
+    assert.equal(status.details?.running, true);
+    assert.equal(status.details?.model, "latest-model");
+    assert.equal(status.details?.childCount, 0);
+    assert.equal(f.requests[0].prompt, "Follow up");
+    assert.equal(f.requests[0].sessionId, parent.sessionId);
+  } finally {
+    pending.release();
+    await nextTick();
+  }
+});

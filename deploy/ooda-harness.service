@@ -1,0 +1,20 @@
+[Unit]
+Description=OODA Pi Harness Daemon
+After=network-online.target ooda-xvfb.service
+Wants=ooda-xvfb.service
+
+[Service]
+Type=simple
+User=worker
+WorkingDirectory=/home/worker/ooda-harness
+Environment=DISPLAY=:99
+Environment=OODA_CONFIG=/home/worker/.ooda/ooda.json
+EnvironmentFile=-/home/worker/.ooda/.env
+ExecStart=/usr/local/bin/node --env-file-if-exists=/home/worker/.ooda/.env /home/worker/ooda-harness/src/main.ts --config /home/worker/.ooda/ooda.json
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

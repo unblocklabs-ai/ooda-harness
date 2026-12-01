@@ -1,0 +1,13 @@
+[Unit]
+Description=OODA Harness Virtual Display (Xvfb :99 for persistent Chrome profile)
+After=network-online.target
+
+[Service]
+Type=simple
+User=worker
+ExecStart=/usr/bin/Xvfb :99 -screen 0 1440x900x24 -ac
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
