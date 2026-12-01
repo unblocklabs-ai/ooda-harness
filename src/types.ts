@@ -41,10 +41,16 @@ export interface CodexCliConfig {
   configOverrides?: Record<string, unknown>;
 }
 
+export type SlackReplyToMode = "all" | "first" | "off";
+export type SlackChatType = "direct" | "channel" | "group";
+
 export interface SlackChannelRule {
   enabled?: boolean;
   requireMention?: boolean;
   allowFrom?: string[];
+  allowBots?: boolean;
+  replyToMode?: SlackReplyToMode;
+  /** Legacy opt-out when no more specific reply mode is configured. */
   replyInThreads?: boolean;
 }
 
@@ -56,7 +62,13 @@ export interface SlackConfig {
   groupPolicy: "open" | "allowlist" | "disabled";
   allowFrom: string[];
   channels: Record<string, SlackChannelRule>;
-  replyInThreads: boolean;
+  replyToMode: SlackReplyToMode;
+  replyToModeByChatType?: Partial<Record<SlackChatType, SlackReplyToMode>>;
+  replyInThreads?: boolean;
+  ackReaction: string | null;
+  formatMrkdwn: boolean;
+  queueMode: "steer" | "followup";
+  allowBots: boolean;
   labelSenders: boolean;
   streamEdits: boolean;
   streamThrottleMs: number;
@@ -148,6 +160,10 @@ export interface ApiConfig {
 }
 
 export interface OodaConfig {
+  config: {
+    hotReload: boolean;
+    reloadDebounceMs: number;
+  };
   agent: {
     id: string;
     name: string;
@@ -156,6 +172,7 @@ export interface OodaConfig {
     sessionsDir: string;
     skillsDirs: string[];
     systemPrompt: string;
+    bootstrapFiles: Array<{ path: string; privateOnly?: boolean }>;
     fleetPromptUrl: string | null;
     timezone: string;
   };
@@ -186,7 +203,7 @@ export interface Principal {
   userName?: string;
   channelId?: string;
   threadTs?: string;
-  chatType?: "channel" | "direct" | "group" | "internal";
+  chatType?: SlackChatType | "internal" | "cli";
 }
 
 export interface ToolCallContext {

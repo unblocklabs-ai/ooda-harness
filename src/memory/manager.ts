@@ -163,17 +163,17 @@ function xmlText(value: string): string {
 }
 
 export class MemoryManager implements MemoryRecallHook {
-  private readonly config: MemoryConfig;
+  private readonly cfg: OodaConfig;
   private readonly workspace: string;
   private readonly sessionsDir: string;
   private readonly transcripts: TranscriptAdapter;
   private readonly index: DatabaseSync;
   private lastSyncAt: number | null = null;
-  private syncing?: Promise<void>;
+  private syncing?: { config: MemoryConfig; done: Promise<void> };
   private disposed = false;
 
   constructor(cfg: OodaConfig, db: StateDb, transcripts?: TranscriptAdapter) {
-    this.config = cfg.memory;
+    this.cfg = cfg;
     this.workspace = path.resolve(expandHome(cfg.agent.workspace));
     this.sessionsDir = path.resolve(expandHome(cfg.agent.sessionsDir));
     const stateDir = path.resolve(expandHome(cfg.agent.stateDir));
@@ -189,6 +189,10 @@ export class MemoryManager implements MemoryRecallHook {
       );
       CREATE VIRTUAL TABLE IF NOT EXISTS chunks USING fts5(content, path UNINDEXED, start_line UNINDEXED, end_line UNINDEXED);
     `);
+  }
+
+  private get config(): MemoryConfig {
+    return this.cfg.memory;
   }
 
   private allows(corpus: string, scope: string): boolean {
@@ -284,20 +288,27 @@ export class MemoryManager implements MemoryRecallHook {
   }
 
   async sync() {
-    if (this.disposed) throw new Error("Memory manager is closed");
-    this.syncing ??= this.rebuild().finally(() => { this.syncing = undefined; });
-    await this.syncing;
+    for (;;) {
+      if (this.disposed) throw new Error("Memory manager is closed");
+      const { config, done } = this.syncing ??= {
+        config: this.config,
+        done: this.rebuild().finally(() => { this.syncing = undefined; }),
+      };
+      await done;
+      if (config === this.config) break;
+    }
     return this.status();
   }
 
   async search({ query, corpora, scopes, maxResults = 10 }: MemorySearchInput): Promise<MemoryHit[]> {
     const tokens = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])];
+    if (!this.config.enabled || !tokens.length || maxResults === 0) return [];
+    const limit = positiveInteger(maxResults, "maxResults");
+    await this.sync();
     const allowedCorpora = this.config.includeCorpora.filter((c) =>
       (c !== "sessions" || this.config.indexSessions) && (!corpora || corpora.includes(c)));
     const allowedScopes = this.config.includeChannelScopes.filter((s) => !scopes || scopes.includes(s));
-    if (!this.config.enabled || !tokens.length || !allowedCorpora.length || !allowedScopes.length || maxResults === 0) return [];
-    const limit = positiveInteger(maxResults, "maxResults");
-    await this.sync();
+    if (!this.config.enabled || !allowedCorpora.length || !allowedScopes.length) return [];
     const rows = this.index.prepare(`
       SELECT d.path, d.corpus, d.scope, start_line, end_line,
         snippet(chunks, 0, '[', ']', '…', 32) AS snippet, bm25(chunks) AS rank
@@ -356,7 +367,7 @@ export class MemoryManager implements MemoryRecallHook {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    await this.syncing?.catch(() => undefined);
+    await this.syncing?.done.catch(() => undefined);
     this.index.close();
   }
 }

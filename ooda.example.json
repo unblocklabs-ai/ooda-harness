@@ -1,4 +1,8 @@
 {
+  "config": {
+    "hotReload": true,
+    "reloadDebounceMs": 250
+  },
   "agent": {
     "id": "pilot",
     "name": "OODA Pilot",
@@ -7,6 +11,12 @@
     "sessionsDir": "~/.ooda/sessions",
     "skillsDirs": ["~/.ooda/workspace/skills"],
     "systemPrompt": "You are a capable, proactive team agent running on ooda-harness.",
+    "bootstrapFiles": [
+      { "path": "SOUL.md" },
+      { "path": "AGENTS.md" },
+      { "path": "TOOLS.md" },
+      { "path": "USER.md", "privateOnly": true }
+    ],
     "fleetPromptUrl": null,
     "timezone": "America/New_York"
   },
@@ -57,7 +67,12 @@
     "groupPolicy": "open",
     "allowFrom": ["*"],
     "channels": {},
-    "replyInThreads": true,
+    "replyToMode": "all",
+    "replyToModeByChatType": {},
+    "ackReaction": "eyes",
+    "formatMrkdwn": true,
+    "queueMode": "steer",
+    "allowBots": false,
     "labelSenders": true,
     "streamEdits": true,
     "streamThrottleMs": 800,

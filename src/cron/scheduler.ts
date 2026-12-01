@@ -235,12 +235,15 @@ export class CronScheduler {
             const target = job.sessionTarget;
             const conversationKey = target === "isolated" ? `cron:${job.id}:${run.id}`
               : target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.conversationKey ?? target;
+            const source: Principal = principal ?? {
+              channel: job.id === heartbeatId ? "heartbeat" : "cron",
+              userId: job.createdBy ?? undefined, chatType: "internal",
+            };
+            // A background task announcing to a room must not load private bootstrap files.
+            const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel && !job.deliveryChannel.startsWith("D");
             const turn = await this.engine.runTurn({
               conversationKey, prompt, backend: job.backend ?? undefined, model: job.model ?? undefined,
-              principal: principal ?? {
-                channel: job.id === heartbeatId ? "heartbeat" : "cron",
-                userId: job.createdBy ?? undefined, chatType: "internal",
-              },
+              principal: publicDelivery ? { ...source, chatType: "channel" } : source,
             });
             run.sessionId = turn.sessionId;
             output = turn.text;

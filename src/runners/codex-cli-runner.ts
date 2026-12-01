@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { Check } from "typebox/value";
+import { buildSystemPrompt } from "../core/prompt.ts";
 import type { StateDb } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig, TurnRequest, TurnResult, TurnRunner } from "../types.ts";
@@ -149,7 +150,8 @@ export class CodexCliRunner implements TurnRunner {
 
   private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
-    const cfg = this.cfg.runtime.codexCli;
+    const settings = this.cfg.runtime;
+    const cfg = settings.codexCli;
     const workspace = this.cfg.agent.workspace;
     const model = req.model ?? cfg.model;
     const record = this.db.getSessionById(req.sessionId);
@@ -161,6 +163,8 @@ export class CodexCliRunner implements TurnRunner {
       text: [...messages.values()].filter(Boolean).join("\n\n"), durationMs: Date.now() - started,
       ...(aborted && { aborted: true }),
     });
+    if (signal.aborted) return result(true);
+    const systemPrompt = await buildSystemPrompt(this.cfg, req.principal, req.systemPromptOverride);
     if (signal.aborted) return result(true);
     const toolAbort = new AbortController();
     const toolSignal = AbortSignal.any([signal, toolAbort.signal]);
@@ -315,7 +319,8 @@ export class CodexCliRunner implements TurnRunner {
       if (finished) return completion;
       peer.write({ method: "initialized", params: {} });
       const common = { cwd: workspace, model, approvalPolicy: cfg.approvalPolicy, sandbox: cfg.sandboxMode,
-        developerInstructions: req.systemPromptOverride ?? this.cfg.agent.systemPrompt, config: cfg.configOverrides };
+        // The harness owns project instructions, including private-file filtering.
+        developerInstructions: systemPrompt, config: { ...cfg.configOverrides, project_doc_max_bytes: 0 } };
       const thread = await (nativeSessionId
         ? peer.request("thread/resume", { ...common, threadId: nativeSessionId, excludeTurns: true })
         : peer.request("thread/start", { ...common, ephemeral: false, dynamicTools: registry.list().map((tool) => ({
@@ -326,7 +331,7 @@ export class CodexCliRunner implements TurnRunner {
       if (typeof id !== "string") throw new Error("Codex did not return a thread ID");
       threadId = nativeSessionId = id;
       turnRequested = true;
-      const level = req.thinkingLevel ?? this.cfg.runtime.thinkingLevel;
+      const level = req.thinkingLevel ?? settings.thinkingLevel;
       const response = await peer.request("turn/start", {
         threadId, effort: level === "off" ? "none" : level === "max" ? "xhigh" : level,
         input: [inputText([req.prependContext, req.prompt].filter(Boolean).join("\n\n")),

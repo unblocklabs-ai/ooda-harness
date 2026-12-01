@@ -9,7 +9,7 @@ function parseConfigFlag(argv: string[]): string | undefined {
 
 async function main(): Promise<void> {
   const { config, configPath } = loadConfig(parseConfigFlag(process.argv.slice(2)));
-  const daemon = new OodaDaemon(config);
+  const daemon = new OodaDaemon(config, { configPath });
   const bound = await daemon.start();
 
   console.log(
@@ -38,6 +38,15 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGHUP", () => {
+    if (shuttingDown) return;
+    try {
+      const { restartRequired } = daemon.reloadConfig();
+      console.log(JSON.stringify({ event: "ooda_config_reloaded", restartRequired }));
+    } catch (err) {
+      console.error("[config] reload failed:", err);
+    }
+  });
 }
 
 main().catch((err) => {

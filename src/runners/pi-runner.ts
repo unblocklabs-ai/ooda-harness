@@ -4,6 +4,8 @@ import {
 import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { buildSystemPrompt } from "../core/prompt.ts";
 import type { StateDb } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig, TurnRequest, TurnResult, TurnRunner } from "../types.ts";
@@ -18,9 +20,8 @@ interface ActiveTurn {
 export class PiRunner implements TurnRunner {
   readonly kind = "pi";
   private readonly active = new Map<string, ActiveTurn>();
-  private runtime?: Promise<ModelRuntime>;
-  private fleet?: { text: string; expires: number };
-  private fleetFetch?: Promise<string>;
+  private runtime?: { providers: OodaConfig["runtime"]["providers"]; value: Promise<ModelRuntime> };
+  private fleet?: { url: string; text: string; expires: number; pending?: Promise<string> };
   private disposed = false;
 
   private readonly cfg: OodaConfig;
@@ -33,11 +34,11 @@ export class PiRunner implements TurnRunner {
     this.tools = tools;
   }
 
-  private async createRuntime(): Promise<ModelRuntime> {
+  private async createRuntime(providers: OodaConfig["runtime"]["providers"]): Promise<ModelRuntime> {
     const runtime = await ModelRuntime.create({
       credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
     });
-    for (const [id, provider] of Object.entries(this.cfg.runtime.providers)) {
+    for (const [id, provider] of Object.entries(providers)) {
       runtime.registerProvider(id, {
         ...provider,
         // OpenAI-compatible local servers may not require authentication, but the client needs a key.
@@ -56,24 +57,25 @@ export class PiRunner implements TurnRunner {
     return runtime;
   }
 
-  private fleetPrompt(): Promise<string> | string {
-    const url = this.cfg.agent.fleetPromptUrl;
+  private fleetPrompt(url: string | null): Promise<string> | string {
     if (!url) return "";
-    if (this.fleet && this.fleet.expires > Date.now()) return this.fleet.text;
-    return this.fleetFetch ??= (async () => {
+    const cache = this.fleet?.url === url ? this.fleet : (this.fleet = { url, text: "", expires: 0 });
+    if (cache.expires > Date.now()) return cache.text;
+    return cache.pending ??= (async () => {
       try {
         const response = await fetch(url, { signal: AbortSignal.timeout(5_000) });
         if (!response.ok) {
           await response.body?.cancel();
           throw new Error(`Fleet prompt returned HTTP ${response.status}`);
         }
-        this.fleet = { text: await response.text(), expires: Date.now() + 300_000 };
+        cache.text = await response.text();
+        cache.expires = Date.now() + 300_000;
       } catch {
-        this.fleet = { text: this.fleet?.text ?? "", expires: Date.now() + 30_000 };
+        cache.expires = Date.now() + 30_000;
       } finally {
-        this.fleetFetch = undefined;
+        cache.pending = undefined;
       }
-      return this.fleet.text;
+      return cache.text;
     })();
   }
 
@@ -93,7 +95,8 @@ export class PiRunner implements TurnRunner {
 
   private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
-    const modelId = req.model ?? this.cfg.runtime.model;
+    const { agent, runtime: settings } = this.cfg;
+    const modelId = req.model ?? settings.model;
     const result = (text: string): TurnResult => ({
       runId: req.runId, sessionId: req.sessionId, backend: this.kind, model: modelId,
       text, durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
@@ -101,7 +104,12 @@ export class PiRunner implements TurnRunner {
     if (signal.aborted) return result("");
     const record = this.db.getSessionById(req.sessionId);
     if (!record) throw new Error(`Unknown session: ${req.sessionId}`);
-    const runtime = await (this.runtime ??= this.createRuntime());
+    const basePrompt = await buildSystemPrompt(this.cfg, req.principal, req.systemPromptOverride);
+    if (signal.aborted) return result("");
+    if (!this.runtime || !isDeepStrictEqual(this.runtime.providers, settings.providers)) {
+      this.runtime = { providers: settings.providers, value: this.createRuntime(settings.providers) };
+    }
+    const runtime = await this.runtime.value;
     let session: AgentSession | undefined;
     let unsubscribe: (() => void) | undefined;
     let aborting: Promise<void> | undefined;
@@ -109,14 +117,14 @@ export class PiRunner implements TurnRunner {
       if (session) aborting ??= session.abort().catch(() => undefined);
     };
     try {
-      const provider = req.provider ?? this.cfg.runtime.provider;
+      const provider = req.provider ?? settings.provider;
       const model = new ModelRegistry(runtime).find(provider, modelId);
       if (!model) throw new Error(`Unknown Pi model: ${provider}/${modelId}`);
-      const fleet = await this.fleetPrompt();
+      const fleet = await this.fleetPrompt(agent.fleetPromptUrl);
       if (signal.aborted) return result("");
-      const systemPrompt = [req.systemPromptOverride ?? this.cfg.agent.systemPrompt, fleet].filter(Boolean).join("\n\n");
-      const workspace = this.cfg.agent.workspace;
-      const agentDir = join(this.cfg.agent.stateDir, "pi");
+      const systemPrompt = [basePrompt, fleet].filter(Boolean).join("\n\n");
+      const workspace = agent.workspace;
+      const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory();
       // Pi 1.6+ preserves an explicit path even if the file doesn't exist yet.
       const sessionManager = SessionManager.open(record.sessionFile, undefined, workspace);
@@ -127,8 +135,8 @@ export class PiRunner implements TurnRunner {
         });
       };
       const resourceLoader = new DefaultResourceLoader({
-        cwd: workspace, agentDir, settingsManager, noExtensions: true,
-        additionalSkillPaths: this.cfg.agent.skillsDirs,
+        cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true,
+        additionalSkillPaths: agent.skillsDirs,
         extensionFactories: [wireTools(this.tools).createPiExtension(() => ({
           sessionId: req.sessionId, conversationKey: req.conversationKey, runId: req.runId,
           principal: req.principal, workspace, signal,
@@ -138,7 +146,7 @@ export class PiRunner implements TurnRunner {
       if (signal.aborted) return result("");
       ({ session } = await createAgentSession({
         cwd: workspace, agentDir, modelRuntime: runtime, model, settingsManager, sessionManager, resourceLoader,
-        thinkingLevel: req.thinkingLevel ?? this.cfg.runtime.thinkingLevel,
+        thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
         sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
       }));
       const turn = this.active.get(req.sessionId);

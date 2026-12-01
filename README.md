@@ -41,3 +41,19 @@ node src/cli.ts chat --backend codex-cli "Hello from Codex CLI"
 # Start daemon
 npm start
 ```
+
+## Live configuration
+
+- Slack threads top-level messages by default, including DMs. Set `slack.replyToMode` to
+  `off` for flat replies; existing threads stay threaded. `first` also starts a thread.
+  Overrides resolve by channel ID, then `channels["*"]`, then `replyToModeByChatType`, then the global mode.
+- Slack adds and clears `:eyes:` while a turn runs. Set `ackReaction` to `null` or `""` to disable it.
+  Set `formatMrkdwn` to `false` to pass reply text through unchanged. `queueMode: "steer"`
+  steers active Pi and Codex turns and queues a follow-up if steering is unavailable; `"followup"` always queues.
+  External bots are opt-in via `allowBots` globally or in channel rules.
+- `agent.bootstrapFiles` is read from the workspace on each turn. Use `[]` to disable it.
+  Entries with `privateOnly: true` are skipped in channels and group chats.
+- With `config.hotReload` enabled, edits to `ooda.json` reload automatically.
+  `SIGHUP` and authenticated `POST /v1/reload` work even when file watching is disabled.
+  Runtime, permissions, memory, prompt settings, and Slack reply policies reload without reconnecting Slack.
+  Slack credentials and enablement, workspace/state locations, and listener settings need a restart.

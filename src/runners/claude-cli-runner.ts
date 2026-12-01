@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { buildSystemPrompt } from "../core/prompt.ts";
 import type { StateDb } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig, TurnRequest, TurnResult, TurnRunner } from "../types.ts";
@@ -50,14 +51,12 @@ async function workspaceTool(name: string, input: Record<string, unknown>, works
 
 interface ActiveTurn {
   controller: AbortController;
-  signal: AbortSignal;
   done: Promise<TurnResult>;
 }
 
 export class ClaudeCliRunner implements TurnRunner {
   readonly kind = "claude-cli";
   private readonly active = new Map<string, ActiveTurn>();
-  private readonly queuedSteers = new Map<string, string[]>();
   private disposed = false;
 
   private readonly cfg: OodaConfig;
@@ -76,11 +75,10 @@ export class ClaudeCliRunner implements TurnRunner {
     const controller = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
     const done = this.execute(req, signal);
-    this.active.set(req.sessionId, { controller, signal, done });
+    this.active.set(req.sessionId, { controller, done });
     try {
       return await done;
     } finally {
-      if (signal.aborted) this.queuedSteers.delete(req.sessionId);
       this.active.delete(req.sessionId);
     }
   }
@@ -100,6 +98,8 @@ export class ClaudeCliRunner implements TurnRunner {
       durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
     });
     if (signal.aborted) return result();
+    const systemPrompt = await buildSystemPrompt(this.cfg, req.principal, req.systemPromptOverride);
+    if (signal.aborted) return result();
     const tools = wireTools(this.tools);
     const bridge = await startMcpBridge(tools, {
       sessionId: req.sessionId, conversationKey: req.conversationKey, runId: req.runId,
@@ -112,11 +112,13 @@ export class ClaudeCliRunner implements TurnRunner {
         "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
         "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
         "--permission-mode", config.permissionMode, "--model", model,
+        "--system-prompt-snapshot", "off",
         ...(nativeSessionId ? ["--resume", nativeSessionId] : ["--session-id", randomUUID()]),
         ...(config.extraArgs ?? []), "--strict-mcp-config", "--mcp-config", mcpConfig,
       ], {
         cwd: workspace, stdio: "pipe", detached: process.platform !== "win32",
-        env: { ...process.env, ...(config.configDir && { CLAUDE_CONFIG_DIR: config.configDir }) },
+        // The harness owns workspace instructions and their visibility.
+        env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...(config.configDir && { CLAUDE_CONFIG_DIR: config.configDir }) },
       });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
       const closed = new Promise<void>((resolveClose) => child.once("close", () => resolveClose()));
@@ -164,18 +166,16 @@ export class ClaudeCliRunner implements TurnRunner {
                 const response = object(event.response);
                 if (sent || response.request_id !== initializeId) break;
                 if (response.subtype !== "success") throw new Error(`Claude initialize failed: ${String(response.error ?? response.subtype)}`);
-                const queued = this.queuedSteers.get(req.sessionId) ?? [];
                 write({
                   type: "user", session_id: nativeSessionId ?? "", parent_tool_use_id: null,
                   message: { role: "user", content: [
-                    { type: "text", text: [...queued, req.prompt].join("\n\n") },
+                    { type: "text", text: req.prompt },
                     ...(req.images ?? []).map((image) => ({
                       type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data },
                     })),
                   ] },
                 });
                 sent = true;
-                this.queuedSteers.delete(req.sessionId);
                 break;
               }
               case "control_request": {
@@ -255,7 +255,7 @@ export class ClaudeCliRunner implements TurnRunner {
           if (signal.aborted) stop();
           else write({ type: "control_request", request_id: initializeId, request: {
             subtype: "initialize",
-            appendSystemPrompt: [req.systemPromptOverride ?? this.cfg.agent.systemPrompt, req.prependContext].filter(Boolean).join("\n\n"),
+            appendSystemPrompt: [systemPrompt, req.prependContext].filter(Boolean).join("\n\n"),
           } });
         });
         return result();
@@ -272,26 +272,20 @@ export class ClaudeCliRunner implements TurnRunner {
     }
   }
 
-  async steer(sessionId: string, text: string): Promise<boolean> {
-    const turn = this.active.get(sessionId);
-    if (!turn || turn.signal.aborted) return false;
-    // A stream-json user message submitted mid-query can start another query after the result.
-    // This per-turn process closes on that result, so retain steering for the next dispatch.
-    this.queuedSteers.set(sessionId, [...(this.queuedSteers.get(sessionId) ?? []), text]);
-    return true;
+  async steer(_sessionId: string, _text: string): Promise<boolean> {
+    // Sending another stream-json user message starts a new query, not a live steer.
+    return false;
   }
 
   async abort(sessionId: string): Promise<boolean> {
     const turn = this.active.get(sessionId);
     if (!turn) return false;
-    this.queuedSteers.delete(sessionId);
     turn.controller.abort();
     return true;
   }
 
   async dispose(): Promise<void> {
     this.disposed = true;
-    this.queuedSteers.clear();
     const turns = [...this.active.values()];
     for (const turn of turns) turn.controller.abort();
     await Promise.allSettled(turns.map((turn) => turn.done));

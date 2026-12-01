@@ -48,7 +48,7 @@ async function fixture(t: TestContext) {
   const registry = new ToolRegistry();
   registry.registerMany(createCronTools(scheduler, cfg));
   registry.registerMany(createSubagentAndSessionTools(subagents, engine, db, cfg));
-  const principal = { channel: "slack", channelId: "C1", threadTs: "102.1", userId: "alice" } as const;
+  const principal = { channel: "slack", channelId: "C1", threadTs: "102.1", userId: "alice", chatType: "channel" } as const;
   const parent = engine.getOrCreateSession({ conversationKey: "slack:C1:102.1", principal, title: "Launch planning" });
   const ctx: ToolCallContext = { sessionId: parent.sessionId, conversationKey: parent.conversationKey,
     runId: "parent-turn", workspace, principal };
@@ -110,6 +110,7 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].conversationKey, `cron:${job.id}:${running.id}`);
   assert.equal(f.requests[0].model, "release-model");
+  assert.equal(f.requests[0].principal.chatType, "channel");
   pending.release();
   await completion;
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
@@ -261,6 +262,7 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   assert.equal(spawned[0].child.parentSessionId, f.parent.sessionId);
   assert.deepEqual(f.requests.map((req) => req.prompt), ["hold"]);
   assert.equal(f.requests[0].model, "child-model");
+  assert.equal(f.requests[0].principal.chatType, "channel");
   assert.equal(f.requests[0].thinkingLevel, "low");
   assert.deepEqual(progress.map((event) => event.toolName ?? event.statusText), ["read", "working"]);
   const list = await f.call("subagents", { action: "list" });

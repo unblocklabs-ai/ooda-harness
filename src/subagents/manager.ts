@@ -50,7 +50,12 @@ export class SubagentManager {
     const slack = input.principal.channel === "slack" || input.principal.channel === "subagent";
     const channelId = slack ? input.principal.channelId : undefined;
     const threadTs = slack ? input.principal.threadTs : undefined;
-    const principal: Principal = { ...input.principal, channel: "subagent", chatType: "internal", channelId, threadTs };
+    // A child can report back to the same room; it must not gain private bootstrap context.
+    const chatType = input.principal.chatType;
+    const principal: Principal = {
+      ...input.principal, channel: "subagent", channelId, threadTs,
+      chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
+    };
     const session = this.engine.getOrCreateSession({
       conversationKey: `subagent:${runId}`, principal, parentSessionId: input.parentSessionId, backend, title: label,
     });

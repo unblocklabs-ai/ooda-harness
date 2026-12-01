@@ -7,6 +7,7 @@ import type { BackendKind, OodaConfig, Principal, ThinkingLevel } from "../types
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
+  reloadConfig?(): { restartRequired: string[] };
 }
 
 export class LocalApiServer {
@@ -150,6 +151,15 @@ export class LocalApiServer {
       if (req.method === "GET" && url.pathname === "/v1/sessions") {
         const limit = Number(url.searchParams.get("limit") ?? 50);
         this.sendJson(res, 200, { sessions: this.db.listSessions(limit) });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/reload") {
+        if (!this.statusProvider?.reloadConfig) {
+          this.sendJson(res, 503, { error: "config_reload_unavailable" });
+          return;
+        }
+        this.sendJson(res, 200, { ok: true, ...this.statusProvider.reloadConfig() });
         return;
       }
 

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
+import { buildSystemPrompt } from "../src/core/prompt.ts";
 import { ClaudeCliRunner } from "../src/runners/claude-cli-runner.ts";
 import { CodexCliRunner } from "../src/runners/codex-cli-runner.ts";
 import { startMcpBridge } from "../src/runners/mcp-bridge.ts";
@@ -59,6 +60,38 @@ function toolEvents(events: TurnEvent[]) {
   });
 }
 
+test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on each turn", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-bootstrap-test-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const workspace = join(dir, "workspace");
+  await mkdir(workspace);
+  await Promise.all([
+    writeFile(join(workspace, "SOUL.md"), "Act with care.\n"),
+    writeFile(join(workspace, "AGENTS.md"), "Follow the SOP."),
+    writeFile(join(workspace, "TOOLS.md"), " \n"),
+    writeFile(join(workspace, "USER.md"), "Private preferences."),
+    writeFile(join(workspace, "CUSTOM.md"), "Custom rules."),
+    writeFile(join(dir, "outside.md"), "Outside the workspace."),
+  ]);
+  await symlink(join(dir, "outside.md"), join(workspace, "escape.md"));
+  const cfg = defaultConfig();
+  Object.assign(cfg.agent, { workspace, systemPrompt: "Base instructions" });
+  cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
+  const publicPrompt = "Base instructions\n\n## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
+  for (const chatType of ["channel", "group"] as const) {
+    assert.equal(await buildSystemPrompt(cfg, { channel: "slack", chatType }), publicPrompt);
+  }
+  for (const chatType of ["direct", "internal", "cli"] as const) {
+    assert.equal(await buildSystemPrompt(cfg, { channel: "cli", chatType }), publicPrompt + "\n\n## USER.md\n\nPrivate preferences.");
+  }
+  await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
+  cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
+  assert.equal(await buildSystemPrompt(cfg, principal, "Turn override"),
+    "Turn override\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.");
+  cfg.agent.bootstrapFiles = [];
+  assert.equal(await buildSystemPrompt(cfg, principal), "Base instructions");
+});
+
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {
   const { tools, calls, dir } = await fixture(t, "claude-cli");
   const context = { sessionId: "s", conversationKey: "c", runId: "r", principal, workspace: dir };
@@ -101,6 +134,7 @@ const session_id = resumed ? arg('--resume') : arg('--session-id');
 assert.ok(args.includes('--strict-mcp-config'));
 assert.equal(arg('--permission-prompt-tool'), 'stdio');
 assert.equal(arg('--model'), 'fixture-claude');
+assert.equal(arg('--system-prompt-snapshot'), 'off');
 assert.match(session_id, /^[a-f0-9-]{36}$/);
 const { mcpServers: { ooda: bridge } } = JSON.parse(readFileSync(arg('--mcp-config'), 'utf8'));
 const send = (data) => console.log(JSON.stringify({ session_id, ...data }));
@@ -112,14 +146,15 @@ for await (const line of input) {
   const m = JSON.parse(line);
   if (m.type === 'control_request') {
     assert.equal(m.request.subtype, 'initialize');
-    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\nrecalled memory');
+    const persona = resumed ? 'Updated persona' : 'Original persona';
+    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n## SOUL.md\n\n' + persona + '\n\nrecalled memory');
     send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   } else if (m.type === 'user') {
     const prompt = m.message.content[0].text;
     if (prompt === 'stop') {
       stream({ type: 'text_delta', text: 'waiting' });
     } else if (resumed) {
-      assert.equal(prompt, 'queued adjustment\n\nnext');
+      assert.equal(prompt, 'next');
       assistant([{ type: 'text', text: 'resumed' }]);
       send({ type: 'result', subtype: 'success', result: 'resumed' });
     } else {
@@ -157,6 +192,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   cfg.runtime.claudeCli.command = await command(claudeScript);
   cfg.runtime.claudeCli.model = "fixture-claude";
   cfg.agent.systemPrompt = "test instructions";
+  await writeFile(join(dir, "SOUL.md"), "Original persona");
   engine.setMemoryHook({ async recallForPrompt() { return "recalled memory"; } });
   install(new ClaudeCliRunner(cfg, db, tools));
   const events: TurnEvent[] = [];
@@ -165,9 +201,9 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   let steering: Promise<boolean> | undefined;
   const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
     events.push(event);
-    if (event.type === "tool_start") steering = engine.steer(sessionId, "queued adjustment");
+    if (event.type === "tool_start") steering = engine.steer(sessionId, "live adjustment");
   } });
-  assert.equal(await steering, true);
+  assert.equal(await steering, false);
   assert.equal(first.text, "test-user:claude");
   assert.equal(first.usage?.outputTokens, 3);
   assert.ok(first.nativeSessionId);
@@ -176,6 +212,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.ok(events.some((e) => e.type === "thinking" && e.text === "checking"));
   assert.deepEqual(toolEvents(events), [["tool_start", "mcp__ooda__lookup", "c1"], ["tool_end", "mcp__ooda__lookup", "c1"]]);
   assert.equal(calls[0]?.runId, first.runId);
+  await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
   assert.equal(resumed.nativeSessionId, first.nativeSessionId);
@@ -218,13 +255,15 @@ for await (const line of createInterface({ input: process.stdin })) {
       tool = params.dynamicTools[0].name;
       assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
       assert.equal(params.dynamicTools[0].inputSchema.properties.key.type, 'string');
-      assert.equal(params.developerInstructions, 'test instructions');
+      assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nOriginal persona');
+      assert.equal(params.config.project_doc_max_bytes, 0);
       writeFileSync('persisted-tool', tool);
       reply(id, { thread: { id: threadId } });
       break;
     case 'thread/resume':
       assert.ok(initialized);
       assert.equal(params.threadId, threadId);
+      assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nUpdated persona');
       tool = readFileSync('persisted-tool', 'utf8');
       resumed = true;
       reply(id, { thread: { id: threadId } });
@@ -281,6 +320,7 @@ test("Codex CLI resumes its thread, dedupes app-server calls, and steers and int
   const { cfg, db, tools, engine, calls, install, command, dir } = await fixture(t, "codex-cli", "remote.lookup");
   cfg.runtime.codexCli.command = await command(codexScript);
   cfg.agent.systemPrompt = "test instructions";
+  await writeFile(join(dir, "SOUL.md"), "Original persona");
   install(new CodexCliRunner(cfg, db, tools));
   const input = { conversationKey: "codex", principal };
   const { sessionId } = engine.getOrCreateSession(input);
@@ -299,6 +339,7 @@ test("Codex CLI resumes its thread, dedupes app-server calls, and steers and int
   assert.deepEqual(toolEvents(events), [["tool_start", toolName, "c1"], ["tool_end", toolName, "c1"]]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.runId, first.runId);
+  await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
   assert.equal(resumed.nativeSessionId, first.nativeSessionId);
@@ -313,7 +354,7 @@ test("Codex CLI resumes its thread, dedupes app-server calls, and steers and int
 });
 
 test("Pi sends custom Responses credentials, turn instructions and registry tools through the installed SDK", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, tools, engine, calls, install } = await fixture(t, "pi");
+  const { cfg, db, tools, engine, calls, install, dir } = await fixture(t, "pi");
   const wire: Array<{ path?: string; auth?: string; body: string }> = [];
   let fleetFetches = 0;
   const server = createServer(async (req, res) => {
@@ -356,6 +397,9 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   const base = `http://127.0.0.1:${address.port}`;
   cfg.agent.fleetPromptUrl = `${base}/fleet`;
   cfg.agent.systemPrompt = "default instructions";
+  await writeFile(join(dir, "SOUL.md"), "Original Pi persona");
+  await writeFile(join(dir, "AGENTS.md"), "Pi workspace SOP");
+  await writeFile(join(dir, "USER.md"), "Pi private sentinel");
   cfg.runtime.providers["codex-lb"] = {
     api: "openai-responses", baseUrl: `${base}/provider`, apiKey: "pi-fixture-key", authHeader: true,
     models: [{ id: "fixture-pi", name: "Fixture", reasoning: true, input: ["text", "image"], maxTokens: 1024, contextWindow: 32000 }],
@@ -365,7 +409,7 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   engine.setMemoryHook({ async recallForPrompt(prompt) { return prompt === "first prompt" ? "turn-local context" : null; } });
   install(new PiRunner(cfg, db, tools));
   const events: TurnEvent[] = [];
-  const input = { conversationKey: "pi", principal };
+  const input = { conversationKey: "pi", principal: { ...principal, chatType: "channel" } as const };
   const record = engine.getOrCreateSession(input);
   await assert.rejects(access(record.sessionFile), { code: "ENOENT" });
   const first = await engine.runTurn({ ...input, prompt: "first prompt", systemPromptOverride: "override instructions", onEvent: (event) => events.push(event) });
@@ -382,13 +426,23 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   assert.equal(request.model, "fixture-pi");
   assert.ok(request.tools.some((tool: { name?: string }) => tool.name === "lookup"));
   assert.match(JSON.stringify(request.input), /override instructions/);
+  assert.match(JSON.stringify(request.input), /Original Pi persona/);
+  assert.equal(JSON.stringify(request.input).match(/Pi workspace SOP/g)?.length, 1);
+  assert.doesNotMatch(wire[0].body, /Pi private sentinel/);
   assert.match(JSON.stringify(request.input), /fleet rules/);
   assert.ok(request.input.some((entry: { role: string; content: unknown }) => entry.role === "user" && JSON.stringify(entry.content).includes("turn-local context")));
   assert.match(wire[1]?.body ?? "", /test-user:pi/);
   assert.match(await readFile(record.sessionFile, "utf8"), /looked up/);
+  await writeFile(join(dir, "SOUL.md"), "Updated Pi persona");
+  cfg.runtime = { ...cfg.runtime, providers: {
+    ...cfg.runtime.providers, "codex-lb": { ...cfg.runtime.providers["codex-lb"], apiKey: "updated-key" },
+  } };
   const resumed = await engine.runTurn({ ...input, prompt: "second prompt" });
   assert.equal(resumed.text, "again");
   assert.match(wire[2]?.body ?? "", /default instructions/);
+  assert.match(wire[2]?.body ?? "", /Updated Pi persona/);
+  assert.doesNotMatch(wire[2]?.body ?? "", /Original Pi persona|Pi private sentinel/);
+  assert.equal(wire[2]?.auth, "Bearer updated-key");
   assert.match(wire[2]?.body ?? "", /first prompt/);
   assert.equal(fleetFetches, 1);
 });

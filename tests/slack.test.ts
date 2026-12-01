@@ -12,11 +12,13 @@ import { HarnessEventBus } from "../src/core/events.ts";
 import { StateDb } from "../src/store/db.ts";
 import { SlackAdapter } from "../src/surfaces/slack/adapter.ts";
 import { classifySlackEvent, type SlackInboundEvent } from "../src/surfaces/slack/classify.ts";
+import { markdownToSlack } from "../src/surfaces/slack/mrkdwn.ts";
 import { createSlackTools, type SlackBlocks } from "../src/surfaces/slack/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ChildRunRecord, SlackConfig, ToolCallContext, TurnRequest, TurnRunner } from "../src/types.ts";
 
 const BOT = "UBOT";
+const BOT_ID = "BSELF";
 const USER = "U123";
 const CHANNEL = "C123";
 const TS = "1700000000.000001";
@@ -43,7 +45,7 @@ function mockSlack(t: TestContext) {
   const delays: { post?: Promise<void>; update?: Promise<void> } = {};
   type MessagePayload = { channel: string; text?: string; blocks?: SlackBlocks };
   const client = {
-    auth: { test: t.mock.fn(async () => ({ ok: true, user_id: BOT })) },
+    auth: { test: t.mock.fn(async () => ({ ok: true, user_id: BOT, bot_id: BOT_ID })) },
     chat: {
       postMessage: t.mock.fn(async (_args: MessagePayload & { thread_ts?: string }) => {
         const ts = `reply.${++sequence}`;
@@ -68,6 +70,7 @@ function mockSlack(t: TestContext) {
     reactions: {
       add: t.mock.fn(async (_args: Parameters<WebClient["reactions"]["add"]>[0]) => ({ ok: true })),
       get: t.mock.fn(async (_args: Parameters<WebClient["reactions"]["get"]>[0]) => ({ ok: true, message: { reactions: [{ name: "eyes" }] } })),
+      remove: t.mock.fn(async (_args: Parameters<WebClient["reactions"]["remove"]>[0]) => ({ ok: true })),
     },
     files: {
       info: t.mock.fn(async (_args: Parameters<WebClient["files"]["info"]>[0]) => ({
@@ -118,12 +121,13 @@ test("classifies Slack DMs, rooms and thread roots by policy", () => {
     ["open", [], true], ["allowlist", ["slack:user:U123"], true],
     ["allowlist", ["UOTHER"], false], ["disabled", ["*"], false],
   ] as const) {
-    assert.equal(classify(DM, { dmPolicy, allowFrom: [...allowFrom] })?.conversationKey, accepts ? "slack:dm:D123" : undefined);
+    assert.equal(classify(DM, { dmPolicy, allowFrom: [...allowFrom] })?.conversationKey, accepts ? `slack:dm:D123:thread:${TS}` : undefined);
   }
   assert.equal(classify({ ...DM, channel_type: undefined, type: "app_mention", thread_ts: "parent" })?.conversationKey, "slack:dm:D123:thread:parent");
   assert.equal(classify(MESSAGE)?.conversationKey, `slack:channel:${CHANNEL}:thread:${TS}`);
   assert.equal(classify(MESSAGE, { channels: { [CHANNEL]: { replyInThreads: false } } })?.conversationKey, `slack:channel:${CHANNEL}`);
-  assert.equal(classify({ ...MESSAGE, thread_ts: "parent" }, { replyInThreads: false })?.conversationKey, `slack:channel:${CHANNEL}:thread:parent`);
+  assert.equal(classify(DM, { replyInThreads: false })?.conversationKey, "slack:dm:D123");
+  assert.equal(classify({ ...MESSAGE, thread_ts: "parent" }, { replyToMode: "off" })?.conversationKey, `slack:channel:${CHANNEL}:thread:parent`);
 
   const requireMention = { channels: { [CHANNEL]: { requireMention: true } } };
   assert.equal(classify(MESSAGE, requireMention), null);
@@ -140,28 +144,143 @@ test("classifies Slack DMs, rooms and thread roots by policy", () => {
   assert.equal(classify({ ...privateRoom, channel_type: "mpim" })?.conversationKey, `slack:channel:G123:thread:${TS}`);
 });
 
-test("admits attachment-only file_share but rejects bot and mutation events", () => {
+test("reply modes thread top-level DMs, channels and groups with scoped precedence", () => {
+  for (const [event, key, chatType] of [
+    [DM, "slack:dm:D123", "direct"],
+    [MESSAGE, "slack:channel:C123", "channel"],
+    [{ ...MESSAGE, channel: "G123", channel_type: "mpim" }, "slack:channel:G123", "group"],
+  ] as const) {
+    const slack = defaultConfig().slack;
+    const classify = (cfg: Partial<SlackConfig>, input = event) => classifySlackEvent(input, { ...slack, ...cfg }, BOT);
+    for (const mode of ["all", "first", "off"] as const) {
+      const result = classify({ replyToMode: mode });
+      assert.equal(result?.principal.threadTs, mode === "off" ? undefined : TS);
+      assert.equal(result?.conversationKey, mode === "off" ? key : `${key}:thread:${TS}`);
+    }
+    const chatOff: Partial<SlackConfig> = { replyToModeByChatType: { [chatType]: "off" } };
+    assert.equal(classify(chatOff)?.conversationKey, key);
+    const wildcardOn: Partial<SlackConfig> = { ...chatOff, channels: { "*": { replyToMode: "first" } } };
+    assert.equal(classify(wildcardOn)?.conversationKey, `${key}:thread:${TS}`);
+    const roomOff: Partial<SlackConfig> = { ...wildcardOn, channels: { ...wildcardOn.channels, [event.channel]: { replyToMode: "off" } } };
+    assert.equal(classify(roomOff)?.conversationKey, key);
+    const existing = { ...event, thread_ts: "parent" };
+    assert.equal(classify(roomOff, existing)?.conversationKey, `${key}:thread:parent`);
+  }
+});
+
+test("admits attachment-only messages and opt-in external bots, but rejects self-bots and mutations", () => {
   const slack = defaultConfig().slack;
   assert.equal(classifySlackEvent({ ...MESSAGE, subtype: "file_share", text: "", files: [{ name: "picture.png" }] }, slack, BOT)?.prompt, "");
+  const external = { ...MESSAGE, subtype: "bot_message", bot_id: "BOTHER", user: undefined };
+  assert.equal(classifySlackEvent(external, slack, BOT, BOT_ID), null);
+  const accepts = { ...slack, allowBots: true };
+  assert.equal(classifySlackEvent(external, accepts, BOT, BOT_ID)?.principal.userId, "BOTHER");
+  assert.equal(classifySlackEvent(external, { ...accepts, channels: { "*": { allowBots: false } } }, BOT, BOT_ID), null);
+  const channelOptIn = { ...slack, channels: { "*": { allowBots: false }, [CHANNEL]: { allowBots: true } } };
+  assert.ok(classifySlackEvent(external, channelOptIn, BOT, BOT_ID));
   for (const event of [
     { ...MESSAGE, subtype: "message_changed" }, { ...MESSAGE, subtype: "message_deleted" },
-    { ...MESSAGE, bot_id: "B123" }, { ...MESSAGE, user: BOT },
-  ]) assert.equal(classifySlackEvent(event, slack, BOT), null);
+    { ...external, bot_id: BOT_ID }, { ...external, user: BOT },
+  ]) assert.equal(classifySlackEvent(event, accepts, BOT, BOT_ID), null);
 });
 
 test("acknowledges both Socket Mode deliveries, runs one turn per message, and caches sender labels", async (t) => {
-  const { adapter, socket, client, requests } = await setup(t, {});
+  const { adapter, socket, client, requests } = await setup(t, { allowBots: true });
   socket.deliver(DM);
   socket.deliver({ ...DM, channel_type: undefined, type: "app_mention", text: `<@${BOT}> Hello` });
-  socket.deliver({ ...DM, ts: "1700000000.000002", text: "Follow-up" });
+  socket.deliver({ ...DM, ts: "1700000000.000002", thread_ts: TS, text: "Follow-up" });
+  socket.deliver({ ...DM, ts: "1700000000.000003", bot_id: BOT_ID, user: undefined, text: "Our own bot" });
   await adapter.stop();
 
-  assert.equal(socket.acks, 3);
+  assert.equal(socket.acks, 4);
   assert.deepEqual(requests.map(({ prompt }) => prompt), ["From: Ada Lovelace (U123)\nHello", "From: Ada Lovelace (U123)\nFollow-up"]);
   assert.equal(requests[0].sessionId, requests[1].sessionId);
   assert.equal(requests[0].principal.userName, "Ada Lovelace");
   assert.equal(client.users.info.mock.callCount(), 1);
-  assert.deepEqual(client.chat.postMessage.mock.calls.map(({ arguments: [args] }) => [args.channel, args.thread_ts]), [["D123", undefined], ["D123", undefined]]);
+  assert.deepEqual(client.chat.postMessage.mock.calls.map(({ arguments: [args] }) => [args.channel, args.thread_ts]), [["D123", TS], ["D123", TS]]);
+});
+
+test("formats Markdown prose without changing inline code or fenced blocks", () => {
+  const inline = "``**raw** and `tick` inside``";
+  const fence = "````ts\r\n### **raw** [link](url) ~~raw~~\r\n```\r\n````\r\n";
+  const stream = "```\n**raw while streaming**";
+  const input = `### Use ${inline}\n**Now** [docs](https://example.test/path_(v2)) ~~later~~\n${fence}**Then**\n${stream}`;
+  assert.equal(markdownToSlack(input), `*Use ${inline}*\n*Now* <https://example.test/path_(v2)|docs> ~later~\n${fence}*Then*\n${stream}`);
+});
+
+test("replies use the current Slack config while an in-flight reply keeps its routing and reaction", async (t) => {
+  const finish = gate();
+  t.after(() => finish.release());
+  const { adapter, cfg, socket, client } = await setup(t, {}, async (req) => {
+    if (req.principal.threadTs) await finish.promise;
+    return "**Done**";
+  });
+  socket.deliver(DM);
+  await setImmediate();
+  const ack = { channel: "D123", timestamp: TS, name: "eyes" };
+  assert.deepEqual(client.reactions.add.mock.calls[0]?.arguments, [ack]);
+  assert.equal(client.reactions.remove.mock.callCount(), 0);
+  cfg.slack = { ...cfg.slack, replyToMode: "off", ackReaction: null, formatMrkdwn: false };
+  socket.deliver({ ...DM, ts: "next" });
+  finish.release();
+  await adapter.stop();
+  assert.deepEqual(client.reactions.remove.mock.calls.map(({ arguments: args }) => args), [[ack]]);
+  assert.equal(client.reactions.add.mock.callCount(), 1);
+  const posts = client.chat.postMessage.mock.calls.map(({ arguments: [args] }) => [args.thread_ts, args.text] as const);
+  assert.equal(posts.length, 2);
+  assert.deepEqual(new Map(posts), new Map([[TS, "*Done*"], [undefined, "**Done**"]]));
+});
+
+test("reaction failures do not suppress replies and ack cleanup runs even when the turn fails", async (t) => {
+  const { adapter, socket, client } = await setup(t, { ackReaction: "hourglass_flowing_sand" }, () => {
+    throw new Error("runner failed");
+  });
+  const expected = { channel: CHANNEL, timestamp: TS, name: "hourglass_flowing_sand" };
+  const log = t.mock.method(console, "error", (_message: unknown, ..._args: unknown[]) => {});
+  client.reactions.add.mock.mockImplementation(async () => {
+    throw Object.assign(new Error("platform error"), { data: { error: "missing_scope" } });
+  });
+  client.reactions.remove.mock.mockImplementation(async () => {
+    throw Object.assign(new Error("platform error"), { data: { error: "no_reaction" } });
+  });
+  socket.deliver({ ...MESSAGE, thread_ts: "parent" });
+  await adapter.stop();
+  assert.deepEqual(client.reactions.add.mock.calls[0]?.arguments, [expected]);
+  assert.deepEqual(client.reactions.remove.mock.calls[0]?.arguments, [expected]);
+  assert.equal(client.chat.postMessage.mock.calls[0]?.arguments[0].text, "Could not complete this turn.");
+  assert.equal(log.mock.callCount(), 1);
+  assert.match(String(log.mock.calls[0].arguments[0]), /turn failed/);
+});
+
+test("steer mode delivers the formatted message to an active turn or queues it if declined", async (t) => {
+  for (const [queueMode, accepted] of [["steer", true], ["steer", false], ["followup", false]] as const) {
+    await t.test(`${queueMode}, steer accepted: ${accepted}`, async (t) => {
+      const finish = gate();
+      const started = gate();
+      t.after(() => finish.release());
+      const { adapter, socket, requests, steer, client } = await setup(t, { queueMode, ackReaction: "" }, async (req) => {
+        if (req.prompt.endsWith("Hello")) {
+          started.release();
+          await finish.promise;
+        }
+        return "Done";
+      });
+      steer.mock.mockImplementation(async () => accepted);
+      socket.deliver(DM);
+      await started.promise;
+      socket.deliver({ ...DM, ts: "second", thread_ts: TS, text: "Change course" });
+      await setImmediate();
+      const prompt = "From: Ada Lovelace (U123)\nChange course";
+      assert.equal(requests.length, 1);
+      assert.deepEqual(steer.mock.calls.map(({ arguments: args }) => args),
+        queueMode === "steer" ? [[requests[0].sessionId, prompt]] : []);
+      finish.release();
+      await adapter.stop();
+      assert.deepEqual(requests.slice(1).map((req) => req.prompt), accepted ? [] : [prompt]);
+      assert.equal(client.reactions.add.mock.callCount(), 0);
+      assert.equal(client.reactions.remove.mock.callCount(), 0);
+    });
+  }
 });
 
 test("downloads authenticated images into the Slack session and rejects untrusted attachment URLs", async (t) => {
@@ -306,11 +425,11 @@ test("steers only the running Slack turn after a full quiet interval following a
   const queuedBehind = gate();
   const finish = gate();
   t.after(() => { queuedBehind.release(); finish.release(); });
-  const { adapter, cfg, db, engine, socket, requests, steer } = await setup(t, { turnPresenceSec: 1 }, async (req) => {
+  const { adapter, cfg, db, engine, socket, requests, steer } = await setup(t, { turnPresenceSec: 1, queueMode: "followup" }, async (req) => {
     await (req.prompt === "Other turn" ? queuedBehind : finish).promise;
     return "Done";
   });
-  const conversationKey = "slack:dm:D123";
+  const conversationKey = `slack:dm:D123:thread:${TS}`;
   const other = engine.runTurn({ conversationKey, prompt: "Other turn", principal: { channel: "api" } });
   socket.deliver(DM);
   await setImmediate();
