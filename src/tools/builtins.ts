@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import type { HarnessTool, OodaConfig } from "../types.ts";
+import type { HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
 
 interface ManagedProcess {
   id: string;
@@ -18,12 +18,8 @@ interface ManagedProcess {
 const processes = new Map<string, ManagedProcess>();
 let procSeq = 0;
 
-function appendOutput(proc: ManagedProcess, chunk: Buffer | string): void {
-  proc.output += chunk.toString();
-  // Keep last 512 KB in memory per background process to prevent unbounded OOM
-  if (proc.output.length > 512_000) {
-    proc.output = proc.output.slice(-512_000);
-  }
+function failure(text: string): ToolExecutionResult {
+  return { content: [{ type: "text", text }], isError: true };
 }
 
 function walkSkillFiles(dirs: string[]): Array<{ name: string; file: string; description: string }> {
@@ -66,10 +62,9 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
       const action = String(params.action);
       if (action === "start") {
         const command = String(params.command ?? "").trim();
-        if (!command) {
-          return { content: [{ type: "text", text: "command is required" }], isError: true };
-        }
-        const cwd = params.cwd ? path.resolve(ctx.workspace, String(params.cwd)) : ctx.workspace;
+        if (!command) return failure("command is required");
+        const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
+        const cwd = givenCwd ? path.resolve(ctx.workspace, givenCwd) : ctx.workspace;
         const id = `proc_${++procSeq}_${Date.now().toString(36)}`;
         const child = spawn("bash", ["-lc", command], { cwd, env: process.env });
         const rec: ManagedProcess = {
@@ -83,12 +78,28 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
           output: "",
           child,
         };
-        child.stdout.on("data", (d) => appendOutput(rec, d));
-        child.stderr.on("data", (d) => appendOutput(rec, d));
+        const appendOutput = (text: string) => {
+          rec.output += text;
+          // Retention is measured in UTF-16 code units; zero keeps all output.
+          const max = cfg.tools.processRetentionChars;
+          if (max > 0 && rec.output.length > max) rec.output = rec.output.slice(-max);
+        };
+        child.stdout.setEncoding("utf8").on("data", appendOutput);
+        child.stderr.setEncoding("utf8").on("data", appendOutput);
+        const spawnError = new Promise<Error | undefined>((resolve) => {
+          child.once("spawn", () => resolve(undefined));
+          child.on("error", (err) => {
+            appendOutput(`\n[process] ${err.message}\n`);
+            resolve(err);
+          });
+        });
+        child.stdin?.on("error", (err) => appendOutput(`\n[stdin] ${err.message}\n`));
         child.on("close", (code) => {
           rec.exitedAt = Date.now();
           rec.exitCode = code ?? -1;
         });
+        const error = await spawnError;
+        if (error) return failure(`Process failed to start: ${error.message}`);
         processes.set(id, rec);
         return {
           content: [{ type: "text", text: JSON.stringify({ id, pid: rec.pid, cwd, command }) }],
@@ -106,14 +117,15 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
         }));
         return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
       }
-      const id = String(params.id ?? "");
+      const id = String(params.id ?? "").trim();
       const rec = processes.get(id);
       if (!rec) {
-        return { content: [{ type: "text", text: `Process not found: ${id}` }], isError: true };
+        return failure(`Process not found: ${id}`);
       }
       if (action === "log") {
-        const tail = typeof params.tailChars === "number" && params.tailChars > 0 ? params.tailChars : 16_000;
-        const snippet = rec.output.slice(-tail);
+        const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
+          ? params.tailChars : 16_000;
+        const snippet = tail ? rec.output.slice(-tail) : rec.output;
         return {
           content: [
             {
@@ -128,14 +140,16 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
         };
       }
       if (action === "write") {
-        rec.child.stdin?.write(String(params.input ?? ""));
+        const stdin = rec.child.stdin;
+        if (!stdin?.writable || rec.exitedAt !== null) return failure(`Process stdin is closed: ${id}`);
+        stdin.write(String(params.input ?? ""));
         return { content: [{ type: "text", text: `Sent input to ${id}` }] };
       }
       if (action === "kill") {
         rec.child.kill("SIGTERM");
         return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }] };
       }
-      return { content: [{ type: "text", text: `Unknown action: ${action}` }], isError: true };
+      return failure(`Unknown action: ${action}`);
     },
   };
 
@@ -176,12 +190,18 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     parameters: { type: "object", required: ["query"], properties: { query: { type: "string" }, count: { type: "number" } } },
     async execute(params, ctx) {
       const query = String(params.query ?? "").trim();
-      const count = typeof params.count === "number" && params.count > 0 ? Math.min(params.count, 20) : 8;
+      if (!query) return failure("query is required");
+      const { webSearchDefaultCount, webSearchMaxCount } = cfg.tools;
+      const requested = typeof params.count === "number" && Number.isSafeInteger(params.count) && params.count >= 0
+        ? params.count : webSearchDefaultCount;
+      const count = webSearchMaxCount ? Math.min(requested || webSearchMaxCount, webSearchMaxCount) : requested;
       const braveKey = process.env.BRAVE_API_KEY;
       if (braveKey) {
         const u = new URL("https://api.search.brave.com/res/v1/web/search");
         u.searchParams.set("q", query);
-        u.searchParams.set("count", String(count));
+        // Brave's single-request API maximum is 20, independent of the local ceiling.
+        const braveCount = Math.min(count || 20, 20);
+        u.searchParams.set("count", String(braveCount));
         const res = await fetch(u, {
           headers: { Accept: "application/json", "X-Subscription-Token": braveKey },
           signal: ctx.signal,
@@ -195,7 +215,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
         const json = (await res.json()) as {
           web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
         };
-        const items = (json.web?.results ?? []).map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
+        const items = (json.web?.results ?? []).slice(0, braveCount).map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
         return { content: [{ type: "text", text: items.join("\n\n") || "No results." }] };
       }
       const u = new URL("https://html.duckduckgo.com/html/");
@@ -207,7 +227,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
       const html = await res.text();
       const matches = [...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)].slice(
         0,
-        count,
+        count || undefined,
       );
       const lines = matches.map((m, i) => {
         const title = m[2].replace(/<[^>]+>/g, "").trim();

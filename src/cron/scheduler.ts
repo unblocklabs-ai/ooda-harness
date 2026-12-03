@@ -129,8 +129,8 @@ export class CronScheduler {
     return this.db.listCronJobs(includeDisabled);
   }
 
-  listRuns(jobId?: string, limit?: number): CronRunRecord[] {
-    return this.db.listCronRuns(jobId, limit);
+  listRuns(jobIds?: string | string[], limit?: number): CronRunRecord[] {
+    return this.db.listCronRuns(jobIds, limit);
   }
 
   upsertJob(input: JobInput): CronJob {

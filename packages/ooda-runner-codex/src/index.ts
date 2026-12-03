@@ -2,9 +2,10 @@ import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
-import { defineOodaPlugin, SDK_API_VERSION } from "@unblocklabs/ooda-sdk";
-import type { OodaHostContext, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import type { OodaHostContext, OodaPluginManifest, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type TurnRequest = RunnerTurnRequest;
 type TurnResult = RunnerTurnResult;
@@ -13,10 +14,9 @@ function textSetting(value: unknown, fallback: string): string {
   return typeof value === "string" && value.length ? value : fallback;
 }
 
-function settings(host: OodaHostContext) {
-  const runtime = object(host.config.runtime);
-  const config = { ...object(runtime.codexCli), ...host.pluginConfig };
-  const permissions = object(host.config.permissions);
+const manifest: OodaPluginManifest = JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8"));
+
+function settings(config: Record<string, unknown>) {
   return {
     command: textSetting(config.command, "codex"),
     model: textSetting(config.model, "gpt-6.2-sol"),
@@ -24,8 +24,9 @@ function settings(host: OodaHostContext) {
     approvalPolicy: textSetting(config.approvalPolicy, "never"),
     sandboxMode: textSetting(config.sandboxMode, "danger-full-access"),
     configOverrides: object(config.configOverrides),
-    autoApprove: permissions.autoApproveRunnerPrompts === true,
-    computerUseServers: Array.isArray(config.computerUseServers) ? config.computerUseServers : ["computer-use"],
+    allowAdditionalPermissions: config.allowAdditionalPermissions === true,
+    computerUseServers: Array.isArray(config.computerUseServers)
+      ? config.computerUseServers.filter((server): server is string => typeof server === "string") : ["computer-use"],
   };
 }
 
@@ -35,6 +36,10 @@ function object(value: unknown): Record<string, unknown> {
 
 const inputText = (text: string) => ({ type: "text", text, text_elements: [] });
 type RpcId = string | number;
+const turnNotifications = new Set([
+  "turn/started", "turn/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
+  "item/reasoning/summaryTextDelta", "item/started", "item/completed", "error",
+]);
 
 class AppServer {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -169,9 +174,10 @@ class CodexCliRunner implements OodaRunner {
 
   private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
-    const cfg = settings(this.host);
+    const cfg = settings(this.host.pluginConfig);
     const workspace = this.host.workspace;
     const model = req.model ?? cfg.model;
+    const autoApprove = req.autoApproveRunnerPrompts ?? this.host.defaults.autoApproveRunnerPrompts;
     const situated = req.contextStrategy === "situated";
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
     const messages = new Map<string, string>();
@@ -212,31 +218,31 @@ class CodexCliRunner implements OodaRunner {
     const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
 
     const toolFailure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
-    const callTool = async (callId: string, name: string, raw: unknown) => {
+    const callTool = async (candidateTurnId: string, callId: string, name: string, raw: unknown) => {
       const tool = registry.get(name);
       if (!tool) return toolFailure(`Unknown tool: ${name}`);
       if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !Check(tool.parameters, raw)) {
         return toolFailure(`Invalid ${name} arguments`);
       }
+      turnId ??= candidateTurnId;
       const args = object(raw);
       const time = Date.now();
       req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
       toolSignal.throwIfAborted();
       const output = await this.host.executeTool(tool.name, args, {
-        agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
-        runId: req.runId, lane: req.lane, principal: req.principal, workspace, signal: toolSignal,
+        runId: req.runId, toolCallId: callId, signal: toolSignal,
       });
       const durationMs = Date.now() - time;
       const resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       if (!finished) toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError: output.isError ?? false, durationMs });
       if (!finished) req.onEvent?.({ type: "tool_end", toolCallId: callId, toolName: name,
         isError: output.isError ?? false, durationMs, summary: resultText });
-      return {
-        success: !output.isError,
-        contentItems: output.content.map((part) => part.type === "text"
-          ? { type: "inputText", text: part.text }
-          : { type: "inputImage", imageUrl: `data:${part.mimeType};base64,${part.data}` }),
-      };
+      const contentItems = [];
+      for (const item of output.content) {
+        if (item.type === "text") contentItems.push({ type: "inputText", text: item.text });
+        else if (item.type === "image") contentItems.push({ type: "inputImage", imageUrl: `data:${item.mimeType};base64,${item.data}` });
+      }
+      return { success: !output.isError, contentItems };
     };
 
     const delta = (itemId: string, text: string) => {
@@ -292,15 +298,16 @@ class CodexCliRunner implements OodaRunner {
       const reqTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
       const inTurn = !finished && !signal.aborted && turnRequested && params.threadId === threadId &&
         reqTurnId !== undefined && (!turnId || reqTurnId === turnId);
-      if (inTurn) turnId ??= reqTurnId;
-      const canApprove = inTurn && cfg.autoApprove;
+      const canApprove = inTurn && autoApprove;
       if (method !== "item/tool/call") {
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
           const command = method === "item/commandExecution/requestApproval";
           const allowed = canApprove && typeof params.itemId === "string" && (command
             ? (params.kind === undefined || params.kind === "command") && params.networkApprovalContext == null &&
+              (params.additionalPermissions == null || cfg.allowAdditionalPermissions) &&
               (!Array.isArray(params.availableDecisions) || params.availableDecisions.includes("accept"))
             : params.grantRoot == null);
+          if (allowed) turnId ??= reqTurnId;
           peer.write({ id, result: { decision: allowed ? "accept" : "decline" } });
         } else if (method === "mcpServer/elicitation/request") {
           const schema = object(params.requestedSchema);
@@ -311,24 +318,22 @@ class CodexCliRunner implements OodaRunner {
             !Array.isArray(schema.properties) && (names.length === 0 || (names.length === 1 &&
               ["accept", "allow", "approve", "approved", "confirm", "confirmed"].includes(field) && object(properties[field]).type === "boolean")) &&
             (!Array.isArray(schema.required) || schema.required.every((key) => names.includes(key)));
-          const allowed = canApprove && cfg.computerUseServers.includes(params.serverName) &&
+          const allowed = canApprove && typeof params.serverName === "string" && cfg.computerUseServers.includes(params.serverName) &&
             params.mode === "form" && validForm;
+          if (allowed) turnId ??= reqTurnId;
           const content = allowed ? (field ? { [field]: true } : {}) : null;
           peer.write({ id, result: { action: allowed ? "accept" : "decline", content, _meta: null } });
         } else peer.write({ id, error: { code: -32601, message: "Unsupported request" } });
         return;
       }
       const { callId, tool, namespace } = params;
-      if (finished || signal.aborted || !turnRequested || params.threadId !== threadId ||
-        typeof params.turnId !== "string" || (turnId && params.turnId !== turnId) ||
-        typeof callId !== "string" || typeof tool !== "string" || namespace != null) {
+      if (!inTurn || typeof callId !== "string" || typeof tool !== "string" || namespace != null) {
         peer.write({ id, result: toolFailure("Tool call does not belong to the active Codex turn") });
         return;
       }
-      turnId ??= params.turnId;
       let call = tools.get(callId);
       if (!call) {
-        call = callTool(callId, tool, params.arguments).catch((err: unknown) => toolFailure(String(err)));
+        call = callTool(reqTurnId, callId, tool, params.arguments).catch((err: unknown) => toolFailure(String(err)));
         tools.set(callId, call);
       }
       void call.then((output) => { if (!finished) peer.write({ id, result: output }); }).catch(fail);
@@ -338,7 +343,7 @@ class CodexCliRunner implements OodaRunner {
       const method = message.method;
       const params = object(message.params);
       if (typeof message.id === "string" || typeof message.id === "number") return handleRequest(message.id, method, params);
-      if (!turnRequested || params.threadId !== threadId) return;
+      if (!turnNotifications.has(method) || !turnRequested || params.threadId !== threadId) return;
       const turn = object(params.turn);
       const eventTurn = params.turnId ?? turn.id;
       if (typeof eventTurn !== "string" || (turnId && eventTurn !== turnId)) return;
@@ -365,7 +370,7 @@ class CodexCliRunner implements OodaRunner {
 
     const start = async (): Promise<TurnResult> => {
       await peer.request("initialize", {
-        clientInfo: { name: "ooda-runner-codex", version: "0.1.0" }, capabilities: { experimentalApi: true },
+        clientInfo: { name: manifest.id, version: manifest.version }, capabilities: { experimentalApi: true },
       });
       if (finished) return completion;
       peer.write({ method: "initialized", params: {} });
@@ -460,6 +465,6 @@ class CodexCliRunner implements OodaRunner {
 }
 
 export default defineOodaPlugin({
-  manifest: { id: "ooda-runner-codex", name: "OODA Codex runner", version: "0.1.0", sdkApiVersion: SDK_API_VERSION, entry: "./dist/index.js" },
+  manifest,
   register(api) { api.registerRunner(new CodexCliRunner(api.host)); },
 });

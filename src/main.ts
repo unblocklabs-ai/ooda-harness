@@ -38,10 +38,10 @@ async function main(): Promise<void> {
 
   process.on("SIGINT", () => void shutdown("SIGINT"));
   process.on("SIGTERM", () => void shutdown("SIGTERM"));
-  process.on("SIGHUP", () => {
+  process.on("SIGHUP", async () => {
     if (shuttingDown) return;
     try {
-      const { restartRequired } = daemon.reloadConfig();
+      const { restartRequired } = await daemon.reloadConfig();
       console.log(JSON.stringify({ event: "ooda_config_reloaded", restartRequired }));
     } catch (err) {
       console.error("[config] reload failed:", err);

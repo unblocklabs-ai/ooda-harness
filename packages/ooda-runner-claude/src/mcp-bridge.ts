@@ -5,14 +5,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Check } from "typebox/value";
-import type { OodaHostContext, OodaTool, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { OodaHostContext, OodaToolDescriptor } from "@unblocklabs/ooda-sdk";
 
 export const HARNESS_MCP_NAME = "ooda";
 
 /** Snapshot tools with names usable by model APIs, including when a CLI resumes saved tool definitions. */
-export function wireTools(tools: OodaTool[]): Map<string, OodaTool> {
+export function wireTools(tools: OodaToolDescriptor[]): Map<string, OodaToolDescriptor> {
   const prefix = "ooda_tool_";
-  const exposed = new Map<string, OodaTool>();
+  const exposed = new Map<string, OodaToolDescriptor>();
   for (const tool of tools) {
     if (/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) && !tool.name.startsWith(prefix)) {
       exposed.set(tool.name, tool);
@@ -38,11 +38,14 @@ function isObject(value: unknown): value is Record<string, unknown> {
 
 const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
-export async function startMcpBridge(registry: Map<string, OodaTool>, ctx: ToolCallContext, execute: OodaHostContext["executeTool"]): Promise<McpBridge> {
+export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
+  { runId, signal: parentSignal }: { runId: string; signal?: AbortSignal },
+  execute: OodaHostContext["executeTool"],
+): Promise<McpBridge> {
   const token = randomBytes(32).toString("base64url");
   const authorization = `Bearer ${token}`;
   const abort = new AbortController();
-  const signal = ctx.signal ? AbortSignal.any([ctx.signal, abort.signal]) : abort.signal;
+  const signal = parentSignal ? AbortSignal.any([parentSignal, abort.signal]) : abort.signal;
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const send = (status: number, body?: unknown): void => {
@@ -103,7 +106,8 @@ export async function startMcpBridge(registry: Map<string, OodaTool>, ctx: ToolC
         if (!tool) return error(-32602, "Unknown tool");
         if (!isObject(args) || !Check(tool.parameters, args)) return error(-32602, "Invalid tool arguments");
         signal.throwIfAborted();
-        const { content, isError } = await execute(tool.name, args, { ...ctx, signal });
+        // MCP does not carry the provider's tool-use ID; the RPC ID identifies this bridge call.
+        const { content, isError } = await execute(tool.name, args, { runId, toolCallId: String(id), signal });
         return result({ content, isError: isError ?? false });
       }
       default:

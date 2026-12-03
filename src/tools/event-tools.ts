@@ -45,8 +45,11 @@ function intParam(params: Record<string, unknown>, name: string, min: number, fa
   return value;
 }
 
-function optionalString(params: Record<string, unknown>, name: string): string | null {
-  return params[name] === undefined ? null : stringParam(params, name);
+function optionalString(params: Record<string, unknown>, name: string): string | undefined {
+  const value = params[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string") throw new Error(name + " must be a string");
+  return value.trim() ? value : undefined;
 }
 
 const string = { type: "string" } as const;
@@ -84,8 +87,8 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
   const tools = [
     tool("events_list", "List sessions", "List sessions with medium, chat type, event count, and first/last event time.",
       { medium: string, chatType: string, limit }, [], (params) => {
-        const medium = optionalString(params, "medium");
-        const chatType = optionalString(params, "chatType");
+        const medium = optionalString(params, "medium") ?? null;
+        const chatType = optionalString(params, "chatType") ?? null;
         const rows = db.prepare(`SELECT s.session_id AS sessionId, s.session_key AS sessionKey, s.title, s.lane,
           c.medium, c.chat_type AS chatType, COUNT(e.event_id) AS eventCount,
           MIN(e.occurred_at) AS firstOccurredAt, MAX(e.occurred_at) AS lastOccurredAt
@@ -97,7 +100,7 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
       }),
     tool("events_search", "Search events", "Run a full-text FTS5 query over canonical events with ranked snippets.",
       { query: string, sessionId: string, limit }, ["query"], (params) => {
-        const sessionId = optionalString(params, "sessionId");
+        const sessionId = optionalString(params, "sessionId") ?? null;
         const rows = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
           snippet(events_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(events_fts) AS rank
           FROM events_fts JOIN events e USING (event_id)

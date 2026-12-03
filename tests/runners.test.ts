@@ -19,7 +19,7 @@ async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace: dir, stateDir: dir, skillsDirs: [] });
   cfg.runtime.backend = backend;
-  cfg.runtime.timeoutSec = 5;
+  cfg.runtime.timeoutSec = 10;
   if (backend !== "pi") {
     const id = `ooda-runner-${backend.split("-")[0]}`;
     cfg.plugins.push({ id, package: `@unblocklabs/${id}` });
@@ -91,7 +91,8 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {
   const { tools, calls, dir } = await fixture(t, "claude-cli");
   const context = { agentId: "ooda", sessionId: "s", sessionKey: "key", conversationId: "c", runId: "r", lane: "api", principal, workspace: dir } satisfies ToolCallContext;
-  const bridge = await startMcpBridge(wireTools(tools.list(["lookup"])), context, (name, args, ctx) => tools.execute(name, args, ctx));
+  const bridge = await startMcpBridge(wireTools(tools.list(["lookup"])), { runId: context.runId },
+    (name, args, call) => tools.execute(name, args, { ...context, ...call }));
   t.after(() => bridge.close());
   const request = (method: string, params = {}, token = bridge.token) => fetch(bridge.url, {
     method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -111,6 +112,7 @@ test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run cont
   assert.deepEqual(reply.result, { content: [{ type: "text", text: "test-user:a" }], isError: false });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.runId, "r");
+  assert.equal(calls[0]?.toolCallId, "1");
   assert.deepEqual(calls[0]?.principal, principal);
   const config = await bridge.writeClaudeMcpConfigFile();
   assert.equal((await stat(config)).mode & 0o777, 0o600);
@@ -143,10 +145,13 @@ for await (const line of input) {
   if (m.type === 'control_request') {
     assert.equal(m.request.subtype, 'initialize');
     const persona = resumed ? 'Updated persona' : 'Original persona';
-    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n## SOUL.md\n\n' + persona + '\n\nrecalled memory');
+    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n## SOUL.md\n\n' + persona);
     send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   } else if (m.type === 'user') {
-    const prompt = m.message.content[0].text;
+    const context = 'recalled memory\n\n';
+    const text = m.message.content[0].text;
+    assert.ok(text.startsWith(context));
+    const prompt = text.slice(context.length);
     if (prompt === 'stop') {
       stream({ type: 'text_delta', text: 'waiting' });
     } else if (resumed) {
@@ -208,6 +213,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.ok(events.some((e) => e.type === "thinking" && e.text === "checking"));
   assert.deepEqual(toolEvents(events), [["tool_start", "mcp__ooda__lookup", "c1"], ["tool_end", "mcp__ooda__lookup", "c1"]]);
   assert.equal(calls[0]?.runId, first.runId);
+  assert.equal(calls[0]?.toolCallId, "1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
@@ -230,6 +236,41 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
     }
   }
   assert.equal(interrupted, "SIGINT");
+});
+
+test("Claude interrupts an idle child with no core turn timeout", { timeout: 12_000 }, async (t) => {
+  const { cfg, db, engine, start, command, dir } = await fixture(t, "claude-cli");
+  cfg.runtime.timeoutSec = 0;
+  cfg.runtime.claudeCli.idleTimeoutSec = 3;
+  cfg.runtime.claudeCli.command = await command(`
+    import { writeFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    process.on('SIGINT', () => { writeFileSync('idle-interrupted', 'SIGINT'); process.exit(0); });
+    setInterval(() => {}, 1000);
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { type, request_id } = JSON.parse(line);
+      if (type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id } }));
+      } else if (type === 'user') writeFileSync('idle-prompt', 'received');
+    }
+  `);
+  await start();
+  const sessionKey = "claude-idle";
+  let watchdogFired = false;
+  const watchdog = setTimeout(() => {
+    watchdogFired = true;
+    const session = db.getSessionByKey(sessionKey);
+    if (session) void engine.abort(session.sessionId);
+  }, 8_000);
+  try {
+    const result = await engine.runTurn({ sessionKey, prompt: "wait silently", principal });
+    assert.equal(watchdogFired, false, "runner should interrupt the child before the test watchdog");
+    assert.equal(result.aborted, true);
+    assert.equal(await readFile(join(dir, "idle-prompt"), "utf8"), "received");
+    assert.equal(await readFile(join(dir, "idle-interrupted"), "utf8"), "SIGINT");
+  } finally {
+    clearTimeout(watchdog);
+  }
 });
 
 const codexScript = String.raw`
@@ -298,6 +339,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         approve('approval-file', 'item/fileChange/requestApproval');
         approve('approval-form', 'mcpServer/elicitation/request', form);
         approve('approval-stale', 'item/commandExecution/requestApproval', { turnId: 'foreign-turn' });
+        approve('approval-expansion', 'item/commandExecution/requestApproval', { additionalPermissions: { network: { enabled: true } } });
         approve('approval-untrusted', 'mcpServer/elicitation/request', { ...form, serverName: 'untrusted' });
         approve('approval-url', 'mcpServer/elicitation/request', { ...form, mode: 'url' });
         notify('item/agentMessage/delta', { itemId: 'm', delta: 'checking ' });
@@ -338,7 +380,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(steering);
       assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:codex' }] });
       if (++responses === 2) {
-        assert.equal(approvals, 6);
+        assert.equal(approvals, 7);
         notify('item/agentMessage/delta', { itemId: 'm', delta: result.contentItems[0].text });
         complete('completed', [{ type: 'agentMessage', id: 'm', text: 'checking test-user:codex' }]);
       }
@@ -368,6 +410,7 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.deepEqual(toolEvents(events), [["tool_start", toolName, "c1"], ["tool_end", toolName, "c1"]]);
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.runId, first.runId);
+  assert.equal(calls[0]?.toolCallId, "c1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
@@ -382,6 +425,43 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.equal(await aborting, true);
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.text, "interrupted over RPC");
+});
+
+test("Codex ignores unsupported requests and notifications before the turn ID is known", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start, command } = await fixture(t, "codex-cli");
+  cfg.runtime.codexCli.command = await command(`
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    const send = (message) => console.log(JSON.stringify(message));
+    const threadId = 'thread';
+    const finish = (id) => send({ id, result: { turn: { id: 'real-turn', status: 'completed', items: [
+      { type: 'agentMessage', id: 'message', text: 'real reply' },
+    ] } } });
+    let pending;
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params, error } = JSON.parse(line);
+      switch (method) {
+        case 'initialize': send({ id, result: {} }); break;
+        case 'initialized': break;
+        case 'thread/start': send({ id, result: { thread: { id: threadId } } }); break;
+        case 'turn/start': {
+          const request = params.input[0].text === 'unsupported request';
+          if (request) pending = id;
+          send({ ...(request && { id: 'unsupported' }), method: 'unknown/method', params: { threadId, turnId: 'foreign-turn' } });
+          if (!request) finish(id);
+          break;
+        }
+        default:
+          assert.equal(id, 'unsupported');
+          assert.equal(error.code, -32601);
+          finish(pending);
+      }
+    }
+  `);
+  await start();
+  for (const prompt of ["unsupported request", "unsupported notification"]) {
+    assert.equal((await engine.runTurn({ sessionKey: prompt, prompt, principal })).text, "real reply");
+  }
 });
 
 test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh situated frame", { timeout: 15_000 }, async (t) => {
@@ -471,6 +551,7 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   cfg.runtime.thinkingLevel = "low";
   engine.registerWakeContributor({ id: "test:context", async contribute({ prompt }) {
     return prompt === "first prompt" ? { contextBlocks: ["turn-local context"] } :
+      prompt === "second prompt" ? { contextBlocks: ["new wake context"] } :
       prompt === "situated prompt" ? { contextBlocks: ["situated memory"] } : null;
   } });
   await start();
@@ -509,13 +590,15 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   cfg.runtime = { ...cfg.runtime, providers: {
     ...cfg.runtime.providers, "codex-lb": { ...cfg.runtime.providers["codex-lb"], apiKey: "updated-key" },
   } };
-  const resumed = await engine.runTurn({ ...input, prompt: "second prompt" });
+  const resumed = await engine.runTurn({ ...input, prompt: "second prompt", contextStrategy: "append" });
   assert.equal(resumed.text, "again");
   assert.match(wire[2]?.body ?? "", /default instructions/);
   assert.match(wire[2]?.body ?? "", /Updated Pi persona/);
   assert.doesNotMatch(wire[2]?.body ?? "", /Original Pi persona|Pi private sentinel/);
   assert.equal(wire[2]?.auth, "Bearer updated-key");
   assert.match(wire[2]?.body ?? "", /first prompt/);
+  assert.match(wire[2]?.body ?? "", /new wake context/);
+  assert.doesNotMatch(wire[2]?.body ?? "", /turn-local context/);
   assert.ok(piRows().length > firstRows.length);
   assert.deepEqual(piRows().slice(0, firstRows.length), firstRows);
   sql.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(firstLeaf, first.sessionId);

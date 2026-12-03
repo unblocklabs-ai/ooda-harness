@@ -1,8 +1,9 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   ActiveBranchSnapshot, CanonicalEvent, ConversationRecord,
-  OodaTranscriptReader as TranscriptContract, Principal, SessionRecord, TurnLane, VisibleDeltaPage,
+  OodaTranscriptReader as TranscriptContract, Principal, SessionRecord, TranscriptCommitEvent, TurnLane, VisibleDeltaPage,
 } from "@unblocklabs/ooda-sdk";
+import type { HarnessEventBus } from "../core/events.ts";
 import { getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly } from "./records.ts";
 
 // The sequence number is an append cursor. Parent links, not unrelated rows with
@@ -16,17 +17,34 @@ const ACTIVE_BRANCH = `WITH RECURSIVE branch(event_id, parent_event_id, seq, dep
 ) SELECT e.* FROM branch b JOIN events e USING (event_id)`;
 
 export class OodaTranscriptReader implements TranscriptContract {
-  readonly dbPath: string;
   readonly agentId: string;
   private readonly db: DatabaseSync;
+  private readonly bus?: HarnessEventBus;
 
-  constructor(dbPath: string, agentId: string) {
-    this.dbPath = dbPath;
+  constructor(dbPath: string, agentId: string, bus?: HarnessEventBus) {
+    this.bus = bus;
     this.agentId = agentId;
     this.db = openReadOnly(dbPath);
   }
 
   close(): void { this.db.close(); }
+
+  pluginView(): TranscriptContract {
+    return {
+      agentId: this.agentId,
+      listSessions: (opts) => this.listSessions(opts),
+      getSession: (id) => this.getSession(id),
+      getSessionByKey: (key) => this.getSessionByKey(key),
+      getConversation: (id) => this.getConversation(id),
+      readActiveBranch: (id, opts) => this.readActiveBranch(id, opts),
+      readVisibleDelta: (opts) => this.readVisibleDelta(opts),
+      onCommitted: (listener) => this.onCommitted(listener),
+    };
+  }
+
+  onCommitted(listener: (event: TranscriptCommitEvent) => void | Promise<void>): () => void {
+    return this.bus?.on("transcript.committed", (event) => listener(structuredClone(event))) ?? (() => {});
+  }
 
   listSessions(opts: { limit?: number; lane?: TurnLane; medium?: string } = {}): SessionRecord[] {
     return listSessions(this.db, opts);
@@ -48,13 +66,18 @@ export class OodaTranscriptReader implements TranscriptContract {
     finally { this.db.exec("ROLLBACK"); }
   }
 
-  findActiveIngress(sessionId: string, prompt: string, principal: Principal): number | undefined {
-    const row = this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind = 'user' AND e.sender_id IS ?
+  findActiveIngress(
+    sessionId: string, prompt: string, principal: Principal, eventId?: string,
+  ): CanonicalEvent | undefined {
+    const leaf = this.getSession(sessionId)?.activeLeafEventId ?? null;
+    const row = eventId !== undefined
+      ? this.db.prepare(`${ACTIVE_BRANCH} WHERE e.event_id = ? AND e.kind = 'user'`).get(sessionId, leaf, 0, eventId)
+      : this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind = 'user' AND e.sender_id IS ?
       AND CASE WHEN ? IS NULL THEN json_extract(e.payload_json, '$.prompt') = ?
                ELSE json_extract(e.payload_json, '$.messageId') = ? END
-      ORDER BY b.depth LIMIT 1`).get(sessionId, this.getSession(sessionId)?.activeLeafEventId ?? null, 0,
+      ORDER BY b.depth LIMIT 1`).get(sessionId, leaf, 0,
       principal.userId ?? null, principal.messageId ?? null, prompt, principal.messageId ?? null);
-    return row ? Number(row.seq) : undefined;
+    return row ? mapEvent(row) : undefined;
   }
 
   readActiveBranch(sessionId: string, opts: {

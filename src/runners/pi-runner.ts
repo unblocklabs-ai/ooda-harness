@@ -16,7 +16,9 @@ function contentText(parts: readonly { type: string }[]): string {
   return parts.flatMap((part) => part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("");
 }
 
-function recordEntries(entries: SessionEntry[], req: RunnerTurnRequest, noReply: boolean): CanonicalEventInput[] {
+const WAKE_CONTEXT = "ooda-context";
+
+function mapPiEntriesToCanonicalEvents(entries: SessionEntry[], req: RunnerTurnRequest, noReply: boolean): CanonicalEventInput[] {
   const events: CanonicalEventInput[] = [];
   let seenPrompt = false;
   for (const entry of entries) {
@@ -59,8 +61,6 @@ interface ActiveTurn {
   session?: AgentSession;
   done: Promise<RunnerTurnResult>;
 }
-
-type PiTurnRequest = TurnCommitRequest & { noReplyHint?: boolean };
 
 export class PiRunner implements OodaRunner {
   readonly id = "pi";
@@ -128,7 +128,7 @@ export class PiRunner implements OodaRunner {
     })();
   }
 
-  async runTurn(req: PiTurnRequest): Promise<RunnerTurnResult> {
+  async runTurn(req: TurnCommitRequest): Promise<RunnerTurnResult> {
     if (this.disposed) throw new Error("Pi runner is disposed");
     if (this.active.has(req.sessionId)) throw new Error(`Pi turn already active for ${req.sessionId}`);
     const controller = new AbortController();
@@ -142,7 +142,7 @@ export class PiRunner implements OodaRunner {
     }
   }
 
-  private async execute(req: PiTurnRequest, signal: AbortSignal): Promise<RunnerTurnResult> {
+  private async execute(req: TurnCommitRequest, signal: AbortSignal): Promise<RunnerTurnResult> {
     const started = Date.now();
     const { agent, runtime: settings } = this.cfg;
     const modelId = req.model ?? settings.model;
@@ -176,8 +176,13 @@ export class PiRunner implements OodaRunner {
       const situated = req.contextStrategy === "situated";
       const saved = !situated && req.nativeHandleId ? this.db.loadPiSession(req.sessionId) : null;
       // SQLite owns these bytes; Pi's current SDK owns the native entry format.
-      const sessionManager = SessionManager.inMemory(workspace, { id: req.sessionId },
-        saved ? [saved.header, ...saved.entries] as FileEntry[] : undefined);
+      const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {
+        if (entry.type !== "custom_message" || entry.customType !== WAKE_CONTEXT) return entry;
+        // Keep graph and compaction anchors intact, without replaying old wake content.
+        const { id, parentId, timestamp, customType } = entry;
+        return { type: "custom", id, parentId, timestamp, customType };
+      }) : undefined;
+      const sessionManager = SessionManager.inMemory(workspace, { id: req.sessionId }, files);
       if (saved?.activeLeafId) sessionManager.branch(saved.activeLeafId);
       else if (saved) sessionManager.resetLeaf();
       const beforeCount = sessionManager.getEntryCount();
@@ -189,7 +194,13 @@ export class PiRunner implements OodaRunner {
       const turnExtension: ExtensionFactory = (pi) => {
         pi.on("before_agent_start", (event) => {
           event.systemPromptOptions.customPrompt = systemPrompt;
-          return context ? { message: { customType: "ooda-context", content: context, display: false } } : undefined;
+        });
+        if (context) pi.on("context", ({ messages }) => {
+          // This projection is used for the model call, not appended to the session.
+          const afterPrompt = messages.findLastIndex(({ role }) => role === "user") + 1;
+          return { messages: [...messages.slice(0, afterPrompt), {
+            role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
+          }, ...messages.slice(afterPrompt)] };
         });
         for (const tool of this.tools.list(req.allowedToolNames)) {
           const prefix = "ooda_tool_";
@@ -199,10 +210,10 @@ export class PiRunner implements OodaRunner {
             name, label: tool.label, description: tool.description,
             // Pi 1.7 validates arbitrary JSON Schema with pi-schema. Unsafe only supplies TypeBox's static type.
             parameters: Type.Unsafe<Record<string, unknown>>(tool.parameters),
-            execute: async (_toolCallId, args, toolSignal) => {
+            execute: async (toolCallId, args, toolSignal) => {
               const output = await this.tools.execute(tool.name, args, {
                 agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
-                runId: req.runId, lane: req.lane, principal: req.principal, workspace,
+                runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
                 signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
               });
               if (output.isError) throw new Error(contentText(output.content) || `Tool ${tool.name} failed`);
@@ -246,7 +257,7 @@ export class PiRunner implements OodaRunner {
             const message = event.message;
             if (message.role !== "assistant") break;
             providerError = message.stopReason === "error" ? message.errorMessage ?? "Pi model request failed" : undefined;
-            const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("");
+            const text = contentText(message.content);
             if (text && !providerError) messages.push(text);
             usage.inputTokens += message.usage.input;
             usage.outputTokens += message.usage.output;
@@ -278,12 +289,13 @@ export class PiRunner implements OodaRunner {
         expandPromptTemplates: false,
       });
       const entries = sessionManager.getEntries().slice(beforeCount);
-      const noReply = req.noReplyHint === true || messages.join("\n\n").trim() === "NO_REPLY";
-      const final = { ...result(messages.join("\n\n")), usage, noReply, toolCalls,
+      const text = messages.join("\n\n");
+      const noReply = text.trim() === "NO_REPLY";
+      const final = { ...result(text), usage, noReply, toolCalls,
         nativeHandleId: situated || providerError ? null : sessionManager.getSessionId() };
       if (entries.length) this.db.finishTurn(req, final, {
         header: sessionManager.getHeader(), entries, activeLeafId: sessionManager.getLeafId(),
-        events: recordEntries(entries, req, noReply),
+        events: mapPiEntriesToCanonicalEvents(entries, req, noReply),
       });
       if (providerError && !signal.aborted) throw new Error(providerError);
       return final;

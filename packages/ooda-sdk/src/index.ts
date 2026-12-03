@@ -10,11 +10,16 @@
  */
 
 export const SDK_API_VERSION = 1 as const;
+export const SDK_MINOR_VERSION = 0 as const;
+
+/** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
 
 export type TurnLane = "user" | "cron" | "heartbeat" | "subagent" | "api" | "cli";
 export type ContextStrategy = "append" | "situated";
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+/** Open in SDK 1.x; tolerate unknown values. */
 export type ChatType = "channel" | "direct" | "group" | "internal";
+/** Open in SDK 1.x; tolerate unknown values. */
 export type TrustTier = "trusted_operator" | "internal" | "external_untrusted" | "tool_output";
 
 // ---------------------------------------------------------------------------
@@ -46,9 +51,11 @@ export interface Principal {
   userId?: string;
   userName?: string;
   channelId?: string;
-  threadTs?: string;
+  threadId?: string;
   messageId?: string;
   chatType: ChatType;
+  /** Assigned by core: configured admins are trusted_operator, internal lanes are internal,
+   * and other ingress is external_untrusted. Plugin-supplied ingress tiers are ignored. */
   trustTier?: TrustTier;
   isBot?: boolean;
 }
@@ -67,6 +74,7 @@ export interface ToolImageContent {
   mimeType: string;
 }
 
+/** Open in SDK 1.x; tolerate unknown values. */
 export type ToolContentItem = ToolTextContent | ToolImageContent;
 
 export interface ToolExecutionResult {
@@ -81,6 +89,7 @@ export interface ToolCallContext {
   sessionKey: string;
   conversationId: string;
   runId: string;
+  readonly toolCallId?: string;
   lane: TurnLane;
   principal: Principal;
   workspace: string;
@@ -92,13 +101,13 @@ export interface OodaTool {
   label: string;
   description: string;
   parameters: JsonSchemaObject;
-  /** Optional: restrict visibility to specific internal job IDs (e.g. People Learning). */
-  scopedJobId?: string;
   execute(
     params: Record<string, unknown>,
     ctx: ToolCallContext,
   ): Promise<ToolExecutionResult>;
 }
+
+export type OodaToolDescriptor = Pick<OodaTool, "name" | "label" | "description" | "parameters">;
 
 // ---------------------------------------------------------------------------
 // Canonical SQLite Store Records (Read-Only View Exposed to Plugins)
@@ -124,12 +133,14 @@ export interface SessionRecord {
   parentSessionId: string | null;
   activeLeafEventId: string | null;
   rewriteGeneration: string;
+  /** Open in SDK 1.x; tolerate unknown statuses. */
   status: "active" | "idle" | "archived";
   title: string | null;
   createdAt: number;
   updatedAt: number;
 }
 
+/** Open in SDK 1.x; tolerate unknown values. */
 export type CanonicalEventKind =
   | "user"
   | "assistant"
@@ -143,6 +154,7 @@ export interface EventVisibility {
   display?: string | null;
   isHidden?: boolean;
   isSynthetic?: boolean;
+  isBot?: boolean;
   taint?: string | null;
   provenanceKind?: string | null;
   sourceTool?: string | null;
@@ -177,6 +189,7 @@ export interface ActiveBranchSnapshot {
 }
 
 export interface VisibleDeltaPage {
+  /** Open in SDK 1.x; tolerate unknown statuses. */
   status: "ok" | "reset" | "missing" | "unavailable";
   rewriteGeneration?: string;
   cursor: string | null;
@@ -184,12 +197,22 @@ export interface VisibleDeltaPage {
   events: CanonicalEvent[];
 }
 
+export interface TranscriptCommitEvent {
+  sessionId: string;
+  conversationId: string;
+  eventId: string;
+  seq: number;
+  rewriteGeneration: string;
+  kind: CanonicalEventKind;
+  role: CanonicalEvent["role"];
+  principal?: Principal;
+}
+
 /**
  * Read-only, snapshot-consistent transcript cursor exposed by ooda-core to plugins
  * (primary consumer: @unblocklabs/unblock-memory OodaSqliteTranscriptAdapter).
  */
 export interface OodaTranscriptReader {
-  readonly dbPath: string;
   readonly agentId: string;
   listSessions(opts?: { limit?: number; lane?: TurnLane; medium?: string }): SessionRecord[];
   getSession(sessionId: string): SessionRecord | null;
@@ -202,12 +225,8 @@ export interface OodaTranscriptReader {
     maxMessages?: number;
     maxBytes?: number;
   }): VisibleDeltaPage;
-  eventsSince(opts: {
-    afterObservedAt?: number;
-    sessionId?: string;
-    afterSeq?: number;
-    limit?: number;
-  }): CanonicalEvent[];
+  /** Subscribe to a lossy post-commit wake hint. The cursor remains the source of truth. */
+  onCommitted(listener: (ev: TranscriptCommitEvent) => void | Promise<void>): () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,6 +243,7 @@ export interface InboundAttachment {
   localPath: string;
 }
 
+/** Open in SDK 1.x; tolerate unknown values. */
 export type TurnEvent =
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
@@ -252,6 +272,8 @@ export interface RunnerTurnRequest {
   provider?: string;
   model?: string;
   thinkingLevel?: ThinkingLevel;
+  autoApproveRunnerPrompts?: boolean;
+  idleTimeoutSec?: number;
   systemPrompt: string;
   wakeContextBlocks: string[];
   recentEvents?: CanonicalEvent[];
@@ -328,9 +350,6 @@ export interface WakeContext {
 export interface WakeContribution {
   contextBlocks?: string[];
   systemPromptAdditions?: string[];
-  noReplyHint?: boolean;
-  pinnedSkills?: string[];
-  metadata?: Record<string, unknown>;
 }
 
 export interface WakeContributor {
@@ -345,6 +364,7 @@ export interface WakeContributor {
 // ---------------------------------------------------------------------------
 // Hook Primitive 2: ObservationSink (non-blocking, fail-open, metadata-only telemetry)
 // ---------------------------------------------------------------------------
+/** Open in SDK 1.x; tolerate unknown values. */
 export type ObservationSignal =
   | {
       kind: "turn";
@@ -406,11 +426,11 @@ export interface ObservationSink {
 }
 
 // ---------------------------------------------------------------------------
-// Medium, Cron, Subagent, & Service Contracts
+// Medium, Subagent, & Service Contracts
 // ---------------------------------------------------------------------------
 export interface MediumDeliveryTarget {
   channelId: string;
-  threadTs?: string | null;
+  threadId?: string | null;
   accountId?: string | null;
 }
 
@@ -418,7 +438,7 @@ export interface OodaMedium {
   readonly id: string; // e.g. "slack", "imessage"
   start(): Promise<void>;
   stop(): Promise<void>;
-  deliver(target: MediumDeliveryTarget, text: string, opts?: { blocks?: unknown[] }): Promise<{ messageId?: string }>;
+  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
 }
 
@@ -439,10 +459,6 @@ export interface IngestMessageInput {
   attachments?: InboundAttachment[];
   principal: Principal;
   occurredAt?: number;
-  runner?: string;
-  model?: string;
-  thinkingLevel?: ThinkingLevel;
-  contextStrategy?: ContextStrategy;
   title?: string;
 }
 
@@ -456,6 +472,8 @@ export interface IngestCommitReceipt {
 
 export interface DispatchAcceptedTurnInput {
   sessionId: string;
+  /** The accepted receipt's event ID, when available. */
+  ingressEventId?: string;
   sessionKey: string;
   prompt: string;
   images?: InboundImage[];
@@ -476,10 +494,11 @@ export interface ChildRunInfo {
   task: string;
   runner: string;
   model: string | null;
+  /** Open in SDK 1.x; tolerate unknown statuses. */
   status: "running" | "completed" | "failed" | "killed";
   medium: string | null;
   channelId: string | null;
-  threadTs: string | null;
+  threadId: string | null;
   cardMessageId: string | null;
   startedAt: number;
   endedAt: number | null;
@@ -487,66 +506,25 @@ export interface ChildRunInfo {
   error: string | null;
 }
 
-export interface ChildLifecycleEvents {
-  onSpawned(listener: (child: ChildRunInfo) => void | Promise<void>): () => void;
-  onProgress(
-    listener: (ev: {
+/** Open in SDK 1.x; tolerate unknown event types. */
+export type ChildLifecycleEvent =
+  | { type: "spawned"; child: ChildRunInfo }
+  | { type: "ended"; child: ChildRunInfo }
+  | {
+      type: "progress";
       runId: string;
       childSessionId: string;
       parentSessionId: string;
+      label: string;
       toolName?: string;
       isError?: boolean;
       durationMs?: number;
       statusText?: string;
-    }) => void | Promise<void>,
-  ): () => void;
-  onEnded(listener: (child: ChildRunInfo) => void | Promise<void>): () => void;
+    };
+
+export interface ChildLifecycleEvents {
+  onEvent(listener: (ev: ChildLifecycleEvent) => void | Promise<void>): () => void;
   setCardMessageId(runId: string, messageId: string): void;
-}
-
-export interface CronJobSpec {
-  id?: string;
-  name: string;
-  enabled?: boolean;
-  scheduleKind: "cron" | "every" | "at";
-  scheduleExpr: string;
-  timezone?: string;
-  payloadKind: "agentTurn" | "command" | "heartbeat";
-  payloadText: string;
-  sessionTarget?: string;
-  deliveryMode?: "none" | "announce";
-  deliveryMedium?: string | null;
-  deliveryChannel?: string | null;
-  deliveryThreadTs?: string | null;
-  runner?: string | null;
-  model?: string | null;
-  createdBy?: string | null;
-  ownerPluginId?: string | null;
-}
-
-export interface CronJobRecord extends Required<Omit<CronJobSpec, "deliveryMedium" | "deliveryChannel" | "deliveryThreadTs" | "runner" | "model" | "createdBy" | "ownerPluginId">> {
-  deliveryMedium: string | null;
-  deliveryChannel: string | null;
-  deliveryThreadTs: string | null;
-  runner: string | null;
-  model: string | null;
-  createdBy: string | null;
-  ownerPluginId: string | null;
-  createdAt: number;
-  updatedAt: number;
-  lastRunAt: number | null;
-  nextRunAt: number | null;
-  lastStatus: string | null;
-  lastError: string | null;
-}
-
-export interface OodaCronApi {
-  list(includeDisabled?: boolean): CronJobRecord[];
-  get(id: string): CronJobRecord | null;
-  upsert(spec: CronJobSpec): CronJobRecord;
-  remove(id: string): boolean;
-  runNow(id: string): Promise<Record<string, unknown>>;
-  onReconciled(listener: (jobs: CronJobRecord[]) => void): () => void;
 }
 
 export interface OodaLogger {
@@ -569,16 +547,22 @@ export interface OodaPluginManifest {
 
 export interface OodaHostContext {
   readonly sdkApiVersion: number;
+  readonly sdkMinorVersion: number;
   readonly agentId: string;
   readonly agentName: string;
   readonly workspace: string;
   readonly stateDir: string;
   readonly timezone: string;
-  readonly config: Record<string, unknown>;
+  readonly defaults: {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly thinkingLevel: ThinkingLevel;
+    readonly autoApproveRunnerPrompts: boolean;
+    readonly claudeIdleTimeoutSec: number;
+  };
   readonly pluginConfig: Record<string, unknown>;
   readonly logger: OodaLogger;
   readonly transcripts: OodaTranscriptReader;
-  readonly cron: OodaCronApi;
   readonly children: ChildLifecycleEvents;
 
   /**
@@ -586,12 +570,6 @@ export interface OodaHostContext {
    * BEFORE acknowledging the upstream transport (e.g. Slack Socket Mode ACK).
    */
   commitIngress(input: IngestMessageInput): IngestCommitReceipt;
-
-  /**
-   * Ingest historical unseen messages (e.g. late Slack thread join) idempotently
-   * with their original occurredAt timestamp without triggering a turn.
-   */
-  ingestHistoricalEvent(input: IngestMessageInput): IngestCommitReceipt;
 
   /** Dispatch a turn for an already-committed session. */
   dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult>;
@@ -605,23 +583,15 @@ export interface OodaHostContext {
   /** Abort an active turn. */
   abortSession(sessionId: string): Promise<boolean>;
 
-  /** Execute a registered tool directly through core's tool executor. */
+  /** Execute a registered tool in an active run. Core supplies session identity and permissions. */
   executeTool(
     name: string,
     params: Record<string, unknown>,
-    ctx: ToolCallContext,
+    call: { runId: string; toolCallId?: string; signal?: AbortSignal },
   ): Promise<ToolExecutionResult>;
 
-  /** List all currently registered tools (used by external runner bridges). */
-  listTools(allowedNames?: string[]): OodaTool[];
-
-  /** Deliver a message via any registered medium plugin. */
-  deliverToMedium(
-    mediumId: string,
-    target: MediumDeliveryTarget,
-    text: string,
-    opts?: { blocks?: unknown[] },
-  ): Promise<{ messageId?: string }>;
+  /** List tool descriptors without executable callbacks. */
+  listTools(allowedNames?: string[]): OodaToolDescriptor[];
 
   /** Record or update an outbound intent/receipt in SQLite for crash reconciliation. */
   recordOutboundIntent(intent: {
@@ -630,47 +600,20 @@ export interface OodaHostContext {
     runId?: string | null;
     medium: string;
     target: MediumDeliveryTarget;
+    /** Open in SDK 1.x; tolerate unknown statuses. */
     status: "in_flight" | "committed" | "failed" | "unknown";
     platformReceipt?: Record<string, unknown> | null;
   }): void;
 
-  /** Subscribe to finalized turn completion (used by plugins like People hooks). */
-  onTurnEnded(
-    listener: (ev: {
-      result: RunnerTurnResult;
-      sessionKey: string;
-      principal: Principal;
-      error?: string;
-    }) => void | Promise<void>,
-  ): () => void;
-
-  /** Subscribe to inbound messages right after durable commit (metadata + sender identity). */
-  onMessageCommitted(
-    listener: (ev: {
-      sessionId: string;
-      sessionKey: string;
-      conversationId: string;
-      eventId: string;
-      seq: number;
-      principal: Principal;
-      text: string;
-    }) => void | Promise<void>,
-  ): () => void;
-
-  /** Subscribe to daemon config reloads. */
-  onConfigReload(
-    listener: (nextConfig: Record<string, unknown>, nextPluginConfig: Record<string, unknown>) => void | Promise<void>,
-  ): () => void;
 }
 
 export interface OodaPluginApi {
   readonly host: OodaHostContext;
   registerTool(tool: OodaTool): void;
-  registerTools(tools: OodaTool[]): void;
   registerMedium(medium: OodaMedium): void;
   registerRunner(runner: OodaRunner): void;
   registerWakeContributor(contributor: WakeContributor): void;
-  registerObserver(observer: ObservationSink): void;
+  registerObservationSink(sink: ObservationSink): void;
   registerService(service: OodaService): void;
 }
 

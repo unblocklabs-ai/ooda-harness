@@ -76,7 +76,7 @@ export function getSessionById(db: DatabaseSync, sessionId: string): SessionReco
 }
 
 export function getSessionByKey(db: DatabaseSync, sessionKey: string): SessionRecord | null {
-  const row = db.prepare("SELECT * FROM sessions WHERE session_key = ?").get(sessionKey);
+  const row = db.prepare("SELECT * FROM sessions WHERE session_key = ? AND status != 'archived'").get(sessionKey);
   return row ? mapSession(row) : null;
 }
 

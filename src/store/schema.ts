@@ -1,3 +1,17 @@
+export const sessionColumns = `(
+    session_id TEXT PRIMARY KEY NOT NULL,
+    session_key TEXT NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    lane TEXT NOT NULL,
+    parent_session_id TEXT REFERENCES sessions(session_id),
+    active_leaf_event_id TEXT REFERENCES events(event_id),
+    rewrite_generation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('active', 'idle', 'archived')),
+    title TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,
@@ -12,19 +26,8 @@ export const schema = `
     updated_at INTEGER NOT NULL
   );
 
-  CREATE TABLE IF NOT EXISTS sessions (
-    session_id TEXT PRIMARY KEY NOT NULL,
-    session_key TEXT UNIQUE NOT NULL,
-    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
-    lane TEXT NOT NULL,
-    parent_session_id TEXT REFERENCES sessions(session_id),
-    active_leaf_event_id TEXT REFERENCES events(event_id),
-    rewrite_generation INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('active', 'idle', 'archived')),
-    title TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
-  );
+  CREATE TABLE IF NOT EXISTS sessions ${sessionColumns};
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_active_key ON sessions(session_key) WHERE status != 'archived';
   CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
 
@@ -169,12 +172,4 @@ export const schema = `
   );
   CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
 
-  CREATE TABLE IF NOT EXISTS browser_state (
-    profile TEXT PRIMARY KEY NOT NULL,
-    pid INTEGER,
-    cdp_url TEXT,
-    user_data_dir TEXT,
-    owned_tabs_json TEXT NOT NULL DEFAULT '[]',
-    updated_at INTEGER NOT NULL
-  );
 `;

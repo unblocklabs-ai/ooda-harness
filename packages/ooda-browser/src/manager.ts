@@ -241,8 +241,24 @@ export class BrowserManager {
 
   private get db(): DatabaseSync {
     if (!this.stateDb) {
-      this.stateDb = new DatabaseSync(this.dbPath);
-      this.stateDb.exec("PRAGMA busy_timeout = 5000");
+      const db = new DatabaseSync(this.dbPath);
+      try {
+        db.exec(`
+          PRAGMA busy_timeout = 5000;
+          CREATE TABLE IF NOT EXISTS browser_state (
+            profile TEXT PRIMARY KEY NOT NULL,
+            pid INTEGER,
+            cdp_url TEXT,
+            user_data_dir TEXT,
+            owned_tabs_json TEXT NOT NULL DEFAULT '[]',
+            updated_at INTEGER NOT NULL
+          );
+        `);
+      } catch (error) {
+        db.close();
+        throw error;
+      }
+      this.stateDb = db;
     }
     return this.stateDb;
   }

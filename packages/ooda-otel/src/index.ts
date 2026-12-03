@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { defineOodaPlugin, SDK_API_VERSION } from "@unblocklabs/ooda-sdk";
-import type { ObservationSignal, ObservationSink } from "@unblocklabs/ooda-sdk";
+import { readFileSync } from "node:fs";
+import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger } from "@unblocklabs/ooda-sdk";
 
 type AttributeValue = { stringValue: string } | { intValue: string } | { doubleValue: number } | { boolValue: boolean };
 type Attributes = Record<string, string | number | boolean | undefined>;
@@ -60,14 +61,39 @@ function finish(span: ActiveSpan, name: string, endedAt: number, fields: Attribu
 }
 
 interface ExportConfig {
-  endpoint: string;
+  endpoint: URL;
   serviceName: string;
   headers: Headers;
+}
+
+function exportConfig(host: OodaHostContext): ExportConfig {
+  const { endpoint, serviceName = host.agentId, headers: rawHeaders } = host.pluginConfig;
+  if (typeof endpoint !== "string" || typeof serviceName !== "string") throw new Error("Otel requires endpoint and serviceName strings");
+  const url = new URL(endpoint);
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Otel endpoint must use HTTP(S)");
+  if (url.username || url.password) throw new Error("Otel endpoint credentials must be supplied in headers");
+  const pathname = url.pathname.replace(/\/+$/, "");
+  url.pathname = pathname.endsWith("/v1/traces") ? pathname : `${pathname}/v1/traces`;
+  const headers = new Headers({ "content-type": "application/json" });
+  if (rawHeaders !== undefined) {
+    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) throw new Error("Otel headers must be an object");
+    for (const [name, value] of Object.entries(rawHeaders)) {
+      if (typeof value !== "string") throw new Error("Otel headers must contain strings");
+      if (name.toLowerCase() === "content-type") continue;
+      try {
+        headers.set(name, value);
+      } catch {
+        throw new Error("Otel contains an invalid HTTP header");
+      }
+    }
+  }
+  return { endpoint: url, serviceName, headers };
 }
 
 class OtelExporter implements ObservationSink {
   readonly id = "ooda-otel";
   private readonly cfg: ExportConfig;
+  private readonly logger: OodaLogger;
   private readonly turns = new Map<string, ActiveSpan>();
   private readonly turnBySession = new Map<string, ActiveSpan>();
   private readonly children = new Map<string, ActiveSpan>();
@@ -76,9 +102,11 @@ class OtelExporter implements ObservationSink {
   private readonly timer: ReturnType<typeof setInterval>;
   private inFlight?: Promise<void>;
   private disposing?: Promise<void>;
+  private failedExports = 0;
 
-  constructor(cfg: ExportConfig) {
+  constructor(cfg: ExportConfig, logger: OodaLogger) {
     this.cfg = cfg;
+    this.logger = logger;
     this.timer = setInterval(() => { void this.flush(); }, 1000);
     this.timer.unref();
   }
@@ -96,7 +124,7 @@ class OtelExporter implements ObservationSink {
       if (phase === "spawned") {
         this.children.set(runId, child);
         this.childBySession.set(childSessionId, child);
-      } else if (phase !== "progress") {
+      } else if (phase === "completed" || phase === "failed" || phase === "killed") {
         this.enqueue(finish(child, "ooda.child", at, {
           ...base, "ooda.session_id": childSessionId, "ooda.duration_ms": signal.durationMs,
           "ooda.phase": phase,
@@ -117,7 +145,7 @@ class OtelExporter implements ObservationSink {
       if (signal.phase === "start") {
         this.turns.set(runId, span);
         this.turnBySession.set(sessionId, span);
-      } else {
+      } else if (signal.phase === "end") {
         this.enqueue(finish(span, "ooda.turn", at, {
           ...fields, "ooda.backend": signal.runner, "ooda.model": signal.model, "ooda.lane": signal.lane,
         }, signal.isError === true || signal.aborted === true));
@@ -131,7 +159,7 @@ class OtelExporter implements ObservationSink {
       this.enqueue(finish(span, "ooda.tool", at, {
         ...fields, "ooda.tool_name": signal.toolName, "ooda.disposition": signal.disposition,
       }, signal.isError));
-    } else {
+    } else if (signal.kind === "model") {
       this.enqueue(finish(span, "ooda.model", at, {
         ...fields, "ooda.backend": signal.runner, "ooda.model": signal.model,
         "ooda.input_tokens": signal.inputTokens, "ooda.output_tokens": signal.outputTokens,
@@ -145,10 +173,8 @@ class OtelExporter implements ObservationSink {
   }
 
   private async post(spans: FinishedSpan[]): Promise<void> {
-    const base = this.cfg.endpoint.replace(/\/+$/, "");
-    const endpoint = base.endsWith("/v1/traces") ? base : `${base}/v1/traces`;
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetch(this.cfg.endpoint, {
         method: "POST", headers: this.cfg.headers, signal: AbortSignal.timeout(3000),
         body: JSON.stringify({ resourceSpans: [{
           resource: { attributes: attributes({ "service.name": this.cfg.serviceName }) },
@@ -156,7 +182,14 @@ class OtelExporter implements ObservationSink {
         }] }),
       });
       await response.body?.cancel();
-    } catch { /* Telemetry is best-effort and never blocks a turn. */ }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    } catch (error) {
+      this.logger.warn("OTLP export failed", {
+        failedExports: ++this.failedExports,
+        droppedSpans: spans.length,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   flush(): Promise<void> {
@@ -182,19 +215,15 @@ class OtelExporter implements ObservationSink {
 }
 
 export default defineOodaPlugin({
-  manifest: { id: "ooda-otel", name: "OODA OpenTelemetry", version: "0.1.0", sdkApiVersion: SDK_API_VERSION, entry: "./dist/index.js" },
-  register({ host, registerObserver }) {
-    const { endpoint, serviceName = host.agentId, headers: rawHeaders } = host.pluginConfig;
-    if (typeof endpoint !== "string" || typeof serviceName !== "string") throw new Error("Otel requires endpoint and serviceName strings");
-    const url = new URL(endpoint);
-    if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Otel endpoint must use HTTP(S)");
-    const headers = new Headers({ "content-type": "application/json" });
-    if (rawHeaders && typeof rawHeaders === "object" && !Array.isArray(rawHeaders)) {
-      for (const [name, value] of Object.entries(rawHeaders)) {
-        if (typeof value !== "string") throw new Error("Otel headers must contain strings");
-        if (name.toLowerCase() !== "content-type") headers.set(name, value);
-      }
+  manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
+  register({ host, registerObservationSink }) {
+    let cfg: ExportConfig;
+    try {
+      cfg = exportConfig(host);
+    } catch (error) {
+      host.logger.warn("Invalid config; OTLP export disabled", { error: error instanceof Error ? error.message : String(error) });
+      return;
     }
-    registerObserver(new OtelExporter({ endpoint, serviceName, headers }));
+    registerObservationSink(new OtelExporter(cfg, host.logger));
   },
 });

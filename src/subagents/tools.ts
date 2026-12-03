@@ -1,7 +1,8 @@
-import { Type, type Static, type TSchema } from "typebox";
+import { Type, type Static, type TObject } from "typebox";
 import { Check } from "typebox/value";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
+import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
 import type { HarnessTool, OodaConfig, SessionRecord, ToolCallContext, ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 
@@ -13,13 +14,14 @@ function fail(text: string): ToolExecutionResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
-function tool<T extends TSchema>(
+function tool<T extends TObject>(
   name: string, description: string, parameters: T,
   execute: (params: Static<T>, ctx: ToolCallContext) => Promise<ToolExecutionResult> | ToolExecutionResult,
 ): HarnessTool {
   return {
-    name, label: name, description, parameters: JSON.parse(JSON.stringify(parameters)),
-    async execute(params, ctx) {
+    name, label: name, description, parameters: toolParameters(parameters),
+    async execute(raw, ctx) {
+      const params = omitBlankOptionalStrings(raw, parameters.required);
       if (!Check(parameters, params)) return fail(`Invalid arguments for ${name}`);
       return execute(params, ctx);
     },
@@ -41,7 +43,7 @@ export function createSubagentAndSessionTools(
 
   return [
     tool("sessions_spawn", "Start an isolated background agent.", Type.Object({
-      task: text, label: Type.Optional(text), model: Type.Optional(text),
+      task: Type.String(), label: Type.Optional(text), model: Type.Optional(text),
       backend: Type.Optional(text),
       thinkingLevel: Type.Optional(Type.Union([
         Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"),

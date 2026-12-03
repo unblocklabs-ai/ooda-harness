@@ -3,13 +3,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CanonicalEvent, ChildRunInfo, CronJobRecord, IngestCommitReceipt, IngestMessageInput,
-  OodaHostContext, RunnerTurnRequest, RunnerTurnResult, TurnLane,
+  CanonicalEvent, ChildRunInfo, IngestCommitReceipt, IngestMessageInput,
+  OodaHostContext, Principal, RunnerTurnRequest, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
 } from "@unblocklabs/ooda-sdk";
-import type { CronRunRecord } from "../types.ts";
+import { isAdminPrincipal } from "../config.ts";
+import type { HarnessEventBus } from "../core/events.ts";
+import type { CronJobRecord, CronRunRecord, OodaConfig } from "../types.ts";
 import { getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
-import { schema } from "./schema.ts";
+import { schema, sessionColumns } from "./schema.ts";
 
 export type CanonicalEventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<
   Pick<CanonicalEvent, "parentEventId" | "runId" | "senderId" | "senderName" | "trustTier" | "visibility" | "occurredAt" | "idempotencyKey">
@@ -38,8 +40,10 @@ const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "
 export class StateDb {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
+  private readonly bus?: HarnessEventBus;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, bus?: HarnessEventBus) {
+    this.bus = bus;
     this.dbPath = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
     if (fs.existsSync(this.dbPath)) {
@@ -56,7 +60,7 @@ export class StateDb {
     this.db = new DatabaseSync(this.dbPath);
     try {
       this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-      this.write(() => this.db.exec(schema));
+      this.initializeSchema();
     } catch (error) {
       this.db.close();
       throw error;
@@ -65,22 +69,55 @@ export class StateDb {
 
   close(): void { this.db.close(); }
 
-  private write<T>(transaction: () => T): T {
-    this.db.exec("BEGIN IMMEDIATE");
+  private initializeSchema(): void {
+    // SQLite cannot drop an auto-index created for a column-level UNIQUE.
+    const legacyUnique = this.db.prepare(`
+      SELECT 1 FROM pragma_index_list('sessions') AS i, pragma_index_info(i.name) AS c
+      WHERE i.origin = 'u' AND c.name = 'session_key'`).get();
+    if (!legacyUnique) {
+      this.write(() => this.db.exec(schema));
+      return;
+    }
+    this.db.exec("PRAGMA foreign_keys = OFF");
     try {
-      const result = transaction();
+      this.write(() => {
+        this.db.exec(`CREATE TABLE sessions_v1 ${sessionColumns};
+          INSERT INTO sessions_v1 (session_id, session_key, conversation_id, lane, parent_session_id,
+            active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at)
+          SELECT session_id, session_key, conversation_id, lane, parent_session_id,
+            active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at FROM sessions;
+          DROP TABLE sessions;
+          ALTER TABLE sessions_v1 RENAME TO sessions;
+          ${schema}`);
+        if (this.db.prepare("PRAGMA foreign_key_check").get()) {
+          throw new Error("Session migration would violate database foreign keys");
+        }
+      });
+    } finally {
+      this.db.exec("PRAGMA foreign_keys = ON");
+    }
+  }
+
+  private write<T>(transaction: (committed: TranscriptCommitEvent[]) => T): T {
+    const committed: TranscriptCommitEvent[] = [];
+    this.db.exec("BEGIN IMMEDIATE");
+    let result: T;
+    try {
+      result = transaction(committed);
       this.db.exec("COMMIT");
-      return result;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    for (const event of committed) this.bus?.emit("transcript.committed", event);
+    return result;
   }
 
   getSessionByKey(sessionKey: string) { return getSessionByKey(this.db, sessionKey); }
   getSessionById(sessionId: string) { return getSessionById(this.db, sessionId); }
   getConversation(conversationId: string) { return getConversation(this.db, conversationId); }
   listSessions(limit = 50, medium?: string) { return listSessions(this.db, { limit, medium }); }
+  countSessions(): number { return Number(this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count); }
 
   ensureSession(input: SessionInput, parentSessionId?: string | null) {
     return this.write(() => this.getOrCreateSession(input, parentSessionId));
@@ -93,7 +130,7 @@ export class StateDb {
     const now = Date.now();
     const channelId = principal.channelId ?? null;
     const peerId = principal.chatType === "direct" ? principal.userId ?? null : null;
-    const threadId = principal.threadTs ?? null;
+    const threadId = principal.threadId ?? null;
     const accountId = principal.accountId ?? null;
     const conversationParts = [principal.medium, accountId, principal.chatType, channelId, peerId, threadId,
       channelId || peerId ? null : input.sessionKey];
@@ -112,9 +149,9 @@ export class StateDb {
     return this.getSessionById(sessionId)!;
   }
 
-  commitIngress(input: IngestMessageInput, parentSessionId?: string | null): IngestCommitReceipt {
+  commitIngress(input: IngestMessageInput, parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
     if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
-    return this.write(() => {
+    return this.write((committed) => {
       const now = Date.now();
       const claim = this.db.prepare("INSERT INTO ingress_dedupe (event_key, created_at) VALUES (?, ?) ON CONFLICT DO NOTHING")
         .run(input.eventKey, now);
@@ -129,27 +166,35 @@ export class StateDb {
         };
       }
 
-      const { principal } = input;
       const session = this.getOrCreateSession(input, parentSessionId);
+      const lane = input.lane ?? session.lane;
+      const { medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot } = input.principal;
+      const principal: Principal = {
+        medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot,
+        trustTier: cfg && isAdminPrincipal(cfg, input.principal) ? "trusted_operator"
+          : internalLanes.has(lane) ? "internal" : "external_untrusted",
+      };
 
       const display = input.displayText ?? input.prompt;
       const event = this.insertEvent(session.sessionId, {
         kind: "user", role: "user", senderId: principal.userId, senderName: principal.userName,
-        trustTier: principal.trustTier ?? (principal.chatType === "internal" ? "internal" : "external_untrusted"),
+        trustTier: principal.trustTier,
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
-        visibility: { display, attachments: input.attachments },
-        payload: { text: display, prompt: input.prompt, images: input.images, messageId: principal.messageId, isBot: principal.isBot },
-      });
+        visibility: { display, attachments: input.attachments, isBot },
+        payload: { text: display, prompt: input.prompt, images: input.images, messageId, isBot, principal, lane },
+      }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
       return { accepted: true, sessionId: session.sessionId, conversationId: session.conversationId, eventId: event.eventId, seq: event.seq };
     });
   }
 
   appendEvent(sessionId: string, input: CanonicalEventInput): CanonicalEvent {
-    return this.write(() => this.insertEvent(sessionId, input));
+    return this.write((committed) => this.insertEvent(sessionId, input, committed));
   }
 
-  private insertEvent(sessionId: string, input: CanonicalEventInput): CanonicalEvent {
+  private insertEvent(
+    sessionId: string, input: CanonicalEventInput, committed: TranscriptCommitEvent[], principal?: Principal,
+  ): CanonicalEvent {
     const session = this.getSessionById(sessionId);
     if (!session) throw new Error(`Unknown session ${sessionId}`);
     if (input.idempotencyKey != null) {
@@ -168,19 +213,26 @@ export class StateDb {
     const observedAt = Math.max(now, Number(time?.observed_at ?? 0) + 1);
     const visibility = input.visibility ?? {};
     const searchableText = input.searchableText ?? visibility.display ?? (typeof input.payload.text === "string" ? input.payload.text : "");
-    this.db.prepare(`INSERT INTO events
-      (event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id, sender_name, trust_tier,
-       visibility_json, payload_json, searchable_text, occurred_at, observed_at, idempotency_key)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(eventId, sessionId, seq, parentEventId, input.runId ?? null, input.kind, input.role,
-        input.senderId ?? null, input.senderName ?? null, input.trustTier ?? "internal",
-        JSON.stringify(visibility), JSON.stringify(input.payload), searchableText, input.occurredAt ?? now, observedAt, input.idempotencyKey ?? null);
-    this.updateLeaf(sessionId, session.conversationId, eventId, parentEventId !== session.activeLeafEventId, now);
-    return {
+    const event: CanonicalEvent = {
       eventId, sessionId, seq, parentEventId, runId: input.runId ?? null, kind: input.kind, role: input.role,
       senderId: input.senderId ?? null, senderName: input.senderName ?? null, trustTier: input.trustTier ?? "internal",
       visibility, payload: input.payload, occurredAt: input.occurredAt ?? now, observedAt, idempotencyKey: input.idempotencyKey ?? null,
     };
+    this.db.prepare(`INSERT INTO events
+      (event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id, sender_name, trust_tier,
+       visibility_json, payload_json, searchable_text, occurred_at, observed_at, idempotency_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(event.eventId, event.sessionId, event.seq, event.parentEventId, event.runId, event.kind, event.role,
+        event.senderId, event.senderName, event.trustTier, JSON.stringify(event.visibility), JSON.stringify(event.payload),
+        searchableText, event.occurredAt, event.observedAt, event.idempotencyKey);
+    const rewritten = parentEventId !== session.activeLeafEventId;
+    this.updateLeaf(sessionId, session.conversationId, eventId, rewritten, now);
+    committed.push({
+      sessionId, conversationId: session.conversationId, eventId, seq,
+      rewriteGeneration: rewritten ? String(BigInt(session.rewriteGeneration) + 1n) : session.rewriteGeneration,
+      kind: event.kind, role: event.role, principal,
+    });
+    return event;
   }
 
   setActiveLeaf(sessionId: string, eventId: string | null): void {
@@ -225,7 +277,7 @@ export class StateDb {
 
   finishTurn(req: TurnCommitRequest, result: RunnerTurnResult, pi?: PiSessionDelta): void {
     if (req.sessionId !== result.sessionId || req.runId !== result.runId) throw new Error("Runner result does not match turn");
-    this.write(() => {
+    this.write((committed) => {
       const { commitContext } = req;
       if (commitContext && this.getSessionById(req.sessionId)?.rewriteGeneration !== commitContext.rewriteGeneration) {
         throw new Error("Session branch changed during the turn");
@@ -246,22 +298,30 @@ export class StateDb {
 
       const events = pi?.events ?? this.turnEvents(result);
       for (const [index, event] of events.entries()) {
-        this.insertEvent(req.sessionId, { ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}` });
+        this.insertEvent(req.sessionId, { ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}` }, committed);
       }
-      if ((pi && req.contextStrategy === "situated") ||
-          (req.contextStrategy === "append" && (result.aborted || result.nativeHandleId === null || unseenIngress))) {
-        this.db.prepare("DELETE FROM backend_handles WHERE session_id = ? AND backend = ?").run(req.sessionId, result.runner);
-      } else if (req.contextStrategy === "append" && result.nativeHandleId) {
-        this.db.prepare(`INSERT INTO backend_handles
+      if (req.contextStrategy === "append") {
+        this.updateBackendHandle(req.sessionId, result.runner,
+          result.aborted || unseenIngress ? null : result.nativeHandleId);
+      } else if (pi) {
+        this.updateBackendHandle(req.sessionId, result.runner, null);
+      }
+    });
+  }
+
+  private updateBackendHandle(sessionId: string, backend: string, nativeHandleId: string | null | undefined): void {
+    if (nativeHandleId === null) {
+      this.db.prepare("DELETE FROM backend_handles WHERE session_id = ? AND backend = ?").run(sessionId, backend);
+    } else if (nativeHandleId) {
+      this.db.prepare(`INSERT INTO backend_handles
           (session_id, backend, native_handle_id, covered_through_seq, rewrite_generation, updated_at)
           SELECT s.session_id, ?, ?, COALESCE(e.seq, 0), s.rewrite_generation, ? FROM sessions s
           LEFT JOIN events e ON e.event_id = s.active_leaf_event_id WHERE s.session_id = ?
           ON CONFLICT(session_id, backend) DO UPDATE SET native_handle_id = excluded.native_handle_id,
             covered_through_seq = excluded.covered_through_seq, rewrite_generation = excluded.rewrite_generation,
             updated_at = excluded.updated_at`)
-          .run(result.runner, result.nativeHandleId, Date.now(), req.sessionId);
-      }
-    });
+        .run(backend, nativeHandleId, Date.now(), sessionId);
+    }
   }
 
   private turnEvents(result: RunnerTurnResult): CanonicalEventInput[] {
@@ -397,14 +457,13 @@ export class StateDb {
       );
   }
 
-  listCronRuns(jobId?: string, limit = 50): CronRunRecord[] {
-    const rows = jobId
-      ? (this.db
-          .prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?")
-          .all(jobId, limit))
-      : (this.db
-          .prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?")
-          .all(limit));
+  listCronRuns(jobIds?: string | string[], limit = 50): CronRunRecord[] {
+    const rows = typeof jobIds === "string"
+      ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, limit)
+      : jobIds
+        ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY started_at DESC LIMIT ?")
+          .all(JSON.stringify(jobIds), limit)
+        : this.db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(limit);
     return rows.map((r) => ({
       id: String(r.id),
       jobId: String(r.job_id),
@@ -472,7 +531,7 @@ export class StateDb {
         run.status,
         run.medium,
         run.channelId,
-        run.threadTs,
+        run.threadId,
         run.cardMessageId,
         run.startedAt,
         run.endedAt,
@@ -511,7 +570,7 @@ export class StateDb {
       status: String(row.status) as ChildRunInfo["status"],
       medium: textOrNull(row.medium),
       channelId: textOrNull(row.channel_id),
-      threadTs: textOrNull(row.thread_ts),
+      threadId: textOrNull(row.thread_ts),
       cardMessageId: textOrNull(row.card_message_id),
       startedAt: Number(row.started_at),
       endedAt: row.ended_at != null ? Number(row.ended_at) : null,

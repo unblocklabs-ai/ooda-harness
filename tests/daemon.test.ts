@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { setImmediate as settled } from "node:timers/promises";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
-import type { ObservationSignal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 
@@ -33,50 +33,79 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   await writeFile(join(pkg, "ooda.plugin.json"), JSON.stringify(manifest));
   if (sdkApiVersion === 1) await writeFile(join(pkg, "main.js"), `
     export default {
-      register({host, registerRunner, registerWakeContributor, registerObserver, registerTool, registerMedium}) {
+      register({host, registerRunner, registerWakeContributor, registerObservationSink, registerTool, registerMedium}) {
         const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [] };
-        registerObserver({ id: 'broken', offer() { throw Error('observer offline') } });
-        registerObserver({ id: 'fixture', offer(signal) { state.observations.push(signal) } });
+        registerObservationSink({ id: 'broken', offer() { throw Error('observer offline') } });
+        registerObservationSink({ id: 'fixture', offer(signal) { state.observations.push(signal) } });
         registerWakeContributor({
           id: 'fixture', lanes: ['user', 'cron', 'subagent'], deadlineMs: 0,
-          async contribute({lane, prompt}) {
+          async contribute({lane}) {
             state.wake.push(lane);
-            return { contextBlocks: ['wake-' + lane], systemPromptAdditions: ['wake-system'], noReplyHint: prompt === 'silent' };
+            return { contextBlocks: ['wake-' + lane], systemPromptAdditions: ['wake-system'] };
           }
         });
         registerWakeContributor({id: 'slow', lanes: ['user'], deadlineMs: 5,
           contribute: () => new Promise(() => {}) });
-        host.onMessageCommitted(({sessionId, eventId}) => {
+        host.transcripts.onCommitted(({sessionId, eventId, kind, seq, conversationId, rewriteGeneration}) => {
           const branch = host.transcripts.readActiveBranch(sessionId);
-          state.committed.push(branch.events.some((event) => event.eventId === eventId));
+          state.committed.push([kind, branch.conversation.conversationId === conversationId &&
+            branch.rewriteGeneration === rewriteGeneration &&
+            branch.events.some((event) => event.eventId === eventId && event.seq === seq && event.kind === kind)]);
         });
-        host.onConfigReload((_, plugin) => state.reload.push(plugin.copy));
+        registerTool({name: 'fixture_tool_context', label: 'Tool context', description: 'Expose the context for this run',
+          parameters: {type: 'object'}, async execute(_, {signal, ...context}) {
+            return {content: [], details: {...context, hasSignal: !!signal}};
+          }});
         for (const id of ['fixture-model', 'codex-cli', 'claude-cli']) registerRunner({
           id, capabilities: {supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false,
             enforcesHarnessToolList: true, supportsImages: false},
           async runTurn(req) {
             state.handles.push([id, req.nativeHandleId ?? null]);
+            let details;
+            if (req.prompt === 'probe') {
+              req.principal.trustTier = 'tool_output';
+              req.principal.userId = 'forged-runner-user';
+              const tool = await host.executeTool('fixture_tool_context', {}, {
+                runId: req.runId, toolCallId: 'host-call-42', signal: req.signal,
+                sessionId: 'wrong-session', principal: {trustTier: 'tool_output'},
+              });
+              details = { context: tool.details, recent: req.recentEvents.map(({eventId}) => eventId),
+                configExposed: 'config' in host, dbPathExposed: 'dbPath' in host.transcripts,
+                executableListed: 'execute' in host.listTools(['fixture_tool_context'])[0] };
+            }
             req.onEvent?.({ type: 'tool_end', toolCallId: 'tool-call', toolName: 'example', isError: false,
               durationMs: 1, summary: 'private-tool-output' });
-            return {runId: req.runId, sessionId: req.sessionId, text: [req.prompt, ...req.wakeContextBlocks,
-              req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|'), runner: id,
+            const text = details ? JSON.stringify(details) : req.prompt === 'silent' ? 'NO_REPLY' :
+              [req.prompt, ...req.wakeContextBlocks, req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|');
+            return {runId: req.runId, sessionId: req.sessionId, text, runner: id,
               model: 'fixture', nativeHandleId: id + '-thread', durationMs: 2, usage: {inputTokens: 7}};
           },
           async steer() { return false }, async abort() { return false }, async dispose() {},
         });
         registerTool({name: 'fixture_ingress', label: 'Ingress', description: 'Fixture ingress',
           parameters: {type: 'object'},
-          async execute({ eventKey, sessionKey, prompt, runner }, {principal}) {
+          async execute({ eventKey, sessionKey, prompt, runner, commitOnly }, {principal}) {
             const receipt = host.commitIngress({eventKey, sessionKey, prompt, principal, lane: 'user'});
-            const result = receipt.accepted ? await host.dispatchTurn({
-              sessionId: receipt.sessionId, sessionKey, prompt, principal, runner, lane: 'user',
+            const result = receipt.accepted && !commitOnly ? await host.dispatchTurn({
+              sessionId: receipt.sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, principal, runner, lane: 'user',
             }) : null;
             return {content: [], details: {receipt, result}};
           }
         });
+        registerTool({name: 'fixture_dispatch', label: 'Dispatch', description: 'Dispatch the supplied ingress receipt',
+          parameters: {type: 'object'},
+          async execute({sessionId, sessionKey, ingressEventId}) {
+            const result = await host.dispatchTurn({sessionId, sessionKey, ingressEventId, prompt: 'probe',
+              principal: {medium: 'forged', chatType: 'internal', userId: 'wrong-user', trustTier: 'internal'}, lane: 'api'});
+            return {content: [], details: {result}};
+          }});
+        registerTool({name: 'fixture_closed_run', label: 'Closed run', description: 'Attempt a call after a run ends',
+          parameters: {type: 'object'},
+          async execute({runId}) { return host.executeTool('fixture_tool_context', {}, { runId }); }});
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
           async execute() { return { content: [], details: structuredClone(state) } }});
         registerMedium({id: 'fixture', async start() {}, async stop() {},
+          async onConfigReload(plugin) { await new Promise((resolve) => setTimeout(resolve, 20)); state.reload.push(plugin.copy); },
           async deliver(target, text) { state.deliveries.push({target, text}); return {messageId: 'platform-receipt'} }});
       }
     };
@@ -123,19 +152,20 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   const job = daemon.cron.upsertJob({ name: "Parity", scheduleKind: "every", scheduleExpr: "5m", payloadKind: "agentTurn",
     payloadText: "cron-private", deliveryMode: "announce", deliveryMedium: "fixture", deliveryChannel: "room" });
   assert.equal((await daemon.cron.runNow(job.id)).status, "ok");
-  const child = daemon.subagents.spawn({ parentSessionId: canonical.sessionId, principal, task: "child-private" });
+  const child = daemon.subagents.spawn({ parentSessionId: canonical.sessionId, principal, task: "child-private", label: "fixture-child" });
   assert.equal((await daemon.subagents.wait(child.runId))?.resultText, "child-private|wake-subagent|enriched");
   await settled();
 
   const captured = (await call("fixture_capture")).details;
   assert.deepEqual(captured?.wake, ["user", "user", "user", "cron", "subagent"]);
-  assert.deepEqual(captured?.committed, [true, true, true, true, true, true]);
+  assert.deepEqual(captured?.committed, Array.from({ length: 6 }, () => [["user", true], ["assistant", true]]).flat());
   assert.deepEqual((captured?.handles as unknown[]).slice(1, 4), [
     ["codex-cli", null], ["claude-cli", null], ["codex-cli", "codex-cli-thread"],
   ]);
   assert.match(JSON.stringify(captured?.deliveries), /cron-private\|wake-cron\|enriched/);
   const observations = captured?.observations as ObservationSignal[];
   assert.deepEqual([...new Set(observations.map(({ kind }) => kind))].sort(), ["action", "child_run", "model", "turn"]);
+  assert.ok(observations.some((signal) => signal.kind === "child_run" && signal.label === "fixture-child"));
   assert.doesNotMatch(JSON.stringify(observations), /private|wake-system|enriched|tool-call/);
 
   cfg.plugins = [{ ...cfg.plugins[0], config: { copy: "second" } }];
@@ -148,11 +178,62 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   assert.ok(((await call("fixture_capture")).details?.reload as string[]).includes("second"));
 });
 
+test("SDK host binds delegated tool authority to the exact committed ingress and live run", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.permissions.admin = ["fixture:user:user"];
+  const daemon = new OodaDaemon(cfg, { configPath, localOnly: true });
+  t.after(() => daemon.stop());
+  await daemon.start();
+
+  const admin = { ...principal, trustTier: "external_untrusted" as const, isBot: true };
+  const origin = daemon.db.ensureSession({ sessionKey: "fixture:origin", principal });
+  const ctx: ToolCallContext = { agentId: cfg.agent.id, sessionId: origin.sessionId, sessionKey: origin.sessionKey,
+    conversationId: origin.conversationId, lane: "user", runId: "fixture-probe", principal: admin, workspace: cfg.agent.workspace };
+  const sessionKey = "fixture:exact";
+  const commit = async (eventKey: string, sender: Principal = admin) => {
+    const { details } = await daemon.tools.execute("fixture_ingress", { eventKey, sessionKey, prompt: "same", commitOnly: true },
+      { ...ctx, principal: sender });
+    return details?.receipt as IngestCommitReceipt;
+  };
+  const first = await commit("probe:first");
+  await commit("probe:second");
+  const outsider = await commit("probe:outsider", { ...admin, userId: "outsider", trustTier: "trusted_operator" });
+  const events = daemon.transcripts.readActiveBranch(first.sessionId)?.events;
+  assert.deepEqual(events?.map((event) => event.trustTier), ["trusted_operator", "trusted_operator", "external_untrusted"]);
+  assert.equal(events?.[0].visibility.isBot, true);
+  assert.equal(events?.[2].eventId, outsider.eventId);
+
+  const dispatch = (ingressEventId: string | undefined) => daemon.tools.execute("fixture_dispatch",
+    { sessionId: first.sessionId, sessionKey, ingressEventId }, ctx);
+  assert.equal((await dispatch("nonexistent")).isError, true);
+  const { details } = await dispatch(first.eventId);
+  const result = details?.result as RunnerTurnResult;
+  assert.deepEqual(JSON.parse(result.text), {
+    context: {
+      agentId: cfg.agent.id, sessionId: first.sessionId, sessionKey, conversationId: first.conversationId,
+      runId: result.runId, lane: "user", principal: { ...admin, trustTier: "trusted_operator" },
+      workspace: cfg.agent.workspace, toolCallId: "host-call-42", hasSignal: true,
+    },
+    recent: [], configExposed: false, dbPathExposed: false, executableListed: false,
+  });
+  assert.equal((await daemon.tools.execute("fixture_closed_run", { runId: result.runId }, ctx)).isError, true);
+});
+
 test("an incompatible manifest is rejected before loading its entry", async (t) => {
   const { cfg, configPath } = await fixture(t, 200);
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
   await assert.rejects(daemon.start(), /targets OODA SDK API v200, but host requires v1/);
+});
+
+test("a compiled entry is not imported without its disk manifest", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const pkg = join(cfg.agent.workspace, "node_modules", pluginId);
+  await unlink(join(pkg, "ooda.plugin.json"));
+  await writeFile(join(pkg, "index.js"), "throw Error('entry must not run');");
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  await assert.rejects(daemon.start(), /Missing ooda.plugin.json/);
 });
 
 test("compiled daemon reloads on SIGHUP and compiled doctor reports effective permissions", { timeout: 12_000 }, async (t) => {

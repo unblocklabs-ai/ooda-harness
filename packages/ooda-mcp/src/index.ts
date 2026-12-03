@@ -1,8 +1,9 @@
+import { readFileSync } from "node:fs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { defineOodaPlugin, SDK_API_VERSION } from "@unblocklabs/ooda-sdk";
-import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolContentItem } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 
 function configObject(value: unknown): Record<string, unknown> {
   if (value && typeof value === "object" && !Array.isArray(value)) return Object.fromEntries(Object.entries(value));
@@ -31,6 +32,26 @@ function transportFor(server: Record<string, unknown>) {
 }
 
 type RemoteTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
+type RemoteResult = Awaited<ReturnType<Client["callTool"]>>;
+
+function convertResult(response: RemoteResult): ToolExecutionResult {
+  if (!Array.isArray(response.content)) {
+    return { content: [{ type: "text", text: JSON.stringify(response.toolResult) ?? "null" }] };
+  }
+  const content: ToolContentItem[] = response.content.map((item): ToolContentItem => {
+    switch (item.type) {
+      case "text": return { type: "text", text: item.text };
+      case "image": return { type: "image", data: item.data, mimeType: item.mimeType };
+      case "resource": return { type: "text", text: "text" in item.resource ? item.resource.text : item.resource.uri };
+      case "resource_link": return { type: "text", text: item.uri };
+      default: return { type: "text", text: `Unsupported MCP content: ${item.type}` };
+    }
+  });
+  if (!content.length && response.structuredContent !== undefined) {
+    content.push({ type: "text", text: JSON.stringify(response.structuredContent) });
+  }
+  return { content, isError: response.isError === true };
+}
 
 function wrapTool(client: Client, namespace: string, remote: RemoteTool): OodaTool {
   const name = namespace ? `${namespace}.${remote.name}` : remote.name;
@@ -43,22 +64,7 @@ function wrapTool(client: Client, namespace: string, remote: RemoteTool): OodaTo
     parameters: remote.inputSchema as JsonSchemaObject,
     async execute(params, ctx) {
       const response = await client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
-      if (!Array.isArray(response.content)) {
-        return { content: [{ type: "text", text: JSON.stringify(response.toolResult) ?? "null" }] };
-      }
-      const content: ToolContentItem[] = response.content.map((item): ToolContentItem => {
-        switch (item.type) {
-          case "text": return { type: "text", text: item.text };
-          case "image": return { type: "image", data: item.data, mimeType: item.mimeType };
-          case "resource": return { type: "text", text: "text" in item.resource ? item.resource.text : item.resource.uri };
-          case "resource_link": return { type: "text", text: item.uri };
-          default: return { type: "text", text: `Unsupported MCP content: ${item.type}` };
-        }
-      });
-      if (!content.length && response.structuredContent !== undefined) {
-        content.push({ type: "text", text: JSON.stringify(response.structuredContent) });
-      }
-      return { content, isError: response.isError === true };
+      return convertResult(response);
     },
   };
 }
@@ -66,7 +72,9 @@ function wrapTool(client: Client, namespace: string, remote: RemoteTool): OodaTo
 class McpManager {
   private readonly api: OodaPluginApi;
   private readonly servers: Record<string, unknown>;
+  private readonly startupTimeoutMs: number;
   private readonly connections = new Map<Client, string>();
+  private readonly closing = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
   private starting?: Promise<void>;
   private disposing?: Promise<void>;
@@ -74,6 +82,11 @@ class McpManager {
   constructor(api: OodaPluginApi) {
     this.api = api;
     this.servers = configObject(api.host.pluginConfig.servers ?? {});
+    const { startupTimeoutMs = 15_000 } = api.host.pluginConfig;
+    if (typeof startupTimeoutMs !== "number" || !Number.isInteger(startupTimeoutMs) || startupTimeoutMs < 0 || startupTimeoutMs > 2_147_483_647) {
+      throw new Error("MCP startupTimeoutMs must be a non-negative integer within the Node timer range");
+    }
+    this.startupTimeoutMs = startupTimeoutMs;
   }
 
   start(): Promise<void> {
@@ -82,14 +95,34 @@ class McpManager {
       .map(([namespace, server]) => this.connect(namespace, server))).then(() => undefined);
   }
 
-  private async close(client: Client, label: string): Promise<void> {
-    try {
-      await client.close();
-    } catch (error) {
+  private close(client: Client, label: string): void {
+    this.connections.delete(client);
+    const closing = client.close().catch((error: unknown) => {
       this.api.host.logger.warn(`[mcp:${label}] shutdown failed`, { error: String(error) });
-    } finally {
-      this.connections.delete(client);
-    }
+    }).finally(() => { this.closing.delete(closing); });
+    this.closing.add(closing);
+  }
+
+  private async discover(client: Client, transport: ReturnType<typeof transportFor>, namespace: string, signal: AbortSignal): Promise<OodaTool[]> {
+    // Zero disables our total deadline; the MCP SDK still has its own per-request timeout.
+    const options = { timeout: this.startupTimeoutMs || undefined };
+    await client.connect(transport, options);
+    signal.throwIfAborted();
+    if (!client.getServerCapabilities()?.tools) return [];
+    const tools: OodaTool[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const page = await client.listTools({ cursor }, options);
+      signal.throwIfAborted();
+      tools.push(...page.tools.map((tool) => wrapTool(client, namespace, tool)));
+      cursor = page.nextCursor;
+      if (cursor !== undefined) {
+        if (seen.has(cursor)) throw new Error("listTools returned a repeated pagination cursor");
+        seen.add(cursor);
+      }
+    } while (cursor !== undefined);
+    return tools;
   }
 
   private async connect(namespace: string, input: unknown): Promise<void> {
@@ -101,27 +134,23 @@ class McpManager {
       }
     };
     client.onclose = () => { this.connections.delete(client); };
-    const options = { signal: this.shutdown.signal, timeout: 10_000 };
+    const deadline = new AbortController();
+    const signal = AbortSignal.any([this.shutdown.signal, deadline.signal]);
+    const timeout = this.startupTimeoutMs;
+    const timer = timeout > 0 ? setTimeout(() => deadline.abort(new Error(`MCP startup timed out after ${timeout} ms`)), timeout) : undefined;
     try {
       const server = configObject(input);
       if (server.enabled === false) return;
+      const transport = transportFor(server);
+      signal.throwIfAborted();
       this.connections.set(client, label);
-      await client.connect(transportFor(server), options);
+      // The transport startup and initialized notification are not covered by MCP request timeouts.
+      const tools = await Promise.race([
+        this.discover(client, transport, namespace, signal),
+        new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
+      ]);
+      signal.throwIfAborted();
       client.onerror = warn;
-      if (!client.getServerCapabilities()?.tools) return;
-      const tools: OodaTool[] = [];
-      const seen = new Set<string>();
-      let cursor: string | undefined;
-      do {
-        const page = await client.listTools({ cursor }, options);
-        tools.push(...page.tools.map((tool) => wrapTool(client, namespace, tool)));
-        cursor = page.nextCursor;
-        if (cursor !== undefined) {
-          if (seen.has(cursor)) throw new Error("listTools returned a repeated pagination cursor");
-          seen.add(cursor);
-        }
-      } while (cursor !== undefined);
-      this.shutdown.signal.throwIfAborted();
       if (!this.connections.has(client)) return;
       const registered = new Set(this.api.host.listTools().map((tool) => tool.name));
       for (const tool of tools) {
@@ -134,7 +163,10 @@ class McpManager {
       }
     } catch (error) {
       warn(error);
-      await this.close(client, label);
+      this.close(client, label);
+    } finally {
+      clearTimeout(timer);
+      deadline.abort();
     }
   }
 
@@ -145,12 +177,13 @@ class McpManager {
   private async shutdownClients(): Promise<void> {
     this.shutdown.abort();
     await this.starting;
-    await Promise.all([...this.connections].map(([client, label]) => this.close(client, label)));
+    for (const [client, label] of this.connections) this.close(client, label);
+    await Promise.all(this.closing);
   }
 }
 
 export default defineOodaPlugin({
-  manifest: { id: "ooda-mcp", name: "OODA MCP", version: "0.1.0", sdkApiVersion: SDK_API_VERSION, entry: "./dist/index.js" },
+  manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
     const manager = new McpManager(api);
     api.registerService({ id: "ooda-mcp", start: () => manager.start(), stop: () => manager.dispose() });

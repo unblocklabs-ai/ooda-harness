@@ -1,5 +1,5 @@
 import type { ContextStrategy, TurnLane } from "@unblocklabs/ooda-sdk";
-export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult, CronJobRecord as CronJob, ChildRunInfo as ChildRunRecord } from "@unblocklabs/ooda-sdk";
+export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult, ChildRunInfo as ChildRunRecord } from "@unblocklabs/ooda-sdk";
 import type { ThinkingLevel } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
@@ -117,6 +117,11 @@ export interface OodaConfig {
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;
   };
+  tools: {
+    processRetentionChars: number;
+    webSearchDefaultCount: number;
+    webSearchMaxCount: number;
+  };
   plugins: PluginConfig[];
   permissions: PermissionsConfig;
   cron: CronConfig;
@@ -127,6 +132,44 @@ export interface OodaConfig {
 export type CronScheduleKind = "cron" | "every" | "at";
 export type CronPayloadKind = "agentTurn" | "command" | "heartbeat";
 export type CronDeliveryMode = "none" | "announce";
+
+export interface CronJobSpec {
+  id?: string;
+  name: string;
+  enabled?: boolean;
+  scheduleKind: "cron" | "every" | "at";
+  scheduleExpr: string;
+  timezone?: string;
+  payloadKind: "agentTurn" | "command" | "heartbeat";
+  payloadText: string;
+  sessionTarget?: string;
+  deliveryMode?: "none" | "announce";
+  deliveryMedium?: string | null;
+  deliveryChannel?: string | null;
+  deliveryThreadTs?: string | null;
+  runner?: string | null;
+  model?: string | null;
+  createdBy?: string | null;
+  ownerPluginId?: string | null;
+}
+
+export interface CronJobRecord extends Required<Omit<CronJobSpec, "deliveryMedium" | "deliveryChannel" | "deliveryThreadTs" | "runner" | "model" | "createdBy" | "ownerPluginId">> {
+  deliveryMedium: string | null;
+  deliveryChannel: string | null;
+  deliveryThreadTs: string | null;
+  runner: string | null;
+  model: string | null;
+  createdBy: string | null;
+  ownerPluginId: string | null;
+  createdAt: number;
+  updatedAt: number;
+  lastRunAt: number | null;
+  nextRunAt: number | null;
+  lastStatus: string | null;
+  lastError: string | null;
+}
+
+export type CronJob = CronJobRecord;
 
 export interface CronRunRecord {
   id: string;

@@ -1,27 +1,30 @@
 import { randomUUID } from "node:crypto";
 import type {
-  DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
-  ObservationSink, OodaHostContext, OodaRunner, RunnerTurnResult,
-  SessionRecord, TurnEvent, WakeContext, WakeContribution, WakeContributor,
+  CanonicalEvent, DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
+  ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnRequest, RunnerTurnResult,
+  ToolCallContext, TurnEvent, TurnLane, WakeContext, WakeContribution, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import { matchesPrincipalList } from "../config.ts";
+import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
 import type { HarnessEventBus } from "./events.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { KeyedQueue } from "./queue.ts";
 
-export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> & {
+export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
+  Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & {
   parentSessionId?: string;
-  onEvent?: (event: TurnEvent) => void;
   jobId?: string;
 };
 
-type MessageCommitted = Parameters<Parameters<OodaHostContext["onMessageCommitted"]>[0]>[0];
-type TurnEnded = Parameters<Parameters<OodaHostContext["onTurnEnded"]>[0]>[0];
-type ActiveRun = { runner: OodaRunner; abort: AbortController };
+type ActiveRun = {
+  runner: OodaRunner;
+  abort: AbortController;
+  context: ToolCallContext;
+  allowedToolNames: string[];
+};
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
   const deadlineMs = contributor.deadlineMs ?? 1_500;
@@ -55,6 +58,7 @@ export class OodaEngine {
   private readonly contributors = new Map<string, WakeContributor>();
   private readonly observers = new Map<string, ObservationSink>();
   private readonly active = new Map<string, ActiveRun>();
+  private readonly activeByRunId = new Map<string, ActiveRun>();
   private readonly pending = new Set<Promise<RunnerTurnResult>>();
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
@@ -85,7 +89,7 @@ export class OodaEngine {
     this.contributors.set(contributor.id, contributor);
   }
 
-  registerObserver(observer: ObservationSink): void {
+  registerObservationSink(observer: ObservationSink): void {
     if (this.observers.has(observer.id)) throw new Error(`Observer already registered: ${observer.id}`);
     this.observers.set(observer.id, observer);
   }
@@ -105,39 +109,30 @@ export class OodaEngine {
     return runner;
   }
 
-  commitIngress(input: IngestMessageInput, parentSessionId?: string): IngestCommitReceipt {
+  commitIngress(input: IngestMessageInput): IngestCommitReceipt {
     if (this.stopping) throw new Error("Engine is stopping");
-    const receipt = this.db.commitIngress(input, parentSessionId);
-    if (receipt.accepted && receipt.eventId && receipt.seq !== undefined) {
-      this.bus.emit("message.committed", {
-        ...receipt, eventId: receipt.eventId, seq: receipt.seq, sessionKey: input.sessionKey,
-        principal: input.principal, text: input.displayText ?? input.prompt,
-      });
-    }
-    return receipt;
-  }
-
-  onMessageCommitted(listener: (ev: MessageCommitted) => void | Promise<void>): () => void {
-    return this.bus.on("message.committed", listener);
-  }
-
-  onTurnEnded(listener: (ev: TurnEnded) => void | Promise<void>): () => void {
-    return this.bus.on("turn.ended", listener);
+    return this.db.commitIngress(input, undefined, this.cfg);
   }
 
   runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
     if (matchesPrincipalList(this.cfg.permissions.deny, input.principal)) return Promise.reject(new Error("Turn denied by permissions.deny"));
     return this.enqueue(input.sessionKey, () => {
-      const receipt = this.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId);
-      return this.execute({ ...input, sessionId: receipt.sessionId }, receipt.seq, input.jobId);
+      const receipt = this.db.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
+      const turn = { ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
+      const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
+      if (!ingress) throw new Error("Committed ingress event not found on active branch");
+      return this.execute(turn, ingress, input.jobId);
     });
   }
 
   dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {
     const session = this.transcripts.getSession(input.sessionId);
-    if (!session || session.sessionKey !== input.sessionKey) return Promise.reject(new Error("Committed session not found"));
-    const ingressSeq = this.transcripts.findActiveIngress(input.sessionId, input.prompt, input.principal);
-    return this.enqueue(session.sessionKey, () => this.execute(input, ingressSeq, undefined, session.rewriteGeneration));
+    if (!session || session.status === "archived" || session.sessionKey !== input.sessionKey) {
+      return Promise.reject(new Error("Committed session not found"));
+    }
+    const ingress = this.transcripts.findActiveIngress(input.sessionId, input.prompt, input.principal, input.ingressEventId);
+    if (!ingress) return Promise.reject(new Error("Committed ingress event not found on active branch"));
+    return this.enqueue(session.sessionKey, () => this.execute({ ...input }, ingress, undefined, session.rewriteGeneration));
   }
 
   private enqueue(key: string, task: () => Promise<RunnerTurnResult>): Promise<RunnerTurnResult> {
@@ -151,19 +146,32 @@ export class OodaEngine {
     return promise;
   }
 
-  private async execute(input: DispatchAcceptedTurnInput, ingressSeq?: number, jobId?: string, generation?: string): Promise<RunnerTurnResult> {
+  private async execute(
+    input: DispatchAcceptedTurnInput, ingress: CanonicalEvent, jobId?: string, generation?: string,
+  ): Promise<RunnerTurnResult> {
+    const ingressSeq = ingress.seq;
     const window = this.cfg.runtime.recentEventLimit;
     const snapshot = this.transcripts.readActiveBranch(input.sessionId, {
       tail: true, forContext: true, beforeUserSeq: ingressSeq, limit: window > 0 ? window : undefined,
     });
-    if (!snapshot || snapshot.session.sessionKey !== input.sessionKey) throw new Error("Committed session not found");
+    if (!snapshot || snapshot.session.status === "archived" || snapshot.session.sessionKey !== input.sessionKey) {
+      throw new Error("Committed session not found");
+    }
     if (generation !== undefined && generation !== snapshot.rewriteGeneration) throw new Error("Session branch changed before dispatch");
-    const session: SessionRecord = snapshot.session;
+    const { session, conversation } = snapshot;
     const { sessionId, sessionKey, conversationId } = session;
-    const principal = input.principal;
     const cfg = this.cfg;
+    // Older rows predate the stored identity; recover it from durable metadata rather than dispatch input.
+    const principal: Principal = (ingress.payload.principal as Principal | undefined) ?? {
+      medium: conversation.medium, accountId: conversation.accountId ?? undefined, chatType: conversation.chatType,
+      channelId: conversation.nativeChannelId ?? undefined, threadId: conversation.threadId ?? undefined,
+      userId: ingress.senderId ?? undefined, userName: ingress.senderName ?? undefined,
+      isBot: ingress.payload.isBot === true,
+    };
+    principal.trustTier = isAdminPrincipal(cfg, principal) ? "trusted_operator"
+      : principal.trustTier === "internal" ? "internal" : "external_untrusted";
     if (matchesPrincipalList(cfg.permissions.deny, principal)) throw new Error("Turn denied by permissions.deny");
-    const lane = input.lane ?? session.lane;
+    const lane = (ingress.payload.lane as TurnLane | undefined) ?? session.lane;
     const contextStrategy = input.contextStrategy ?? cfg.runtime.contextStrategyByLane?.[lane] ?? cfg.runtime.contextStrategy;
     const runner = this.getRunner(input.runner);
     if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
@@ -174,13 +182,18 @@ export class OodaEngine {
     const started = Date.now();
     const abort = new AbortController();
     const timeout = cfg.runtime.timeoutSec > 0 ? setTimeout(() => abort.abort(), cfg.runtime.timeoutSec * 1000) : undefined;
-    this.active.set(sessionId, { runner, abort });
+    const context: ToolCallContext = {
+      agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal: abort.signal,
+    };
+    const allowedToolNames = this.tools.available(principal, jobId);
+    const active = { runner, abort, context, allowedToolNames };
+    this.active.set(sessionId, active);
+    this.activeByRunId.set(runId, active);
     const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
     const turn = { agentId, runId, sessionId, lane, runner: runner.id };
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
     const actions = new Map<string, ObservationSignal>();
-    let noReplyHint = false;
     const publish = (event: TurnEvent) => {
       if (event.type === "tool_end") {
         actions.set(event.toolCallId, {
@@ -188,11 +201,10 @@ export class OodaEngine {
           disposition: "executed", durationMs: event.durationMs, timestampMs: Date.now(),
         });
       }
-      if (noReplyHint && event.type === "delta") return;
       try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
     };
     try {
-      this.bus.emit("turn.started", { runId, sessionId, principal });
+      this.bus.emit("turn.started", { runId, sessionId, source: input.principal });
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
 
       const handle = contextStrategy === "append" && runner.capabilities.supportsNativeResume
@@ -200,7 +212,7 @@ export class OodaEngine {
       const recentEvents = snapshot.events;
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt: input.prompt, principal, recentEvents, deadlineMs: 0, signal: abort.signal,
+        prompt: input.prompt, principal: { ...principal }, recentEvents, deadlineMs: 0, signal: abort.signal,
       };
       const contributions = await Promise.all([...this.contributors.values()]
         .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
@@ -209,24 +221,26 @@ export class OodaEngine {
         await buildSystemPrompt(cfg, principal),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
       ].filter(Boolean).join("\n\n");
-      noReplyHint = contributions.some((item) => item?.noReplyHint);
       abort.signal.throwIfAborted();
-      const req: TurnCommitRequest & { noReplyHint?: boolean } = {
+      const req: RunnerTurnRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt: input.prompt, images: input.images, principal,
+        prompt: input.prompt, images: input.images, principal: { ...principal },
         provider: cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
+        autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
         recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
-        allowedToolNames: this.tools.available(principal, jobId), signal: abort.signal, onEvent: publish, noReplyHint,
-        commitContext: { rewriteGeneration: snapshot.rewriteGeneration, throughSeq: ingressSeq ?? snapshot.maxSeq },
+        allowedToolNames: [...allowedToolNames], signal: abort.signal, onEvent: publish,
       };
-      result = await runner.runTurn(req);
+      const commitRequest: TurnCommitRequest = {
+        ...req, commitContext: { rewriteGeneration: snapshot.rewriteGeneration, throughSeq: ingressSeq },
+      };
+      result = await runner.runTurn(runner.id === "pi" ? commitRequest : req);
       if (result.runner !== runner.id) throw new Error(`Runner returned a different id: ${result.runner}`);
-      if (noReplyHint || result.text.trim() === "NO_REPLY") {
+      if (result.text.trim() === "NO_REPLY") {
         result = { ...result, noReply: true };
       }
       // The built-in Pi runner commits entry deltas and canonical events in one transaction.
-      if (runner.id !== "pi") this.db.finishTurn(req, result);
+      if (runner.id !== "pi") this.db.finishTurn(commitRequest, result);
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
         if (!actions.has(toolCallId)) actions.set(toolCallId, {
           kind: "action", agentId, sessionId, runId, toolName, isError, durationMs,
@@ -247,6 +261,7 @@ export class OodaEngine {
       clearTimeout(timeout);
       unScope?.();
       this.active.delete(sessionId);
+      this.activeByRunId.delete(runId);
       for (const action of actions.values()) this.observe(action);
       const finalResult = result ?? {
         runId, sessionId, runner: runner.id, text: "", model: input.model ?? cfg.runtime.model,
@@ -256,8 +271,17 @@ export class OodaEngine {
         kind: "turn", phase: "end", ...turn, model: finalResult.model, isError: error !== undefined,
         aborted: finalResult.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
       });
-      this.bus.emit("turn.ended", { result: finalResult, sessionKey, principal, error });
     }
+  }
+
+  async executeTool(
+    name: string, params: Record<string, unknown>, { runId, toolCallId, signal }: Parameters<OodaHostContext["executeTool"]>[2],
+  ) {
+    const active = this.activeByRunId.get(runId);
+    if (!active || !active.allowedToolNames.includes(name)) throw new Error(`Tool ${name} is not available for run ${runId}`);
+    const runSignal = signal ? AbortSignal.any([active.abort.signal, signal]) : active.abort.signal;
+    runSignal.throwIfAborted();
+    return this.tools.execute(name, params, { ...active.context, principal: { ...active.context.principal }, toolCallId, signal: runSignal });
   }
 
   isRunning(sessionId: string): boolean {

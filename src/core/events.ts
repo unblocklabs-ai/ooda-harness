@@ -1,26 +1,15 @@
 import { EventEmitter } from "node:events";
-import type { OodaHostContext } from "@unblocklabs/ooda-sdk";
-import type { ChildRunRecord, CronJob, Principal } from "../types.ts";
+import type { ChildLifecycleEvent, Principal, TranscriptCommitEvent } from "@unblocklabs/ooda-sdk";
+import type { CronJob } from "../types.ts";
 
 export interface HarnessEventMap {
-  "message.committed": Parameters<Parameters<OodaHostContext["onMessageCommitted"]>[0]>[0];
-  "turn.ended": Parameters<Parameters<OodaHostContext["onTurnEnded"]>[0]>[0];
+  "transcript.committed": TranscriptCommitEvent;
   "turn.started": {
     runId: string;
     sessionId: string;
-    principal: Principal;
+    source: Principal;
   };
-  "child.spawned": { child: ChildRunRecord };
-  "child.progress": {
-    runId: string;
-    childSessionId: string;
-    parentSessionId: string;
-    toolName?: string;
-    isError?: boolean;
-    durationMs?: number;
-    statusText?: string;
-  };
-  "child.ended": { child: ChildRunRecord };
+  "child.lifecycle": ChildLifecycleEvent;
   "cron.reconciled": { jobs: CronJob[] };
 }
 

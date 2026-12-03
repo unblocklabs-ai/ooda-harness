@@ -4,14 +4,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { chromium, type Browser } from "playwright-core";
 import type { OodaRunner, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import { BrowserManager, installLinuxDesktopLauncher } from "../packages/ooda-browser/src/manager.ts";
-import { createBrowserTool } from "../packages/ooda-browser/src/tool.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
-import { StateDb } from "../src/store/db.ts";
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-workspace-plugins-"));
@@ -61,9 +60,7 @@ test("browser's named-profile setting leaves the desktop launcher on the dedicat
 });
 
 test("browser sessions cannot target each other's tabs on a shared Chrome profile, including after reconnect", async (t) => {
-  const { dir, context } = await fixture(t);
-  const dbPath = path.join(dir, "ooda.db");
-  new StateDb(dbPath).close();
+  const { cfg, dir, context } = await fixture(t);
   // The CDP surrogate represents one shared profile and has no concept of OODA ownership.
   const pages = new Map<string, CdpPage>();
   class CdpPage extends EventEmitter {
@@ -103,10 +100,12 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   });
 
   const browserConfig = { mode: "attach", profiles: { main: { cdpUrl: "http://127.0.0.1:1", userDataDir: dir } } };
-  let manager = new BrowserManager(browserConfig, dbPath);
-  t.after(() => manager.dispose());
+  cfg.plugins = [{ id: "ooda-browser", package: "@unblocklabs/ooda-browser", config: browserConfig }];
+  let daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
   const exec = async (session: string, params: Record<string, unknown>) =>
-    JSON.parse(text(await createBrowserTool(manager).execute(params, context(session))));
+    JSON.parse(text(await daemon.tools.execute("browser", params, context(session))));
   const [first, second] = await Promise.all([
     exec("session-a", { action: "navigate", url: "data:text/plain,A" }),
     exec("session-b", { action: "navigate", url: "data:text/plain,B" }),
@@ -119,8 +118,26 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
       await assert.rejects(exec(session, { action, targetId: other.targetId, url: "data:text/plain,wrong" }), /Unknown browser tab/);
     }
   }
-  await manager.dispose();
-  manager = new BrowserManager(browserConfig, dbPath);
+  await daemon.stop();
+  const coreDb = new DatabaseSync(path.join(dir, "ooda.db"), { readOnly: true });
+  try {
+    assert.equal(coreDb.prepare("SELECT name FROM sqlite_schema WHERE name = 'browser_state'").get(), undefined);
+  } finally {
+    coreDb.close();
+  }
+  const browserDb = new DatabaseSync(path.join(dir, "browser-state.db"), { readOnly: true });
+  try {
+    const row = browserDb.prepare("SELECT owned_tabs_json FROM browser_state WHERE profile = 'main'").get();
+    assert.ok(typeof row?.owned_tabs_json === "string");
+    assert.deepEqual(JSON.parse(row.owned_tabs_json), [
+      { id: first.targetId, owner: "session-a", active: true },
+      { id: second.targetId, owner: "session-b", active: true },
+    ]);
+  } finally {
+    browserDb.close();
+  }
+  daemon = new OodaDaemon(cfg);
+  await daemon.start();
   assert.deepEqual(await exec("session-a", { action: "tabs" }), [
     { targetId: first.targetId, url: "data:text/plain,A2", title: "data:text/plain,A2", active: true },
   ]);
@@ -142,13 +159,15 @@ test("compiled MCP plugin discovers tools over stdio, preserves the input schema
     import { ListToolsRequestSchema, CallToolRequestSchema } from ${schemas};
     const server = new Server({ name: "inline", version: "1" }, { capabilities: { tools: {} } });
     const echo = { name: "echo", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } };
-    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [echo] }));
+    server.setRequestHandler(ListToolsRequestSchema, ({ params }) => params?.cursor
+      ? { tools: [echo] }
+      : { tools: [], nextCursor: "more" });
     server.setRequestHandler(CallToolRequestSchema, ({ params }) => ({
       content: [{ type: "text", text: JSON.stringify({ echoed: params.arguments.text, pid: process.pid }) }],
     }));
     await server.connect(new StdioServerTransport());
   `;
-  cfg.plugins = [{ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: { servers: {
+  cfg.plugins = [{ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: { startupTimeoutMs: 0, servers: {
     missing: { transport: "stdio", command: path.join(dir, "does-not-exist") },
     local: { transport: "stdio", command: process.execPath, args: ["--input-type=module", "-e", server] },
   } } }];
@@ -165,6 +184,40 @@ test("compiled MCP plugin discovers tools over stdio, preserves the input schema
   assert.throws(() => process.kill(result.pid, 0), { code: "ESRCH" });
 });
 
+test("MCP startup deadline spans all discovery pages and does not publish partial results", async (t) => {
+  const { cfg } = await fixture(t);
+  const sdk = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"));
+  const stdio = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"));
+  const schemas = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"));
+  const server = `
+    import { setTimeout as delay } from "node:timers/promises";
+    import { Server } from ${sdk};
+    import { StdioServerTransport } from ${stdio};
+    import { ListToolsRequestSchema } from ${schemas};
+    const server = new Server({ name: "paged", version: "1" }, { capabilities: { tools: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, async ({ params }) => {
+      const page = Number(params?.cursor ?? 0);
+      await delay(300);
+      return {
+        tools: [{ name: 'page' + page, inputSchema: { type: 'object' } }],
+        nextCursor: page < 4 ? String(page + 1) : undefined,
+      };
+    });
+    await server.connect(new StdioServerTransport());
+  `;
+  cfg.plugins = [{ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: {
+    startupTimeoutMs: 1100,
+    servers: { paged: { transport: "stdio", command: process.execPath, args: ["--input-type=module", "-e", server] } },
+  } }];
+  const warn = t.mock.method(console, "warn", () => {});
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  assert.deepEqual(daemon.tools.list().filter(({ name }) => name.startsWith("paged.")), []);
+  assert.ok(warn.mock.calls.some(({ arguments: [message] }) => /MCP startup timed out after 1100 ms/.test(String(message))));
+  await daemon.stop();
+});
+
 interface OtlpSpan {
   name: string;
   traceId: string;
@@ -174,22 +227,23 @@ interface OtlpSpan {
   status: { code: number };
 }
 
-test("compiled OTLP observer posts related turn/model/action/child spans and omits content", async (t) => {
+test("compiled OTLP observer posts related spans without content and reports collector failures", async (t) => {
   const { cfg, context } = await fixture(t);
   const packets: Array<{ body: string; url?: string; method?: string; token?: string | string[] }> = [];
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     packets.push({ body: Buffer.concat(chunks).toString("utf8"), url: req.url, method: req.method, token: req.headers["x-test-token"] });
-    res.writeHead(200, { "content-type": "application/json" }).end("{}");
+    res.writeHead(503, { "content-type": "application/json" }).end("{}");
   }).listen(0, "127.0.0.1");
   t.after(() => new Promise<void>((resolve, reject) => { server.close((error) => error ? reject(error) : resolve()); }));
   await once(server, "listening");
   const addr = server.address();
   assert.ok(addr && typeof addr !== "string");
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
-    endpoint: `http://127.0.0.1:${addr.port}/`, serviceName: "test-harness", headers: { "x-test-token": "token" },
+    endpoint: `http://127.0.0.1:${addr.port}/otlp/?tenant=fixture`, serviceName: "test-harness", headers: { "x-test-token": "token" },
   } }];
+  const warn = t.mock.method(console, "warn", () => {});
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
@@ -222,7 +276,7 @@ test("compiled OTLP observer posts related turn/model/action/child spans and omi
   assert.equal(packets.length, 1);
   const packet = packets[0];
   assert.equal(packet.method, "POST");
-  assert.equal(packet.url, "/v1/traces");
+  assert.equal(packet.url, "/otlp/v1/traces?tenant=fixture");
   assert.equal(packet.token, "token");
   assert.doesNotMatch(packet.body, /SENSITIVE_/);
   const { resource, scopeSpans } = JSON.parse(packet.body).resourceSpans[0];
@@ -241,4 +295,17 @@ test("compiled OTLP observer posts related turn/model/action/child spans and omi
   assert.deepEqual(value(model, "ooda.input_tokens"), { intValue: "23" });
   assert.deepEqual(value(tool, "ooda.tool_name"), { stringValue: "event_search" });
   assert.equal(tool.status.code, 2);
+  const failure = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP export failed"));
+  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 4, error: "HTTP 503" });
+});
+
+test("invalid OTLP config warns instead of preventing daemon startup", async (t) => {
+  const { cfg } = await fixture(t);
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: { endpoint: "not a URL" } }];
+  const warn = t.mock.method(console, "warn", () => {});
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  assert.ok(warn.mock.calls.some(({ arguments: [message] }) => /invalid config/i.test(String(message))));
+  await daemon.stop();
 });

@@ -2,12 +2,18 @@ import type { OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklab
 import { matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
 
+type RegisteredTool = OodaTool & { scopedJobId?: string };
+
 function failure(text: string): ToolExecutionResult {
   return { content: [{ type: "text", text }], isError: true };
 }
 
+function matchesJobScope(tool: RegisteredTool, jobId?: string): boolean {
+  return !tool.scopedJobId || tool.scopedJobId === jobId;
+}
+
 export class ToolRegistry {
-  private readonly tools = new Map<string, OodaTool>();
+  private readonly tools = new Map<string, RegisteredTool>();
   private readonly jobRuns = new Map<string, string>();
   private readonly cfg: OodaConfig;
 
@@ -15,7 +21,7 @@ export class ToolRegistry {
     this.cfg = cfg;
   }
 
-  register(tool: OodaTool): void {
+  register(tool: RegisteredTool): void {
     if (this.tools.has(tool.name)) throw new Error(`Tool already registered: ${tool.name}`);
     this.tools.set(tool.name, tool);
   }
@@ -30,7 +36,7 @@ export class ToolRegistry {
 
   available(principal: ToolCallContext["principal"], jobId?: string): string[] {
     if (matchesPrincipalList(this.cfg.permissions.deny, principal)) return [];
-    return this.list().filter((tool) => !tool.scopedJobId || tool.scopedJobId === jobId).map((tool) => tool.name);
+    return [...this.tools.values()].filter((tool) => matchesJobScope(tool, jobId)).map((tool) => tool.name);
   }
 
   scopeRun(runId: string, jobId: string): () => void {
@@ -41,7 +47,7 @@ export class ToolRegistry {
   async execute(name: string, params: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolExecutionResult> {
     const tool = this.tools.get(name);
     if (!tool) return failure(`Unknown tool: ${name}`);
-    if (!this.available(ctx.principal, this.jobRuns.get(ctx.runId)).includes(name)) {
+    if (matchesPrincipalList(this.cfg.permissions.deny, ctx.principal) || !matchesJobScope(tool, this.jobRuns.get(ctx.runId))) {
       return failure(`Tool not available: ${name}`);
     }
     try {

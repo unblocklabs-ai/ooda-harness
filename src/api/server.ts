@@ -1,13 +1,23 @@
 import fs from "node:fs";
 import http from "node:http";
-import type { AddressInfo } from "node:net";
+import type { ListenOptions } from "node:net";
 import type { OodaEngine } from "../core/engine.ts";
 import type { StateDb } from "../store/db.ts";
 import type { OodaConfig, Principal, ThinkingLevel } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
-  reloadConfig?(): { restartRequired: string[] };
+  reloadConfig?(): Promise<{ restartRequired: string[] }>;
+}
+
+function bind(server: http.Server, options: ListenOptions): Promise<void> {
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(options, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
 }
 
 export class LocalApiServer {
@@ -42,29 +52,22 @@ export class LocalApiServer {
     let boundPort: number | null = null;
     if (this.cfg.api.port >= 0) {
       this.httpServer = http.createServer(handler);
-      await new Promise<void>((resolve, reject) => {
-        this.httpServer!.once("error", reject);
-        this.httpServer!.listen(this.cfg.api.port, this.cfg.api.host, () => resolve());
-      });
-      const addr = this.httpServer.address() as AddressInfo | null;
-      boundPort = addr?.port ?? this.cfg.api.port;
+      await bind(this.httpServer, { port: this.cfg.api.port, host: this.cfg.api.host });
+      const addr = this.httpServer.address();
+      boundPort = typeof addr === "object" && addr ? addr.port : this.cfg.api.port;
     }
 
     let boundSocket: string | null = null;
-    if (this.cfg.api.socketPath) {
+    const socketPath = this.cfg.api.socketPath;
+    if (socketPath) {
       this.unixServer = http.createServer(handler);
-      await new Promise<void>((resolve, reject) => {
-        this.unixServer!.once("error", reject);
-        this.unixServer!.listen(this.cfg.api.socketPath!, () => {
-          try {
-            fs.chmodSync(this.cfg.api.socketPath!, 0o600);
-          } catch {
-            // ignore chmod failure on platforms without unix perms
-          }
-          resolve();
-        });
-      });
-      boundSocket = this.cfg.api.socketPath;
+      await bind(this.unixServer, { path: socketPath });
+      try {
+        fs.chmodSync(socketPath, 0o600);
+      } catch {
+        // Ignore chmod failure on platforms without Unix permissions.
+      }
+      boundSocket = socketPath;
     }
 
     return { port: boundPort, socketPath: boundSocket };
@@ -129,7 +132,7 @@ export class LocalApiServer {
           backend: this.cfg.runtime.backend,
           model: this.cfg.runtime.model,
           activeConversations: this.engine.queue.activeKeys(),
-          sessionsCount: this.db.listSessions(1000).length,
+          sessionsCount: this.db.countSessions(),
           cronJobsCount: this.db.listCronJobs(true).length,
           ...(this.statusProvider?.getExtraStatus() ?? {}),
         });
@@ -151,7 +154,7 @@ export class LocalApiServer {
           this.sendJson(res, 503, { error: "config_reload_unavailable" });
           return;
         }
-        this.sendJson(res, 200, { ok: true, ...this.statusProvider.reloadConfig() });
+        this.sendJson(res, 200, { ok: true, ...await this.statusProvider.reloadConfig() });
         return;
       }
 
@@ -168,7 +171,7 @@ export class LocalApiServer {
           userId: body.userId ? String(body.userId) : undefined,
           userName: body.userName ? String(body.userName) : undefined,
           channelId: body.channelId ? String(body.channelId) : undefined,
-          threadTs: body.threadTs ? String(body.threadTs) : undefined,
+          threadId: body.threadId ? String(body.threadId) : undefined,
           chatType: "internal",
         };
         const result = await this.engine.runTurn({

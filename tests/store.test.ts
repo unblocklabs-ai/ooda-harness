@@ -6,15 +6,18 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import type { IngestMessageInput, RunnerTurnRequest, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import { HarnessEventBus } from "../src/core/events.ts";
 import { StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
+import { schema } from "../src/store/schema.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import { createEventTools } from "../src/tools/event-tools.ts";
 
 function fixture(t: TestContext) {
   const dir = mkdtempSync(path.join(tmpdir(), "ooda-store-"));
-  const db = new StateDb(path.join(dir, "ooda.db"));
-  const reader = new OodaTranscriptReader(db.dbPath, "test-agent");
+  const bus = new HarnessEventBus();
+  const db = new StateDb(path.join(dir, "ooda.db"), bus);
+  const reader = new OodaTranscriptReader(db.dbPath, "test-agent", bus);
   t.after(() => {
     reader.close();
     db.close();
@@ -25,7 +28,7 @@ function fixture(t: TestContext) {
 
 const ingress: IngestMessageInput = {
   eventKey: "msg-1", sessionKey: "chat", prompt: "The runners are running by the river.",
-  principal: { medium: "example-chat", accountId: "work", channelId: "C123", threadTs: "100.0",
+  principal: { medium: "example-chat", accountId: "work", channelId: "C123", threadId: "100.0",
     chatType: "channel", userId: "U123", userName: "Ada", messageId: "1" },
   occurredAt: 100,
 };
@@ -94,6 +97,8 @@ test("visible cursors page the selected branch, skip hidden events and reset aft
 test("a failure committing canonical output rolls back the Pi entry delta", (t) => {
   const { db, reader } = fixture(t);
   const { sessionId, conversationId } = db.commitIngress(ingress);
+  const hinted: string[] = [];
+  t.after(reader.onCommitted(({ eventId }) => { hinted.push(eventId); }));
   const req: RunnerTurnRequest = {
     sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
     agentId: "test-agent", runId: "atomic-test", lane: "user", contextStrategy: "append",
@@ -110,6 +115,7 @@ test("a failure committing canonical output rolls back the Pi entry delta", (t) 
   }), /FOREIGN KEY/);
   assert.equal(db.loadPiSession(sessionId), null);
   assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+  assert.deepEqual(hinted, []);
   assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map((event) => event.payload.text), [ingress.prompt]);
 });
 
@@ -130,7 +136,7 @@ test("resume coverage cannot skip a concurrent ingress or survive a branch rewri
   finish("codex-cli", first.seq!, "codex output");
   assert.equal(db.getBackendHandle(sessionId, "codex-cli"), null);
   assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, "claude-cli");
-  assert.equal(reader.findActiveIngress(sessionId, "reformatted", { ...ingress.principal, messageId: "2" }), queued.seq);
+  assert.equal(reader.findActiveIngress(sessionId, "reformatted", { ...ingress.principal, messageId: "2" })?.seq, queued.seq);
   assert.ok(queued.eventId && queued.seq);
   db.setActiveLeaf(sessionId, queued.eventId);
   assert.throws(() => finish("codex-cli", queued.seq!, "stale output"), /branch changed/);
@@ -158,13 +164,24 @@ test("L2 tools read canonical metadata, ranked FTS and verbatim ranges without a
     sessionId, sessionKey: "chat", title: null, lane: "user", medium: "example-chat",
     chatType: "channel", eventCount: 2, firstOccurredAt: 100, lastOccurredAt: 200,
   }]);
+  assert.deepEqual((await exec("events_list", { medium: "", chatType: "", limit: 0 })).details?.sessions, list.details?.sessions);
   const search = await exec("events_search", { query: "run", sessionId });
   assert.deepEqual(JSON.parse(search.content[0].type === "text" ? search.content[0].text : "{}").matches.map(
     ({ rank, ...row }: { rank: number; [key: string]: unknown }) => ({ ...row, ranked: rank < 0 })),
   [{ session_id: sessionId, seq: 1, occurred_at: 100, sender_name: "Ada",
     snippet: "The runners are [running] by the river.", ranked: true }]);
+  assert.deepEqual((await exec("events_search", { query: "run", sessionId: "" })).details?.matches, search.details?.matches);
   const read = await exec("events_read", { sessionId, fromSeq: 2, toSeq: 2 });
   assert.deepEqual(JSON.parse(read.content[0].type === "text" ? read.content[0].text : "{}").events, [reply]);
+  for (const [name, field, params] of [
+    ["events_read", "sessionId", { sessionId: " ", fromSeq: 1, toSeq: 1 }],
+    ["events_search", "query", { query: " " }],
+    ["events_query", "sql", { sql: " " }],
+  ] as const) {
+    const rejected = await exec(name, params);
+    assert.equal(rejected.isError, true);
+    assert.deepEqual(rejected.content, [{ type: "text", text: `${field} must be a non-empty string` }]);
+  }
 
   const select = "/* aggregate */ SELECT c.medium, COUNT(*) AS n FROM conversations c JOIN sessions s USING (conversation_id) JOIN events e USING (session_id);";
   assert.deepEqual((await exec("events_query", { sql: select })).details?.rows, [{ medium: "example-chat", n: 2 }]);
@@ -193,4 +210,31 @@ test("opening an old pilot database refuses migration without discarding it", (t
   assert.throws(() => new StateDb(dbPath), /legacy schema.*fresh stateDir/);
   assert.equal(sqlite.prepare("SELECT conversation_key FROM sessions WHERE session_id = 'old'").get()?.conversation_key, "keep");
   assert.equal(sqlite.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'conversations'").get(), undefined);
+});
+
+test("an existing globally unique session key can be reused after archiving without losing its transcript", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-session-migration-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const dbPath = path.join(dir, "ooda.db");
+  const legacy = new DatabaseSync(dbPath);
+  try {
+    legacy.exec(schema.replace("session_key TEXT NOT NULL", "session_key TEXT UNIQUE NOT NULL"));
+    legacy.exec(`DROP INDEX IF EXISTS idx_sessions_active_key;
+      INSERT INTO conversations (conversation_id, medium, chat_type, created_at, updated_at)
+        VALUES ('legacy-conversation', 'example-chat', 'channel', 0, 0);
+      INSERT INTO sessions (session_id, session_key, conversation_id, lane, created_at, updated_at)
+        VALUES ('legacy-session', 'chat', 'legacy-conversation', 'user', 0, 0);
+      INSERT INTO events (event_id, session_id, seq, kind, role, trust_tier, payload_json, visibility_json, searchable_text, occurred_at, observed_at)
+        VALUES ('legacy-event', 'legacy-session', 1, 'user', 'user', 'external_untrusted', '{"text":"keep me"}', '{}', 'keep me', 0, 0);
+      UPDATE sessions SET active_leaf_event_id = 'legacy-event', status = 'archived' WHERE session_id = 'legacy-session';`);
+  } finally {
+    legacy.close();
+  }
+  const db = new StateDb(dbPath);
+  const reader = new OodaTranscriptReader(dbPath, "test-agent");
+  t.after(() => { reader.close(); db.close(); });
+  assert.equal(reader.getSessionByKey(ingress.sessionKey), null);
+  const newer = db.commitIngress(ingress);
+  assert.equal(reader.getSessionByKey(ingress.sessionKey)?.sessionId, newer.sessionId);
+  assert.equal(reader.readActiveBranch("legacy-session")?.events[0].payload.text, "keep me");
 });

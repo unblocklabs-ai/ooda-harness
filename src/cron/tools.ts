@@ -1,7 +1,8 @@
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { canManageAllCrons, canManageCron, canRunCommandCron } from "../config.ts";
-import type { HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
+import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
+import type { CronJob, HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
 const text = Type.String({ minLength: 1 });
@@ -44,41 +45,52 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
     name: "cron",
     label: "Cron",
     description: "List, inspect, schedule, update, remove, or run automations and read their history.",
-    parameters: JSON.parse(JSON.stringify(parameters)),
+    parameters: toolParameters(parameters),
     async execute(raw, ctx) {
       const principal = ctx.principal;
       if (!canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");
-      if (!Check(parameters, raw)) return denied("Invalid cron action or arguments");
-      const { action, jobId, id: paramId, limit, includeDisabled, ...rawFields } = raw;
+      const params = omitBlankOptionalStrings(raw, parameters.required);
+      if (!Check(parameters, params)) return denied("Invalid cron action or arguments");
+      const { action, jobId, id: paramId, limit, includeDisabled, ...rawFields } = params;
       const id = jobId ?? paramId;
       const job = id ? scheduler.getJob(id) : null;
       const manageAll = canManageAllCrons(cfg, principal);
-      const owns = job && !!principal.userId && principal.userId === job.createdBy && !job.ownerPluginId;
-      if (job && !manageAll && !owns) return denied("Cron job access denied");
-      if (job?.ownerPluginId && ["update", "remove"].includes(action)) return denied("Cron job is managed by a plugin");
-      if ((job?.payloadKind === "command" || rawFields.payloadKind === "command") &&
-        !canRunCommandCron(cfg, principal)) return denied("Command cron denied by permissions.cron.allowCommandPayload");
+      const canRunCommand = canRunCommandCron(cfg, principal);
+      const commandDenied = "Command cron denied by permissions.cron.allowCommandPayload";
+      const accessError = (candidate: CronJob): string | undefined => {
+        if (!manageAll && (!principal.userId || candidate.createdBy !== principal.userId || candidate.ownerPluginId)) {
+          return "Cron job access denied";
+        }
+        if (!canRunCommand && candidate.payloadKind === "command") return commandDenied;
+      };
+      const visibleJobs = (includeDisabled?: boolean) => {
+        const jobs = scheduler.listJobs(includeDisabled);
+        return manageAll ? jobs : jobs.filter((candidate) => !accessError(candidate));
+      };
+      if (job) {
+        const error = accessError(job);
+        if (error) return denied(error);
+        if (job.ownerPluginId && (action === "update" || action === "remove")) return denied("Cron job is managed by a plugin");
+      }
+      if (!canRunCommand && rawFields.payloadKind === "command") return denied(commandDenied);
       switch (action) {
-        case "list": return result({ jobs: scheduler.listJobs(includeDisabled) });
+        case "list": return result({ jobs: visibleJobs(includeDisabled) });
         case "get": return job ? result({ job }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
-        case "runs": return result({ runs: scheduler.listRuns(id, limit) });
+        case "runs": {
+          if (!manageAll && id && !job) return denied(`Cron job not found: ${id}`);
+          const scope = manageAll || id ? id : visibleJobs().map(({ id }) => id);
+          return result({ runs: scheduler.listRuns(scope, limit) });
+        }
         case "status": {
-          const jobs = scheduler.listJobs();
+          const jobs = visibleJobs();
           return result({ enabled: cfg.cron.enabled, heartbeatEnabled: cfg.cron.heartbeat.enabled,
             totalJobs: jobs.length, enabledJobs: jobs.filter((job) => job.enabled).length });
         }
       }
       if (action !== "add" && !job) return denied(`Cron job not found: ${id ?? "missing ID"}`);
       if (action === "add" && job) return denied(`Cron job already exists: ${job.id}`);
-      if ((action === "update" || action === "remove") && job && !canManageAllCrons(cfg, principal)
-        && (!principal.userId || job.createdBy !== principal.userId)) {
-        return denied("You can only update or remove cron jobs you created; see permissions.cron.manageAll");
-      }
       if (action === "remove" && job) return result({ removed: scheduler.removeJob(job.id) });
       const payloadKind = action === "run" ? job?.payloadKind : rawFields.payloadKind ?? job?.payloadKind;
-      if (payloadKind === "command" && !canRunCommandCron(cfg, principal)) {
-        return denied("Command cron payloads are denied by permissions.cron.allowCommandPayload");
-      }
       try {
         if (action === "run" && job) {
           const target = job.sessionTarget === "main" ? `cron:${job.id}:main` : job.sessionTarget;
@@ -97,7 +109,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         if ((deliveryMode ?? job?.deliveryMode) === "announce") {
           if (deliveryChannel === undefined && !job?.deliveryChannel) fields.deliveryChannel = principal.channelId;
           if (deliveryMedium === undefined && !job?.deliveryMedium) fields.deliveryMedium = principal.medium;
-          if (deliveryThreadTs === undefined && !job?.deliveryThreadTs) fields.deliveryThreadTs = principal.threadTs;
+          if (deliveryThreadTs === undefined && !job?.deliveryThreadTs) fields.deliveryThreadTs = principal.threadId;
         }
         if (id) return result({ job: scheduler.upsertJob({ ...fields, id, createdBy: principal.userId }) });
         if (!scheduleKind || !scheduleExpr || !payloadKind) return denied("scheduleKind, scheduleExpr and payloadKind are required");

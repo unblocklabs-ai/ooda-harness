@@ -46,19 +46,20 @@ export class SubagentManager {
     const runId = randomUUID();
     const backend = input.backend ?? this.cfg.subagents.defaultBackend ?? this.cfg.runtime.backend;
     const model = input.model ?? this.cfg.subagents.defaultModel;
-    const label = input.label ?? input.task;
-    const { medium, channelId, threadTs } = input.principal;
+    // Labels are emitted as telemetry; keep the task text out of them by default.
+    const label = input.label ?? "subagent";
+    const { medium, channelId, threadId } = input.principal;
     // A child can report back to the same room; it must not gain private bootstrap context.
     const chatType = input.principal.chatType;
     const principal: Principal = {
-      ...input.principal, medium: "subagent", channelId, threadTs,
+      ...input.principal, medium: "subagent",
       chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
     };
     const session = this.db.ensureSession({ sessionKey: `subagent:${runId}`, lane: "subagent", principal, title: label }, input.parentSessionId);
     const child: ChildRunRecord = {
       runId, childSessionId: session.sessionId, parentSessionId: input.parentSessionId, label, task: input.task,
       runner: backend, model, status: "running", medium, channelId: channelId ?? null,
-      threadTs: threadTs ?? null, cardMessageId: null, startedAt: Date.now(),
+      threadId: threadId ?? null, cardMessageId: null, startedAt: Date.now(),
       endedAt: null, resultText: null, error: null,
     };
     const turn: DispatchTurnInput = {
@@ -76,7 +77,7 @@ export class SubagentManager {
     this.db.upsertChildRun(child);
     this.work.set(runId, work);
     this.pending.add(work);
-    this.bus.emit("child.spawned", { child });
+    this.bus.emit("child.lifecycle", { type: "spawned", child });
     this.drain();
     return child;
   }
@@ -153,8 +154,8 @@ export class SubagentManager {
 
   private async execute(work: ChildWork): Promise<void> {
     // The engine acquires its keyed queue asynchronously. Handle kills between dispatch and start.
-    const unsubscribe = this.bus.on("turn.started", ({ sessionId, principal }) => {
-      if (sessionId !== work.child.childSessionId || principal !== work.turn.principal) return;
+    const unsubscribe = this.bus.on("turn.started", ({ sessionId, source }) => {
+      if (sessionId !== work.child.childSessionId || source !== work.turn.principal) return;
       work.started = true;
       if (work.killed) this.abort(work);
     });
@@ -177,7 +178,7 @@ export class SubagentManager {
       this.db.upsertChildRun(child);
       const stored = this.get(child.runId) ?? child; // Preserve a delivery card set while the child ran.
       work.resolve(stored);
-      this.bus.emit("child.ended", { child: stored });
+      this.bus.emit("child.lifecycle", { type: "ended", child: stored });
     } catch (err) {
       work.reject(err);
       throw err;
@@ -187,11 +188,12 @@ export class SubagentManager {
   }
 
   private progress(child: ChildRunRecord, event: TurnEvent): void {
-    const ids = { runId: child.runId, childSessionId: child.childSessionId, parentSessionId: child.parentSessionId };
+    const { runId, childSessionId, parentSessionId, label } = child;
+    const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label };
     if (event.type === "tool_end") {
-      this.bus.emit("child.progress", { ...ids, toolName: event.toolName, isError: event.isError, durationMs: event.durationMs });
+      this.bus.emit("child.lifecycle", { ...ids, toolName: event.toolName, isError: event.isError, durationMs: event.durationMs });
     } else if (event.type === "status") {
-      this.bus.emit("child.progress", { ...ids, statusText: event.text });
+      this.bus.emit("child.lifecycle", { ...ids, statusText: event.text });
     }
   }
 }

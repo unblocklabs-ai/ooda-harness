@@ -19,35 +19,24 @@ function interpolateEnv(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => interpolateEnv(item));
   }
-  if (value && typeof value === "object") {
+  if (isPlainObject(value)) {
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, interpolateEnv(item)]));
   }
   return value;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype;
+}
+
 function deepMerge<T>(base: T, override: unknown): T {
-  if (!override || typeof override !== "object" || Array.isArray(override)) {
-    return (override === undefined ? base : override) as T;
-  }
-  if (!base || typeof base !== "object" || Array.isArray(base)) {
-    return override as T;
-  }
-  const result: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  for (const [k, v] of Object.entries(override as Record<string, unknown>)) {
+  if (override === undefined) return base;
+  if (!isPlainObject(base) || !isPlainObject(override)) return override as T;
+  const result: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(override)) {
     if (v === undefined || k === "__proto__") continue;
     const prev = Object.hasOwn(result, k) ? result[k] : undefined;
-    if (
-      prev &&
-      typeof prev === "object" &&
-      !Array.isArray(prev) &&
-      v &&
-      typeof v === "object" &&
-      !Array.isArray(v)
-    ) {
-      result[k] = deepMerge(prev, v);
-    } else {
-      result[k] = v;
-    }
+    result[k] = deepMerge(prev, v);
   }
   return result as T;
 }
@@ -109,6 +98,7 @@ export function defaultConfig(): OodaConfig {
         sandboxMode: "danger-full-access",
       },
     },
+    tools: { processRetentionChars: 512_000, webSearchDefaultCount: 8, webSearchMaxCount: 20 },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -160,6 +150,7 @@ const strings = Type.Array(Type.String());
 const nullableString = Type.Union([Type.String(), Type.Null()]);
 const contextStrategy = Type.Union([Type.Literal("append"), Type.Literal("situated")]);
 const nonempty = Type.String({ minLength: 1 });
+const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const reloadableSchemas = {
   config: Type.Object({
     hotReload: Type.Boolean(),
@@ -203,6 +194,9 @@ const reloadableSchemas = {
       sandboxMode: Type.String(), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     }),
   }),
+  tools: Type.Object({
+    processRetentionChars: nonnegativeInt, webSearchDefaultCount: nonnegativeInt, webSearchMaxCount: nonnegativeInt,
+  }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
     config: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
@@ -236,7 +230,7 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   } catch {
     throw new Error("Invalid JSON in ooda config");
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Ooda config must be an object");
+  if (!isPlainObject(parsed)) throw new Error("Ooda config must be an object");
   for (const section of ["slack", "memory", "browser", "mcp", "otel"]) {
     if (Object.hasOwn(parsed, section)) throw new Error(`Move legacy ${section} configuration into plugins`);
   }
@@ -309,23 +303,25 @@ export function matchesPrincipalList(list: string[], principal: Principal): bool
   return false;
 }
 
-export function canManageCron(cfg: OodaConfig, principal: Principal): boolean {
-  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
-    matchesPrincipalList(cfg.permissions.admin, principal) ||
-    matchesPrincipalList(cfg.permissions.cron.allowFrom, principal)
+function hasPermission(cfg: OodaConfig, principal: Principal, grant: string[] = []): boolean {
+  const { deny, admin } = cfg.permissions;
+  return !matchesPrincipalList(deny, principal) && (
+    matchesPrincipalList(admin, principal) || matchesPrincipalList(grant, principal)
   );
+}
+
+export function isAdminPrincipal(cfg: OodaConfig, principal: Principal): boolean {
+  return hasPermission(cfg, principal);
+}
+
+export function canManageCron(cfg: OodaConfig, principal: Principal): boolean {
+  return hasPermission(cfg, principal, cfg.permissions.cron.allowFrom);
 }
 
 export function canRunCommandCron(cfg: OodaConfig, principal: Principal): boolean {
-  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
-    matchesPrincipalList(cfg.permissions.admin, principal) ||
-    matchesPrincipalList(cfg.permissions.cron.allowCommandPayload, principal)
-  );
+  return hasPermission(cfg, principal, cfg.permissions.cron.allowCommandPayload);
 }
 
 export function canManageAllCrons(cfg: OodaConfig, principal: Principal): boolean {
-  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
-    matchesPrincipalList(cfg.permissions.admin, principal) ||
-    matchesPrincipalList(cfg.permissions.cron.manageAll, principal)
-  );
+  return hasPermission(cfg, principal, cfg.permissions.cron.manageAll);
 }
