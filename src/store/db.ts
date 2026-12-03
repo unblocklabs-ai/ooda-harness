@@ -1,245 +1,311 @@
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  BackendKind,
-  ChildRunRecord,
-  CronDeliveryMode,
-  CronJob,
-  CronPayloadKind,
-  CronRunRecord,
-  CronScheduleKind,
-  SessionRecord,
-} from "../types.ts";
+  CanonicalEvent, ChildRunInfo, CronJobRecord, IngestCommitReceipt, IngestMessageInput,
+  OodaHostContext, RunnerTurnRequest, RunnerTurnResult, TurnLane,
+} from "@unblocklabs/ooda-sdk";
+import type { CronRunRecord } from "../types.ts";
+import { getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
+import type { Row } from "./records.ts";
+import { schema } from "./schema.ts";
 
-export interface BrowserStateRow {
-  profile: string;
-  pid: number | null;
-  cdpUrl: string | null;
-  userDataDir: string | null;
-  ownedTabsJson: string;
-  updatedAt: number;
+export type CanonicalEventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<
+  Pick<CanonicalEvent, "parentEventId" | "runId" | "senderId" | "senderName" | "trustTier" | "visibility" | "occurredAt" | "idempotencyKey">
+> & { searchableText?: string };
+
+export interface BackendHandle {
+  nativeHandleId: string | null;
+  coveredThroughSeq: number;
+  rewriteGeneration: string;
 }
 
+export interface PiSessionDelta {
+  header: unknown;
+  entries: Array<{ id: string }>;
+  activeLeafId: string | null;
+  events?: CanonicalEventInput[];
+}
+
+type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
+export type TurnCommitRequest = RunnerTurnRequest & {
+  commitContext?: { rewriteGeneration: string; throughSeq: number };
+};
+type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
+const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
+
 export class StateDb {
+  readonly dbPath: string;
   private readonly db: DatabaseSync;
 
   constructor(dbPath: string) {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
-    this.db.exec("PRAGMA busy_timeout = 5000;");
-    this.migrate();
+    this.dbPath = path.resolve(dbPath);
+    fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    if (fs.existsSync(this.dbPath)) {
+      const existing = new DatabaseSync(this.dbPath, { readOnly: true });
+      try {
+        const columns = existing.prepare("PRAGMA table_info(sessions)").all();
+        if (columns.length && !columns.some((row) => row.name === "session_key")) {
+          throw new Error(`Pilot database at ${this.dbPath} uses the legacy schema. Preserve it and its JSONL sessions; use a fresh stateDir or import them before starting v2.`);
+        }
+      } finally {
+        existing.close();
+      }
+    }
+    this.db = new DatabaseSync(this.dbPath);
+    try {
+      this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
+      this.write(() => this.db.exec(schema));
+    } catch (error) {
+      this.db.close();
+      throw error;
+    }
   }
 
-  private migrate(): void {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS sessions (
-        session_id TEXT PRIMARY KEY,
-        conversation_key TEXT UNIQUE NOT NULL,
-        session_file TEXT NOT NULL,
-        backend TEXT NOT NULL,
-        native_session_id TEXT,
-        parent_session_id TEXT,
-        channel TEXT NOT NULL,
-        channel_id TEXT,
-        thread_ts TEXT,
-        chat_type TEXT NOT NULL DEFAULT 'channel',
-        title TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
+  close(): void { this.db.close(); }
 
-      CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
-      CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
-
-      CREATE TABLE IF NOT EXISTS ingress_dedupe (
-        event_key TEXT PRIMARY KEY,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS cron_jobs (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1,
-        schedule_kind TEXT NOT NULL,
-        schedule_expr TEXT NOT NULL,
-        timezone TEXT NOT NULL,
-        payload_kind TEXT NOT NULL,
-        payload_text TEXT NOT NULL,
-        session_target TEXT NOT NULL DEFAULT 'isolated',
-        delivery_mode TEXT NOT NULL DEFAULT 'none',
-        delivery_channel TEXT,
-        delivery_thread_ts TEXT,
-        backend TEXT,
-        model TEXT,
-        created_by TEXT,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        last_run_at INTEGER,
-        next_run_at INTEGER,
-        last_status TEXT,
-        last_error TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS cron_runs (
-        id TEXT PRIMARY KEY,
-        job_id TEXT NOT NULL,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER,
-        status TEXT NOT NULL,
-        summary TEXT,
-        error TEXT,
-        session_id TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id, started_at DESC);
-
-      CREATE TABLE IF NOT EXISTS child_runs (
-        run_id TEXT PRIMARY KEY,
-        child_session_id TEXT NOT NULL,
-        parent_session_id TEXT NOT NULL,
-        label TEXT NOT NULL,
-        task TEXT NOT NULL,
-        backend TEXT NOT NULL,
-        model TEXT,
-        status TEXT NOT NULL,
-        slack_channel TEXT,
-        slack_thread_ts TEXT,
-        slack_card_ts TEXT,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER,
-        result_text TEXT,
-        error TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
-
-      CREATE TABLE IF NOT EXISTS browser_state (
-        profile TEXT PRIMARY KEY,
-        pid INTEGER,
-        cdp_url TEXT,
-        user_data_dir TEXT,
-        owned_tabs_json TEXT NOT NULL DEFAULT '[]',
-        updated_at INTEGER NOT NULL
-      );
-    `);
+  private write<T>(transaction: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const result = transaction();
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
-  close(): void {
-    this.db.close();
+  getSessionByKey(sessionKey: string) { return getSessionByKey(this.db, sessionKey); }
+  getSessionById(sessionId: string) { return getSessionById(this.db, sessionId); }
+  getConversation(conversationId: string) { return getConversation(this.db, conversationId); }
+  listSessions(limit = 50, medium?: string) { return listSessions(this.db, { limit, medium }); }
+
+  ensureSession(input: SessionInput, parentSessionId?: string | null) {
+    return this.write(() => this.getOrCreateSession(input, parentSessionId));
   }
 
-  // --- Dedupe ---
-  claimIngressEvent(eventKey: string): boolean {
-    const stmt = this.db.prepare(
-      "INSERT OR IGNORE INTO ingress_dedupe (event_key, created_at) VALUES (?, ?)",
-    );
-    const res = stmt.run(eventKey, Date.now());
-    return Number(res.changes) > 0;
+  private getOrCreateSession(input: SessionInput, parentSessionId?: string | null) {
+    const existing = this.getSessionByKey(input.sessionKey);
+    if (existing) return existing;
+    const { principal } = input;
+    const now = Date.now();
+    const channelId = principal.channelId ?? null;
+    const peerId = principal.chatType === "direct" ? principal.userId ?? null : null;
+    const threadId = principal.threadTs ?? null;
+    const accountId = principal.accountId ?? null;
+    const conversationParts = [principal.medium, accountId, principal.chatType, channelId, peerId, threadId,
+      channelId || peerId ? null : input.sessionKey];
+    const conversationId = createHash("sha256").update(JSON.stringify(conversationParts)).digest("hex");
+    const sessionId = randomUUID();
+    this.db.prepare(`INSERT INTO conversations
+      (conversation_id, medium, account_id, chat_type, native_channel_id, native_peer_id, thread_id, label, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id) DO UPDATE SET updated_at = excluded.updated_at`)
+      .run(conversationId, principal.medium, accountId, principal.chatType, channelId, peerId, threadId, input.title ?? null, now, now);
+    const lane = input.lane ?? (internalLanes.has(principal.medium) ? principal.medium as TurnLane : "user");
+    this.db.prepare(`INSERT INTO sessions
+      (session_id, session_key, conversation_id, lane, parent_session_id, title, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(sessionId, input.sessionKey, conversationId, lane, parentSessionId ?? null, input.title ?? null, now, now);
+    return this.getSessionById(sessionId)!;
   }
 
-  pruneIngressDedupe(olderThanMs: number): void {
-    this.db
-      .prepare("DELETE FROM ingress_dedupe WHERE created_at < ?")
-      .run(Date.now() - olderThanMs);
+  commitIngress(input: IngestMessageInput, parentSessionId?: string | null): IngestCommitReceipt {
+    if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
+    return this.write(() => {
+      const now = Date.now();
+      const claim = this.db.prepare("INSERT INTO ingress_dedupe (event_key, created_at) VALUES (?, ?) ON CONFLICT DO NOTHING")
+        .run(input.eventKey, now);
+      if (!claim.changes) {
+        const row = this.db.prepare(`SELECT s.session_id, s.conversation_id, e.event_id, e.seq
+          FROM ingress_dedupe d JOIN events e USING (event_id) JOIN sessions s USING (session_id)
+          WHERE d.event_key = ?`).get(input.eventKey);
+        if (!row) throw new Error("Ingress claim has no committed event");
+        return {
+          accepted: false, sessionId: String(row.session_id), conversationId: String(row.conversation_id),
+          eventId: String(row.event_id), seq: Number(row.seq),
+        };
+      }
+
+      const { principal } = input;
+      const session = this.getOrCreateSession(input, parentSessionId);
+
+      const display = input.displayText ?? input.prompt;
+      const event = this.insertEvent(session.sessionId, {
+        kind: "user", role: "user", senderId: principal.userId, senderName: principal.userName,
+        trustTier: principal.trustTier ?? (principal.chatType === "internal" ? "internal" : "external_untrusted"),
+        idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
+        visibility: { display, attachments: input.attachments },
+        payload: { text: display, prompt: input.prompt, images: input.images, messageId: principal.messageId, isBot: principal.isBot },
+      });
+      this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
+      return { accepted: true, sessionId: session.sessionId, conversationId: session.conversationId, eventId: event.eventId, seq: event.seq };
+    });
   }
 
-  // --- Sessions ---
-  getSessionByKey(conversationKey: string): SessionRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM sessions WHERE conversation_key = ?")
-      .get(conversationKey) as Record<string, unknown> | undefined;
-    return row ? this.mapSession(row) : null;
+  appendEvent(sessionId: string, input: CanonicalEventInput): CanonicalEvent {
+    return this.write(() => this.insertEvent(sessionId, input));
   }
 
-  getSessionById(sessionId: string): SessionRecord | null {
-    const row = this.db
-      .prepare("SELECT * FROM sessions WHERE session_id = ?")
-      .get(sessionId) as Record<string, unknown> | undefined;
-    return row ? this.mapSession(row) : null;
-  }
-
-  upsertSession(record: SessionRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO sessions (
-          session_id, conversation_key, session_file, backend, native_session_id,
-          parent_session_id, channel, channel_id, thread_ts, chat_type, title,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(session_id) DO UPDATE SET
-          backend = excluded.backend,
-          native_session_id = COALESCE(excluded.native_session_id, sessions.native_session_id),
-          title = COALESCE(excluded.title, sessions.title),
-          updated_at = excluded.updated_at`,
-      )
-      .run(
-        record.sessionId,
-        record.conversationKey,
-        record.sessionFile,
-        record.backend,
-        record.nativeSessionId,
-        record.parentSessionId,
-        record.channel,
-        record.channelId,
-        record.threadTs,
-        record.chatType,
-        record.title,
-        record.createdAt,
-        record.updatedAt,
-      );
-  }
-
-  updateSessionNativeId(sessionId: string, nativeSessionId: string): void {
-    this.db
-      .prepare("UPDATE sessions SET native_session_id = ?, updated_at = ? WHERE session_id = ?")
-      .run(nativeSessionId, Date.now(), sessionId);
-  }
-
-  touchSession(sessionId: string): void {
-    this.db
-      .prepare("UPDATE sessions SET updated_at = ? WHERE session_id = ?")
-      .run(Date.now(), sessionId);
-  }
-
-  listSessions(limit = 50, channel?: string): SessionRecord[] {
-    const rows = channel
-      ? (this.db
-          .prepare("SELECT * FROM sessions WHERE channel = ? ORDER BY updated_at DESC LIMIT ?")
-          .all(channel, limit) as Record<string, unknown>[])
-      : (this.db
-          .prepare("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?")
-          .all(limit) as Record<string, unknown>[]);
-    return rows.map((r) => this.mapSession(r));
-  }
-
-  private mapSession(row: Record<string, unknown>): SessionRecord {
+  private insertEvent(sessionId: string, input: CanonicalEventInput): CanonicalEvent {
+    const session = this.getSessionById(sessionId);
+    if (!session) throw new Error(`Unknown session ${sessionId}`);
+    if (input.idempotencyKey != null) {
+      const existing = this.db.prepare("SELECT * FROM events WHERE session_id = ? AND idempotency_key = ?")
+        .get(sessionId, input.idempotencyKey);
+      if (existing) return mapEvent(existing);
+    }
+    const parentEventId = input.parentEventId === undefined ? session.activeLeafEventId : input.parentEventId;
+    const eventId = randomUUID();
+    const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE session_id = ?").get(sessionId);
+    const seq = Number(latest?.seq ?? 0) + 1;
+    const now = Date.now();
+    // Date.now() has millisecond precision. Distinct watermarks avoid skipping rows
+    // when a multi-session eventsSince page ends within one clock tick.
+    const time = this.db.prepare("SELECT MAX(observed_at) AS observed_at FROM events").get();
+    const observedAt = Math.max(now, Number(time?.observed_at ?? 0) + 1);
+    const visibility = input.visibility ?? {};
+    const searchableText = input.searchableText ?? visibility.display ?? (typeof input.payload.text === "string" ? input.payload.text : "");
+    this.db.prepare(`INSERT INTO events
+      (event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id, sender_name, trust_tier,
+       visibility_json, payload_json, searchable_text, occurred_at, observed_at, idempotency_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(eventId, sessionId, seq, parentEventId, input.runId ?? null, input.kind, input.role,
+        input.senderId ?? null, input.senderName ?? null, input.trustTier ?? "internal",
+        JSON.stringify(visibility), JSON.stringify(input.payload), searchableText, input.occurredAt ?? now, observedAt, input.idempotencyKey ?? null);
+    this.updateLeaf(sessionId, session.conversationId, eventId, parentEventId !== session.activeLeafEventId, now);
     return {
-      sessionId: String(row.session_id),
-      conversationKey: String(row.conversation_key),
-      sessionFile: String(row.session_file),
-      backend: String(row.backend) as BackendKind,
-      nativeSessionId: row.native_session_id ? String(row.native_session_id) : null,
-      parentSessionId: row.parent_session_id ? String(row.parent_session_id) : null,
-      channel: String(row.channel),
-      channelId: row.channel_id ? String(row.channel_id) : null,
-      threadTs: row.thread_ts ? String(row.thread_ts) : null,
-      chatType: String(row.chat_type),
-      title: row.title ? String(row.title) : null,
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at),
+      eventId, sessionId, seq, parentEventId, runId: input.runId ?? null, kind: input.kind, role: input.role,
+      senderId: input.senderId ?? null, senderName: input.senderName ?? null, trustTier: input.trustTier ?? "internal",
+      visibility, payload: input.payload, occurredAt: input.occurredAt ?? now, observedAt, idempotencyKey: input.idempotencyKey ?? null,
     };
   }
 
+  setActiveLeaf(sessionId: string, eventId: string | null): void {
+    this.write(() => {
+      const session = this.getSessionById(sessionId);
+      if (!session) throw new Error(`Unknown session ${sessionId}`);
+      if (session.activeLeafEventId === eventId) return;
+      if (eventId !== null && !this.db.prepare("SELECT 1 FROM events WHERE session_id = ? AND event_id = ?").get(sessionId, eventId)) {
+        throw new Error(`Event ${eventId} does not belong to session ${sessionId}`);
+      }
+      this.updateLeaf(sessionId, session.conversationId, eventId, true, Date.now());
+    });
+  }
+
+  private updateLeaf(sessionId: string, conversationId: string, eventId: string | null, rewritten: boolean, now: number): void {
+    this.db.prepare("UPDATE sessions SET active_leaf_event_id = ?, updated_at = ?, rewrite_generation = rewrite_generation + ? WHERE session_id = ?")
+      .run(eventId, now, Number(rewritten), sessionId);
+    this.db.prepare("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?").run(now, conversationId);
+  }
+
+  getBackendHandle(sessionId: string, backend: string): BackendHandle | null {
+    const row = this.db.prepare(`SELECT h.* FROM backend_handles h JOIN sessions s USING (session_id)
+      WHERE h.session_id = ? AND h.backend = ? AND h.rewrite_generation = s.rewrite_generation`).get(sessionId, backend);
+    return row ? {
+      nativeHandleId: textOrNull(row.native_handle_id), coveredThroughSeq: Number(row.covered_through_seq),
+      rewriteGeneration: String(row.rewrite_generation),
+    } : null;
+  }
+
+  loadPiSession(sessionId: string): { header: unknown; entries: unknown[]; activeLeafId: string | null } | null {
+    // One statement keeps the header/leaf and entries under the same read snapshot.
+    const rows = this.db.prepare(`SELECT m.header_json, m.active_leaf_id, e.entry_json
+      FROM pi_session_meta m LEFT JOIN pi_entries e USING (session_id)
+      WHERE m.session_id = ? ORDER BY e.entry_seq`).all(sessionId);
+    if (!rows.length) return null;
+    return {
+      header: JSON.parse(String(rows[0].header_json)) as unknown,
+      activeLeafId: textOrNull(rows[0].active_leaf_id),
+      entries: rows.flatMap((row) => row.entry_json === null ? [] : [JSON.parse(String(row.entry_json)) as unknown]),
+    };
+  }
+
+  finishTurn(req: TurnCommitRequest, result: RunnerTurnResult, pi?: PiSessionDelta): void {
+    if (req.sessionId !== result.sessionId || req.runId !== result.runId) throw new Error("Runner result does not match turn");
+    this.write(() => {
+      const { commitContext } = req;
+      if (commitContext && this.getSessionById(req.sessionId)?.rewriteGeneration !== commitContext.rewriteGeneration) {
+        throw new Error("Session branch changed during the turn");
+      }
+      // Resume coverage is a prefix; an unread ingress bisecting this turn
+      // cannot be represented by one sequence watermark.
+      const unseenIngress = commitContext && this.db.prepare(
+        "SELECT 1 FROM events WHERE session_id = ? AND seq > ? AND kind = 'user' LIMIT 1",
+      ).get(req.sessionId, commitContext.throughSeq);
+      if (pi) {
+        const nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(req.sessionId)?.seq ?? 0) + 1;
+        const insert = this.db.prepare("INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)");
+        pi.entries.forEach((entry, index) => insert.run(req.sessionId, nextSeq + index, entry.id, JSON.stringify(entry)));
+        this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at) VALUES (?, ?, ?, ?)
+          ON CONFLICT(session_id) DO UPDATE SET header_json = excluded.header_json, active_leaf_id = excluded.active_leaf_id, updated_at = excluded.updated_at`)
+          .run(req.sessionId, JSON.stringify(pi.header), pi.activeLeafId, Date.now());
+      }
+
+      const events = pi?.events ?? this.turnEvents(result);
+      for (const [index, event] of events.entries()) {
+        this.insertEvent(req.sessionId, { ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}` });
+      }
+      if ((pi && req.contextStrategy === "situated") ||
+          (req.contextStrategy === "append" && (result.aborted || result.nativeHandleId === null || unseenIngress))) {
+        this.db.prepare("DELETE FROM backend_handles WHERE session_id = ? AND backend = ?").run(req.sessionId, result.runner);
+      } else if (req.contextStrategy === "append" && result.nativeHandleId) {
+        this.db.prepare(`INSERT INTO backend_handles
+          (session_id, backend, native_handle_id, covered_through_seq, rewrite_generation, updated_at)
+          SELECT s.session_id, ?, ?, COALESCE(e.seq, 0), s.rewrite_generation, ? FROM sessions s
+          LEFT JOIN events e ON e.event_id = s.active_leaf_event_id WHERE s.session_id = ?
+          ON CONFLICT(session_id, backend) DO UPDATE SET native_handle_id = excluded.native_handle_id,
+            covered_through_seq = excluded.covered_through_seq, rewrite_generation = excluded.rewrite_generation,
+            updated_at = excluded.updated_at`)
+          .run(result.runner, result.nativeHandleId, Date.now(), req.sessionId);
+      }
+    });
+  }
+
+  private turnEvents(result: RunnerTurnResult): CanonicalEventInput[] {
+    const events: CanonicalEventInput[] = [];
+    for (const { toolCallId, toolName, args, resultText, isError, durationMs } of result.toolCalls ?? []) {
+      events.push(
+        { kind: "tool_call", role: "assistant", payload: { toolCallId, toolName, args }, searchableText: toolName },
+        { kind: "tool_result", role: "tool", trustTier: "tool_output", visibility: { sourceTool: toolName },
+          payload: { toolCallId, toolName, text: resultText, isError, durationMs } },
+      );
+    }
+    if (result.text.trim()) {
+      const noReply = result.noReply || result.text.trim() === "NO_REPLY";
+      events.push({
+        kind: "assistant", role: "assistant", visibility: { display: result.text, isHidden: noReply },
+        payload: { text: result.text, runner: result.runner, model: result.model, aborted: result.aborted },
+      });
+    }
+    return events;
+  }
+
+  recordOutboundIntent(intent: OutboundIntent): void {
+    const at = Date.now();
+    const updated = this.db.prepare(`INSERT INTO outbound_intents
+      (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at,
+        platform_receipt_json = COALESCE(excluded.platform_receipt_json, outbound_intents.platform_receipt_json)
+      WHERE outbound_intents.session_id = excluded.session_id AND outbound_intents.medium = excluded.medium`)
+      .run(intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target),
+        intent.status, intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt), at, at);
+    if (!updated.changes) throw new Error(`Outbound operation ID already belongs to another session or medium: ${intent.operationId}`);
+  }
+
   // --- Cron Jobs ---
-  upsertCronJob(job: CronJob): void {
+  upsertCronJob(job: CronJobRecord): void {
     this.db
       .prepare(
         `INSERT INTO cron_jobs (
           id, name, enabled, schedule_kind, schedule_expr, timezone,
           payload_kind, payload_text, session_target, delivery_mode,
-          delivery_channel, delivery_thread_ts, backend, model, created_by,
+          delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
           created_at, updated_at, last_run_at, next_run_at, last_status, last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -250,9 +316,10 @@ export class StateDb {
           payload_text = excluded.payload_text,
           session_target = excluded.session_target,
           delivery_mode = excluded.delivery_mode,
+          delivery_medium = excluded.delivery_medium,
           delivery_channel = excluded.delivery_channel,
           delivery_thread_ts = excluded.delivery_thread_ts,
-          backend = excluded.backend,
+          runner = excluded.runner,
           model = excluded.model,
           updated_at = excluded.updated_at,
           last_run_at = excluded.last_run_at,
@@ -271,11 +338,13 @@ export class StateDb {
         job.payloadText,
         job.sessionTarget,
         job.deliveryMode,
+        job.deliveryMedium,
         job.deliveryChannel,
         job.deliveryThreadTs,
-        job.backend,
+        job.runner,
         job.model,
         job.createdBy,
+        job.ownerPluginId,
         job.createdAt,
         job.updatedAt,
         job.lastRunAt,
@@ -285,23 +354,18 @@ export class StateDb {
       );
   }
 
-  getCronJob(id: string): CronJob | null {
-    const row = this.db.prepare("SELECT * FROM cron_jobs WHERE id = ?").get(id) as
-      | Record<string, unknown>
-      | undefined;
-    return row ? this.mapCronJob(row) : null;
+  getCronJob(id: string): CronJobRecord | null {
+    const row = this.db.prepare("SELECT * FROM cron_jobs WHERE id = ?").get(id);
+    return row ? this.mapCronJobRecord(row) : null;
   }
 
-  listCronJobs(includeDisabled = true): CronJob[] {
+  listCronJobs(includeDisabled = true): CronJobRecord[] {
     const rows = includeDisabled
-      ? (this.db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all() as Record<
-          string,
-          unknown
-        >[])
+      ? (this.db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all())
       : (this.db
           .prepare("SELECT * FROM cron_jobs WHERE enabled = 1 ORDER BY next_run_at ASC")
-          .all() as Record<string, unknown>[]);
-    return rows.map((r) => this.mapCronJob(r));
+          .all());
+    return rows.map((r) => this.mapCronJobRecord(r));
   }
 
   deleteCronJob(id: string): boolean {
@@ -337,10 +401,10 @@ export class StateDb {
     const rows = jobId
       ? (this.db
           .prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?")
-          .all(jobId, limit) as Record<string, unknown>[])
+          .all(jobId, limit))
       : (this.db
           .prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?")
-          .all(limit) as Record<string, unknown>[]);
+          .all(limit));
     return rows.map((r) => ({
       id: String(r.id),
       jobId: String(r.job_id),
@@ -353,23 +417,25 @@ export class StateDb {
     }));
   }
 
-  private mapCronJob(row: Record<string, unknown>): CronJob {
+  private mapCronJobRecord(row: Row): CronJobRecord {
     return {
       id: String(row.id),
       name: String(row.name),
       enabled: Number(row.enabled) === 1,
-      scheduleKind: String(row.schedule_kind) as CronScheduleKind,
+      scheduleKind: String(row.schedule_kind) as CronJobRecord["scheduleKind"],
       scheduleExpr: String(row.schedule_expr),
       timezone: String(row.timezone),
-      payloadKind: String(row.payload_kind) as CronPayloadKind,
+      payloadKind: String(row.payload_kind) as CronJobRecord["payloadKind"],
       payloadText: String(row.payload_text),
       sessionTarget: String(row.session_target),
-      deliveryMode: String(row.delivery_mode) as CronDeliveryMode,
+      deliveryMode: String(row.delivery_mode) as CronJobRecord["deliveryMode"],
+      deliveryMedium: textOrNull(row.delivery_medium),
       deliveryChannel: row.delivery_channel ? String(row.delivery_channel) : null,
       deliveryThreadTs: row.delivery_thread_ts ? String(row.delivery_thread_ts) : null,
-      backend: row.backend ? (String(row.backend) as BackendKind) : null,
+      runner: textOrNull(row.runner),
       model: row.model ? String(row.model) : null,
-      createdBy: row.created_by ? String(row.created_by) : null,
+      createdBy: textOrNull(row.created_by),
+      ownerPluginId: textOrNull(row.owner_plugin_id),
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       lastRunAt: row.last_run_at != null ? Number(row.last_run_at) : null,
@@ -380,17 +446,17 @@ export class StateDb {
   }
 
   // --- Child Runs (Subagents) ---
-  upsertChildRun(run: ChildRunRecord): void {
+  upsertChildRun(run: ChildRunInfo): void {
     this.db
       .prepare(
         `INSERT INTO child_runs (
-          run_id, child_session_id, parent_session_id, label, task, backend, model,
-          status, slack_channel, slack_thread_ts, slack_card_ts, started_at, ended_at,
+          run_id, child_session_id, parent_session_id, label, task, runner, model,
+          status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
           result_text, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
           status = excluded.status,
-          slack_card_ts = COALESCE(excluded.slack_card_ts, child_runs.slack_card_ts),
+          card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
           ended_at = excluded.ended_at,
           result_text = excluded.result_text,
           error = excluded.error`,
@@ -401,12 +467,13 @@ export class StateDb {
         run.parentSessionId,
         run.label,
         run.task,
-        run.backend,
+        run.runner,
         run.model,
         run.status,
-        run.slackChannel,
-        run.slackThreadTs,
-        run.slackCardTs,
+        run.medium,
+        run.channelId,
+        run.threadTs,
+        run.cardMessageId,
         run.startedAt,
         run.endedAt,
         run.resultText,
@@ -414,39 +481,38 @@ export class StateDb {
       );
   }
 
-  getChildRun(runId: string): ChildRunRecord | null {
-    const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId) as
-      | Record<string, unknown>
-      | undefined;
+  getChildRun(runId: string): ChildRunInfo | null {
+    const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
     return row ? this.mapChildRun(row) : null;
   }
 
-  listChildRuns(parentSessionId?: string, limit = 50): ChildRunRecord[] {
+  listChildRuns(parentSessionId?: string, limit = 50): ChildRunInfo[] {
     const rows = parentSessionId
       ? (this.db
           .prepare(
             "SELECT * FROM child_runs WHERE parent_session_id = ? ORDER BY started_at DESC LIMIT ?",
           )
-          .all(parentSessionId, limit) as Record<string, unknown>[])
+          .all(parentSessionId, limit))
       : (this.db
           .prepare("SELECT * FROM child_runs ORDER BY started_at DESC LIMIT ?")
-          .all(limit) as Record<string, unknown>[]);
+          .all(limit));
     return rows.map((r) => this.mapChildRun(r));
   }
 
-  private mapChildRun(row: Record<string, unknown>): ChildRunRecord {
+  private mapChildRun(row: Row): ChildRunInfo {
     return {
       runId: String(row.run_id),
       childSessionId: String(row.child_session_id),
       parentSessionId: String(row.parent_session_id),
       label: String(row.label),
       task: String(row.task),
-      backend: String(row.backend) as BackendKind,
+      runner: String(row.runner),
       model: row.model ? String(row.model) : null,
-      status: String(row.status) as ChildRunRecord["status"],
-      slackChannel: row.slack_channel ? String(row.slack_channel) : null,
-      slackThreadTs: row.slack_thread_ts ? String(row.slack_thread_ts) : null,
-      slackCardTs: row.slack_card_ts ? String(row.slack_card_ts) : null,
+      status: String(row.status) as ChildRunInfo["status"],
+      medium: textOrNull(row.medium),
+      channelId: textOrNull(row.channel_id),
+      threadTs: textOrNull(row.thread_ts),
+      cardMessageId: textOrNull(row.card_message_id),
       startedAt: Number(row.started_at),
       endedAt: row.ended_at != null ? Number(row.ended_at) : null,
       resultText: row.result_text ? String(row.result_text) : null,
@@ -454,34 +520,7 @@ export class StateDb {
     };
   }
 
-  // --- Browser State ---
-  getBrowserState(profile: string): BrowserStateRow | null {
-    const row = this.db.prepare("SELECT * FROM browser_state WHERE profile = ?").get(profile) as
-      | Record<string, unknown>
-      | undefined;
-    if (!row) return null;
-    return {
-      profile: String(row.profile),
-      pid: row.pid != null ? Number(row.pid) : null,
-      cdpUrl: row.cdp_url ? String(row.cdp_url) : null,
-      userDataDir: row.user_data_dir ? String(row.user_data_dir) : null,
-      ownedTabsJson: String(row.owned_tabs_json ?? "[]"),
-      updatedAt: Number(row.updated_at),
-    };
-  }
-
-  upsertBrowserState(row: BrowserStateRow): void {
-    this.db
-      .prepare(
-        `INSERT INTO browser_state (profile, pid, cdp_url, user_data_dir, owned_tabs_json, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(profile) DO UPDATE SET
-           pid = excluded.pid,
-           cdp_url = excluded.cdp_url,
-           user_data_dir = excluded.user_data_dir,
-           owned_tabs_json = excluded.owned_tabs_json,
-           updated_at = excluded.updated_at`,
-      )
-      .run(row.profile, row.pid, row.cdpUrl, row.userDataDir, row.ownedTabsJson, row.updatedAt);
+  setChildCardMessageId(runId: string, cardMessageId: string): void {
+    this.db.prepare("UPDATE child_runs SET card_message_id = ? WHERE run_id = ?").run(cardMessageId, runId);
   }
 }

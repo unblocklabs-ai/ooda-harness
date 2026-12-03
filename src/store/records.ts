@@ -1,0 +1,93 @@
+import { DatabaseSync } from "node:sqlite";
+import type { SQLOutputValue } from "node:sqlite";
+import type { CanonicalEvent, ConversationRecord, SessionRecord, TurnLane } from "@unblocklabs/ooda-sdk";
+
+export type Row = Record<string, SQLOutputValue>;
+
+export function textOrNull(value: SQLOutputValue | undefined): string | null {
+  return value == null ? null : String(value);
+}
+
+export function openReadOnly(dbPath: string): DatabaseSync {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    db.exec("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;");
+    return db;
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+export function mapSession(row: Row): SessionRecord {
+  return {
+    sessionId: String(row.session_id),
+    sessionKey: String(row.session_key),
+    conversationId: String(row.conversation_id),
+    lane: row.lane as TurnLane,
+    parentSessionId: textOrNull(row.parent_session_id),
+    activeLeafEventId: textOrNull(row.active_leaf_event_id),
+    rewriteGeneration: String(row.rewrite_generation),
+    status: row.status as SessionRecord["status"],
+    title: textOrNull(row.title),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapConversation(row: Row): ConversationRecord {
+  return {
+    conversationId: String(row.conversation_id),
+    medium: String(row.medium),
+    accountId: textOrNull(row.account_id),
+    chatType: row.chat_type as ConversationRecord["chatType"],
+    nativeChannelId: textOrNull(row.native_channel_id),
+    nativePeerId: textOrNull(row.native_peer_id),
+    threadId: textOrNull(row.thread_id),
+    label: textOrNull(row.label),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+export function mapEvent(row: Row): CanonicalEvent {
+  return {
+    eventId: String(row.event_id),
+    sessionId: String(row.session_id),
+    seq: Number(row.seq),
+    parentEventId: textOrNull(row.parent_event_id),
+    runId: textOrNull(row.run_id),
+    kind: row.kind as CanonicalEvent["kind"],
+    role: row.role as CanonicalEvent["role"],
+    senderId: textOrNull(row.sender_id),
+    senderName: textOrNull(row.sender_name),
+    trustTier: row.trust_tier as CanonicalEvent["trustTier"],
+    visibility: JSON.parse(String(row.visibility_json)) as CanonicalEvent["visibility"],
+    payload: JSON.parse(String(row.payload_json)) as CanonicalEvent["payload"],
+    occurredAt: Number(row.occurred_at),
+    observedAt: Number(row.observed_at),
+    idempotencyKey: textOrNull(row.idempotency_key),
+  };
+}
+
+export function getSessionById(db: DatabaseSync, sessionId: string): SessionRecord | null {
+  const row = db.prepare("SELECT * FROM sessions WHERE session_id = ?").get(sessionId);
+  return row ? mapSession(row) : null;
+}
+
+export function getSessionByKey(db: DatabaseSync, sessionKey: string): SessionRecord | null {
+  const row = db.prepare("SELECT * FROM sessions WHERE session_key = ?").get(sessionKey);
+  return row ? mapSession(row) : null;
+}
+
+export function getConversation(db: DatabaseSync, conversationId: string): ConversationRecord | null {
+  const row = db.prepare("SELECT * FROM conversations WHERE conversation_id = ?").get(conversationId);
+  return row ? mapConversation(row) : null;
+}
+
+export function listSessions(db: DatabaseSync, opts: { limit?: number; lane?: TurnLane; medium?: string }): SessionRecord[] {
+  return db.prepare(`SELECT s.* FROM sessions s JOIN conversations c USING (conversation_id)
+    WHERE (?1 IS NULL OR s.lane = ?1) AND (?2 IS NULL OR c.medium = ?2)
+    ORDER BY s.updated_at DESC, s.session_id LIMIT ?3`)
+    .all({ "?1": opts.lane ?? null, "?2": opts.medium ?? null, "?3": opts.limit ?? -1 }).map(mapSession);
+}

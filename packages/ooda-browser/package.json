@@ -1,0 +1,12 @@
+{
+  "name": "@unblocklabs/ooda-browser",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": { ".": "./dist/index.js", "./ooda.plugin.json": "./ooda.plugin.json" },
+  "files": ["dist", "ooda.plugin.json"],
+  "engines": { "node": ">=22.19.0" },
+  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
+  "dependencies": { "@unblocklabs/ooda-sdk": "0.1.0", "playwright-core": "^1.52.0" }
+}

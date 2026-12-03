@@ -24,7 +24,8 @@ const parameters = Type.Object({
   deliveryMode: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("announce")])),
   deliveryChannel: Type.Optional(nullableText),
   deliveryThreadTs: Type.Optional(nullableText),
-  backend: Type.Optional(Type.Union([Type.Literal("pi"), Type.Literal("claude-cli"), Type.Literal("codex-cli"), Type.Null()])),
+  deliveryMedium: Type.Optional(nullableText),
+  runner: Type.Optional(nullableText),
   model: Type.Optional(nullableText),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   includeDisabled: Type.Optional(Type.Boolean()),
@@ -43,16 +44,20 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
     name: "cron",
     label: "Cron",
     description: "List, inspect, schedule, update, remove, or run automations and read their history.",
-    parameters,
+    parameters: JSON.parse(JSON.stringify(parameters)),
     async execute(raw, ctx) {
-      // Persisted cron jobs retain an author ID, not the original channel principal.
-      // Do not pass scheduled model turns through the trusted internal-principal bypass.
-      const principal = ctx.principal.channel === "cron" ? { ...ctx.principal, channel: "subagent" as const } : ctx.principal;
+      const principal = ctx.principal;
       if (!canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");
       if (!Check(parameters, raw)) return denied("Invalid cron action or arguments");
       const { action, jobId, id: paramId, limit, includeDisabled, ...rawFields } = raw;
       const id = jobId ?? paramId;
       const job = id ? scheduler.getJob(id) : null;
+      const manageAll = canManageAllCrons(cfg, principal);
+      const owns = job && !!principal.userId && principal.userId === job.createdBy && !job.ownerPluginId;
+      if (job && !manageAll && !owns) return denied("Cron job access denied");
+      if (job?.ownerPluginId && ["update", "remove"].includes(action)) return denied("Cron job is managed by a plugin");
+      if ((job?.payloadKind === "command" || rawFields.payloadKind === "command") &&
+        !canRunCommandCron(cfg, principal)) return denied("Command cron denied by permissions.cron.allowCommandPayload");
       switch (action) {
         case "list": return result({ jobs: scheduler.listJobs(includeDisabled) });
         case "get": return job ? result({ job }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
@@ -78,7 +83,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         if (action === "run" && job) {
           const target = job.sessionTarget === "main" ? `cron:${job.id}:main` : job.sessionTarget;
           if (payloadKind !== "command" && job.sessionTarget !== "isolated"
-            && (target === ctx.sessionId || target === ctx.conversationKey)) {
+            && (target === ctx.sessionId || target === ctx.sessionKey)) {
             return denied("Cannot wait for a cron run targeting the current session");
           }
           const run = await scheduler.runNow(job.id, ctx.principal);
@@ -86,11 +91,12 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
         // Pick writable fields explicitly. A tool caller cannot supply creator or runtime state.
         const { name, enabled, scheduleKind, scheduleExpr, timezone, payloadText, sessionTarget, deliveryMode,
-          deliveryChannel, deliveryThreadTs, backend, model } = rawFields;
+          deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model } = rawFields;
         const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText,
-          sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, backend, model };
+          sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model };
         if ((deliveryMode ?? job?.deliveryMode) === "announce") {
           if (deliveryChannel === undefined && !job?.deliveryChannel) fields.deliveryChannel = principal.channelId;
+          if (deliveryMedium === undefined && !job?.deliveryMedium) fields.deliveryMedium = principal.medium;
           if (deliveryThreadTs === undefined && !job?.deliveryThreadTs) fields.deliveryThreadTs = principal.threadTs;
         }
         if (id) return result({ job: scheduler.upsertJob({ ...fields, id, createdBy: principal.userId }) });

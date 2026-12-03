@@ -1,147 +1,34 @@
 {
-  "config": {
-    "hotReload": true,
-    "reloadDebounceMs": 250
-  },
   "agent": {
-    "id": "pilot",
-    "name": "OODA Pilot",
     "workspace": "~/.ooda/workspace",
-    "stateDir": "~/.ooda/state",
-    "sessionsDir": "~/.ooda/sessions",
-    "skillsDirs": ["~/.ooda/workspace/skills"],
-    "systemPrompt": "You are a capable, proactive team agent running on ooda-harness.",
-    "bootstrapFiles": [
-      { "path": "SOUL.md" },
-      { "path": "AGENTS.md" },
-      { "path": "TOOLS.md" },
-      { "path": "USER.md", "privateOnly": true }
-    ],
-    "fleetPromptUrl": null,
-    "timezone": "America/New_York"
+    "stateDir": "~/.ooda/state-v2"
   },
   "runtime": {
     "backend": "pi",
-    "provider": "codex-lb",
-    "model": "gpt-6.2-sol",
-    "thinkingLevel": "high",
-    "timeoutSec": 0,
-    "providers": {
-      "codex-lb": {
-        "baseUrl": "http://192.168.1.27:2455/backend-api/codex",
-        "api": "openai-responses",
-        "apiKey": "${CODEX_LB_API_KEY}",
-        "authHeader": true,
-        "models": [
-          {
-            "id": "gpt-6.2-sol",
-            "name": "GPT-6.2 Sol",
-            "reasoning": true,
-            "input": ["text", "image"],
-            "contextWindow": 500000,
-            "maxTokens": 500000
-          }
-        ]
-      }
-    },
-    "claudeCli": {
-      "command": "claude",
-      "model": "claude-opus-5-5",
-      "permissionMode": "default",
-      "idleTimeoutSec": 600,
-      "configDir": null
-    },
-    "codexCli": {
-      "command": "codex",
-      "model": "gpt-6.2-sol",
-      "codexHome": null,
-      "approvalPolicy": "never",
-      "sandboxMode": "danger-full-access"
-    }
-  },
-  "slack": {
-    "enabled": true,
-    "appToken": "${SLACK_APP_TOKEN}",
-    "botToken": "${SLACK_BOT_TOKEN}",
-    "dmPolicy": "open",
-    "groupPolicy": "open",
-    "allowFrom": ["*"],
-    "channels": {},
-    "replyToMode": "all",
-    "replyToModeByChatType": {},
-    "ackReaction": "eyes",
-    "formatMrkdwn": true,
-    "queueMode": "steer",
-    "allowBots": false,
-    "labelSenders": true,
-    "streamEdits": true,
-    "streamThrottleMs": 800,
-    "progressCards": true,
-    "subagentCards": true,
-    "turnPresenceSec": 45,
-    "downloadsDir": "~/.ooda/downloads"
+    "responder": null,
+    "contextStrategy": "append"
   },
   "permissions": {
+    "mode": "autonomous",
+    "autoApproveRunnerPrompts": true,
     "cron": {
       "allowFrom": ["*"],
       "allowCommandPayload": ["*"],
       "manageAll": ["*"]
     },
-    "admin": []
+    "admin": [],
+    "deny": []
   },
-  "cron": {
-    "enabled": true,
-    "pollIntervalMs": 5000,
-    "heartbeat": {
-      "enabled": true,
-      "everySec": 1800,
-      "file": "HEARTBEAT.md",
-      "targetChannel": null
+  "plugins": [
+    { "id": "ooda-browser", "package": "@unblocklabs/ooda-browser" },
+    { "id": "ooda-runner-codex", "package": "@unblocklabs/ooda-runner-codex" },
+    { "id": "ooda-runner-claude", "package": "@unblocklabs/ooda-runner-claude" },
+    { "id": "ooda-mcp", "package": "@unblocklabs/ooda-mcp", "config": { "servers": {} } },
+    {
+      "id": "ooda-otel",
+      "package": "@unblocklabs/ooda-otel",
+      "enabled": false,
+      "config": { "endpoint": "${OTEL_EXPORTER_OTLP_ENDPOINT}" }
     }
-  },
-  "subagents": {
-    "enabled": true,
-    "maxConcurrent": 0,
-    "defaultBackend": null,
-    "defaultModel": null
-  },
-  "browser": {
-    "enabled": true,
-    "mode": "managed-main",
-    "defaultProfile": "main",
-    "executablePath": null,
-    "headless": false,
-    "profiles": {
-      "main": {
-        "userDataDir": "~/.ooda/chrome-profile",
-        "cdpPort": 18800,
-        "cdpUrl": null
-      }
-    }
-  },
-  "memory": {
-    "enabled": true,
-    "autoRecall": true,
-    "autoRecallMaxResults": 5,
-    "includeCorpora": ["memory", "knowledge", "sessions"],
-    "includeChannelScopes": ["workspace", "channel", "direct", "group"],
-    "workspaceFiles": ["MEMORY.md", "memory/**/*.md"],
-    "indexSessions": true
-  },
-  "mcp": {
-    "servers": {}
-  },
-  "otel": {
-    "enabled": false,
-    "endpoint": "http://192.168.1.27:4318",
-    "serviceName": "ooda-harness",
-    "headers": {}
-  },
-  "api": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 18900,
-    "socketPath": "~/.ooda/ooda.sock",
-    "token": "${OODA_API_TOKEN}"
-  }
+  ]
 }

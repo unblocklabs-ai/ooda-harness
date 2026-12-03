@@ -1,218 +1,288 @@
-import crypto from "node:crypto";
-import path from "node:path";
+import { randomUUID } from "node:crypto";
 import type {
-  BackendKind,
-  InboundImage,
-  OodaConfig,
-  Principal,
-  SessionRecord,
-  ThinkingLevel,
-  TurnEvent,
-  TurnResult,
-  TurnRunner,
-} from "../types.ts";
-import type { StateDb } from "../store/db.ts";
-import { HarnessEventBus } from "./events.ts";
+  DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
+  ObservationSink, OodaHostContext, OodaRunner, RunnerTurnResult,
+  SessionRecord, TurnEvent, WakeContext, WakeContribution, WakeContributor,
+} from "@unblocklabs/ooda-sdk";
+import type { StateDb, TurnCommitRequest } from "../store/db.ts";
+import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
+import type { ToolRegistry } from "../tools/registry.ts";
+import { matchesPrincipalList } from "../config.ts";
+import type { OodaConfig } from "../types.ts";
+import type { HarnessEventBus } from "./events.ts";
+import { buildSystemPrompt } from "./prompt.ts";
 import { KeyedQueue } from "./queue.ts";
 
-export interface DispatchTurnInput {
-  conversationKey: string;
-  prompt: string;
-  images?: InboundImage[];
-  principal: Principal;
-  backend?: BackendKind;
-  provider?: string;
-  model?: string;
-  thinkingLevel?: ThinkingLevel;
-  parentSessionId?: string | null;
-  title?: string | null;
-  systemPromptOverride?: string;
+export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> & {
+  parentSessionId?: string;
   onEvent?: (event: TurnEvent) => void;
-}
+  jobId?: string;
+};
 
-export interface MemoryRecallHook {
-  recallForPrompt(prompt: string, principal: Principal): Promise<string | null>;
+type MessageCommitted = Parameters<Parameters<OodaHostContext["onMessageCommitted"]>[0]>[0];
+type TurnEnded = Parameters<Parameters<OodaHostContext["onTurnEnded"]>[0]>[0];
+type ActiveRun = { runner: OodaRunner; abort: AbortController };
+
+async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
+  const deadlineMs = contributor.deadlineMs ?? 1_500;
+  const controller = new AbortController();
+  const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
+  try {
+    const cancelled = new Promise<null>((resolve) => {
+      cancel = () => resolve(null);
+      if (signal.aborted) cancel();
+      else signal.addEventListener("abort", cancel, { once: true });
+      if (deadlineMs > 0) timeout = setTimeout(() => controller.abort(), deadlineMs);
+    });
+    return await Promise.race([
+      cancelled,
+      Promise.resolve().then(() => signal.aborted ? null : contributor.contribute({ ...ctx, deadlineMs, signal })),
+    ]);
+  } catch (err) {
+    console.warn(`[wake:${contributor.id}]`, err);
+    return null;
+  } finally {
+    clearTimeout(timeout);
+    if (cancel) signal.removeEventListener("abort", cancel);
+  }
 }
 
 export class OodaEngine {
   readonly queue = new KeyedQueue();
-  private readonly runners = new Map<BackendKind, TurnRunner>();
-  private readonly activeAbort = new Map<string, AbortController>();
-  private readonly activeRunnerBySession = new Map<string, TurnRunner>();
-  private memoryHook: MemoryRecallHook | null = null;
-  readonly cfg: OodaConfig;
-  readonly db: StateDb;
-  readonly bus: HarnessEventBus;
+  private readonly runners = new Map<string, OodaRunner>();
+  private readonly contributors = new Map<string, WakeContributor>();
+  private readonly observers = new Map<string, ObservationSink>();
+  private readonly active = new Map<string, ActiveRun>();
+  private readonly pending = new Set<Promise<RunnerTurnResult>>();
+  private readonly cfg: OodaConfig;
+  private readonly db: StateDb;
+  private readonly transcripts: OodaTranscriptReader;
+  private readonly tools: ToolRegistry;
+  private readonly bus: HarnessEventBus;
+  private stopping = false;
 
-  constructor(cfg: OodaConfig, db: StateDb, bus: HarnessEventBus) {
+  constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry, bus: HarnessEventBus) {
     this.cfg = cfg;
     this.db = db;
+    this.transcripts = transcripts;
+    this.tools = tools;
     this.bus = bus;
   }
 
-  registerRunner(runner: TurnRunner): void {
-    this.runners.set(runner.kind, runner);
+  registerRunner(runner: OodaRunner): void {
+    if (this.runners.has(runner.id)) throw new Error(`Runner already registered: ${runner.id}`);
+    this.runners.set(runner.id, runner);
   }
 
-  setMemoryHook(hook: MemoryRecallHook): void {
-    this.memoryHook = hook;
-  }
-
-  getRunner(kind?: BackendKind): TurnRunner {
-    const resolved = kind ?? this.cfg.runtime.backend;
-    const runner = this.runners.get(resolved);
-    if (!runner) {
-      throw new Error(`No runner registered for backend "${resolved}"`);
+  registerWakeContributor(contributor: WakeContributor): void {
+    if (this.contributors.has(contributor.id)) throw new Error(`Wake contributor already registered: ${contributor.id}`);
+    if (contributor.deadlineMs !== undefined &&
+      (!Number.isInteger(contributor.deadlineMs) || contributor.deadlineMs < 0 || contributor.deadlineMs > 2_147_483_647)) {
+      throw new Error(`Invalid wake deadline: ${contributor.id}`);
     }
+    this.contributors.set(contributor.id, contributor);
+  }
+
+  registerObserver(observer: ObservationSink): void {
+    if (this.observers.has(observer.id)) throw new Error(`Observer already registered: ${observer.id}`);
+    this.observers.set(observer.id, observer);
+  }
+
+  observe(signal: ObservationSignal): void {
+    if (!this.observers.size) return;
+    setImmediate(() => {
+      for (const sink of this.observers.values()) {
+        void Promise.resolve().then(() => sink.offer(signal)).catch(() => {});
+      }
+    });
+  }
+
+  getRunner(id = this.cfg.runtime.backend): OodaRunner {
+    const runner = this.runners.get(id);
+    if (!runner) throw new Error(`No runner registered: ${id}`);
     return runner;
   }
 
-  getOrCreateSession(input: {
-    conversationKey: string;
-    principal: Principal;
-    backend?: BackendKind;
-    parentSessionId?: string | null;
-    title?: string | null;
-  }): SessionRecord {
-    const existing = this.db.getSessionByKey(input.conversationKey);
-    if (existing) {
-      return existing;
-    }
-    const sessionId = crypto.randomUUID();
-    const safeName = input.conversationKey.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 80);
-    const sessionFile = path.join(this.cfg.agent.sessionsDir, `${safeName}_${sessionId.slice(0, 8)}.jsonl`);
-    const now = Date.now();
-    const record: SessionRecord = {
-      sessionId,
-      conversationKey: input.conversationKey,
-      sessionFile,
-      backend: input.backend ?? this.cfg.runtime.backend,
-      nativeSessionId: null,
-      parentSessionId: input.parentSessionId ?? null,
-      channel: input.principal.channel,
-      channelId: input.principal.channelId ?? null,
-      threadTs: input.principal.threadTs ?? null,
-      chatType: input.principal.chatType ?? "channel",
-      title: input.title ?? null,
-      createdAt: now,
-      updatedAt: now,
-    };
-    this.db.upsertSession(record);
-    return record;
-  }
-
-  async runTurn(input: DispatchTurnInput): Promise<TurnResult> {
-    const session = this.getOrCreateSession({
-      conversationKey: input.conversationKey,
-      principal: input.principal,
-      backend: input.backend,
-      parentSessionId: input.parentSessionId,
-      title: input.title,
-    });
-
-    return this.queue.enqueue(input.conversationKey, async () => {
-      const backend = input.backend ?? session.backend ?? this.cfg.runtime.backend;
-      const runner = this.getRunner(backend);
-      const runId = `run_${crypto.randomUUID().slice(0, 12)}`;
-      const ac = new AbortController();
-      this.activeAbort.set(session.sessionId, ac);
-      this.activeRunnerBySession.set(session.sessionId, runner);
-
-      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
-      if (this.cfg.runtime.timeoutSec > 0) {
-        timeoutHandle = setTimeout(() => ac.abort(), this.cfg.runtime.timeoutSec * 1000);
-      }
-
-      this.bus.emit("turn.started", {
-        runId,
-        sessionId: session.sessionId,
-        conversationKey: input.conversationKey,
-        principal: input.principal,
+  commitIngress(input: IngestMessageInput, parentSessionId?: string): IngestCommitReceipt {
+    if (this.stopping) throw new Error("Engine is stopping");
+    const receipt = this.db.commitIngress(input, parentSessionId);
+    if (receipt.accepted && receipt.eventId && receipt.seq !== undefined) {
+      this.bus.emit("message.committed", {
+        ...receipt, eventId: receipt.eventId, seq: receipt.seq, sessionKey: input.sessionKey,
+        principal: input.principal, text: input.displayText ?? input.prompt,
       });
+    }
+    return receipt;
+  }
 
-      let prependContext: string | undefined;
-      if (this.memoryHook && this.cfg.memory.enabled && this.cfg.memory.autoRecall) {
-        try {
-          const recalled = await this.memoryHook.recallForPrompt(input.prompt, input.principal);
-          if (recalled) prependContext = recalled;
-        } catch (err) {
-          console.error("[memory] auto-recall error:", err);
-        }
-      }
+  onMessageCommitted(listener: (ev: MessageCommitted) => void | Promise<void>): () => void {
+    return this.bus.on("message.committed", listener);
+  }
 
-      try {
-        const result = await runner.runTurn({
-          sessionId: session.sessionId,
-          conversationKey: input.conversationKey,
-          runId,
-          prompt: input.prompt,
-          images: input.images,
-          principal: input.principal,
-          backend,
-          provider: input.provider ?? this.cfg.runtime.provider,
-          model: input.model,
-          thinkingLevel: input.thinkingLevel ?? this.cfg.runtime.thinkingLevel,
-          systemPromptOverride: input.systemPromptOverride,
-          prependContext,
-          signal: ac.signal,
-          onEvent: (event) => {
-            this.bus.emit("turn.event", { runId, sessionId: session.sessionId, event });
-            input.onEvent?.(event);
-          },
-        });
-        if (result.nativeSessionId) {
-          this.db.updateSessionNativeId(session.sessionId, result.nativeSessionId);
-        } else {
-          this.db.touchSession(session.sessionId);
-        }
-        this.bus.emit("turn.ended", { result, conversationKey: input.conversationKey });
-        return result;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        const failResult: TurnResult = {
-          runId,
-          sessionId: session.sessionId,
-          text: "",
-          backend,
-          model: input.model ?? this.cfg.runtime.model,
-          durationMs: 0,
-        };
-        this.bus.emit("turn.ended", {
-          result: failResult,
-          conversationKey: input.conversationKey,
-          error: errMsg,
-        });
-        throw err;
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle);
-        this.activeAbort.delete(session.sessionId);
-        this.activeRunnerBySession.delete(session.sessionId);
-      }
+  onTurnEnded(listener: (ev: TurnEnded) => void | Promise<void>): () => void {
+    return this.bus.on("turn.ended", listener);
+  }
+
+  runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
+    if (matchesPrincipalList(this.cfg.permissions.deny, input.principal)) return Promise.reject(new Error("Turn denied by permissions.deny"));
+    return this.enqueue(input.sessionKey, () => {
+      const receipt = this.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId);
+      return this.execute({ ...input, sessionId: receipt.sessionId }, receipt.seq, input.jobId);
     });
   }
 
-  async steer(sessionId: string, text: string): Promise<boolean> {
-    const runner = this.activeRunnerBySession.get(sessionId);
-    if (!runner) return false;
-    return runner.steer(sessionId, text);
+  dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {
+    const session = this.transcripts.getSession(input.sessionId);
+    if (!session || session.sessionKey !== input.sessionKey) return Promise.reject(new Error("Committed session not found"));
+    const ingressSeq = this.transcripts.findActiveIngress(input.sessionId, input.prompt, input.principal);
+    return this.enqueue(session.sessionKey, () => this.execute(input, ingressSeq, undefined, session.rewriteGeneration));
   }
 
-  async abort(sessionId: string): Promise<boolean> {
-    const ac = this.activeAbort.get(sessionId);
-    const runner = this.activeRunnerBySession.get(sessionId);
-    ac?.abort();
-    if (runner) {
-      return runner.abort(sessionId);
+  private enqueue(key: string, task: () => Promise<RunnerTurnResult>): Promise<RunnerTurnResult> {
+    if (this.stopping) return Promise.reject(new Error("Engine is stopping"));
+    const promise = this.queue.enqueue(key, () => {
+      if (this.stopping) throw new Error("Engine is stopping");
+      return task();
+    });
+    this.pending.add(promise);
+    void promise.then(() => this.pending.delete(promise), () => this.pending.delete(promise));
+    return promise;
+  }
+
+  private async execute(input: DispatchAcceptedTurnInput, ingressSeq?: number, jobId?: string, generation?: string): Promise<RunnerTurnResult> {
+    const window = this.cfg.runtime.recentEventLimit;
+    const snapshot = this.transcripts.readActiveBranch(input.sessionId, {
+      tail: true, forContext: true, beforeUserSeq: ingressSeq, limit: window > 0 ? window : undefined,
+    });
+    if (!snapshot || snapshot.session.sessionKey !== input.sessionKey) throw new Error("Committed session not found");
+    if (generation !== undefined && generation !== snapshot.rewriteGeneration) throw new Error("Session branch changed before dispatch");
+    const session: SessionRecord = snapshot.session;
+    const { sessionId, sessionKey, conversationId } = session;
+    const principal = input.principal;
+    const cfg = this.cfg;
+    if (matchesPrincipalList(cfg.permissions.deny, principal)) throw new Error("Turn denied by permissions.deny");
+    const lane = input.lane ?? session.lane;
+    const contextStrategy = input.contextStrategy ?? cfg.runtime.contextStrategyByLane?.[lane] ?? cfg.runtime.contextStrategy;
+    const runner = this.getRunner(input.runner);
+    if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
+      throw new Error(`Runner ${runner.id} does not support situated context`);
     }
-    return Boolean(ac);
+    const agentId = cfg.agent.id;
+    const runId = randomUUID();
+    const started = Date.now();
+    const abort = new AbortController();
+    const timeout = cfg.runtime.timeoutSec > 0 ? setTimeout(() => abort.abort(), cfg.runtime.timeoutSec * 1000) : undefined;
+    this.active.set(sessionId, { runner, abort });
+    const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
+    const turn = { agentId, runId, sessionId, lane, runner: runner.id };
+    let result: RunnerTurnResult | undefined;
+    let error: string | undefined;
+    const actions = new Map<string, ObservationSignal>();
+    let noReplyHint = false;
+    const publish = (event: TurnEvent) => {
+      if (event.type === "tool_end") {
+        actions.set(event.toolCallId, {
+          kind: "action", agentId, runId, sessionId, toolName: event.toolName, isError: event.isError,
+          disposition: "executed", durationMs: event.durationMs, timestampMs: Date.now(),
+        });
+      }
+      if (noReplyHint && event.type === "delta") return;
+      try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
+    };
+    try {
+      this.bus.emit("turn.started", { runId, sessionId, principal });
+      this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
+
+      const handle = contextStrategy === "append" && runner.capabilities.supportsNativeResume
+        ? this.db.getBackendHandle(sessionId, runner.id) : null;
+      const recentEvents = snapshot.events;
+      const wakeContext: WakeContext = {
+        agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
+        prompt: input.prompt, principal, recentEvents, deadlineMs: 0, signal: abort.signal,
+      };
+      const contributions = await Promise.all([...this.contributors.values()]
+        .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
+      abort.signal.throwIfAborted();
+      const systemPrompt = [
+        await buildSystemPrompt(cfg, principal),
+        ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
+      ].filter(Boolean).join("\n\n");
+      noReplyHint = contributions.some((item) => item?.noReplyHint);
+      abort.signal.throwIfAborted();
+      const req: TurnCommitRequest & { noReplyHint?: boolean } = {
+        agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
+        prompt: input.prompt, images: input.images, principal,
+        provider: cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
+        systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
+        recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
+        allowedToolNames: this.tools.available(principal, jobId), signal: abort.signal, onEvent: publish, noReplyHint,
+        commitContext: { rewriteGeneration: snapshot.rewriteGeneration, throughSeq: ingressSeq ?? snapshot.maxSeq },
+      };
+      result = await runner.runTurn(req);
+      if (result.runner !== runner.id) throw new Error(`Runner returned a different id: ${result.runner}`);
+      if (noReplyHint || result.text.trim() === "NO_REPLY") {
+        result = { ...result, noReply: true };
+      }
+      // The built-in Pi runner commits entry deltas and canonical events in one transaction.
+      if (runner.id !== "pi") this.db.finishTurn(req, result);
+      for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
+        if (!actions.has(toolCallId)) actions.set(toolCallId, {
+          kind: "action", agentId, sessionId, runId, toolName, isError, durationMs,
+          disposition: "executed", timestampMs: Date.now(),
+        });
+      }
+      this.observe({
+        kind: "model", agentId, runId, sessionId, runner: runner.id, model: result.model,
+        inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens,
+        cacheReadTokens: result.usage?.cacheReadTokens, cacheWriteTokens: result.usage?.cacheWriteTokens,
+        durationMs: result.durationMs, timestampMs: Date.now(),
+      });
+      return result;
+    } catch (err) {
+      error = err instanceof Error ? err.message : String(err);
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+      unScope?.();
+      this.active.delete(sessionId);
+      for (const action of actions.values()) this.observe(action);
+      const finalResult = result ?? {
+        runId, sessionId, runner: runner.id, text: "", model: input.model ?? cfg.runtime.model,
+        durationMs: Date.now() - started, aborted: abort.signal.aborted,
+      };
+      this.observe({
+        kind: "turn", phase: "end", ...turn, model: finalResult.model, isError: error !== undefined,
+        aborted: finalResult.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
+      });
+      this.bus.emit("turn.ended", { result: finalResult, sessionKey, principal, error });
+    }
   }
 
   isRunning(sessionId: string): boolean {
-    return this.activeRunnerBySession.has(sessionId);
+    return this.active.has(sessionId);
+  }
+
+  async steer(sessionId: string, text: string): Promise<boolean> {
+    return await this.active.get(sessionId)?.runner.steer(sessionId, text) ?? false;
+  }
+
+  async abort(sessionId: string): Promise<boolean> {
+    const active = this.active.get(sessionId);
+    if (!active) return false;
+    active.abort.abort();
+    await active.runner.abort(sessionId);
+    return true;
   }
 
   async dispose(): Promise<void> {
-    for (const ac of this.activeAbort.values()) ac.abort();
-    await Promise.allSettled(Array.from(this.runners.values()).map((r) => r.dispose()));
+    this.stopping = true;
+    await Promise.allSettled([...this.active.keys()].map((id) => this.abort(id)));
+    await Promise.allSettled(this.pending);
+    await Promise.allSettled([...this.runners.values()].map((runner) => runner.dispose()));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    await Promise.allSettled([...this.observers.values()].map((observer) => observer.dispose?.()));
+    this.observers.clear();
   }
 }

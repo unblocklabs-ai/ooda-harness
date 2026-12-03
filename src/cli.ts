@@ -2,10 +2,9 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { installLinuxDesktopLauncher } from "./browser/manager.ts";
 import { loadConfig } from "./config.ts";
 import { OodaDaemon } from "./daemon.ts";
-import type { BackendKind, CronDeliveryMode, CronPayloadKind, CronScheduleKind } from "./types.ts";
+import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind } from "./types.ts";
 
 function argValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -18,8 +17,12 @@ function checkBin(cmd: string): string | null {
   return res.status === 0 ? res.stdout.trim() : null;
 }
 
-async function cmdDoctor(configPathArg?: string): Promise<void> {
+async function cmdDoctor(configPathArg?: string, permissions = false): Promise<void> {
   const { config, configPath } = loadConfig(configPathArg);
+  if (permissions) {
+    console.log(JSON.stringify(config.permissions, null, 2));
+    return;
+  }
   const report = {
     nodeVersion: process.version,
     platform: process.platform,
@@ -40,14 +43,10 @@ async function cmdDoctor(configPathArg?: string): Promise<void> {
           ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
           : null),
     },
-    slackConfigured:
-      config.slack.enabled && Boolean(config.slack.botToken) && Boolean(config.slack.appToken),
+    plugins: config.plugins.filter((plugin) => plugin.enabled !== false).map(({ id, package: specifier }) => ({ id, package: specifier })),
     codexLbKeySet: Boolean(process.env.CODEX_LB_API_KEY),
     anthropicKeySet: Boolean(process.env.ANTHROPIC_API_KEY),
     geminiKeySet: Boolean(process.env.GEMINI_API_KEY),
-    browserMainProfile: config.browser.profiles[config.browser.defaultProfile]?.userDataDir ?? null,
-    mcpServers: Object.keys(config.mcp.servers),
-    otelEnabled: config.otel.enabled,
   };
   console.log(JSON.stringify(report, null, 2));
 }
@@ -67,24 +66,31 @@ async function cmdStatus(configPathArg?: string): Promise<void> {
 }
 
 async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
-  const prompt = args.filter((a) => !a.startsWith("--")).join(" ").trim() || argValue(args, "--prompt");
+  const values = new Set(["--runner", "--backend", "--model", "--session", "--prompt"]);
+  const positional: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    if (values.has(args[i])) i++;
+    else positional.push(args[i]);
+  }
+  const prompt = argValue(args, "--prompt") ?? positional.join(" ").trim();
   if (!prompt) {
     console.error("Usage: ooda chat [--backend pi|claude-cli|codex-cli] [--model <id>] [--session <key>] <prompt>");
     process.exit(1);
   }
-  const { config } = loadConfig(configPathArg);
-  const backend = argValue(args, "--backend") as BackendKind | undefined;
+  const { config, configPath } = loadConfig(configPathArg);
+  const backend = argValue(args, "--runner") ?? argValue(args, "--backend");
   const model = argValue(args, "--model");
   const sessionKey = argValue(args, "--session") ?? "cli:default";
 
-  const daemon = new OodaDaemon(config, { skipSlackStart: true });
+  const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   await daemon.start();
   try {
     const result = await daemon.engine.runTurn({
-      conversationKey: sessionKey,
+      sessionKey,
+      lane: "cli",
       prompt,
-      principal: { channel: "cli", userId: process.env.USER ?? "cli", chatType: "direct" },
-      backend,
+      principal: { medium: "cli", userId: process.env.USER ?? "cli", chatType: "direct" },
+      runner: backend,
       model,
       onEvent(ev) {
         if (ev.type === "delta") process.stdout.write(ev.text);
@@ -98,8 +104,8 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
 
 async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const sub = args[0] ?? "list";
-  const { config } = loadConfig(configPathArg);
-  const daemon = new OodaDaemon(config, { skipSlackStart: true });
+  const { config, configPath } = loadConfig(configPathArg);
+  const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {
     if (sub === "list") {
       console.log(JSON.stringify(daemon.cron.listJobs(true), null, 2));
@@ -112,6 +118,7 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
       const payloadKind = (argValue(args, "--payload-kind") ?? "agentTurn") as CronPayloadKind;
       const payloadText = argValue(args, "--payload") ?? "";
       const deliveryMode = (argValue(args, "--delivery") ?? "none") as CronDeliveryMode;
+      const deliveryMedium = argValue(args, "--medium") ?? null;
       const deliveryChannel = argValue(args, "--channel") ?? null;
       if (!payloadText) {
         console.error("--payload is required");
@@ -125,6 +132,7 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
         payloadText,
         deliveryMode,
         deliveryChannel,
+        deliveryMedium,
         createdBy: process.env.USER ?? "cli",
       });
       console.log(JSON.stringify(job, null, 2));
@@ -148,40 +156,6 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   }
 }
 
-async function cmdBrowser(args: string[], configPathArg?: string): Promise<void> {
-  const sub = args[0] ?? "status";
-  const { config } = loadConfig(configPathArg);
-  if (sub === "install-desktop") {
-    const file = await installLinuxDesktopLauncher(config);
-    console.log(JSON.stringify({ installed: file }, null, 2));
-    return;
-  }
-  const daemon = new OodaDaemon(config, { skipSlackStart: true });
-  try {
-    const tool = daemon.tools.get("browser");
-    if (!tool) {
-      console.error("Browser tool is disabled in config");
-      process.exit(1);
-    }
-    const res = await tool.execute(
-      { action: sub, profile: argValue(args, "--profile"), url: argValue(args, "--url") },
-      {
-        sessionId: "cli",
-        conversationKey: "cli:browser",
-        runId: "cli",
-        principal: { channel: "cli", chatType: "direct" },
-        workspace: config.agent.workspace,
-      },
-    );
-    for (const item of res.content) {
-      if (item.type === "text") console.log(item.text);
-      else console.log(`[image ${item.mimeType}, ${item.data.length} base64 chars]`);
-    }
-  } finally {
-    await daemon.stop();
-  }
-}
-
 async function main(): Promise<void> {
   const rawArgs = process.argv.slice(2);
   const configPathArg = argValue(rawArgs, "--config");
@@ -196,11 +170,10 @@ async function main(): Promise<void> {
   const cmd = filtered[0] ?? "help";
   const rest = filtered.slice(1);
 
-  if (cmd === "doctor") return cmdDoctor(configPathArg);
+  if (cmd === "doctor") return cmdDoctor(configPathArg, rest.includes("--permissions"));
   if (cmd === "status") return cmdStatus(configPathArg);
   if (cmd === "chat") return cmdChat(rest, configPathArg);
   if (cmd === "cron") return cmdCron(rest, configPathArg);
-  if (cmd === "browser") return cmdBrowser(rest, configPathArg);
   if (cmd === "init-config") {
     const target = path.resolve(rest[0] ?? "ooda.json");
     const example = path.resolve(import.meta.dirname, "../ooda.example.json");
@@ -216,11 +189,10 @@ async function main(): Promise<void> {
   console.log(`ooda-harness CLI
 
 Commands:
-  ooda doctor [--config path]            Check binaries, keys, config, and Chrome profile
+  ooda doctor [--permissions]          Check runtime configuration or show effective permissions
   ooda status [--config path]            Query running daemon /status
   ooda chat [--backend ...] <prompt>     Run a single turn locally (pi | claude-cli | codex-cli)
   ooda cron list|add|run [...]           Inspect, create, or trigger cron jobs
-  ooda browser status|start|install-desktop
   ooda init-config [ooda.json]           Copy ooda.example.json to target path`);
 }
 

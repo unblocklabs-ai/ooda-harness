@@ -1,0 +1,196 @@
+import { strict as assert } from "node:assert";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
+import type { TestContext } from "node:test";
+import type { IngestMessageInput, RunnerTurnRequest, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import { StateDb } from "../src/store/db.ts";
+import type { TurnCommitRequest } from "../src/store/db.ts";
+import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
+import { createEventTools } from "../src/tools/event-tools.ts";
+
+function fixture(t: TestContext) {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-store-"));
+  const db = new StateDb(path.join(dir, "ooda.db"));
+  const reader = new OodaTranscriptReader(db.dbPath, "test-agent");
+  t.after(() => {
+    reader.close();
+    db.close();
+    rmSync(dir, { recursive: true });
+  });
+  return { db, reader, dir };
+}
+
+const ingress: IngestMessageInput = {
+  eventKey: "msg-1", sessionKey: "chat", prompt: "The runners are running by the river.",
+  principal: { medium: "example-chat", accountId: "work", channelId: "C123", threadTs: "100.0",
+    chatType: "channel", userId: "U123", userName: "Ada", messageId: "1" },
+  occurredAt: 100,
+};
+
+test("ingress is durable and deduped across connections; a rolled-back claim can retry", (t) => {
+  const { db, reader } = fixture(t);
+  const other = new StateDb(db.dbPath);
+  const sqlite = new DatabaseSync(db.dbPath, { readOnly: true });
+  t.after(() => { other.close(); sqlite.close(); });
+  assert.equal(sqlite.prepare("PRAGMA journal_mode").get()?.journal_mode, "wal");
+
+  assert.throws(() => db.commitIngress(ingress, "unknown-parent"), /FOREIGN KEY/);
+  assert.equal(reader.getSessionByKey(ingress.sessionKey), null);
+  const accepted = other.commitIngress(ingress);
+  assert.equal(accepted.accepted, true);
+  assert.deepEqual(db.commitIngress({ ...ingress, sessionKey: "wrong-key" }), { ...accepted, accepted: false });
+  assert.equal(reader.getSessionByKey("wrong-key"), null);
+  const branch = reader.readActiveBranch(accepted.sessionId);
+  assert.equal(branch?.events[0].payload.text, ingress.prompt);
+  assert.equal(branch?.events[0].occurredAt, 100);
+  assert.equal(branch?.events[0].senderName, "Ada");
+  assert.equal(branch?.conversation.accountId, "work");
+  assert.equal(branch?.conversation.threadId, "100.0");
+  assert.deepEqual(reader.listSessions({ limit: 1, lane: "user", medium: "example-chat" }), [branch?.session]);
+});
+
+test("visible cursors page the selected branch, skip hidden events and reset after a rewrite", (t) => {
+  const { db, reader } = fixture(t);
+  const receipt = db.commitIngress(ingress);
+  const { sessionId } = receipt;
+  const root = reader.readActiveBranch(sessionId)!.events[0];
+  const hidden = db.appendEvent(sessionId, {
+    kind: "assistant", role: "assistant", visibility: { isHidden: true }, payload: { text: "hidden" },
+  });
+  const old = db.appendEvent(sessionId, { kind: "assistant", role: "assistant", payload: { text: "Abandoned" } });
+  const first = reader.readVisibleDelta({ sessionId, maxMessages: 1, maxBytes: Buffer.byteLength(JSON.stringify(root)) });
+  assert.deepEqual(first.events.map((event) => event.seq), [root.seq]);
+  assert.equal(first.cursor, "0:" + hidden.seq);
+  assert.equal(first.hasMore, true);
+  const bounded = reader.readVisibleDelta({ sessionId, cursor: first.cursor, maxBytes: 1 });
+  assert.equal(bounded.status, "unavailable");
+  assert.equal(bounded.cursor, first.cursor);
+  const second = reader.readVisibleDelta({ sessionId, cursor: first.cursor });
+  assert.deepEqual(second.events.map((event) => event.seq), [old.seq]);
+  assert.equal(second.hasMore, false);
+
+  const replacement = db.appendEvent(sessionId, {
+    parentEventId: root.eventId,
+    kind: "assistant", role: "assistant", payload: { text: "Selected" },
+  });
+  const selected = reader.readActiveBranch(sessionId)!;
+  assert.equal(selected.maxSeq, replacement.seq);
+  assert.notEqual(selected.rewriteGeneration, "0");
+  assert.deepEqual(selected.events.map((event) => event.eventId), [root.eventId, replacement.eventId]);
+  assert.deepEqual(reader.readVisibleDelta({ sessionId, cursor: second.cursor }), {
+    status: "reset", rewriteGeneration: selected.rewriteGeneration, cursor: selected.rewriteGeneration + ":0",
+    hasMore: true, events: [],
+  });
+  assert.deepEqual(reader.eventsSince({ sessionId, afterSeq: 1 }).map((event) => event.eventId),
+    [hidden.eventId, old.eventId, replacement.eventId]);
+  assert.deepEqual(reader.eventsSince({ afterObservedAt: root.observedAt, limit: 2 }).map((event) => event.eventId),
+    [hidden.eventId, old.eventId]);
+  assert.equal(reader.readVisibleDelta({ sessionId: "missing" }).status, "missing");
+});
+
+test("a failure committing canonical output rolls back the Pi entry delta", (t) => {
+  const { db, reader } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const req: RunnerTurnRequest = {
+    sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
+    agentId: "test-agent", runId: "atomic-test", lane: "user", contextStrategy: "append",
+    systemPrompt: "", wakeContextBlocks: [],
+  };
+  assert.throws(() => db.finishTurn(req, {
+    runId: req.runId, sessionId, text: "not committed", model: "test-model", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
+  }, {
+    header: { type: "session" }, entries: [{ id: "entry-1" }], activeLeafId: "entry-1",
+    events: [
+      { kind: "assistant", role: "assistant", payload: { text: "not committed" } },
+      { kind: "assistant", role: "assistant", payload: {}, parentEventId: "missing-event" },
+    ],
+  }), /FOREIGN KEY/);
+  assert.equal(db.loadPiSession(sessionId), null);
+  assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+  assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map((event) => event.payload.text), [ingress.prompt]);
+});
+
+test("resume coverage cannot skip a concurrent ingress or survive a branch rewrite", (t) => {
+  const { db, reader } = fixture(t);
+  const first = db.commitIngress(ingress);
+  const { sessionId, conversationId } = first;
+  const finish = (runner: string, throughSeq: number, runId: string) => {
+    const req: TurnCommitRequest = {
+      sessionId, conversationId, runId, sessionKey: ingress.sessionKey, prompt: ingress.prompt,
+      principal: ingress.principal, agentId: "test-agent", lane: "user", contextStrategy: "append",
+      systemPrompt: "", wakeContextBlocks: [], commitContext: { rewriteGeneration: "0", throughSeq },
+    };
+    db.finishTurn(req, { runId, sessionId, runner, text: runId, nativeHandleId: runner, model: "test-model", durationMs: 0 });
+  };
+  finish("claude-cli", first.seq!, "claude output");
+  const queued = db.commitIngress({ ...ingress, eventKey: "msg-2", prompt: "queued", principal: { ...ingress.principal, messageId: "2" } });
+  finish("codex-cli", first.seq!, "codex output");
+  assert.equal(db.getBackendHandle(sessionId, "codex-cli"), null);
+  assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, "claude-cli");
+  assert.equal(reader.findActiveIngress(sessionId, "reformatted", { ...ingress.principal, messageId: "2" }), queued.seq);
+  assert.ok(queued.eventId && queued.seq);
+  db.setActiveLeaf(sessionId, queued.eventId);
+  assert.throws(() => finish("codex-cli", queued.seq!, "stale output"), /branch changed/);
+  assert.equal(db.getBackendHandle(sessionId, "claude-cli"), null);
+  assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), [ingress.prompt, "claude output", "queued"]);
+});
+
+test("L2 tools read canonical metadata, ranked FTS and verbatim ranges without accepting writes", async (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const reply = db.appendEvent(sessionId, {
+    kind: "assistant", role: "assistant", payload: { text: "Moss on the gravel.", structured: { exact: [1, "é"] } },
+    occurredAt: 200,
+  });
+  const { tools, close } = createEventTools(db.dbPath);
+  t.after(close);
+  const context: ToolCallContext = {
+    agentId: "test-agent", sessionId, sessionKey: ingress.sessionKey, conversationId,
+    runId: "run", principal: ingress.principal, lane: "user", workspace: dir,
+  };
+  const exec = (name: string, params: Record<string, unknown>) => tools.find((tool) => tool.name === name)!.execute(params, context);
+
+  const list = await exec("events_list", { medium: "example-chat", chatType: "channel" });
+  assert.deepEqual(list.details?.sessions, [{
+    sessionId, sessionKey: "chat", title: null, lane: "user", medium: "example-chat",
+    chatType: "channel", eventCount: 2, firstOccurredAt: 100, lastOccurredAt: 200,
+  }]);
+  const search = await exec("events_search", { query: "run", sessionId });
+  assert.deepEqual(JSON.parse(search.content[0].type === "text" ? search.content[0].text : "{}").matches.map(
+    ({ rank, ...row }: { rank: number; [key: string]: unknown }) => ({ ...row, ranked: rank < 0 })),
+  [{ session_id: sessionId, seq: 1, occurred_at: 100, sender_name: "Ada",
+    snippet: "The runners are [running] by the river.", ranked: true }]);
+  const read = await exec("events_read", { sessionId, fromSeq: 2, toSeq: 2 });
+  assert.deepEqual(JSON.parse(read.content[0].type === "text" ? read.content[0].text : "{}").events, [reply]);
+
+  const select = "/* aggregate */ SELECT c.medium, COUNT(*) AS n FROM conversations c JOIN sessions s USING (conversation_id) JOIN events e USING (session_id);";
+  assert.deepEqual((await exec("events_query", { sql: select })).details?.rows, [{ medium: "example-chat", n: 2 }]);
+  assert.deepEqual((await exec("events_query", { sql: "SELECT 'a;b' AS text" })).details?.rows, [{ text: "a;b" }]);
+  for (const sql of [
+    "UPDATE events SET payload_json = '{}'",
+    "PRAGMA query_only = OFF",
+    "ATTACH DATABASE ':memory:' AS other",
+    "SELECT 1; DELETE FROM events",
+    "SELECT * FROM main.[pi_entries]",
+    "SELECT * FROM pragma_table_info('events')",
+  ]) {
+    const result = await exec("events_query", { sql });
+    assert.equal(result.isError, true, sql);
+    assert.match(result.content[0].type === "text" ? result.content[0].text : "", /Only a single SELECT|SQL may only read/);
+  }
+  assert.deepEqual((await exec("events_query", { sql: select })).details?.rows, [{ medium: "example-chat", n: 2 }]);
+});
+
+test("opening an old pilot database refuses migration without discarding it", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-pilot-"));
+  const dbPath = path.join(dir, "ooda.db");
+  const sqlite = new DatabaseSync(dbPath);
+  t.after(() => { sqlite.close(); rmSync(dir, { recursive: true }); });
+  sqlite.exec("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, conversation_key TEXT); INSERT INTO sessions VALUES ('old', 'keep');");
+  assert.throws(() => new StateDb(dbPath), /legacy schema.*fresh stateDir/);
+  assert.equal(sqlite.prepare("SELECT conversation_key FROM sessions WHERE session_id = 'old'").get()?.conversation_key, "keep");
+  assert.equal(sqlite.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'conversations'").get(), undefined);
+});

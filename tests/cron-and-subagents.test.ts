@@ -13,28 +13,45 @@ import { StateDb } from "../src/store/db.ts";
 import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
-import type { ToolCallContext, TurnRequest, TurnResult, TurnRunner } from "../src/types.ts";
+import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
+import type { OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
 async function fixture(t: TestContext) {
   const workspace = await mkdtemp(join(tmpdir(), "ooda-cron-child-test-"));
   const cfg = defaultConfig();
   cfg.agent.workspace = workspace;
-  cfg.agent.sessionsDir = workspace;
+  cfg.agent.stateDir = workspace;
+  cfg.agent.bootstrapFiles = [];
+  cfg.runtime.backend = "fixture";
   cfg.cron.heartbeat.enabled = false;
-  const db = new StateDb(":memory:");
+  const db = new StateDb(join(workspace, "ooda.db"));
+  const transcripts = new OodaTranscriptReader(db.dbPath, cfg.agent.id);
+  const registry = new ToolRegistry(cfg);
   const bus = new HarnessEventBus();
-  const engine = new OodaEngine(cfg, db, bus);
+  const engine = new OodaEngine(cfg, db, transcripts, registry, bus);
   const subagents = new SubagentManager(cfg, db, engine, bus);
   const requests: TurnRequest[] = [];
   const steering: Array<[string, string]> = [];
   const aborts: string[] = [];
   let respond = async (_req: TurnRequest): Promise<{ text: string; aborted?: boolean }> => ({ text: "Agent output" });
-  const runner: TurnRunner = {
-    kind: "pi",
+  const runner: OodaRunner = {
+    id: "fixture",
+    capabilities: { supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: true,
+      enforcesHarnessToolList: true, supportsImages: false },
     async runTurn(req): Promise<TurnResult> {
       requests.push(req);
-      return { runId: req.runId, sessionId: req.sessionId, backend: "pi", model: req.model ?? cfg.runtime.model,
-        durationMs: 0, ...await respond(req) };
+      let stop: (() => void) | undefined;
+      try {
+        const cancelled = new Promise<{ text: string; aborted: true }>((resolve) => {
+          stop = () => resolve({ text: "", aborted: true });
+          if (req.signal?.aborted) stop();
+          else req.signal?.addEventListener("abort", stop, { once: true });
+        });
+        return { runId: req.runId, sessionId: req.sessionId, runner: "fixture", model: req.model ?? cfg.runtime.model,
+          durationMs: 0, ...await Promise.race([respond(req), cancelled]) };
+      } finally {
+        if (stop) req.signal?.removeEventListener("abort", stop);
+      }
     },
     async steer(sessionId, text) { steering.push([sessionId, text]); return true; },
     async abort(sessionId) { aborts.push(sessionId); return true; },
@@ -42,16 +59,15 @@ async function fixture(t: TestContext) {
   };
   engine.registerRunner(runner);
   const deliveries: Array<[string, string, string | undefined]> = [];
-  const scheduler = new CronScheduler(cfg, db, engine, bus, (channel, text, threadTs) => {
-    deliveries.push([channel, text, threadTs]);
+  const scheduler = new CronScheduler(cfg, db, engine, bus, async (job, _run, text) => {
+    deliveries.push([job.deliveryChannel!, text, job.deliveryThreadTs ?? undefined]);
   });
-  const registry = new ToolRegistry();
   registry.registerMany(createCronTools(scheduler, cfg));
-  registry.registerMany(createSubagentAndSessionTools(subagents, engine, db, cfg));
-  const principal = { channel: "slack", channelId: "C1", threadTs: "102.1", userId: "alice", chatType: "channel" } as const;
-  const parent = engine.getOrCreateSession({ conversationKey: "slack:C1:102.1", principal, title: "Launch planning" });
-  const ctx: ToolCallContext = { sessionId: parent.sessionId, conversationKey: parent.conversationKey,
-    runId: "parent-turn", workspace, principal };
+  registry.registerMany(createSubagentAndSessionTools(subagents, engine, transcripts, cfg));
+  const principal = { medium: "slack", channelId: "C1", threadTs: "102.1", userId: "alice", chatType: "channel" } as const;
+  const parent = db.ensureSession({ sessionKey: "slack:C1:102.1", principal, title: "Launch planning" });
+  const ctx: ToolCallContext = { sessionId: parent.sessionId, sessionKey: parent.sessionKey,
+    runId: "parent-turn", workspace, principal, agentId: cfg.agent.id, lane: "user", conversationId: parent.conversationId };
   const call = (name: string, params: Record<string, unknown>, userId = "alice") =>
     registry.execute(name, params, { ...ctx, principal: { ...principal, userId } });
   t.after(async () => {
@@ -60,6 +76,8 @@ async function fixture(t: TestContext) {
     await Promise.all(live.map((child) => subagents.kill(child.runId)));
     await Promise.all(live.map((child) => subagents.wait(child.runId, 1000)));
     await engine.dispose();
+    await scheduler.drain();
+    transcripts.close();
     db.close();
     await rm(workspace, { recursive: true, force: true });
   });
@@ -88,10 +106,11 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
     assert.equal(job.nextRunAt, now + seconds * 1000);
   }
   const pending = gate();
-  f.setResponse(async () => { await pending.done; return { text: "Shipped" }; });
+  const entered = gate();
+  f.setResponse(async () => { entered.release(); await pending.done; return { text: "Shipped" }; });
   const at = new Date(now + 1000).toISOString();
   const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "at", scheduleExpr: at,
-    backend: "pi", model: "release-model", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
+    runner: "fixture", model: "release-model", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
   assert.equal(job.nextRunAt, Date.parse(at));
   const completion = new Promise<void>((resolve) => {
     f.bus.on("cron.reconciled", ({ jobs }) => {
@@ -102,13 +121,13 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   t.mock.timers.tick(900);
   assert.equal(f.scheduler.listRuns(job.id).length, 0);
   t.mock.timers.tick(100);
-  await nextTick();
+  await entered.done;
   t.mock.timers.tick(500);
   await assert.rejects(f.scheduler.runNow(job.id), /already running/);
   const [running] = f.scheduler.listRuns(job.id);
   assert.equal(running.status, "running");
   assert.equal(f.requests.length, 1);
-  assert.equal(f.requests[0].conversationKey, `cron:${job.id}:${running.id}`);
+  assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${running.id}`);
   assert.equal(f.requests[0].model, "release-model");
   assert.equal(f.requests[0].principal.chatType, "channel");
   pending.release();
@@ -139,7 +158,8 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
   t.mock.timers.enable({ apis: ["Date", "setInterval"], now });
   f.cfg.cron.pollIntervalMs = 100;
   const pending = gate();
-  f.setResponse(async () => { await pending.done; return { text: "Finished" }; });
+  const entered = gate();
+  f.setResponse(async () => { entered.release(); await pending.done; return { text: "Finished" }; });
   const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1s", payloadKind: "agentTurn",
     payloadText: "Check this thread", sessionTarget: f.parent.sessionId });
   const ended = gate();
@@ -148,14 +168,14 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
   });
   f.scheduler.start();
   t.mock.timers.tick(1000);
-  await nextTick();
+  await entered.done;
   t.mock.timers.tick(1400);
   pending.release();
   await ended.done;
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 3000);
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].sessionId, f.parent.sessionId);
-  assert.equal(f.requests[0].conversationKey, f.parent.conversationKey);
+  assert.equal(f.requests[0].sessionKey, f.parent.sessionKey);
 });
 
 test("heartbeat skips missing and comments-only files, runs real instructions, and uses the configured timer file", { timeout: 5000 }, async (t) => {
@@ -171,10 +191,10 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   f.setResponse(async () => ({ text: " HEARTBEAT_OK\n" }));
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
   assert.equal(f.requests[0].prompt, "Check the queue");
-  assert.equal(f.requests[0].conversationKey, `cron:${job.id}:main`);
+  assert.equal(f.requests[0].sessionKey, `cron:${job.id}:main`);
   assert.deepEqual(f.deliveries, []);
 
-  f.cfg.cron.heartbeat = { enabled: true, everySec: 1, file: "custom-heartbeat.md", targetChannel: "C3" };
+  f.cfg.cron.heartbeat = { enabled: true, everySec: 1, file: "custom-heartbeat.md", targetChannel: "C3", targetMedium: "test" };
   await writeFile(join(f.cfg.agent.workspace, f.cfg.cron.heartbeat.file), "Check the custom checklist");
   const ready = gate();
   f.setResponse(async () => { ready.release(); return { text: "Custom check passed" }; });
@@ -213,15 +233,15 @@ test("cron aliases share open defaults and enforce tightened management, command
   assert.equal((await f.call("cron", { ...add, ...agent, id: "owned", createdBy: "bob" })).isError, false);
   assert.equal(f.scheduler.getJob("owned")?.createdBy, "alice");
   await rejects("cron", { action: "update", id: "owned", ...shell }, /allowCommandPayload/);
-  await rejects("automations", { action: "update", id: "owned", name: "Hijack" }, /manageAll/, "bob");
-  await rejects("cron", { action: "remove", id: "owned" }, /manageAll/, "bob");
+  await rejects("automations", { action: "update", id: "owned", name: "Hijack" }, /access denied/, "bob");
+  await rejects("cron", { action: "remove", id: "owned" }, /access denied/, "bob");
   assert.equal((await f.call("cron", { action: "update", id: "owned", name: "Updated" })).isError, false);
   assert.equal(f.scheduler.getJob("owned")?.name, "Updated");
   assert.equal((await f.call("cron", { action: "remove", id: "owned" })).details?.removed, true);
   assert.equal((await f.call("automations", { ...add, ...shell, id: "ops" }, "bob")).isError, false);
-  await rejects("cron", { action: "run", id: "ops", ...agent }, /allowCommandPayload/);
+  await rejects("cron", { action: "run", id: "ops", ...agent }, /access denied/);
   const scheduled = await f.registry.execute("cron", { ...add, ...shell }, {
-    ...f.ctx, principal: { channel: "cron", userId: "alice" },
+    ...f.ctx, principal: { medium: "cron", userId: "alice", chatType: "internal" },
   });
   assert.equal(scheduled.isError, true);
   assert.equal(f.requests.length, 0);
@@ -256,10 +276,12 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const queuedId = third.details?.runId;
   assert.ok(typeof runId === "string");
   assert.equal(typeof childSessionId, "string");
+  await nextTick();
   assert.equal(first.details?.status, "running");
   assert.equal(second.details?.status, "running");
   assert.equal(spawned.length, 3);
   assert.equal(spawned[0].child.parentSessionId, f.parent.sessionId);
+  await nextTick();
   assert.deepEqual(f.requests.map((req) => req.prompt), ["hold"]);
   assert.equal(f.requests[0].model, "child-model");
   assert.equal(f.requests[0].principal.chatType, "channel");
@@ -306,39 +328,31 @@ test("zero child concurrency limit admits multiple active turns", { timeout: 500
   }
 });
 
-test("session tools read Pi JSONL, search old messages and metadata, and send prompts to persisted keys", { timeout: 5000 }, async (t) => {
+test("session tools read the canonical branch, find old messages, and queue follow-ups by session key", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const { parent } = f;
-  const timestamp = "2026-01-15T14:30:00.000Z";
-  const messages = Array.from({ length: 65 }, (_, i) => ({ type: "message", id: `u${i}`, parentId: i ? `u${i - 1}` : null,
-    timestamp, message: { role: "user", content: i ? `Prompt ${i}` : "Find the aubergine rollout", timestamp: 10 } }));
-  const entries = [{ type: "session", version: 3, id: parent.sessionId, cwd: f.cfg.agent.workspace, timestamp }, ...messages,
-    { type: "model_change", id: "m1", parentId: "u64", timestamp, provider: "custom", modelId: "latest-model" },
-    { type: "message", id: "a1", parentId: "m1", timestamp, message: { role: "assistant", model: "latest-model",
-      content: [{ type: "text", text: "Checking" }, { type: "toolCall", name: "lookup", arguments: { topic: "rollout" } }] } },
-    { type: "message", id: "t1", parentId: "a1", timestamp,
-      message: { role: "toolResult", toolName: "lookup", content: [{ type: "text", text: "Ready" }] } }];
-  await writeFile(parent.sessionFile, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n{unfinished");
+  for (let i = 0; i < 65; i++) {
+    f.db.commitIngress({ eventKey: `event:${i}`, sessionKey: parent.sessionKey,
+      prompt: i ? `Prompt ${i}` : "Find the aubergine rollout", principal: f.ctx.principal });
+  }
   const history = await f.call("sessions_history", { limit: 60 });
   assert.ok(Array.isArray(history.details?.entries));
   assert.equal(history.details.entries.length, 60);
-  assert.deepEqual(history.details.entries.at(-1), { role: "tool", toolName: "lookup", text: "Ready", timestamp });
-  assert.deepEqual(history.details.entries.at(-2)?.toolCalls, [{ name: "lookup", arguments: { topic: "rollout" } }]);
+  assert.equal(history.details.entries.at(-1)?.payload.text, "Prompt 64");
   const search = await f.call("sessions_search", { query: "AUBERGINE", limit: 1 });
-  assert.deepEqual(search.details?.results, [{ session: parent, matchedMetadata: false,
-    entries: [{ role: "user", text: "Find the aubergine rollout", timestamp }] }]);
+  assert.match(JSON.stringify(search.details?.results), /Find the aubergine rollout/);
   const metadata = await f.call("sessions_search", { query: "launch planning" });
-  assert.deepEqual(metadata.details?.results, [{ session: parent, matchedMetadata: true, entries: [] }]);
+  assert.match(JSON.stringify(metadata.details?.results), /"matchedMetadata":true/);
   const list = await f.call("sessions_list", { channel: "slack", limit: 1 });
-  assert.deepEqual(list.details?.sessions, [{ ...parent, running: false }]);
+  assert.match(JSON.stringify(list.details?.sessions), new RegExp(parent.sessionId));
   const pending = gate();
   f.setResponse(async () => { await pending.done; return { text: "Sent" }; });
   try {
-    const send = await f.call("sessions_send", { conversationKey: parent.conversationKey, text: "Follow up" });
+    const send = await f.call("sessions_send", { sessionKey: parent.sessionKey, text: "Follow up" });
     assert.equal(send.details?.status, "queued");
+    await nextTick();
     const status = await f.call("session_status", {});
     assert.equal(status.details?.running, true);
-    assert.equal(status.details?.model, "latest-model");
     assert.equal(status.details?.childCount, 0);
     assert.equal(f.requests[0].prompt, "Follow up");
     assert.equal(f.requests[0].sessionId, parent.sessionId);

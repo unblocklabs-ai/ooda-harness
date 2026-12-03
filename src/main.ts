@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { loadConfig } from "./config.ts";
 import { OodaDaemon } from "./daemon.ts";
 
@@ -19,8 +20,7 @@ async function main(): Promise<void> {
       backend: config.runtime.backend,
       model: config.runtime.model,
       configPath,
-      tools: daemon.tools.names().length,
-      slackEnabled: Boolean(daemon.slack),
+      tools: daemon.tools.list().length,
       apiPort: bound.apiPort,
       apiSocket: bound.apiSocket,
       pid: process.pid,

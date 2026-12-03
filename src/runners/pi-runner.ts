@@ -1,24 +1,73 @@
 import {
   createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentSession, ExtensionFactory } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import type { OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { Type } from "typebox";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { buildSystemPrompt } from "../core/prompt.ts";
-import type { StateDb } from "../store/db.ts";
+import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import type { OodaConfig, TurnRequest, TurnResult, TurnRunner } from "../types.ts";
-import { wireTools } from "./mcp-bridge.ts";
+import type { OodaConfig } from "../types.ts";
+
+function contentText(parts: readonly { type: string }[]): string {
+  return parts.flatMap((part) => part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("");
+}
+
+function recordEntries(entries: SessionEntry[], req: RunnerTurnRequest, noReply: boolean): CanonicalEventInput[] {
+  const events: CanonicalEventInput[] = [];
+  let seenPrompt = false;
+  for (const entry of entries) {
+    const changed = { runId: req.runId, occurredAt: Date.parse(entry.timestamp) };
+    if (entry.type === "compaction") {
+      events.push({ ...changed, kind: "compaction", role: "system", trustTier: "internal",
+        visibility: { isSynthetic: true }, payload: { text: entry.summary, entry } });
+      continue;
+    }
+    if (entry.type !== "message") continue;
+    const { message } = entry;
+    if (message.role === "user") {
+      if (!seenPrompt) { seenPrompt = true; continue; } // Durable ingress already owns this message.
+      const text = typeof message.content === "string" ? message.content : contentText(message.content);
+      events.push({ ...changed, kind: "user", role: "user", trustTier: req.principal.trustTier ?? "external_untrusted",
+        senderId: req.principal.userId, senderName: req.principal.userName, payload: { text, message } });
+    } else if (message.role === "assistant") {
+      const text = contentText(message.content);
+      if (text || !message.content.some((part) => part.type === "toolCall")) {
+        events.push({ ...changed, kind: "assistant", role: "assistant", trustTier: "internal",
+          visibility: { display: text, isHidden: noReply || text.trim() === "NO_REPLY" || !text || message.stopReason === "error" },
+          payload: { text, message } });
+      }
+      for (const part of message.content) if (part.type === "toolCall") {
+        events.push({ ...changed, kind: "tool_call", role: "assistant", trustTier: "internal",
+          visibility: { sourceTool: part.name }, searchableText: part.name,
+          payload: { toolCallId: part.id, toolName: part.name, args: part.arguments } });
+      }
+    } else if (message.role === "toolResult") {
+      events.push({ ...changed, kind: "tool_result", role: "tool", trustTier: "tool_output",
+        visibility: { sourceTool: message.toolName },
+        payload: { toolCallId: message.toolCallId, toolName: message.toolName, text: contentText(message.content), message } });
+    }
+  }
+  return events;
+}
 
 interface ActiveTurn {
   controller: AbortController;
   session?: AgentSession;
-  done: Promise<TurnResult>;
+  done: Promise<RunnerTurnResult>;
 }
 
-export class PiRunner implements TurnRunner {
-  readonly kind = "pi";
+type PiTurnRequest = TurnCommitRequest & { noReplyHint?: boolean };
+
+export class PiRunner implements OodaRunner {
+  readonly id = "pi";
+  readonly capabilities = {
+    supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: true,
+    enforcesHarnessToolList: true, supportsImages: true,
+  };
   private readonly active = new Map<string, ActiveTurn>();
   private runtime?: { providers: OodaConfig["runtime"]["providers"]; value: Promise<ModelRuntime> };
   private fleet?: { url: string; text: string; expires: number; pending?: Promise<string> };
@@ -79,7 +128,7 @@ export class PiRunner implements TurnRunner {
     })();
   }
 
-  async runTurn(req: TurnRequest): Promise<TurnResult> {
+  async runTurn(req: PiTurnRequest): Promise<RunnerTurnResult> {
     if (this.disposed) throw new Error("Pi runner is disposed");
     if (this.active.has(req.sessionId)) throw new Error(`Pi turn already active for ${req.sessionId}`);
     const controller = new AbortController();
@@ -93,19 +142,17 @@ export class PiRunner implements TurnRunner {
     }
   }
 
-  private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
+  private async execute(req: PiTurnRequest, signal: AbortSignal): Promise<RunnerTurnResult> {
     const started = Date.now();
     const { agent, runtime: settings } = this.cfg;
     const modelId = req.model ?? settings.model;
-    const result = (text: string): TurnResult => ({
-      runId: req.runId, sessionId: req.sessionId, backend: this.kind, model: modelId,
+    const result = (text: string): RunnerTurnResult => ({
+      runId: req.runId, sessionId: req.sessionId, runner: this.id, model: modelId,
       text, durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
     });
     if (signal.aborted) return result("");
     const record = this.db.getSessionById(req.sessionId);
     if (!record) throw new Error(`Unknown session: ${req.sessionId}`);
-    const basePrompt = await buildSystemPrompt(this.cfg, req.principal, req.systemPromptOverride);
-    if (signal.aborted) return result("");
     if (!this.runtime || !isDeepStrictEqual(this.runtime.providers, settings.providers)) {
       this.runtime = { providers: settings.providers, value: this.createRuntime(settings.providers) };
     }
@@ -122,38 +169,68 @@ export class PiRunner implements TurnRunner {
       if (!model) throw new Error(`Unknown Pi model: ${provider}/${modelId}`);
       const fleet = await this.fleetPrompt(agent.fleetPromptUrl);
       if (signal.aborted) return result("");
-      const systemPrompt = [basePrompt, fleet].filter(Boolean).join("\n\n");
+      const systemPrompt = [req.systemPrompt, fleet].filter(Boolean).join("\n\n");
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory();
-      // Pi 1.6+ preserves an explicit path even if the file doesn't exist yet.
-      const sessionManager = SessionManager.open(record.sessionFile, undefined, workspace);
+      const situated = req.contextStrategy === "situated";
+      const saved = !situated && req.nativeHandleId ? this.db.loadPiSession(req.sessionId) : null;
+      // SQLite owns these bytes; Pi's current SDK owns the native entry format.
+      const sessionManager = SessionManager.inMemory(workspace, { id: req.sessionId },
+        saved ? [saved.header, ...saved.entries] as FileEntry[] : undefined);
+      if (saved?.activeLeafId) sessionManager.branch(saved.activeLeafId);
+      else if (saved) sessionManager.resetLeaf();
+      const beforeCount = sessionManager.getEntryCount();
+      const missedHistory = req.recentEvents?.flatMap((event) =>
+        (!saved || event.seq > (req.coveredThroughSeq ?? 0)) && typeof event.payload.text === "string"
+          ? [{ role: event.role, text: event.payload.text }] : []) ?? [];
+      const context = [...req.wakeContextBlocks,
+        ...(missedHistory.length ? [`Recent transcript (context only):\n${JSON.stringify(missedHistory)}`] : [])].filter(Boolean).join("\n\n");
       const turnExtension: ExtensionFactory = (pi) => {
         pi.on("before_agent_start", (event) => {
           event.systemPromptOptions.customPrompt = systemPrompt;
-          return req.prependContext ? { message: { customType: "ooda-context", content: req.prependContext, display: false } } : undefined;
+          return context ? { message: { customType: "ooda-context", content: context, display: false } } : undefined;
         });
+        for (const tool of this.tools.list(req.allowedToolNames)) {
+          const prefix = "ooda_tool_";
+          const name = /^[A-Za-z0-9_-]{1,64}$/.test(tool.name) && !tool.name.startsWith(prefix) ? tool.name :
+            `${prefix}${tool.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 29)}_${createHash("sha256").update(tool.name).digest("hex").slice(0, 24)}`;
+          pi.registerTool({
+            name, label: tool.label, description: tool.description,
+            // Pi 1.7 validates arbitrary JSON Schema with pi-schema. Unsafe only supplies TypeBox's static type.
+            parameters: Type.Unsafe<Record<string, unknown>>(tool.parameters),
+            execute: async (_toolCallId, args, toolSignal) => {
+              const output = await this.tools.execute(tool.name, args, {
+                agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
+                runId: req.runId, lane: req.lane, principal: req.principal, workspace,
+                signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
+              });
+              if (output.isError) throw new Error(contentText(output.content) || `Tool ${tool.name} failed`);
+              return { content: output.content, details: output.details ?? {} };
+            },
+          });
+        }
       };
       const resourceLoader = new DefaultResourceLoader({
-        cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true,
-        additionalSkillPaths: agent.skillsDirs,
-        extensionFactories: [wireTools(this.tools).createPiExtension(() => ({
-          sessionId: req.sessionId, conversationKey: req.conversationKey, runId: req.runId,
-          principal: req.principal, workspace, signal,
-        })), turnExtension],
+        cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noSkills: true,
+        disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
+        extensionFactories: [turnExtension],
       });
       await resourceLoader.reload();
       if (signal.aborted) return result("");
       ({ session } = await createAgentSession({
         cwd: workspace, agentDir, modelRuntime: runtime, model, settingsManager, sessionManager, resourceLoader,
+        noTools: "builtin",
         thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
         sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
       }));
+      if (situated) session.setAutoCompactionEnabled(false);
       const turn = this.active.get(req.sessionId);
       if (turn) turn.session = session;
       if (signal.aborted) return result("");
       signal.addEventListener("abort", abort, { once: true });
-      const toolStarts = new Map<string, number>();
+      const toolStarts = new Map<string, { time: number; args: Record<string, unknown> }>();
+      const toolCalls: RunnerRecordedToolCall[] = [];
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       const messages: string[] = [];
       let providerError: string | undefined;
@@ -178,24 +255,38 @@ export class PiRunner implements TurnRunner {
             break;
           }
           case "tool_execution_start":
-            toolStarts.set(event.toolCallId, Date.now());
+            toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args });
             req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args });
             break;
-          case "tool_execution_end":
+          case "tool_execution_end": {
+            const started = toolStarts.get(event.toolCallId);
+            const durationMs = started ? Date.now() - started.time : 0;
+            const summary = contentText(event.result.content);
+            toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
+              args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
             req.onEvent?.({
               type: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError,
-              durationMs: Date.now() - (toolStarts.get(event.toolCallId) ?? Date.now()),
+              durationMs, summary,
             });
             toolStarts.delete(event.toolCallId);
             break;
+          }
         }
       });
       await session.prompt(req.prompt, {
         images: req.images?.map((image) => ({ type: "image", ...image })),
         expandPromptTemplates: false,
       });
+      const entries = sessionManager.getEntries().slice(beforeCount);
+      const noReply = req.noReplyHint === true || messages.join("\n\n").trim() === "NO_REPLY";
+      const final = { ...result(messages.join("\n\n")), usage, noReply, toolCalls,
+        nativeHandleId: situated || providerError ? null : sessionManager.getSessionId() };
+      if (entries.length) this.db.finishTurn(req, final, {
+        header: sessionManager.getHeader(), entries, activeLeafId: sessionManager.getLeafId(),
+        events: recordEntries(entries, req, noReply),
+      });
       if (providerError && !signal.aborted) throw new Error(providerError);
-      return { ...result(messages.join("\n\n")), usage };
+      return final;
     } catch (err) {
       if (signal.aborted) return result("");
       throw err;

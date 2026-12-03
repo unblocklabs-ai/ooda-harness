@@ -1,7 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { Type } from "typebox";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
 interface ManagedProcess {
@@ -56,20 +55,13 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     label: "Process Manager",
     description:
       "Start, poll, inspect logs, send stdin, list, or kill long-running background shell processes.",
-    parameters: Type.Object({
-      action: Type.Union([
-        Type.Literal("start"),
-        Type.Literal("list"),
-        Type.Literal("log"),
-        Type.Literal("write"),
-        Type.Literal("kill"),
-      ]),
-      id: Type.Optional(Type.String()),
-      command: Type.Optional(Type.String()),
-      cwd: Type.Optional(Type.String()),
-      input: Type.Optional(Type.String()),
-      tailChars: Type.Optional(Type.Number()),
-    }),
+    parameters: {
+      type: "object", required: ["action"], properties: {
+        action: { type: "string", enum: ["start", "list", "log", "write", "kill"] },
+        id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
+        input: { type: "string" }, tailChars: { type: "number" },
+      },
+    },
     async execute(params, ctx) {
       const action = String(params.action);
       if (action === "start") {
@@ -151,10 +143,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     name: "web_fetch",
     label: "Web Fetch",
     description: "Fetch a URL over HTTP(S) and return readable text or raw response body.",
-    parameters: Type.Object({
-      url: Type.String(),
-      maxChars: Type.Optional(Type.Number()),
-    }),
+    parameters: { type: "object", required: ["url"], properties: { url: { type: "string" }, maxChars: { type: "number" } } },
     async execute(params, ctx) {
       const url = String(params.url);
       const res = await fetch(url, {
@@ -184,10 +173,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     name: "web_search",
     label: "Web Search",
     description: "Search the web using Brave Search API (BRAVE_API_KEY) or DuckDuckGo HTML fallback.",
-    parameters: Type.Object({
-      query: Type.String(),
-      count: Type.Optional(Type.Number()),
-    }),
+    parameters: { type: "object", required: ["query"], properties: { query: { type: "string" }, count: { type: "number" } } },
     async execute(params, ctx) {
       const query = String(params.query ?? "").trim();
       const count = typeof params.count === "number" && params.count > 0 ? Math.min(params.count, 20) : 8;
@@ -235,9 +221,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     name: "skills_search",
     label: "Search Skills",
     description: "List or search installed SKILL.md files across configured skill directories.",
-    parameters: Type.Object({
-      query: Type.Optional(Type.String()),
-    }),
+    parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
       const q = String(params.query ?? "").toLowerCase().trim();
       const all = walkSkillFiles(cfg.agent.skillsDirs);
@@ -254,9 +238,7 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     name: "skills_read",
     label: "Read Skill",
     description: "Read the full contents of a skill's SKILL.md by name.",
-    parameters: Type.Object({
-      name: Type.String(),
-    }),
+    parameters: { type: "object", required: ["name"], properties: { name: { type: "string" } } },
     async execute(params) {
       const target = String(params.name ?? "").trim();
       const found = walkSkillFiles(cfg.agent.skillsDirs).find((s) => s.name === target);

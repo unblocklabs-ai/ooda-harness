@@ -1,8 +1,7 @@
-import { readFile } from "node:fs/promises";
 import { Type, type Static, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import type { OodaEngine } from "../core/engine.ts";
-import type { StateDb } from "../store/db.ts";
+import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { HarnessTool, OodaConfig, SessionRecord, ToolCallContext, ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 
@@ -19,7 +18,7 @@ function tool<T extends TSchema>(
   execute: (params: Static<T>, ctx: ToolCallContext) => Promise<ToolExecutionResult> | ToolExecutionResult,
 ): HarnessTool {
   return {
-    name, label: name, description, parameters,
+    name, label: name, description, parameters: JSON.parse(JSON.stringify(parameters)),
     async execute(params, ctx) {
       if (!Check(parameters, params)) return fail(`Invalid arguments for ${name}`);
       return execute(params, ctx);
@@ -29,74 +28,21 @@ function tool<T extends TSchema>(
 
 const text = Type.String({ minLength: 1 });
 const limit = Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
-const targetFields = { sessionId: Type.Optional(text), conversationKey: Type.Optional(text) };
-
-interface TranscriptEntry {
-  role: "user" | "assistant" | "tool";
-  timestamp: string | number | null;
-  text: string;
-  toolName?: string;
-  toolCalls?: Array<{ name: string; arguments: unknown }>;
-}
-
-function object(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-async function transcript(session: SessionRecord): Promise<{ entries: TranscriptEntry[]; model?: string }> {
-  const entries: TranscriptEntry[] = [];
-  let model: string | undefined;
-  let file: string;
-  try {
-    file = await readFile(session.sessionFile, "utf8");
-  } catch (err) {
-    if (object(err) && err.code === "ENOENT") return { entries };
-    throw err;
-  }
-  for (const line of file.split("\n")) {
-    if (!line.trim()) continue;
-    let entry: unknown;
-    try {
-      entry = JSON.parse(line);
-    } catch {
-      continue; // An active Pi writer may not have finished the last line yet.
-    }
-    if (!object(entry)) continue;
-    if (entry.type === "model_change" && typeof entry.modelId === "string") model = entry.modelId;
-    if (entry.type !== "message" || !object(entry.message)) continue;
-    const { role, content, toolName, timestamp } = entry.message;
-    if (role !== "user" && role !== "assistant" && role !== "toolResult") continue;
-    if (role === "assistant" && typeof entry.message.model === "string") model = entry.message.model;
-    const blocks = Array.isArray(content) ? content.filter(object) : [];
-    const messageText = typeof content === "string" ? content : blocks.flatMap((block) =>
-      block.type === "text" && typeof block.text === "string" ? [block.text] : block.type === "image" ? ["[image]"] : [],
-    ).join("\n");
-    const toolCalls = blocks.flatMap((block) => block.type === "toolCall" && typeof block.name === "string"
-      ? [{ name: block.name, arguments: block.arguments }] : []);
-    entries.push({
-      role: role === "toolResult" ? "tool" : role,
-      timestamp: typeof entry.timestamp === "string" ? entry.timestamp : typeof timestamp === "number" ? timestamp : null,
-      text: messageText,
-      ...(typeof toolName === "string" ? { toolName } : {}),
-      ...(toolCalls.length ? { toolCalls } : {}),
-    });
-  }
-  return { entries, model };
-}
+const targetFields = { sessionId: Type.Optional(text), sessionKey: Type.Optional(text) };
 
 export function createSubagentAndSessionTools(
-  subagents: SubagentManager, engine: OodaEngine, db: StateDb, cfg: OodaConfig,
+  subagents: SubagentManager, engine: OodaEngine, db: OodaTranscriptReader, cfg: OodaConfig,
 ): HarnessTool[] {
-  function target(params: { sessionId?: string; conversationKey?: string }, ctx: ToolCallContext): SessionRecord | null {
-    if (params.sessionId) return db.getSessionById(params.sessionId);
-    if (params.conversationKey) return db.getSessionByKey(params.conversationKey);
-    return db.getSessionById(ctx.sessionId);
+  function target(params: { sessionId?: string; sessionKey?: string }, ctx: ToolCallContext): SessionRecord | null {
+    if (params.sessionId) return db.getSession(params.sessionId);
+    if (params.sessionKey) return db.getSessionByKey(params.sessionKey);
+    return db.getSession(ctx.sessionId);
   }
 
   return [
     tool("sessions_spawn", "Start an isolated background agent.", Type.Object({
       task: text, label: Type.Optional(text), model: Type.Optional(text),
-      backend: Type.Optional(Type.Union([Type.Literal("pi"), Type.Literal("claude-cli"), Type.Literal("codex-cli")])),
+      backend: Type.Optional(text),
       thinkingLevel: Type.Optional(Type.Union([
         Type.Literal("off"), Type.Literal("minimal"), Type.Literal("low"), Type.Literal("medium"),
         Type.Literal("high"), Type.Literal("xhigh"), Type.Literal("max"),
@@ -131,21 +77,21 @@ export function createSubagentAndSessionTools(
     tool("sessions_list", "List recent sessions and whether a turn is active.", Type.Object({
       channel: Type.Optional(text), limit,
     }), ({ channel, limit }) => result({
-      sessions: db.listSessions(limit, channel).map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })),
+      sessions: db.listSessions({ limit, medium: channel }).map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })),
     })),
-    tool("sessions_history", "Read recent user, assistant, and tool messages from a Pi session.", Type.Object({
+    tool("sessions_history", "Read recent canonical events on the active session branch.", Type.Object({
       ...targetFields, limit,
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
-      const { entries } = await transcript(session);
-      return result({ sessionId: session.sessionId, entries: entries.slice(-(params.limit ?? 50)) });
+      const events = db.readActiveBranch(session.sessionId)?.events ?? [];
+      return result({ sessionId: session.sessionId, entries: events.slice(-(params.limit ?? 50)) });
     }),
     tool("sessions_send", "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
       mode: Type.Optional(Type.Union([Type.Literal("prompt"), Type.Literal("steer")])),
     }), async (params, ctx) => {
-      if (!params.sessionId && !params.conversationKey) return fail("sessionId or conversationKey is required");
+      if (!params.sessionId && !params.sessionKey) return fail("sessionId or sessionKey is required");
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
       const prompt = params.text ?? params.message;
@@ -154,26 +100,22 @@ export function createSubagentAndSessionTools(
         return await engine.steer(session.sessionId, prompt)
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
-      engine.getRunner(session.backend);
       // Never hold the calling turn open while the target's keyed queue drains.
-      void engine.runTurn({ conversationKey: session.conversationKey, prompt, principal: ctx.principal }).catch((err: unknown) => {
+      void engine.runTurn({ sessionKey: session.sessionKey, lane: session.lane, prompt, principal: ctx.principal }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
       return result({ sessionId: session.sessionId, status: "queued" });
     }),
-    tool("sessions_search", "Search session metadata and Pi messages by case-insensitive text.", Type.Object({
+    tool("sessions_search", "Search session metadata and canonical events by case-insensitive text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,
     }), async ({ query, channel, limit = 20 }) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return fail("query is required");
-      const results: Array<{ session: SessionRecord; matchedMetadata: boolean; entries: TranscriptEntry[] }> = [];
-      for (const session of db.listSessions(-1, channel)) {
+      const results: Array<{ session: SessionRecord; matchedMetadata: boolean; entries: unknown[] }> = [];
+      for (const session of db.listSessions({ medium: channel })) {
         const matchedMetadata = Object.values(session).some((value) => typeof value === "string" && value.toLowerCase().includes(needle));
-        const { entries } = await transcript(session);
-        const matches = entries.filter((entry) => entry.text.toLowerCase().includes(needle)
-          || entry.toolName?.toLowerCase().includes(needle) || entry.toolCalls?.some((call) =>
-            call.name.toLowerCase().includes(needle) || (JSON.stringify(call.arguments) ?? "").toLowerCase().includes(needle),
-          ));
+        const entries = db.readActiveBranch(session.sessionId)?.events ?? [];
+        const matches = entries.filter(({ payload }) => JSON.stringify(payload).toLowerCase().includes(needle));
         if (matchedMetadata || matches.length) results.push({ session, matchedMetadata, entries: matches });
         if (results.length === limit) break;
       }
@@ -183,12 +125,10 @@ export function createSubagentAndSessionTools(
       async (params, ctx) => {
         const session = target(params, ctx);
         if (!session) return fail("Session not found");
-        const { model } = await transcript(session);
         const child = session.parentSessionId ? subagents.list(session.parentSessionId)
           .find((run) => run.childSessionId === session.sessionId) : undefined;
-        const defaultModel = session.backend === "pi" ? cfg.runtime.model
-          : session.backend === "claude-cli" ? cfg.runtime.claudeCli.model : cfg.runtime.codexCli.model;
-        return result({ session, backend: session.backend, model: model ?? child?.model ?? defaultModel,
+        const backend = child?.runner ?? cfg.runtime.backend;
+        return result({ session, backend, model: child?.model ?? cfg.runtime.model,
           running: engine.isRunning(session.sessionId), childCount: subagents.list(session.sessionId).length });
       }),
   ];

@@ -1,0 +1,180 @@
+export const schema = `
+  CREATE TABLE IF NOT EXISTS conversations (
+    conversation_id TEXT PRIMARY KEY NOT NULL,
+    medium TEXT NOT NULL,
+    account_id TEXT,
+    chat_type TEXT NOT NULL,
+    native_channel_id TEXT,
+    native_peer_id TEXT,
+    thread_id TEXT,
+    label TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS sessions (
+    session_id TEXT PRIMARY KEY NOT NULL,
+    session_key TEXT UNIQUE NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    lane TEXT NOT NULL,
+    parent_session_id TEXT REFERENCES sessions(session_id),
+    active_leaf_event_id TEXT REFERENCES events(event_id),
+    rewrite_generation INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'idle' CHECK (status IN ('active', 'idle', 'archived')),
+    title TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id);
+
+  CREATE TABLE IF NOT EXISTS events (
+    event_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    seq INTEGER NOT NULL,
+    parent_event_id TEXT,
+    run_id TEXT,
+    kind TEXT NOT NULL,
+    role TEXT NOT NULL,
+    sender_id TEXT,
+    sender_name TEXT,
+    trust_tier TEXT NOT NULL,
+    visibility_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    searchable_text TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    observed_at INTEGER NOT NULL,
+    idempotency_key TEXT,
+    UNIQUE (session_id, seq),
+    UNIQUE (session_id, event_id),
+    FOREIGN KEY (session_id, parent_event_id) REFERENCES events(session_id, event_id)
+  );
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_events_idempotency
+    ON events(session_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_events_observed ON events(observed_at);
+
+  CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
+    searchable_text, session_id UNINDEXED, event_id UNINDEXED, seq UNINDEXED,
+    tokenize='porter unicode61'
+  );
+  CREATE TRIGGER IF NOT EXISTS events_fts_insert AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, searchable_text, session_id, event_id, seq)
+    VALUES (new.rowid, new.searchable_text, new.session_id, new.event_id, new.seq);
+  END;
+  CREATE TRIGGER IF NOT EXISTS events_fts_update AFTER UPDATE ON events BEGIN
+    DELETE FROM events_fts WHERE rowid = old.rowid;
+    INSERT INTO events_fts(rowid, searchable_text, session_id, event_id, seq)
+    VALUES (new.rowid, new.searchable_text, new.session_id, new.event_id, new.seq);
+  END;
+  CREATE TRIGGER IF NOT EXISTS events_fts_delete AFTER DELETE ON events BEGIN
+    DELETE FROM events_fts WHERE rowid = old.rowid;
+  END;
+
+  CREATE TABLE IF NOT EXISTS pi_entries (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    entry_seq INTEGER NOT NULL,
+    entry_id TEXT NOT NULL,
+    entry_json TEXT NOT NULL,
+    PRIMARY KEY (session_id, entry_seq),
+    UNIQUE (session_id, entry_id)
+  );
+  CREATE TABLE IF NOT EXISTS pi_session_meta (
+    session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(session_id),
+    header_json TEXT NOT NULL,
+    active_leaf_id TEXT,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (session_id, active_leaf_id) REFERENCES pi_entries(session_id, entry_id)
+  );
+  CREATE TABLE IF NOT EXISTS backend_handles (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    backend TEXT NOT NULL,
+    native_handle_id TEXT,
+    covered_through_seq INTEGER NOT NULL,
+    rewrite_generation INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, backend)
+  );
+
+  CREATE TABLE IF NOT EXISTS ingress_dedupe (
+    event_key TEXT PRIMARY KEY NOT NULL,
+    event_id TEXT REFERENCES events(event_id),
+    created_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS outbound_intents (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    run_id TEXT,
+    medium TEXT NOT NULL,
+    target_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    platform_receipt_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS cron_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    schedule_kind TEXT NOT NULL,
+    schedule_expr TEXT NOT NULL,
+    timezone TEXT NOT NULL,
+    payload_kind TEXT NOT NULL,
+    payload_text TEXT NOT NULL,
+    session_target TEXT NOT NULL DEFAULT 'isolated',
+    delivery_mode TEXT NOT NULL DEFAULT 'none',
+    delivery_medium TEXT,
+    delivery_channel TEXT,
+    delivery_thread_ts TEXT,
+    runner TEXT,
+    model TEXT,
+    created_by TEXT,
+    owner_plugin_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    last_run_at INTEGER,
+    next_run_at INTEGER,
+    last_status TEXT,
+    last_error TEXT
+  );
+  CREATE TABLE IF NOT EXISTS cron_runs (
+    id TEXT PRIMARY KEY NOT NULL,
+    job_id TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    status TEXT NOT NULL,
+    summary TEXT,
+    error TEXT,
+    session_id TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_cron_runs_job ON cron_runs(job_id, started_at DESC);
+
+  CREATE TABLE IF NOT EXISTS child_runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    child_session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    parent_session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    label TEXT NOT NULL,
+    task TEXT NOT NULL,
+    runner TEXT NOT NULL,
+    model TEXT,
+    status TEXT NOT NULL,
+    medium TEXT,
+    channel_id TEXT,
+    thread_ts TEXT,
+    card_message_id TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    result_text TEXT,
+    error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
+
+  CREATE TABLE IF NOT EXISTS browser_state (
+    profile TEXT PRIMARY KEY NOT NULL,
+    pid INTEGER,
+    cdp_url TEXT,
+    user_data_dir TEXT,
+    owned_tabs_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  );
+`;

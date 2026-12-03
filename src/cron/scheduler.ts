@@ -8,7 +8,7 @@ import type { HarnessEventBus } from "../core/events.ts";
 import type { StateDb } from "../store/db.ts";
 import type { CronJob, CronRunRecord, OodaConfig, Principal } from "../types.ts";
 
-type Deliver = (channel: string, text: string, threadTs?: string) => void | Promise<void>;
+type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
 type JobFields = Omit<CronJob, "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastStatus" | "lastError">;
 type JobInput = Partial<JobFields> & (
   Pick<JobFields, "id"> | Pick<JobFields, "scheduleKind" | "scheduleExpr" | "payloadKind">
@@ -60,9 +60,9 @@ function sameSchedule(a: CronJob, b: CronJob): boolean {
   return a.scheduleKind === b.scheduleKind && a.scheduleExpr === b.scheduleExpr && a.timezone === b.timezone;
 }
 
-function runCommand(text: string, cwd: string): Promise<CommandResult> {
+function runCommand(text: string, cwd: string, signal: AbortSignal): Promise<CommandResult> {
   return new Promise((resolve, reject) => {
-    const child = spawn("bash", ["-lc", text], { cwd, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn("bash", ["-lc", text], { cwd, stdio: ["ignore", "pipe", "pipe"], signal });
     let stdout = "";
     let stderr = "";
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
@@ -74,6 +74,8 @@ function runCommand(text: string, cwd: string): Promise<CommandResult> {
 
 export class CronScheduler {
   private readonly runningJobs = new Set<string>();
+  private readonly operations = new Set<Promise<RunResult>>();
+  private readonly commandAbort = new AbortController();
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setTimeout>;
 
@@ -114,6 +116,11 @@ export class CronScheduler {
     this.heartbeatTimer = undefined;
   }
 
+  async drain(): Promise<void> {
+    this.commandAbort.abort();
+    await Promise.allSettled(this.operations);
+  }
+
   getJob(id: string): CronJob | null {
     return this.db.getCronJob(id);
   }
@@ -147,7 +154,9 @@ export class CronScheduler {
       deliveryMode: input.deliveryMode ?? previous?.deliveryMode ?? "none",
       deliveryChannel: input.deliveryChannel === undefined ? previous?.deliveryChannel ?? null : input.deliveryChannel,
       deliveryThreadTs: input.deliveryThreadTs === undefined ? previous?.deliveryThreadTs ?? null : input.deliveryThreadTs,
-      backend: input.backend === undefined ? previous?.backend ?? null : input.backend,
+      deliveryMedium: input.deliveryMedium === undefined ? previous?.deliveryMedium ?? null : input.deliveryMedium,
+      runner: input.runner === undefined ? previous?.runner ?? null : input.runner,
+      ownerPluginId: previous?.ownerPluginId ?? input.ownerPluginId ?? null,
       model: input.model === undefined ? previous?.model ?? null : input.model,
       createdBy: previous ? previous.createdBy : input.createdBy ?? null,
       createdAt: previous?.createdAt ?? now, updatedAt: now, lastRunAt: previous?.lastRunAt ?? null,
@@ -172,7 +181,7 @@ export class CronScheduler {
   async runNow(jobId: string, principal?: Principal): Promise<RunResult> {
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
-    return this.execute(job, principal);
+    return this.track(job, principal);
   }
 
   private reconcile(): void {
@@ -183,7 +192,7 @@ export class CronScheduler {
     const now = Date.now();
     for (const job of this.listJobs(false)) {
       if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.id)) {
-        void this.execute(job).catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
+        void this.track(job).catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
       }
     }
   }
@@ -199,11 +208,19 @@ export class CronScheduler {
         id: heartbeatId, name: "Heartbeat", enabled: true, timezone: this.cfg.agent.timezone,
         scheduleKind: "every", scheduleExpr: String(everySec), payloadKind: "heartbeat", payloadText: "",
         sessionTarget: "main", deliveryMode: targetChannel ? "announce" : "none", deliveryChannel: targetChannel,
-        deliveryThreadTs: null, backend: null, model: null, createdBy: null, createdAt: now, updatedAt: now,
+        deliveryThreadTs: null, deliveryMedium: this.cfg.cron.heartbeat.targetMedium,
+        runner: null, model: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now,
         lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null,
       };
-      void this.execute(job, undefined, file).catch((err: unknown) => console.error("[heartbeat]", err));
+      void this.track(job, undefined, file).catch((err: unknown) => console.error("[heartbeat]", err));
     }, Math.min(Math.max(1, due - Date.now()), 2_147_483_647)); // Node timer range
+  }
+
+  private track(job: CronJob, principal?: Principal, heartbeatFile?: string): Promise<RunResult> {
+    const promise = this.execute(job, principal, heartbeatFile);
+    this.operations.add(promise);
+    void promise.then(() => this.operations.delete(promise), () => this.operations.delete(promise));
+    return promise;
   }
 
   private async execute(job: CronJob, principal?: Principal, heartbeatFile = "HEARTBEAT.md"): Promise<RunResult> {
@@ -218,8 +235,9 @@ export class CronScheduler {
       try {
         let output = "";
         let commandError: string | undefined;
+        let noReply = false;
         if (job.payloadKind === "command") {
-          const command = await runCommand(job.payloadText, this.cfg.agent.workspace);
+          const command = await runCommand(job.payloadText, this.cfg.agent.workspace, this.commandAbort.signal);
           run.command = command;
           output = [command.stdout, command.stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
           run.summary = output || null;
@@ -233,28 +251,30 @@ export class CronScheduler {
             run.summary = "No heartbeat instructions";
           } else {
             const target = job.sessionTarget;
-            const conversationKey = target === "isolated" ? `cron:${job.id}:${run.id}`
-              : target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.conversationKey ?? target;
+            const sessionKey = target === "isolated" ? `cron:${job.id}:${run.id}`
+              : target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.sessionKey ?? target;
             const source: Principal = principal ?? {
-              channel: job.id === heartbeatId ? "heartbeat" : "cron",
+              medium: job.payloadKind === "heartbeat" ? "heartbeat" : "cron",
               userId: job.createdBy ?? undefined, chatType: "internal",
             };
             // A background task announcing to a room must not load private bootstrap files.
-            const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel && !job.deliveryChannel.startsWith("D");
+            const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
             const turn = await this.engine.runTurn({
-              conversationKey, prompt, backend: job.backend ?? undefined, model: job.model ?? undefined,
+              sessionKey, prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
+              lane: job.payloadKind === "heartbeat" ? "heartbeat" : "cron", jobId: job.id,
               principal: publicDelivery ? { ...source, chatType: "channel" } : source,
             });
             run.sessionId = turn.sessionId;
             output = turn.text;
+            noReply = turn.noReply ?? false;
             run.summary = output || null;
             if (turn.aborted) throw new Error("Agent turn aborted");
           }
         }
         if (run.status !== "skipped") {
           run.error = commandError ?? null;
-          if (job.deliveryMode === "announce" && job.deliveryChannel && output.trim() && output.trim() !== "HEARTBEAT_OK") {
-            await this.deliverToChannel?.(job.deliveryChannel, output, job.deliveryThreadTs ?? undefined);
+          if (job.deliveryMode === "announce" && job.deliveryChannel && !noReply && output.trim() && output.trim() !== "HEARTBEAT_OK") {
+            await this.deliverToChannel?.(job, run, output);
           }
           run.status = commandError ? "error" : "ok";
         }

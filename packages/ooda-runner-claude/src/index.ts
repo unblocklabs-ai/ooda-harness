@@ -1,0 +1,302 @@
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { lstat, realpath } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
+import { createInterface } from "node:readline";
+import { defineOodaPlugin, SDK_API_VERSION } from "@unblocklabs/ooda-sdk";
+import type { OodaHostContext, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import { HARNESS_MCP_NAME, startMcpBridge, wireTools } from "./mcp-bridge.ts";
+
+function object(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+async function workspaceTool(name: string, input: Record<string, unknown>, workspace: string): Promise<boolean> {
+  const location = (() => {
+    switch (name) {
+      case "Read": case "Write": case "Edit": case "MultiEdit": return input.file_path;
+      case "NotebookEdit": return input.notebook_path;
+      case "Glob": case "Grep": {
+        const pattern = name === "Glob" ? input.pattern : input.glob;
+        if (typeof pattern === "string" && (isAbsolute(pattern) || pattern.includes(".."))) return undefined;
+        return input.path ?? ".";
+      }
+      default: return undefined;
+    }
+  })();
+  if (typeof location !== "string" || !location || location.split(/[\\/]/).includes("..")) return false;
+  try {
+    const root = await realpath(workspace);
+    for (let candidate = resolve(workspace, location); ; candidate = dirname(candidate)) {
+      try {
+        const rel = relative(root, await realpath(candidate));
+        return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+      } catch (err) {
+        if (object(err).code !== "ENOENT" || dirname(candidate) === candidate) return false;
+        // A dangling symlink is not a new workspace path.
+        try {
+          await lstat(candidate);
+          return false;
+        } catch (statError) {
+          if (object(statError).code !== "ENOENT") return false;
+        }
+      }
+    }
+  } catch {
+    return false;
+  }
+}
+
+interface ActiveTurn {
+  controller: AbortController;
+  done: Promise<TurnResult>;
+}
+
+class ClaudeCliRunner implements OodaRunner {
+  readonly id = "claude-cli";
+  readonly capabilities = {
+    supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false,
+    enforcesHarnessToolList: false, supportsImages: true,
+  };
+  private readonly active = new Map<string, ActiveTurn>();
+  private disposed = false;
+  private readonly host: OodaHostContext;
+
+  constructor(host: OodaHostContext) { this.host = host; }
+
+  async runTurn(req: TurnRequest): Promise<TurnResult> {
+    if (this.disposed) throw new Error("Claude CLI runner is disposed");
+    if (this.active.has(req.sessionId)) throw new Error(`Claude turn already active for ${req.sessionId}`);
+    const controller = new AbortController();
+    const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
+    const done = this.execute(req, signal);
+    this.active.set(req.sessionId, { controller, done });
+    try {
+      return await done;
+    } finally {
+      this.active.delete(req.sessionId);
+    }
+  }
+
+  private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
+    const started = Date.now();
+    const config = { ...object(object(this.host.config.runtime).claudeCli), ...this.host.pluginConfig };
+    const workspace = this.host.workspace;
+    const model = req.model ?? (typeof config.model === "string" ? config.model : "claude-opus-5-5");
+    const situated = req.contextStrategy === "situated";
+    let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
+    const background = req.recentEvents?.flatMap((event) =>
+      (!req.nativeHandleId || situated || event.seq > (req.coveredThroughSeq ?? 0)) && typeof event.payload.text === "string"
+        ? [{ role: event.role, text: event.payload.text }] : []) ?? [];
+    const prompt = background.length ? `Recent transcript (context only):\n${JSON.stringify(background)}\n\n${req.prompt}` : req.prompt;
+    let text = "";
+    let usage: TurnResult["usage"];
+    const toolCalls: RunnerRecordedToolCall[] = [];
+    const result = (): TurnResult => ({
+      runId: req.runId, sessionId: req.sessionId, runner: this.id, model, text, usage, nativeHandleId: situated ? undefined : nativeHandleId, toolCalls,
+      durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
+    });
+    if (signal.aborted) return result();
+    const tools = wireTools(this.host.listTools(req.allowedToolNames));
+    const bridge = await startMcpBridge(tools, {
+      agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
+      runId: req.runId, lane: req.lane, principal: req.principal, workspace, signal,
+    }, (name, args, context) => this.host.executeTool(name, args, context));
+    try {
+      const mcpConfig = await bridge.writeClaudeMcpConfigFile();
+      if (signal.aborted) return result();
+      const child = spawn(typeof config.command === "string" ? config.command : "claude", [
+        "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
+        "--permission-mode", typeof config.permissionMode === "string" ? config.permissionMode : "default", "--model", model,
+        "--system-prompt-snapshot", "off",
+        ...(situated ? ["--no-session-persistence"] : nativeHandleId ? ["--resume", nativeHandleId] : ["--session-id", randomUUID()]),
+        ...(Array.isArray(config.extraArgs) ? config.extraArgs.filter((arg): arg is string => typeof arg === "string") : []),
+        "--strict-mcp-config", "--mcp-config", mcpConfig,
+      ], {
+        cwd: workspace, stdio: "pipe", detached: process.platform !== "win32",
+        // The harness owns workspace instructions and their visibility.
+        env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...(typeof config.configDir === "string" && { CLAUDE_CONFIG_DIR: config.configDir }) },
+      });
+      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      const closed = new Promise<void>((resolveClose) => child.once("close", () => resolveClose()));
+      const kill = (sig: NodeJS.Signals): void => {
+        if (child.pid && process.platform !== "win32") {
+          try { process.kill(-child.pid, sig); } catch (err) { if (object(err).code !== "ESRCH") child.kill(sig); }
+        } else child.kill(sig);
+      };
+      const write = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`);
+      const initializeId = randomUUID();
+      const toolStarts = new Map<string, { name: string; time: number; args: Record<string, unknown> }>();
+      let streamedMessage = false;
+      let sent = false;
+      let finished = false;
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
+      const append = (delta: string) => {
+        text += delta;
+        req.onEvent?.({ type: "delta", text: delta });
+      };
+      let stop = (): void => {};
+      try {
+        await new Promise<void>((resolveTurn, reject) => {
+          const settle = (err?: Error) => {
+            if (finished) return;
+            finished = true;
+            if (err && !signal.aborted) reject(err);
+            else resolveTurn();
+          };
+          stop = () => { if (!finished) { kill("SIGINT"); settle(); } };
+          const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
+          child.on("error", fail);
+          child.stdin.on("error", fail);
+          lines.on("error", fail);
+          child.on("close", (code, sig) => settle(new Error(`Claude CLI exited before result (${sig ?? code})${stderr ? `: ${stderr.trim()}` : ""}`)));
+          signal.addEventListener("abort", stop, { once: true });
+
+          const receive = async (line: string): Promise<void> => {
+            if (finished || !line.trim()) return;
+            const event = object(JSON.parse(line));
+            if (typeof event.session_id === "string") nativeHandleId = event.session_id;
+            switch (event.type) {
+              case "control_response": {
+                const response = object(event.response);
+                if (sent || response.request_id !== initializeId) break;
+                if (response.subtype !== "success") throw new Error(`Claude initialize failed: ${String(response.error ?? response.subtype)}`);
+                write({
+                  type: "user", session_id: nativeHandleId ?? "", parent_tool_use_id: null,
+                  message: { role: "user", content: [
+                    { type: "text", text: prompt },
+                    ...(req.images ?? []).map((image) => ({
+                      type: "image", source: { type: "base64", media_type: image.mimeType, data: image.data },
+                    })),
+                  ] },
+                });
+                sent = true;
+                break;
+              }
+              case "control_request": {
+                if (typeof event.request_id !== "string") break;
+                const request = object(event.request);
+                if (request.subtype !== "can_use_tool" || typeof request.tool_name !== "string") {
+                  write({ type: "control_response", response: { subtype: "error", request_id: event.request_id, error: "Unsupported control request" } });
+                  break;
+                }
+                const name = request.tool_name;
+                const prefix = `mcp__${HARNESS_MCP_NAME}__`;
+                const input = object(request.input);
+                const allowed = name.startsWith(prefix)
+                  ? Boolean(tools.get(name.slice(prefix.length)))
+                  : await workspaceTool(name, input, workspace);
+                if (!finished) write({
+                  type: "control_response", response: { subtype: "success", request_id: event.request_id, response: allowed
+                    ? { behavior: "allow", updatedInput: input }
+                    : { behavior: "deny", message: "Tool is not approved for this workspace" } },
+                });
+                break;
+              }
+              case "stream_event": {
+                const stream = object(event.event);
+                if (stream.type === "message_start") streamedMessage = false;
+                if (stream.type !== "content_block_delta") break;
+                const delta = object(stream.delta);
+                if (delta.type === "text_delta" && typeof delta.text === "string") {
+                  streamedMessage = true;
+                  append(delta.text);
+                } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+                  req.onEvent?.({ type: "thinking", text: delta.thinking });
+                }
+                break;
+              }
+              case "assistant": case "user": {
+                const content = object(event.message).content;
+                if (!Array.isArray(content)) break;
+                for (const value of content) {
+                  const part = object(value);
+                  if (event.type === "assistant" && part.type === "text" && typeof part.text === "string" && !streamedMessage) append(part.text);
+                  if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string" && !toolStarts.has(part.id)) {
+                    const args = object(part.input);
+                    toolStarts.set(part.id, { name: part.name, time: Date.now(), args });
+                    req.onEvent?.({ type: "tool_start", toolCallId: part.id, toolName: part.name, args });
+                  }
+                  if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
+                    const tool = toolStarts.get(part.tool_use_id);
+                    if (!tool) continue;
+                    toolStarts.delete(part.tool_use_id);
+                    const durationMs = Date.now() - tool.time;
+                    const isError = part.is_error === true;
+                    const resultText = typeof part.content === "string" ? part.content : Array.isArray(part.content)
+                      ? part.content.flatMap((item) => { const value = object(item); return value.type === "text" && typeof value.text === "string" ? [value.text] : []; }).join("\n") : "";
+                    toolCalls.push({ toolCallId: part.tool_use_id, toolName: tool.name, args: tool.args, resultText, isError, durationMs });
+                    req.onEvent?.({ type: "tool_end", toolCallId: part.tool_use_id, toolName: tool.name,
+                      durationMs, isError, summary: resultText });
+                  }
+                }
+                if (event.type === "assistant") streamedMessage = false;
+                break;
+              }
+              case "result": {
+                if (event.is_error === true || event.subtype !== "success") {
+                  const error = typeof event.result === "string" ? event.result : Array.isArray(event.errors) ? event.errors.join("\n") : event.subtype;
+                  settle(new Error(`Claude turn failed: ${String(error)}`));
+                  break;
+                }
+                if (typeof event.result === "string") {
+                  if (!text && event.result) append(event.result);
+                  text = event.result;
+                }
+                const tokens = object(event.usage);
+                const count = (key: string) => typeof tokens[key] === "number" ? tokens[key] : undefined;
+                usage = { inputTokens: count("input_tokens"), outputTokens: count("output_tokens"),
+                  cacheReadTokens: count("cache_read_input_tokens"), cacheWriteTokens: count("cache_creation_input_tokens") };
+                settle();
+                break;
+              }
+            }
+          };
+          lines.on("line", (line) => { void receive(line).catch(fail); });
+          if (signal.aborted) stop();
+          else write({ type: "control_request", request_id: initializeId, request: {
+            subtype: "initialize",
+            appendSystemPrompt: [req.systemPrompt, ...req.wakeContextBlocks].filter(Boolean).join("\n\n"),
+          } });
+        });
+        return result();
+      } finally {
+        signal.removeEventListener("abort", stop);
+        lines.close();
+        child.stdin.end();
+        const term = setTimeout(() => kill("SIGTERM"), 250);
+        const force = setTimeout(() => kill("SIGKILL"), 1_250);
+        try { await closed; } finally { clearTimeout(term); clearTimeout(force); }
+      }
+    } finally {
+      await bridge.close();
+    }
+  }
+
+  async steer(_sessionId: string, _text: string): Promise<boolean> {
+    // Sending another stream-json user message starts a new query, not a live steer.
+    return false;
+  }
+
+  async abort(sessionId: string): Promise<boolean> {
+    const turn = this.active.get(sessionId);
+    if (!turn) return false;
+    turn.controller.abort();
+    return true;
+  }
+
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    const turns = [...this.active.values()];
+    for (const turn of turns) turn.controller.abort();
+    await Promise.allSettled(turns.map((turn) => turn.done));
+  }
+}
+
+export default defineOodaPlugin({
+  manifest: { id: "ooda-runner-claude", name: "OODA Claude runner", version: "0.1.0", sdkApiVersion: SDK_API_VERSION, entry: "./dist/index.js" },
+  register(api) { api.registerRunner(new ClaudeCliRunner(api.host)); },
+});

@@ -1,274 +1,188 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
+import { mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import test from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
-import { defaultConfig, loadConfig } from "../src/config.ts";
+import { setImmediate as settled } from "node:timers/promises";
+import { promisify } from "node:util";
+import test, { type TestContext } from "node:test";
+import type { ObservationSignal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
-import { classifySlackEvent } from "../src/surfaces/slack/classify.ts";
-import type { ToolCallContext, TurnRequest, TurnResult, TurnRunner } from "../src/types.ts";
 
-class EchoRunner implements TurnRunner {
-  readonly kind = "pi" as const;
+const exec = promisify(execFile);
+const pluginId = "fixture-medium";
+const principal = { medium: "fixture", channelId: "room", chatType: "channel", userId: "user" } as const;
 
-  async runTurn(req: TurnRequest): Promise<TurnResult> {
-    const reply = `echo:${req.prompt}${req.prependContext ? ` [recalled]` : ""}`;
-    req.onEvent?.({ type: "delta", text: reply });
-    return {
-      runId: req.runId,
-      sessionId: req.sessionId,
-      text: reply,
-      backend: "pi",
-      model: "mock",
-      durationMs: 1,
-    };
-  }
-
-  async steer(): Promise<boolean> {
-    return true;
-  }
-
-  async abort(): Promise<boolean> {
-    return true;
-  }
-
-  async dispose(): Promise<void> {}
-}
-
-function localConfig(tmp: string) {
+async function fixture(t: TestContext, sdkApiVersion = 1) {
+  const root = await mkdtemp(join(tmpdir(), "ooda-daemon-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "ooda.json");
   const cfg = defaultConfig();
-  cfg.agent.workspace = path.join(tmp, "workspace");
-  cfg.agent.stateDir = path.join(tmp, "state");
-  cfg.agent.sessionsDir = path.join(tmp, "sessions");
-  cfg.agent.skillsDirs = [path.join(tmp, "skills")];
-  cfg.slack.enabled = false;
-  cfg.slack.downloadsDir = path.join(tmp, "downloads");
-  cfg.api.enabled = true;
-  cfg.api.host = "127.0.0.1";
-  cfg.api.port = 0; // ephemeral
-  cfg.api.socketPath = path.join(tmp, "ooda.sock");
-  cfg.api.token = "test-secret";
-  cfg.browser.profiles.main.userDataDir = path.join(tmp, "chrome");
-  return cfg;
+  Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state"), skillsDirs: [] });
+  Object.assign(cfg.api, { port: 0, socketPath: join(root, "ooda.sock"), token: "fixture-token" });
+  cfg.cron.heartbeat.enabled = false;
+  cfg.runtime.backend = "fixture-model";
+  cfg.plugins = [{ id: pluginId, package: pluginId, config: { copy: "first" } }];
+  const pkg = join(root, "node_modules", pluginId);
+  await mkdir(pkg, { recursive: true });
+  const manifest = { id: pluginId, name: "Fixture", version: "0.1.0", sdkApiVersion, entry: "./main.js" };
+  await writeFile(join(pkg, "package.json"), JSON.stringify({ type: "module" }));
+  await writeFile(join(pkg, "ooda.plugin.json"), JSON.stringify(manifest));
+  if (sdkApiVersion === 1) await writeFile(join(pkg, "main.js"), `
+    export default {
+      register({host, registerRunner, registerWakeContributor, registerObserver, registerTool, registerMedium}) {
+        const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [] };
+        registerObserver({ id: 'broken', offer() { throw Error('observer offline') } });
+        registerObserver({ id: 'fixture', offer(signal) { state.observations.push(signal) } });
+        registerWakeContributor({
+          id: 'fixture', lanes: ['user', 'cron', 'subagent'], deadlineMs: 0,
+          async contribute({lane, prompt}) {
+            state.wake.push(lane);
+            return { contextBlocks: ['wake-' + lane], systemPromptAdditions: ['wake-system'], noReplyHint: prompt === 'silent' };
+          }
+        });
+        registerWakeContributor({id: 'slow', lanes: ['user'], deadlineMs: 5,
+          contribute: () => new Promise(() => {}) });
+        host.onMessageCommitted(({sessionId, eventId}) => {
+          const branch = host.transcripts.readActiveBranch(sessionId);
+          state.committed.push(branch.events.some((event) => event.eventId === eventId));
+        });
+        host.onConfigReload((_, plugin) => state.reload.push(plugin.copy));
+        for (const id of ['fixture-model', 'codex-cli', 'claude-cli']) registerRunner({
+          id, capabilities: {supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false,
+            enforcesHarnessToolList: true, supportsImages: false},
+          async runTurn(req) {
+            state.handles.push([id, req.nativeHandleId ?? null]);
+            req.onEvent?.({ type: 'tool_end', toolCallId: 'tool-call', toolName: 'example', isError: false,
+              durationMs: 1, summary: 'private-tool-output' });
+            return {runId: req.runId, sessionId: req.sessionId, text: [req.prompt, ...req.wakeContextBlocks,
+              req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|'), runner: id,
+              model: 'fixture', nativeHandleId: id + '-thread', durationMs: 2, usage: {inputTokens: 7}};
+          },
+          async steer() { return false }, async abort() { return false }, async dispose() {},
+        });
+        registerTool({name: 'fixture_ingress', label: 'Ingress', description: 'Fixture ingress',
+          parameters: {type: 'object'},
+          async execute({ eventKey, sessionKey, prompt, runner }, {principal}) {
+            const receipt = host.commitIngress({eventKey, sessionKey, prompt, principal, lane: 'user'});
+            const result = receipt.accepted ? await host.dispatchTurn({
+              sessionId: receipt.sessionId, sessionKey, prompt, principal, runner, lane: 'user',
+            }) : null;
+            return {content: [], details: {receipt, result}};
+          }
+        });
+        registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
+          async execute() { return { content: [], details: structuredClone(state) } }});
+        registerMedium({id: 'fixture', async start() {}, async stop() {},
+          async deliver(target, text) { state.deliveries.push({target, text}); return {messageId: 'platform-receipt'} }});
+      }
+    };
+  `);
+  await writeFile(configPath, JSON.stringify(cfg));
+  return { cfg, configPath };
 }
 
-test("OodaDaemon boots all subsystems, serves loopback API, indexes memory, and runs crons", async () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ooda-daemon-test-"));
-  const cfg = localConfig(tmp);
-  fs.mkdirSync(cfg.agent.workspace, { recursive: true });
-  fs.writeFileSync(
-    path.join(cfg.agent.workspace, "MEMORY.md"),
-    "# Fleet Facts\nBlastoise pilot VM is worker-ooda-pilot running on production-2.\n",
-  );
+test("daemon loads a compiled node_modules plugin and unifies ingress, loopback, cron and subagents", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiPort, apiSocket } = await daemon.start();
+  assert.ok(apiPort && apiSocket);
+  const base = `http://127.0.0.1:${apiPort}`;
+  const headers = { authorization: "Bearer fixture-token", "content-type": "application/json" };
+  assert.equal((await fetch(base + "/status")).status, 401);
+  const body = await fetch(base + "/v1/turns", {
+    method: "POST", headers, body: JSON.stringify({ sessionKey: "api:gate", prompt: "api-private" }),
+  });
+  assert.equal(body.status, 200);
+  const apiResult: RunnerTurnResult = await body.json();
+  assert.equal(apiResult.text, "api-private|plain");
+  assert.deepEqual(daemon.transcripts.readActiveBranch(apiResult.sessionId)?.events.map(({ kind }) => kind), ["user", "assistant"]);
+  const session = daemon.transcripts.getSession(apiResult.sessionId);
+  assert.ok(session);
 
-  const daemon = new OodaDaemon(cfg, { skipSlackStart: true });
-  daemon.engine.registerRunner(new EchoRunner());
+  const ctx: ToolCallContext = { agentId: cfg.agent.id, sessionId: session.sessionId, sessionKey: session.sessionKey,
+    conversationId: session.conversationId, lane: "user", runId: "fixture-tool-run", principal, workspace: cfg.agent.workspace };
+  const call = (name: string, args: Record<string, unknown> = {}) => daemon.tools.execute(name, args, ctx);
+  const turn = { eventKey: "ingress:1", sessionKey: "fixture:gate", prompt: "private-user-prompt", runner: "codex-cli" };
+  const first = await call("fixture_ingress", turn);
+  assert.match(JSON.stringify(first.details?.result), /private-user-prompt\|wake-user\|enriched/);
+  assert.match(JSON.stringify((await call("fixture_ingress", turn)).details?.receipt), /"accepted":false/);
+  const canonical = daemon.transcripts.getSessionByKey(turn.sessionKey);
+  assert.ok(canonical);
+  await call("fixture_ingress", { ...turn, eventKey: "ingress:2", runner: "claude-cli" });
+  const silent = await call("fixture_ingress", { ...turn, eventKey: "ingress:3", prompt: "silent" });
+  assert.match(JSON.stringify(silent.details?.result), /"noReply":true/);
+  assert.equal(daemon.transcripts.readVisibleDelta({ sessionId: canonical.sessionId }).events.length, 5);
+  assert.equal(daemon.db.getBackendHandle(canonical.sessionId, "claude-cli")?.nativeHandleId, "claude-cli-thread");
+  assert.equal(daemon.db.getBackendHandle(canonical.sessionId, "codex-cli")?.nativeHandleId, "codex-cli-thread");
 
-  try {
-    const bound = await daemon.start();
-    assert.ok(bound.apiPort && bound.apiPort > 0);
-    assert.ok(bound.apiSocket && fs.existsSync(bound.apiSocket));
+  const job = daemon.cron.upsertJob({ name: "Parity", scheduleKind: "every", scheduleExpr: "5m", payloadKind: "agentTurn",
+    payloadText: "cron-private", deliveryMode: "announce", deliveryMedium: "fixture", deliveryChannel: "room" });
+  assert.equal((await daemon.cron.runNow(job.id)).status, "ok");
+  const child = daemon.subagents.spawn({ parentSessionId: canonical.sessionId, principal, task: "child-private" });
+  assert.equal((await daemon.subagents.wait(child.runId))?.resultText, "child-private|wake-subagent|enriched");
+  await settled();
 
-    // Verify core tool registration across all subsystems
-    const names = new Set(daemon.tools.names());
-    for (const expected of [
-      "process",
-      "web_search",
-      "web_fetch",
-      "skills_search",
-      "skills_read",
-      "browser",
-      "memory_search",
-      "memory_get",
-      "cron",
-      "automations",
-      "sessions_spawn",
-      "subagents",
-      "sessions_list",
-      "sessions_history",
-      "sessions_send",
-      "sessions_search",
-      "session_status",
-    ]) {
-      assert.ok(names.has(expected), `expected registered tool ${expected}`);
-    }
+  const captured = (await call("fixture_capture")).details;
+  assert.deepEqual(captured?.wake, ["user", "user", "user", "cron", "subagent"]);
+  assert.deepEqual(captured?.committed, [true, true, true, true, true, true]);
+  assert.deepEqual((captured?.handles as unknown[]).slice(1, 4), [
+    ["codex-cli", null], ["claude-cli", null], ["codex-cli", "codex-cli-thread"],
+  ]);
+  assert.match(JSON.stringify(captured?.deliveries), /cron-private\|wake-cron\|enriched/);
+  const observations = captured?.observations as ObservationSignal[];
+  assert.deepEqual([...new Set(observations.map(({ kind }) => kind))].sort(), ["action", "child_run", "model", "turn"]);
+  assert.doesNotMatch(JSON.stringify(observations), /private|wake-system|enriched|tool-call/);
 
-    // Verify /healthz (public) & /status (bearer auth)
-    const health = await fetch(`http://127.0.0.1:${bound.apiPort}/healthz`);
-    assert.equal(health.status, 200);
-
-    const unauth = await fetch(`http://127.0.0.1:${bound.apiPort}/status`);
-    assert.equal(unauth.status, 401);
-
-    const status = await fetch(`http://127.0.0.1:${bound.apiPort}/status`, {
-      headers: { authorization: "Bearer test-secret" },
-    });
-    assert.equal(status.status, 200);
-    const statusJson = (await status.json()) as { ok: boolean; toolsRegistered: number };
-    assert.equal(statusJson.ok, true);
-    assert.ok(statusJson.toolsRegistered >= 17);
-
-    // Verify /v1/turns invokes memory auto-recall + runner
-    const turnRes = await fetch(`http://127.0.0.1:${bound.apiPort}/v1/turns`, {
-      method: "POST",
-      headers: {
-        authorization: "Bearer test-secret",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        conversationKey: "api:test-1",
-        prompt: "Where is worker-ooda-pilot running?",
-      }),
-    });
-    assert.equal(turnRes.status, 200);
-    const turnJson = (await turnRes.json()) as TurnResult;
-    assert.ok(turnJson.text.includes("worker-ooda-pilot"));
-    assert.ok(turnJson.text.includes("[recalled]"));
-  } finally {
-    await daemon.stop();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  }
+  cfg.plugins = [{ ...cfg.plugins[0], config: { copy: "second" } }];
+  const replacement = configPath + ".new";
+  await writeFile(replacement, JSON.stringify(cfg));
+  await rename(replacement, configPath);
+  const reload = await fetch(base + "/v1/reload", { method: "POST", headers });
+  assert.equal(reload.status, 200);
+  assert.deepEqual((await reload.json()).restartRequired, []);
+  assert.ok(((await call("fixture_capture")).details?.reload as string[]).includes("second"));
 });
 
-test("SIGHUP reloads the running daemon even with file watching disabled", { timeout: 10_000 }, async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ooda-sighup-test-"));
-  const configPath = path.join(tmp, "ooda.json");
-  const cfg = localConfig(tmp);
+test("an incompatible manifest is rejected before loading its entry", async (t) => {
+  const { cfg, configPath } = await fixture(t, 200);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  await assert.rejects(daemon.start(), /targets OODA SDK API v200, but host requires v1/);
+});
+
+test("compiled daemon reloads on SIGHUP and compiled doctor reports effective permissions", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
   cfg.config.hotReload = false;
-  const save = () => fs.writeFileSync(configPath, JSON.stringify(cfg));
-  save();
-  const child = spawn(process.execPath, ["src/main.ts", "--config", configPath], {
-    stdio: ["ignore", "pipe", "inherit"],
-  });
+  cfg.plugins = [];
+  cfg.runtime.backend = "pi";
+  cfg.permissions.deny = ["fixture:user:blocked"];
+  const save = () => writeFile(configPath, JSON.stringify(cfg));
+  await save();
+  const doctor = await exec(process.execPath, ["dist/cli.js", "doctor", "--permissions", "--config", configPath]);
+  assert.deepEqual(JSON.parse(doctor.stdout), cfg.permissions);
+
+  const child = spawn(process.execPath, ["dist/main.js", "--config", configPath], { stdio: ["ignore", "pipe", "inherit"] });
   const exited = once(child, "exit");
   const output = createInterface({ input: child.stdout });
-  const lines = output[Symbol.asyncIterator]();
   t.after(async () => {
     output.close();
     child.kill("SIGTERM");
     await exited;
-    fs.rmSync(tmp, { recursive: true, force: true });
   });
-  const nextEvent = async (event: string) => {
-    for (;;) {
-      const line = await lines.next();
-      assert.equal(line.done, false, `daemon exited before ${event}`);
-      const value = JSON.parse(line.value) as { event?: string; apiPort?: number };
-      if (value.event === event) return value;
-    }
-  };
-  const started = await nextEvent("ooda_daemon_started");
-  cfg.runtime.model = "sighup-model";
-  save();
+  const next = output[Symbol.asyncIterator]();
+  const started = await next.next();
+  assert.equal(started.done, false);
+  const boot = JSON.parse(started.value ?? "{}");
+  assert.equal(boot.event, "ooda_daemon_started");
+  cfg.runtime.model = "reloaded-model";
+  await save();
   assert.equal(child.kill("SIGHUP"), true);
-  await nextEvent("ooda_config_reloaded");
-  const res = await fetch(`http://127.0.0.1:${started.apiPort}/status`, {
-    headers: { authorization: `Bearer ${cfg.api.token}` },
-  });
-  assert.equal(res.status, 200);
-  assert.equal((await res.json()).model, "sighup-model");
-});
-
-test("reload API and atomic file saves update live policies without interrupting turns", { timeout: 10_000 }, async (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "ooda-config-test-"));
-  const configPath = path.join(tmp, "ooda.json");
-  const next = localConfig(tmp);
-  next.config = { hotReload: false, reloadDebounceMs: 20 };
-  Object.assign(next.slack, { enabled: true, botToken: "test-bot", appToken: "test-app" });
-  const save = (value: unknown) => {
-    const staging = path.join(tmp, "staging.json");
-    fs.writeFileSync(staging, JSON.stringify(value));
-    fs.renameSync(staging, configPath);
-  };
-  save(next);
-  const { config } = loadConfig(configPath);
-  const daemon = new OodaDaemon(config, { configPath, skipSlackStart: true });
-  const originalSlack = daemon.slack;
-  assert.ok(originalSlack);
-  let release!: () => void;
-  const hold = new Promise<void>((resolve) => { release = resolve; });
-  t.after(async () => {
-    release();
-    await daemon.stop();
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
-  const runner = new EchoRunner();
-  const echo = runner.runTurn.bind(runner);
-  const runTurn = t.mock.method(runner, "runTurn", async (req: TurnRequest) => {
-    if (req.prompt === "in flight") {
-      await hold;
-      req.signal?.throwIfAborted();
-    }
-    return echo(req);
-  });
-  daemon.engine.registerRunner(runner);
-  const { apiPort } = await daemon.start();
-  const reload = (key?: string) => fetch(`http://127.0.0.1:${apiPort}/v1/reload`, {
-    method: "POST", headers: key ? { authorization: `Bearer ${key}` } : {},
-  });
-  const ctx: ToolCallContext = {
-    sessionId: "cron-check", conversationKey: "cron-check", runId: "cron-check", workspace: next.agent.workspace,
-    principal: { channel: "slack", channelId: "C1", userId: "U1" },
-  };
-  const event = { type: "message", channel: "D1", user: "U1", text: "hello", ts: "100.1" };
-  const threadTs = () => classifySlackEvent(event, daemon.cfg.slack, "UBOT")?.principal.threadTs;
-  const cronStatus = () => daemon.tools.execute("cron", { action: "status" }, ctx);
-  assert.equal((await cronStatus()).isError, false);
-  assert.equal(threadTs(), "100.1");
-
-  const active = daemon.engine.runTurn({ conversationKey: "active", principal: ctx.principal, prompt: "in flight" });
-  const session = daemon.db.getSessionByKey("active");
-  assert.ok(session);
-  assert.equal((await reload()).status, 401);
-  save({ ...next, slack: { ...next.slack, replyToMode: "off" }, permissions: { cron: { allowFrom: false } } });
-  const bad = await reload(next.api.token);
-  assert.equal(bad.status, 500);
-  assert.match(await bad.text(), /permissions/);
-  assert.equal(threadTs(), "100.1");
-  assert.equal((await cronStatus()).isError, false);
-
-  next.config.hotReload = true;
-  next.slack.replyToMode = "off";
-  next.slack.botToken = "requires-restart";
-  next.permissions.cron.allowFrom = ["UOTHER"];
-  next.runtime.thinkingLevel = "low";
-  next.memory.enabled = false;
-  save(next);
-  const response = await reload(next.api.token);
-  assert.equal(response.status, 200);
-  assert.deepEqual(await response.json(), { ok: true, restartRequired: ["slack"] });
-  assert.equal(daemon.slack, originalSlack);
-  assert.equal(daemon.cfg.slack.botToken, "test-bot");
-  assert.equal(threadTs(), undefined);
-  assert.equal((await cronStatus()).isError, true);
-  assert.equal(daemon.memory.status().enabled, false);
-  assert.equal(daemon.tools.get("memory_search"), undefined);
-  assert.equal(daemon.engine.isRunning(session.sessionId), true);
-
-  release();
-  assert.equal((await active).text, "echo:in flight");
-  await daemon.engine.runTurn({ conversationKey: "active", principal: ctx.principal, prompt: "next turn" });
-  assert.equal(runTurn.mock.calls.at(-1)?.arguments[0].thinkingLevel, "low");
-
-  const waitFor = async (predicate: () => boolean) => {
-    const signal = AbortSignal.timeout(3000);
-    while (!predicate()) await delay(10, undefined, { signal });
-  };
-  next.slack.botToken = "test-bot";
-  next.slack.replyToMode = "first";
-  next.permissions.cron.allowFrom = ["U1"];
-  next.memory.enabled = true;
-  save(next);
-  await waitFor(() => threadTs() === "100.1");
-  assert.equal((await cronStatus()).isError, false);
-  assert.equal(daemon.memory.status().enabled, true);
-  assert.ok(daemon.tools.get("memory_search"));
-
-  const { replyToMode: _mode, ...slack } = next.slack;
-  save({ ...next, slack: { ...slack, replyInThreads: false } });
-  await waitFor(() => threadTs() === undefined);
+  assert.equal(JSON.parse((await next.next()).value ?? "{}").event, "ooda_config_reloaded");
+  const status = await fetch(`http://127.0.0.1:${boot.apiPort}/status`, { headers: { authorization: "Bearer fixture-token" } });
+  assert.equal((await status.json()).model, "reloaded-model");
 });

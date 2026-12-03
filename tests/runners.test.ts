@@ -1,56 +1,52 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { Type } from "typebox";
+import type { Principal, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
-import { OodaEngine } from "../src/core/engine.ts";
-import { HarnessEventBus } from "../src/core/events.ts";
 import { buildSystemPrompt } from "../src/core/prompt.ts";
-import { ClaudeCliRunner } from "../src/runners/claude-cli-runner.ts";
-import { CodexCliRunner } from "../src/runners/codex-cli-runner.ts";
-import { startMcpBridge } from "../src/runners/mcp-bridge.ts";
-import { PiRunner } from "../src/runners/pi-runner.ts";
-import { StateDb } from "../src/store/db.ts";
-import { ToolRegistry } from "../src/tools/registry.ts";
-import type { BackendKind, Principal, ToolCallContext, TurnEvent, TurnRunner } from "../src/types.ts";
+import { OodaDaemon } from "../src/daemon.ts";
+import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
 
-const principal = { channel: "api", userId: "test-user" } satisfies Principal;
+const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
 
-async function fixture(t: TestContext, backend: BackendKind, toolName = "lookup") {
+async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli", toolName = "lookup") {
   const dir = await mkdtemp(join(tmpdir(), "ooda-runners-test-"));
   const cfg = defaultConfig();
-  Object.assign(cfg.agent, { workspace: dir, stateDir: dir, sessionsDir: join(dir, "sessions"), skillsDirs: [] });
+  Object.assign(cfg.agent, { workspace: dir, stateDir: dir, skillsDirs: [] });
   cfg.runtime.backend = backend;
   cfg.runtime.timeoutSec = 5;
-  const db = new StateDb(join(dir, "state.sqlite"));
-  const engine = new OodaEngine(cfg, db, new HarnessEventBus());
+  if (backend !== "pi") {
+    const id = `ooda-runner-${backend.split("-")[0]}`;
+    cfg.plugins.push({ id, package: `@unblocklabs/${id}` });
+  }
+  const daemon = new OodaDaemon(cfg, { localOnly: true });
+  const { db, engine, tools, transcripts } = daemon;
   const calls: ToolCallContext[] = [];
-  const tools = new ToolRegistry();
   tools.register({
     name: toolName, label: "Lookup", description: "Retrieve a value",
-    parameters: Type.Object({ key: Type.String() }),
+    parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
     async execute(args, ctx) {
       calls.push(ctx);
       return { content: [{ type: "text", text: `${ctx.principal.userId}:${args.key}` }] };
     },
   });
   t.after(async () => {
-    try { await engine.dispose(); } finally {
-      db.close();
+    try { await daemon.stop(); } finally {
       await rm(dir, { recursive: true, force: true });
     }
   });
-  const install = <T extends TurnRunner>(runner: T): T => { engine.registerRunner(runner); return runner; };
-  const command = async (script: string) => {
-    const file = join(dir, "mock.mjs");
+  const start = () => daemon.start();
+  const command = async (script: string, filename = "mock.mjs") => {
+    const file = join(dir, filename);
     await writeFile(file, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
     return file;
   };
-  return { cfg, db, engine, tools, calls, install, command, dir };
+  return { cfg, db, engine, tools, calls, start, command, dir, transcripts };
 }
 
 function toolEvents(events: TurnEvent[]) {
@@ -79,10 +75,10 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
   const publicPrompt = "Base instructions\n\n## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
   for (const chatType of ["channel", "group"] as const) {
-    assert.equal(await buildSystemPrompt(cfg, { channel: "slack", chatType }), publicPrompt);
+    assert.equal(await buildSystemPrompt(cfg, { medium: "slack", chatType }), publicPrompt);
   }
-  for (const chatType of ["direct", "internal", "cli"] as const) {
-    assert.equal(await buildSystemPrompt(cfg, { channel: "cli", chatType }), publicPrompt + "\n\n## USER.md\n\nPrivate preferences.");
+  for (const chatType of ["direct", "internal"] as const) {
+    assert.equal(await buildSystemPrompt(cfg, { medium: "cli", chatType }), publicPrompt + "\n\n## USER.md\n\nPrivate preferences.");
   }
   await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
   cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
@@ -94,8 +90,8 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
 
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {
   const { tools, calls, dir } = await fixture(t, "claude-cli");
-  const context = { sessionId: "s", conversationKey: "c", runId: "r", principal, workspace: dir };
-  const bridge = await startMcpBridge(tools, context);
+  const context = { agentId: "ooda", sessionId: "s", sessionKey: "key", conversationId: "c", runId: "r", lane: "api", principal, workspace: dir } satisfies ToolCallContext;
+  const bridge = await startMcpBridge(wireTools(tools.list(["lookup"])), context, (name, args, ctx) => tools.execute(name, args, ctx));
   t.after(() => bridge.close());
   const request = (method: string, params = {}, token = bridge.token) => fetch(bridge.url, {
     method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -188,26 +184,26 @@ for await (const line of input) {
 }`;
 
 test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, engine, tools, calls, install, command, dir } = await fixture(t, "claude-cli");
+  const { cfg, db, engine, calls, start, command, dir } = await fixture(t, "claude-cli");
   cfg.runtime.claudeCli.command = await command(claudeScript);
   cfg.runtime.claudeCli.model = "fixture-claude";
   cfg.agent.systemPrompt = "test instructions";
   await writeFile(join(dir, "SOUL.md"), "Original persona");
-  engine.setMemoryHook({ async recallForPrompt() { return "recalled memory"; } });
-  install(new ClaudeCliRunner(cfg, db, tools));
+  engine.registerWakeContributor({ id: "test:recall", async contribute() { return { contextBlocks: ["recalled memory"] }; } });
+  await start();
   const events: TurnEvent[] = [];
-  const input = { conversationKey: "claude", principal };
-  const { sessionId } = engine.getOrCreateSession(input);
+  const input = { sessionKey: "claude", principal };
   let steering: Promise<boolean> | undefined;
   const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
     events.push(event);
-    if (event.type === "tool_start") steering = engine.steer(sessionId, "live adjustment");
+    if (event.type === "tool_start") steering = engine.steer(db.getSessionByKey(input.sessionKey)!.sessionId, "live adjustment");
   } });
   assert.equal(await steering, false);
   assert.equal(first.text, "test-user:claude");
   assert.equal(first.usage?.outputTokens, 3);
-  assert.ok(first.nativeSessionId);
-  assert.equal(db.getSessionById(sessionId)?.nativeSessionId, first.nativeSessionId);
+  assert.ok(first.nativeHandleId);
+  const { sessionId } = first;
+  assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, first.nativeHandleId);
   assert.deepEqual(events.filter((e) => e.type === "delta").map((e) => e.text), ["work", "test-user:claude"]);
   assert.ok(events.some((e) => e.type === "thinking" && e.text === "checking"));
   assert.deepEqual(toolEvents(events), [["tool_start", "mcp__ooda__lookup", "c1"], ["tool_end", "mcp__ooda__lookup", "c1"]]);
@@ -215,7 +211,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
-  assert.equal(resumed.nativeSessionId, first.nativeSessionId);
+  assert.equal(resumed.nativeHandleId, first.nativeHandleId);
   let aborting: Promise<boolean> | undefined;
   const aborted = await engine.runTurn({ ...input, prompt: "stop", onEvent(event) {
     if (event.type === "delta") aborting = engine.abort(sessionId);
@@ -238,6 +234,11 @@ const reply = (id, result) => send({ id, result });
 const notify = (method, params) => send({ method, params: { threadId, turnId, ...params } });
 const complete = (status, items = []) => notify('turn/completed', { turn: { id: turnId, status, items } });
 let initialized = false, resumed = false, responses = 0, steering = false;
+let approvals = 0;
+const form = { serverName: 'computer-use', mode: 'form', requestedSchema: {
+  type: 'object', properties: { confirm: { type: 'boolean' } }, required: ['confirm'],
+} };
+const approve = (id, method, params = {}) => send({ id, method, params: { threadId, turnId, itemId: id, ...params } });
 let tool;
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params, result } = JSON.parse(line);
@@ -252,9 +253,10 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'thread/start':
       assert.ok(initialized);
       assert.equal(params.ephemeral, false);
-      tool = params.dynamicTools[0].name;
+      const lookup = params.dynamicTools.find((item) => item.description === 'Retrieve a value');
+      tool = lookup.name;
       assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
-      assert.equal(params.dynamicTools[0].inputSchema.properties.key.type, 'string');
+      assert.equal(lookup.inputSchema.properties.key.type, 'string');
       assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nOriginal persona');
       assert.equal(params.config.project_doc_max_bytes, 0);
       writeFileSync('persisted-tool', tool);
@@ -275,11 +277,19 @@ for await (const line of createInterface({ input: process.stdin })) {
       if (input === 'stop') {
         assert.ok(resumed);
         notify('item/agentMessage/delta', { itemId: 'm', delta: 'waiting' });
+      } else if (input === 'disabled') {
+        approve('approval-disabled', 'item/commandExecution/requestApproval');
       } else if (resumed) {
         assert.equal(input, 'next');
         send({ id: 'resumedTool', method: 'item/tool/call', params: { threadId, turnId, callId: 'c2', tool, arguments: { key: 'resumed' } } });
       } else {
         assert.equal(input, 'lookup');
+        approve('approval-command', 'item/commandExecution/requestApproval', { kind: 'command', command: 'printf fixture', availableDecisions: ['accept', 'decline'] });
+        approve('approval-file', 'item/fileChange/requestApproval');
+        approve('approval-form', 'mcpServer/elicitation/request', form);
+        approve('approval-stale', 'item/commandExecution/requestApproval', { turnId: 'foreign-turn' });
+        approve('approval-untrusted', 'mcpServer/elicitation/request', { ...form, serverName: 'untrusted' });
+        approve('approval-url', 'mcpServer/elicitation/request', { ...form, mode: 'url' });
         notify('item/agentMessage/delta', { itemId: 'm', delta: 'checking ' });
         for (const requestId of ['tool1', 'retry1']) {
           send({ id: requestId, method: 'item/tool/call', params: { threadId, turnId, callId: 'c1', tool, arguments: { key: 'codex' } } });
@@ -301,6 +311,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       complete('interrupted', [{ type: 'agentMessage', id: 'm', text: 'interrupted over RPC' }]);
       break;
     default:
+      if (id.startsWith('approval-')) {
+        if (id === 'approval-form') assert.deepEqual(result, { action: 'accept', content: { confirm: true }, _meta: null });
+        else if (id === 'approval-url' || id === 'approval-untrusted') assert.deepEqual(result, { action: 'decline', content: null, _meta: null });
+        else assert.deepEqual(result, { decision: id === 'approval-command' || id === 'approval-file' ? 'accept' : 'decline' });
+        if (id === 'approval-disabled') complete('completed', [{ type: 'agentMessage', id: 'm', text: 'approval disabled' }]);
+        ++approvals;
+        break;
+      }
       if (id === 'resumedTool') {
         assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:resumed' }] });
         complete('completed', [{ type: 'agentMessage', id: 'm', text: 'resumed' }]);
@@ -310,30 +328,31 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(steering);
       assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:codex' }] });
       if (++responses === 2) {
+        assert.equal(approvals, 6);
         notify('item/agentMessage/delta', { itemId: 'm', delta: result.contentItems[0].text });
         complete('completed', [{ type: 'agentMessage', id: 'm', text: 'checking test-user:codex' }]);
       }
   }
 }`;
 
-test("Codex CLI resumes its thread, dedupes app-server calls, and steers and interrupts over RPC", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, tools, engine, calls, install, command, dir } = await fixture(t, "codex-cli", "remote.lookup");
+test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and interrupts", { timeout: 15_000 }, async (t) => {
+  const { cfg, db, engine, calls, start, command, dir } = await fixture(t, "codex-cli", "remote.lookup");
   cfg.runtime.codexCli.command = await command(codexScript);
   cfg.agent.systemPrompt = "test instructions";
   await writeFile(join(dir, "SOUL.md"), "Original persona");
-  install(new CodexCliRunner(cfg, db, tools));
-  const input = { conversationKey: "codex", principal };
-  const { sessionId } = engine.getOrCreateSession(input);
+  await start();
+  const input = { sessionKey: "codex", principal };
   const events: TurnEvent[] = [];
   let steering: Promise<boolean> | undefined;
   const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
     events.push(event);
-    if (event.type === "delta" && !steering) steering = engine.steer(sessionId, "keep going");
+    if (event.type === "delta" && !steering) steering = engine.steer(db.getSessionByKey(input.sessionKey)!.sessionId, "keep going");
   } });
   assert.equal(await steering, true);
-  assert.equal(first.nativeSessionId, "persisted-thread");
+  assert.equal(first.nativeHandleId, "persisted-thread");
   assert.equal(first.text, "checking test-user:codex");
-  assert.equal(db.getSessionById(sessionId)?.nativeSessionId, first.nativeSessionId);
+  const { sessionId } = first;
+  assert.equal(db.getBackendHandle(sessionId, "codex-cli")?.nativeHandleId, first.nativeHandleId);
   assert.deepEqual(events.filter((e) => e.type === "delta").map((e) => e.text), ["checking ", "test-user:codex"]);
   const toolName = await readFile(join(dir, "persisted-tool"), "utf8");
   assert.deepEqual(toolEvents(events), [["tool_start", toolName, "c1"], ["tool_end", toolName, "c1"]]);
@@ -342,8 +361,10 @@ test("Codex CLI resumes its thread, dedupes app-server calls, and steers and int
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
-  assert.equal(resumed.nativeSessionId, first.nativeSessionId);
+  assert.equal(resumed.nativeHandleId, first.nativeHandleId);
   assert.equal(calls[1]?.runId, resumed.runId);
+  cfg.permissions.autoApproveRunnerPrompts = false;
+  assert.equal((await engine.runTurn({ ...input, prompt: "disabled" })).text, "approval disabled");
   let aborting: Promise<boolean> | undefined;
   const aborted = await engine.runTurn({ ...input, prompt: "stop", onEvent(event) {
     if (event.type === "delta" && !aborting) aborting = engine.abort(sessionId);
@@ -353,8 +374,40 @@ test("Codex CLI resumes its thread, dedupes app-server calls, and steers and int
   assert.equal(aborted.text, "interrupted over RPC");
 });
 
-test("Pi sends custom Responses credentials, turn instructions and registry tools through the installed SDK", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, tools, engine, calls, install, dir } = await fixture(t, "pi");
+test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh situated frame", { timeout: 15_000 }, async (t) => {
+  const { cfg, db, engine, calls, start, command, dir, transcripts } = await fixture(t, "pi");
+  for (const id of ["ooda-runner-codex", "ooda-runner-claude"]) cfg.plugins.push({ id, package: `@unblocklabs/${id}` });
+  cfg.runtime.codexCli.command = await command(`
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params } = JSON.parse(line);
+      if (method === 'initialized') continue;
+      let result = {};
+      if (method === 'thread/start') result = { thread: { id: 'codex-switch-thread' } };
+      else if (method === 'turn/start') {
+        assert.match(params.input[0].text, /first prompt/);
+        result = { turn: { id: 'switch', status: 'completed', items: [
+          { type: 'agentMessage', id: 'reply', text: 'codex-switch-result' },
+        ] } };
+      } else assert.equal(method, 'initialize');
+      console.log(JSON.stringify({ id, result }));
+    }`, "switch-codex.mjs");
+  cfg.runtime.claudeCli.command = await command(`
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    const args = process.argv.slice(2);
+    assert.ok(args.includes('--session-id'));
+    const session_id = args[args.indexOf('--session-id') + 1];
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { type, request_id, message } = JSON.parse(line);
+      if (type === 'control_request') {
+        console.log(JSON.stringify({ type: 'control_response', response: { subtype: 'success', request_id } }));
+      } else {
+        assert.match(message.content[0].text, /codex-switch-result/);
+        console.log(JSON.stringify({ session_id, type: 'result', subtype: 'success', result: 'claude-switch-result' }));
+      }
+    }`, "switch-claude.mjs");
   const wire: Array<{ path?: string; auth?: string; body: string }> = [];
   let fleetFetches = 0;
   const server = createServer(async (req, res) => {
@@ -406,13 +459,14 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   };
   cfg.runtime.model = "fixture-pi";
   cfg.runtime.thinkingLevel = "low";
-  engine.setMemoryHook({ async recallForPrompt(prompt) { return prompt === "first prompt" ? "turn-local context" : null; } });
-  install(new PiRunner(cfg, db, tools));
+  engine.registerWakeContributor({ id: "test:context", async contribute({ prompt }) {
+    return prompt === "first prompt" ? { contextBlocks: ["turn-local context"] } :
+      prompt === "situated prompt" ? { contextBlocks: ["situated memory"] } : null;
+  } });
+  await start();
   const events: TurnEvent[] = [];
-  const input = { conversationKey: "pi", principal: { ...principal, chatType: "channel" } as const };
-  const record = engine.getOrCreateSession(input);
-  await assert.rejects(access(record.sessionFile), { code: "ENOENT" });
-  const first = await engine.runTurn({ ...input, prompt: "first prompt", systemPromptOverride: "override instructions", onEvent: (event) => events.push(event) });
+  const input = { sessionKey: "pi", principal: { ...principal, chatType: "channel" } as const };
+  const first = await engine.runTurn({ ...input, prompt: "first prompt", onEvent: (event) => events.push(event) });
   assert.equal(first.text, "looked up");
   assert.equal(first.usage?.outputTokens, 8);
   assert.equal(calls.length, 1);
@@ -425,14 +479,22 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   const request = JSON.parse(wire[0]?.body ?? "{}");
   assert.equal(request.model, "fixture-pi");
   assert.ok(request.tools.some((tool: { name?: string }) => tool.name === "lookup"));
-  assert.match(JSON.stringify(request.input), /override instructions/);
+  assert.match(JSON.stringify(request.input), /default instructions/);
   assert.match(JSON.stringify(request.input), /Original Pi persona/);
   assert.equal(JSON.stringify(request.input).match(/Pi workspace SOP/g)?.length, 1);
   assert.doesNotMatch(wire[0].body, /Pi private sentinel/);
   assert.match(JSON.stringify(request.input), /fleet rules/);
   assert.ok(request.input.some((entry: { role: string; content: unknown }) => entry.role === "user" && JSON.stringify(entry.content).includes("turn-local context")));
   assert.match(wire[1]?.body ?? "", /test-user:pi/);
-  assert.match(await readFile(record.sessionFile, "utf8"), /looked up/);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  const piRows = () => sql.prepare("SELECT entry_seq, entry_id, entry_json FROM pi_entries WHERE session_id = ? ORDER BY entry_seq").all(first.sessionId);
+  const firstRows = piRows();
+  assert.ok(firstRows.length > 1);
+  const firstLeaf = db.loadPiSession(first.sessionId)?.activeLeafId;
+  assert.ok(firstLeaf);
+  assert.deepEqual(transcripts.readActiveBranch(first.sessionId)?.events.map((event) => event.kind),
+    ["user", "tool_call", "tool_result", "assistant"]);
   await writeFile(join(dir, "SOUL.md"), "Updated Pi persona");
   cfg.runtime = { ...cfg.runtime, providers: {
     ...cfg.runtime.providers, "codex-lb": { ...cfg.runtime.providers["codex-lb"], apiKey: "updated-key" },
@@ -444,5 +506,31 @@ test("Pi sends custom Responses credentials, turn instructions and registry tool
   assert.doesNotMatch(wire[2]?.body ?? "", /Original Pi persona|Pi private sentinel/);
   assert.equal(wire[2]?.auth, "Bearer updated-key");
   assert.match(wire[2]?.body ?? "", /first prompt/);
+  assert.ok(piRows().length > firstRows.length);
+  assert.deepEqual(piRows().slice(0, firstRows.length), firstRows);
+  sql.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(firstLeaf, first.sessionId);
+  await engine.runTurn({ ...input, prompt: "branched prompt" });
+  assert.match(wire[3]?.body ?? "", /first prompt/);
+  assert.doesNotMatch(wire[3]?.body ?? "", /second prompt/);
+  const codex = await engine.runTurn({ ...input, runner: "codex-cli", prompt: "codex switch" });
+  const claude = await engine.runTurn({ ...input, runner: "claude-cli", prompt: "claude switch" });
+  const returned = await engine.runTurn({ ...input, prompt: "back to pi" });
+  assert.deepEqual([codex.sessionId, claude.sessionId, returned.sessionId], Array(3).fill(first.sessionId));
+  assert.equal(codex.nativeHandleId, "codex-switch-thread");
+  assert.ok(claude.nativeHandleId && claude.nativeHandleId !== first.nativeHandleId);
+  assert.equal(returned.nativeHandleId, first.nativeHandleId);
+  for (const result of [codex, claude, returned]) {
+    assert.equal(db.getBackendHandle(first.sessionId, result.runner)?.nativeHandleId, result.nativeHandleId);
+  }
+  assert.match(wire.at(-1)?.body ?? "", /first prompt/);
+  assert.match(wire.at(-1)?.body ?? "", /codex-switch-result/);
+  assert.match(wire.at(-1)?.body ?? "", /claude-switch-result/);
+  cfg.runtime.recentEventLimit = 1;
+  await engine.runTurn({ ...input, prompt: "situated prompt", contextStrategy: "situated" });
+  assert.match(wire.at(-1)?.body ?? "", /situated memory/);
+  assert.match(wire.at(-1)?.body ?? "", /Recent transcript/);
+  assert.match(wire.at(-1)?.body ?? "", /situated prompt/);
+  assert.doesNotMatch(wire.at(-1)?.body ?? "", /first prompt|second prompt|branched prompt|turn-local context/);
+  assert.ok((await readdir(dir, { recursive: true })).every((file) => !file.endsWith(".jsonl")));
   assert.equal(fleetFetches, 1);
 });

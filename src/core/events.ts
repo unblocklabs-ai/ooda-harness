@@ -1,37 +1,14 @@
 import { EventEmitter } from "node:events";
-import type { ChildRunRecord, CronJob, Principal, TurnEvent, TurnResult } from "../types.ts";
+import type { OodaHostContext } from "@unblocklabs/ooda-sdk";
+import type { ChildRunRecord, CronJob, Principal } from "../types.ts";
 
 export interface HarnessEventMap {
-  "daemon.start": { startedAt: number };
-  "daemon.stop": { stoppedAt: number };
-  "channel.message_received": {
-    principal: Principal;
-    conversationKey: string;
-    text: string;
-    messageTs?: string;
-  };
-  "channel.message_sent": {
-    channel: string;
-    channelId: string;
-    threadTs?: string;
-    messageTs?: string;
-    conversationKey?: string;
-  };
+  "message.committed": Parameters<Parameters<OodaHostContext["onMessageCommitted"]>[0]>[0];
+  "turn.ended": Parameters<Parameters<OodaHostContext["onTurnEnded"]>[0]>[0];
   "turn.started": {
     runId: string;
     sessionId: string;
-    conversationKey: string;
     principal: Principal;
-  };
-  "turn.event": {
-    runId: string;
-    sessionId: string;
-    event: TurnEvent;
-  };
-  "turn.ended": {
-    result: TurnResult;
-    conversationKey: string;
-    error?: string;
   };
   "child.spawned": { child: ChildRunRecord };
   "child.progress": {
@@ -62,9 +39,16 @@ export class HarnessEventBus {
     event: K,
     listener: (payload: HarnessEventMap[K]) => void | Promise<void>,
   ): () => void {
-    this.emitter.on(event, listener);
+    const safely = (payload: HarnessEventMap[K]) => {
+      try {
+        void Promise.resolve(listener(payload)).catch((err: unknown) => console.warn(`[hook:${event}]`, err));
+      } catch (err) {
+        console.warn(`[hook:${event}]`, err);
+      }
+    };
+    this.emitter.on(event, safely);
     return () => {
-      this.emitter.off(event, listener);
+      this.emitter.off(event, safely);
     };
   }
 }

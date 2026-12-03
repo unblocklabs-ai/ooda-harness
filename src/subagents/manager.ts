@@ -47,26 +47,22 @@ export class SubagentManager {
     const backend = input.backend ?? this.cfg.subagents.defaultBackend ?? this.cfg.runtime.backend;
     const model = input.model ?? this.cfg.subagents.defaultModel;
     const label = input.label ?? input.task;
-    const slack = input.principal.channel === "slack" || input.principal.channel === "subagent";
-    const channelId = slack ? input.principal.channelId : undefined;
-    const threadTs = slack ? input.principal.threadTs : undefined;
+    const { medium, channelId, threadTs } = input.principal;
     // A child can report back to the same room; it must not gain private bootstrap context.
     const chatType = input.principal.chatType;
     const principal: Principal = {
-      ...input.principal, channel: "subagent", channelId, threadTs,
+      ...input.principal, medium: "subagent", channelId, threadTs,
       chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
     };
-    const session = this.engine.getOrCreateSession({
-      conversationKey: `subagent:${runId}`, principal, parentSessionId: input.parentSessionId, backend, title: label,
-    });
+    const session = this.db.ensureSession({ sessionKey: `subagent:${runId}`, lane: "subagent", principal, title: label }, input.parentSessionId);
     const child: ChildRunRecord = {
       runId, childSessionId: session.sessionId, parentSessionId: input.parentSessionId, label, task: input.task,
-      backend, model, status: "running", slackChannel: channelId ?? null,
-      slackThreadTs: threadTs ?? null, slackCardTs: null, startedAt: Date.now(),
+      runner: backend, model, status: "running", medium, channelId: channelId ?? null,
+      threadTs: threadTs ?? null, cardMessageId: null, startedAt: Date.now(),
       endedAt: null, resultText: null, error: null,
     };
     const turn: DispatchTurnInput = {
-      conversationKey: session.conversationKey, prompt: input.task, backend, model: model ?? undefined,
+      sessionKey: session.sessionKey, lane: "subagent", prompt: input.task, runner: backend, model: model ?? undefined,
       thinkingLevel: input.thinkingLevel, parentSessionId: input.parentSessionId, title: label,
       principal,
       onEvent: (event) => { if (!work.killed) this.progress(child, event); },
@@ -128,6 +124,12 @@ export class SubagentManager {
       this.abort(work);
     }
     return true;
+  }
+
+  async dispose(): Promise<void> {
+    const work = [...this.work.values()];
+    await Promise.allSettled(work.map((item) => this.kill(item.child.runId)));
+    await Promise.allSettled(work.map((item) => item.done));
   }
 
   private abort(work: ChildWork): void {

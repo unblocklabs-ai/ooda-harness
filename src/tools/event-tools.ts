@@ -1,0 +1,126 @@
+import type { JsonSchemaObject, OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { mapEvent, openReadOnly } from "../store/records.ts";
+
+const publicTables = new Set(["conversations", "sessions", "events", "events_fts"]);
+const sqlTokens = /--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\p{L}\p{N}_$\u0080-\uFFFF]+|[^\s]/gu;
+
+function validateQuery(db: DatabaseSync, sql: string): void {
+  if (sql.includes("\0")) throw new Error("SQL cannot contain a NUL byte");
+  const tokens = (sql.match(sqlTokens) ?? []).filter((token) => !token.startsWith("--") && !token.startsWith("/*"));
+  if (tokens.shift()?.toLowerCase() !== "select") throw new Error("Only a single SELECT is permitted");
+  if (tokens.at(-1) === ";") tokens.pop();
+  if (tokens.includes(";")) throw new Error("Only a single SELECT is permitted");
+
+  // The connection is physically read-only. Keep operational tables, internal
+  // virtual tables, and PRAGMA table-valued functions outside the L2 surface.
+  const privateObjects = new Set(db.prepare("SELECT lower(name) AS name FROM sqlite_schema WHERE type IN ('table', 'view')")
+    .all().map((row) => String(row.name)).filter((name) => !publicTables.has(name)));
+  for (const token of tokens) {
+    const quote = token[0];
+    const word = (quote === "[" ? token.slice(1, -1)
+      : quote === "'" || quote === '"' || quote === "`" ? token.slice(1, -1).replaceAll(quote + quote, quote)
+      : token).toLowerCase();
+    if (privateObjects.has(word) || /^(sqlite_|pragma_)/.test(word) || word === "dbstat" || word === "fts5vocab") {
+      throw new Error("SQL may only read conversations, sessions, events, and events_fts");
+    }
+  }
+}
+
+function success(value: Record<string, unknown>): ToolExecutionResult {
+  return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
+}
+
+function stringParam(params: Record<string, unknown>, name: string): string {
+  const value = params[name];
+  if (typeof value !== "string" || !value.trim()) throw new Error(name + " must be a non-empty string");
+  return value;
+}
+
+function intParam(params: Record<string, unknown>, name: string, min: number, fallback?: number): number {
+  const value = params[name] ?? fallback;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+    throw new Error(name + " must be an integer >= " + min);
+  }
+  return value;
+}
+
+function optionalString(params: Record<string, unknown>, name: string): string | null {
+  return params[name] === undefined ? null : stringParam(params, name);
+}
+
+const string = { type: "string" } as const;
+const seq = { type: "integer", minimum: 1 } as const;
+const limit = { type: "integer", minimum: 0, description: "0 returns all rows." } as const;
+
+function tool(
+  name: string, label: string, description: string, properties: Record<string, JsonSchemaObject>, required: string[],
+  execute: (params: Record<string, unknown>) => Record<string, unknown>,
+): OodaTool {
+  return {
+    name, label, description,
+    parameters: { type: "object", properties, required, additionalProperties: false },
+    async execute(params, ctx) {
+      if (ctx.signal?.aborted) throw ctx.signal.reason;
+      try { return success(execute(params)); }
+      catch (error) {
+        return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
+      }
+    },
+  };
+}
+
+function queryRows(statement: StatementSync, limit: number) {
+  const rows = [];
+  for (const row of statement.iterate()) {
+    if (limit && rows.length >= limit) return { rows, hasMore: true };
+    rows.push({ ...row });
+  }
+  return { rows, hasMore: false };
+}
+
+export function createEventTools(dbPath: string): { tools: OodaTool[]; close: () => void } {
+  const db = openReadOnly(dbPath);
+  const tools = [
+    tool("events_list", "List sessions", "List sessions with medium, chat type, event count, and first/last event time.",
+      { medium: string, chatType: string, limit }, [], (params) => {
+        const medium = optionalString(params, "medium");
+        const chatType = optionalString(params, "chatType");
+        const rows = db.prepare(`SELECT s.session_id AS sessionId, s.session_key AS sessionKey, s.title, s.lane,
+          c.medium, c.chat_type AS chatType, COUNT(e.event_id) AS eventCount,
+          MIN(e.occurred_at) AS firstOccurredAt, MAX(e.occurred_at) AS lastOccurredAt
+          FROM sessions s JOIN conversations c USING (conversation_id) LEFT JOIN events e USING (session_id)
+          WHERE (? IS NULL OR c.medium = ?) AND (? IS NULL OR c.chat_type = ?)
+          GROUP BY s.session_id ORDER BY s.updated_at DESC, s.session_id LIMIT ?`)
+          .all(medium, medium, chatType, chatType, intParam(params, "limit", 0, 50) || -1).map((row) => ({ ...row }));
+        return { sessions: rows };
+      }),
+    tool("events_search", "Search events", "Run a full-text FTS5 query over canonical events with ranked snippets.",
+      { query: string, sessionId: string, limit }, ["query"], (params) => {
+        const sessionId = optionalString(params, "sessionId");
+        const rows = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
+          snippet(events_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(events_fts) AS rank
+          FROM events_fts JOIN events e USING (event_id)
+          WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?)
+          ORDER BY rank, e.observed_at DESC LIMIT ?`)
+          .all(stringParam(params, "query"), sessionId, sessionId, intParam(params, "limit", 0, 30) || -1).map((row) => ({ ...row }));
+        return { matches: rows };
+      }),
+    tool("events_read", "Read events", "Read canonical events verbatim within an inclusive session sequence range.",
+      { sessionId: string, fromSeq: seq, toSeq: seq }, ["sessionId", "fromSeq", "toSeq"], (params) => {
+        const sessionId = stringParam(params, "sessionId");
+        const fromSeq = intParam(params, "fromSeq", 1);
+        const toSeq = intParam(params, "toSeq", fromSeq);
+        const rows = db.prepare("SELECT * FROM events WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq")
+          .all(sessionId, fromSeq, toSeq);
+        return { events: rows.map(mapEvent) };
+      }),
+    tool("events_query", "Query events", "Run one read-only SELECT over conversations, sessions, events, or events_fts.",
+      { sql: string, limit }, ["sql"], (params) => {
+        const sql = stringParam(params, "sql");
+        validateQuery(db, sql);
+        return queryRows(db.prepare(sql), intParam(params, "limit", 0, 200));
+      }),
+  ];
+  return { tools, close: () => db.close() };
+}

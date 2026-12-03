@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import type { OodaEngine } from "../core/engine.ts";
 import type { StateDb } from "../store/db.ts";
-import type { BackendKind, OodaConfig, Principal, ThinkingLevel } from "../types.ts";
+import type { OodaConfig, Principal, ThinkingLevel } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
@@ -52,11 +52,6 @@ export class LocalApiServer {
 
     let boundSocket: string | null = null;
     if (this.cfg.api.socketPath) {
-      try {
-        fs.unlinkSync(this.cfg.api.socketPath);
-      } catch {
-        // ignore if absent
-      }
       this.unixServer = http.createServer(handler);
       await new Promise<void>((resolve, reject) => {
         this.unixServer!.once("error", reject);
@@ -83,13 +78,6 @@ export class LocalApiServer {
     await Promise.all([closeOne(this.httpServer), closeOne(this.unixServer)]);
     this.httpServer = null;
     this.unixServer = null;
-    if (this.cfg.api.socketPath) {
-      try {
-        fs.unlinkSync(this.cfg.api.socketPath);
-      } catch {
-        // ignore
-      }
-    }
   }
 
   private isAuthorized(req: http.IncomingMessage): boolean {
@@ -150,6 +138,10 @@ export class LocalApiServer {
 
       if (req.method === "GET" && url.pathname === "/v1/sessions") {
         const limit = Number(url.searchParams.get("limit") ?? 50);
+        if (!Number.isSafeInteger(limit) || limit < 0) {
+          this.sendJson(res, 400, { error: "invalid limit" });
+          return;
+        }
         this.sendJson(res, 200, { sessions: this.db.listSessions(limit) });
         return;
       }
@@ -170,9 +162,9 @@ export class LocalApiServer {
           this.sendJson(res, 400, { error: "prompt is required" });
           return;
         }
-        const conversationKey = String(body.conversationKey ?? `api:${Date.now().toString(36)}`);
+        const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
         const principal: Principal = {
-          channel: "api",
+          medium: "api",
           userId: body.userId ? String(body.userId) : undefined,
           userName: body.userName ? String(body.userName) : undefined,
           channelId: body.channelId ? String(body.channelId) : undefined,
@@ -180,10 +172,11 @@ export class LocalApiServer {
           chatType: "internal",
         };
         const result = await this.engine.runTurn({
-          conversationKey,
+          sessionKey,
+          lane: "api",
           prompt,
           principal,
-          backend: body.backend ? (String(body.backend) as BackendKind) : undefined,
+          runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
           model: body.model ? String(body.model) : undefined,
           thinkingLevel: body.thinkingLevel
             ? (String(body.thinkingLevel) as ThinkingLevel)
@@ -199,6 +192,12 @@ export class LocalApiServer {
         const text = String(body.text ?? "");
         const ok = await this.engine.steer(sessionId, text);
         this.sendJson(res, 200, { ok });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/abort") {
+        const { sessionId } = await this.readJsonBody(req);
+        this.sendJson(res, 200, { ok: await this.engine.abort(String(sessionId ?? "")) });
         return;
       }
 

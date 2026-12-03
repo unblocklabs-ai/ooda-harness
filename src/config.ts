@@ -60,7 +60,6 @@ export function defaultConfig(): OodaConfig {
       name: "OODA",
       workspace: "~/.ooda/workspace",
       stateDir: "~/.ooda/state",
-      sessionsDir: "~/.ooda/sessions",
       skillsDirs: ["~/.ooda/workspace/skills"],
       systemPrompt:
         "You are a capable, autonomous team agent running on ooda-harness. Be direct, thorough, and verify your work.",
@@ -73,6 +72,9 @@ export function defaultConfig(): OodaConfig {
       provider: "codex-lb",
       model: "gpt-6.2-sol",
       thinkingLevel: "high",
+      responder: null,
+      contextStrategy: "append",
+      recentEventLimit: 40,
       timeoutSec: 0,
       providers: {
         "codex-lb": {
@@ -107,28 +109,11 @@ export function defaultConfig(): OodaConfig {
         sandboxMode: "danger-full-access",
       },
     },
-    slack: {
-      enabled: false,
-      appToken: "${SLACK_APP_TOKEN}",
-      botToken: "${SLACK_BOT_TOKEN}",
-      dmPolicy: "open",
-      groupPolicy: "open",
-      allowFrom: ["*"],
-      channels: {},
-      replyToMode: "all",
-      ackReaction: "eyes",
-      formatMrkdwn: true,
-      queueMode: "steer",
-      allowBots: false,
-      labelSenders: true,
-      streamEdits: true,
-      streamThrottleMs: 800,
-      progressCards: true,
-      subagentCards: true,
-      turnPresenceSec: 45,
-      downloadsDir: "~/.ooda/downloads",
-    },
+    plugins: [],
     permissions: {
+      mode: "autonomous",
+      autoApproveRunnerPrompts: true,
+      deny: [],
       cron: {
         allowFrom: ["*"],
         allowCommandPayload: ["*"],
@@ -144,6 +129,7 @@ export function defaultConfig(): OodaConfig {
         everySec: 1800,
         file: "HEARTBEAT.md",
         targetChannel: null,
+        targetMedium: null,
       },
     },
     subagents: {
@@ -151,38 +137,6 @@ export function defaultConfig(): OodaConfig {
       maxConcurrent: 0,
       defaultBackend: null,
       defaultModel: null,
-    },
-    browser: {
-      enabled: true,
-      mode: "managed-main",
-      defaultProfile: "main",
-      executablePath: null,
-      headless: false,
-      profiles: {
-        main: {
-          userDataDir: "~/.ooda/chrome-profile",
-          cdpPort: 18800,
-          cdpUrl: null,
-        },
-      },
-    },
-    memory: {
-      enabled: true,
-      autoRecall: true,
-      autoRecallMaxResults: 5,
-      includeCorpora: ["memory", "knowledge", "sessions"],
-      includeChannelScopes: ["workspace", "channel", "direct", "group"],
-      workspaceFiles: ["MEMORY.md", "memory/**/*.md"],
-      indexSessions: true,
-    },
-    mcp: {
-      servers: {},
-    },
-    otel: {
-      enabled: false,
-      endpoint: "http://192.168.1.27:4318",
-      serviceName: "ooda-harness",
-      headers: {},
     },
     api: {
       enabled: true,
@@ -204,19 +158,27 @@ export function resolveConfigPath(explicit?: string): string {
 
 const strings = Type.Array(Type.String());
 const nullableString = Type.Union([Type.String(), Type.Null()]);
-const replyMode = Type.Union([Type.Literal("all"), Type.Literal("first"), Type.Literal("off")]);
-const policy = Type.Union([Type.Literal("open"), Type.Literal("allowlist"), Type.Literal("disabled")]);
+const contextStrategy = Type.Union([Type.Literal("append"), Type.Literal("situated")]);
+const nonempty = Type.String({ minLength: 1 });
 const reloadableSchemas = {
   config: Type.Object({
     hotReload: Type.Boolean(),
     reloadDebounceMs: Type.Integer({ minimum: 0, maximum: 2_147_483_647 }),
   }),
   agent: Type.Object({
+    id: nonempty, name: nonempty, workspace: nonempty, stateDir: nonempty, timezone: nonempty,
     systemPrompt: Type.String(), fleetPromptUrl: nullableString, skillsDirs: strings,
     bootstrapFiles: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), privateOnly: Type.Optional(Type.Boolean()) })),
   }),
   runtime: Type.Object({
-    backend: Type.Union([Type.Literal("pi"), Type.Literal("claude-cli"), Type.Literal("codex-cli")]),
+    backend: nonempty,
+    responder: Type.Null(), contextStrategy,
+    contextStrategyByLane: Type.Optional(Type.Object({
+      user: Type.Optional(contextStrategy), cron: Type.Optional(contextStrategy),
+      heartbeat: Type.Optional(contextStrategy), subagent: Type.Optional(contextStrategy),
+      api: Type.Optional(contextStrategy), cli: Type.Optional(contextStrategy),
+    }, { additionalProperties: false })),
+    recentEventLimit: Type.Integer({ minimum: 0 }),
     provider: Type.String(), model: Type.String(),
     thinkingLevel: Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level))),
     timeoutSec: Type.Number({ minimum: 0 }),
@@ -241,34 +203,23 @@ const reloadableSchemas = {
       sandboxMode: Type.String(), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     }),
   }),
-  slack: Type.Object({
-    enabled: Type.Boolean(), appToken: Type.String(), botToken: Type.String(),
-    dmPolicy: policy, groupPolicy: policy, allowFrom: strings,
-    channels: Type.Record(Type.String(), Type.Object({
-      enabled: Type.Optional(Type.Boolean()), requireMention: Type.Optional(Type.Boolean()),
-      allowFrom: Type.Optional(strings), allowBots: Type.Optional(Type.Boolean()),
-      replyToMode: Type.Optional(replyMode), replyInThreads: Type.Optional(Type.Boolean()),
-    })),
-    replyToMode: replyMode,
-    replyToModeByChatType: Type.Optional(Type.Object({
-      direct: Type.Optional(replyMode), channel: Type.Optional(replyMode), group: Type.Optional(replyMode),
-    }, { additionalProperties: false })),
-    replyInThreads: Type.Optional(Type.Boolean()),
-    ackReaction: nullableString, formatMrkdwn: Type.Boolean(), allowBots: Type.Boolean(),
-    queueMode: Type.Union([Type.Literal("steer"), Type.Literal("followup")]),
-    labelSenders: Type.Boolean(), streamEdits: Type.Boolean(), streamThrottleMs: Type.Number({ minimum: 0 }),
-    progressCards: Type.Boolean(), subagentCards: Type.Boolean(),
-    turnPresenceSec: Type.Number({ minimum: 0 }), downloadsDir: Type.String(),
-  }),
+  plugins: Type.Array(Type.Object({
+    id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
+    config: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+  })),
   permissions: Type.Object({
+    mode: Type.Literal("autonomous"), autoApproveRunnerPrompts: Type.Boolean(), deny: strings,
     cron: Type.Object({ allowFrom: strings, allowCommandPayload: strings, manageAll: strings }),
     admin: strings,
   }),
-  memory: Type.Object({
-    enabled: Type.Boolean(), autoRecall: Type.Boolean(), autoRecallMaxResults: Type.Integer({ minimum: 0 }),
-    includeCorpora: strings, includeChannelScopes: strings, workspaceFiles: strings, indexSessions: Type.Boolean(),
-  }),
-} satisfies Partial<Record<keyof OodaConfig, ReturnType<typeof Type.Object>>>;
+  api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
+    port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
+  cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: 2_147_483_647 }),
+    heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
+      targetChannel: nullableString, targetMedium: nullableString }) }),
+  subagents: Type.Object({ enabled: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
+    defaultBackend: nullableString, defaultModel: nullableString }),
+} satisfies Partial<Record<keyof OodaConfig, object>>;
 
 export function loadConfig(explicitPath?: string, { required = false } = {}): { config: OodaConfig; configPath: string } {
   const configPath = resolveConfigPath(explicitPath);
@@ -286,10 +237,8 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
     throw new Error("Invalid JSON in ooda config");
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Ooda config must be an object");
-  // Only an explicit mode supersedes the old global opt-out.
-  if ("slack" in parsed && parsed.slack && typeof parsed.slack === "object" &&
-    !Object.hasOwn(parsed.slack, "replyToMode") && "replyInThreads" in parsed.slack && parsed.slack.replyInThreads === false) {
-    base.slack.replyToMode = "off";
+  for (const section of ["slack", "memory", "browser", "mcp", "otel"]) {
+    if (Object.hasOwn(parsed, section)) throw new Error(`Move legacy ${section} configuration into plugins`);
   }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
@@ -297,7 +246,8 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);
   }
-  delete cfg.slack.replyInThreads; // Normalized into the global mode before merging.
+  if (!["127.0.0.1", "::1", "localhost"].includes(cfg.api.host)) throw new Error("API host must be loopback");
+  if (new Set(cfg.plugins.map(({ id }) => id)).size !== cfg.plugins.length) throw new Error("Duplicate plugin id");
   for (const { path: file } of cfg.agent.bootstrapFiles) {
     if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
       throw new Error("agent.bootstrapFiles paths must be relative to the workspace");
@@ -306,16 +256,9 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
 
   cfg.agent.workspace = path.resolve(expandHome(cfg.agent.workspace));
   cfg.agent.stateDir = path.resolve(expandHome(cfg.agent.stateDir));
-  cfg.agent.sessionsDir = path.resolve(expandHome(cfg.agent.sessionsDir));
   cfg.agent.skillsDirs = cfg.agent.skillsDirs.map((d) => path.resolve(expandHome(d)));
-  cfg.slack.downloadsDir = path.resolve(expandHome(cfg.slack.downloadsDir));
   if (cfg.api.socketPath) {
     cfg.api.socketPath = path.resolve(expandHome(cfg.api.socketPath));
-  }
-  for (const profile of Object.values(cfg.browser.profiles)) {
-    if (profile.userDataDir) {
-      profile.userDataDir = path.resolve(expandHome(profile.userDataDir));
-    }
   }
   if (cfg.runtime.claudeCli.configDir) {
     cfg.runtime.claudeCli.configDir = path.resolve(expandHome(cfg.runtime.claudeCli.configDir));
@@ -331,8 +274,6 @@ export function ensureHarnessDirs(cfg: OodaConfig): void {
   const dirs = [
     cfg.agent.workspace,
     cfg.agent.stateDir,
-    cfg.agent.sessionsDir,
-    cfg.slack.downloadsDir,
     ...cfg.agent.skillsDirs,
   ];
   if (cfg.api.socketPath) {
@@ -345,26 +286,23 @@ export function ensureHarnessDirs(cfg: OodaConfig): void {
 
 export function matchesPrincipalList(list: string[], principal: Principal): boolean {
   if (!list || list.length === 0) return false;
-  if (principal.channel === "cli" || principal.channel === "cron" || principal.channel === "heartbeat") {
-    return true;
-  }
   for (const entry of list) {
     const rule = entry.trim();
     if (!rule) continue;
     if (rule === "*") return true;
-    if (rule === `${principal.channel}:*`) return true;
-    if (principal.userId && (rule === principal.userId || rule === `${principal.channel}:user:${principal.userId}`)) {
+    if (rule === `${principal.medium}:*`) return true;
+    if (principal.userId && (rule === principal.userId || rule === `${principal.medium}:user:${principal.userId}`)) {
       return true;
     }
     if (
       principal.channelId &&
       (rule === principal.channelId ||
-        rule === `${principal.channel}:channel:${principal.channelId}` ||
-        rule === `${principal.channel}:channel:*`)
+        rule === `${principal.medium}:channel:${principal.channelId}` ||
+        rule === `${principal.medium}:channel:*`)
     ) {
       return true;
     }
-    if (principal.chatType === "direct" && rule === `${principal.channel}:dm:*`) {
+    if (principal.chatType === "direct" && rule === `${principal.medium}:dm:*`) {
       return true;
     }
   }
@@ -372,21 +310,21 @@ export function matchesPrincipalList(list: string[], principal: Principal): bool
 }
 
 export function canManageCron(cfg: OodaConfig, principal: Principal): boolean {
-  return (
+  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
     matchesPrincipalList(cfg.permissions.admin, principal) ||
     matchesPrincipalList(cfg.permissions.cron.allowFrom, principal)
   );
 }
 
 export function canRunCommandCron(cfg: OodaConfig, principal: Principal): boolean {
-  return (
+  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
     matchesPrincipalList(cfg.permissions.admin, principal) ||
     matchesPrincipalList(cfg.permissions.cron.allowCommandPayload, principal)
   );
 }
 
 export function canManageAllCrons(cfg: OodaConfig, principal: Principal): boolean {
-  return (
+  return !matchesPrincipalList(cfg.permissions.deny, principal) && (
     matchesPrincipalList(cfg.permissions.admin, principal) ||
     matchesPrincipalList(cfg.permissions.cron.manageAll, principal)
   );

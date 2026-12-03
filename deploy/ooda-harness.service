@@ -10,7 +10,7 @@ WorkingDirectory=/home/worker/ooda-harness
 Environment=DISPLAY=:99
 Environment=OODA_CONFIG=/home/worker/.ooda/ooda.json
 EnvironmentFile=-/home/worker/.ooda/.env
-ExecStart=/usr/local/bin/node --env-file-if-exists=/home/worker/.ooda/.env /home/worker/ooda-harness/src/main.ts --config /home/worker/.ooda/ooda.json
+ExecStart=/usr/local/bin/node --env-file-if-exists=/home/worker/.ooda/.env /home/worker/ooda-harness/dist/main.js --config /home/worker/.ooda/ooda.json
 Restart=always
 RestartSec=3
 KillSignal=SIGTERM
