@@ -289,8 +289,10 @@ class CodexCliRunner implements OodaRunner {
       void peer.request("turn/interrupt", { threadId, turnId }).catch(fail);
     };
     const handleRequest = (id: RpcId, method: string, params: Record<string, unknown>) => {
+      const reqTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
       const inTurn = !finished && !signal.aborted && turnRequested && params.threadId === threadId &&
-        typeof turnId === "string" && params.turnId === turnId;
+        reqTurnId !== undefined && (!turnId || reqTurnId === turnId);
+      if (inTurn) turnId ??= reqTurnId;
       const canApprove = inTurn && cfg.autoApprove;
       if (method !== "item/tool/call") {
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
