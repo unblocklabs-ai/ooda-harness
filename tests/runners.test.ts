@@ -219,7 +219,17 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.equal(await aborting, true);
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.text, "waiting");
-  assert.equal(await readFile(join(dir, "claude-interrupted"), "utf8"), "SIGINT");
+  let interrupted = "";
+  const deadline = Date.now() + 2000;
+  while (Date.now() < deadline) {
+    try {
+      interrupted = await readFile(join(dir, "claude-interrupted"), "utf8");
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+  assert.equal(interrupted, "SIGINT");
 });
 
 const codexScript = String.raw`
