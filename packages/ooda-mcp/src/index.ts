@@ -41,12 +41,12 @@ function parseToolFilter(value: unknown): ToolFilter {
 }
 
 function transportFor(server: Record<string, unknown>) {
-  if (server.transport === "stdio") {
-    const { command, args } = server;
+  const { transport, command, args } = server;
+  if (transport === "stdio" || (transport === undefined && typeof command === "string" && command.trim())) {
     if (typeof command !== "string" || !command) throw new Error("stdio transport requires a command");
     return new StdioClientTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
   }
-  if (server.transport !== "http" || typeof server.url !== "string") throw new Error("http transport requires a URL");
+  if (transport !== "http" || typeof server.url !== "string") throw new Error("http transport requires a URL");
   return new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: stringMap(server.headers) } });
 }
 

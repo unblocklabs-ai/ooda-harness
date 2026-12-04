@@ -165,6 +165,126 @@ test("command cron executes in the workspace without a model and records failure
   assert.equal(run.sessionId, null);
 });
 
+test("cron trigger skips without waking, persists state, and wakes with its reason or error", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const id = "sensor";
+  const payloadText = "Review the queue";
+  const added = await f.call("cron", {
+    action: "add", id, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn", payloadText,
+    deliveryMode: "announce", deliveryThreadId: "preferred", deliveryThreadTs: "legacy",
+    triggerState: { count: 0 },
+    triggerScript: `
+      const { stdout, stderr, aggregated, exitCode } = await exec({
+        command: 'printf "%s" "$(basename "$PWD")"; printf warning >&2',
+        cwd: ".", timeoutSeconds: 2, yieldMs: 10,
+      });
+      if (exitCode !== 0 || stderr !== "warning" || !aggregated.includes(stdout)) throw Error("exec failed");
+      const count = trigger.state.count + 1;
+      return { fire: count === 2, state: { count }, message: stdout };
+    `,
+  });
+  assert.equal(added.isError, false);
+  const skipped = await f.scheduler.runNow(id);
+  assert.equal(skipped.status, "skipped");
+  assert.equal(skipped.sessionId, null);
+  assert.equal(f.scheduler.listRuns(id)[0]?.status, "skipped");
+  assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 1 });
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.deliveries.length, 0);
+
+  assert.equal((await f.scheduler.runNow(id)).status, "ok");
+  assert.equal(f.requests[0]?.prompt, `${payloadText}\n\n[Trigger wake reason]\n${basename(f.cfg.agent.workspace)}`);
+  assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 2 });
+  assert.deepEqual(f.deliveries, [["C1", "Agent output", "preferred"]]);
+
+  for (const triggerScript of ['throw Error("sensor offline")', 'return { fire: "yes" }']) {
+    assert.equal((await f.call("cron", { action: "update", id, triggerScript })).isError, false);
+    assert.equal((await f.scheduler.runNow(id)).status, "ok");
+    assert.match(f.requests.at(-1)?.prompt ?? "", /^Review the queue\n\n\[Trigger error — fail-open\]/);
+  }
+  assert.match(f.requests[1]?.prompt ?? "", /sensor offline/);
+  assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 2 });
+});
+
+test("trigger shell deadlines are honored and stuck scripts fail open", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.cron.triggerTimeoutSec = 1;
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Check sensors",
+    triggerScript: `const { exitCode } = await exec({ command: "sleep 3", timeoutSeconds: 0.1 });
+      return { fire: exitCode !== null, state: { exitCode } };`,
+  });
+  assert.equal((await f.scheduler.runNow(job.id)).status, "skipped");
+  assert.deepEqual(f.scheduler.getJob(job.id)?.triggerState, { exitCode: null });
+
+  f.scheduler.upsertJob({ id: job.id, triggerScript: "await Promise.resolve(); while (true) {}" });
+  assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
+  assert.match(f.requests[0]?.prompt ?? "", /\[Trigger error — fail-open\]\n.*timed out/i);
+});
+
+test("per-job cron timeout stops commands and overrides the runner deadline, including zero", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const add = { action: "add", scheduleKind: "every", scheduleExpr: "1h", timeoutSec: 1 };
+  assert.equal((await f.call("cron", { ...add, id: "slow-shell", payloadKind: "command",
+    payloadText: "printf started; sleep 3 & wait; printf finished",
+  })).isError, false);
+  const command = await f.scheduler.runNow("slow-shell");
+  assert.equal(command.status, "error");
+  assert.match(command.error ?? "", /timed out/i);
+  assert.equal(command.summary, "started");
+  assert.equal(f.requests.length, 0);
+
+  const job = f.scheduler.upsertJob({ id: "slow-agent", scheduleKind: "every", scheduleExpr: "1h", timeoutSec: 0.1,
+    payloadKind: "agentTurn", payloadText: "Check the queue" });
+  f.setResponse(() => new Promise(() => {}));
+  const turn = await f.scheduler.runNow(job.id);
+  assert.equal(turn.status, "error");
+  assert.match(turn.error ?? "", /timed out/i);
+  assert.equal(f.requests[0]?.signal?.aborted, true);
+
+  f.cfg.runtime.timeoutSec = 0.05;
+  f.setResponse(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    return { text: "Completed" };
+  });
+  f.scheduler.upsertJob({ id: job.id, timeoutSec: 0 });
+  assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
+});
+
+test("opening a v2 database twice preserves cron rows and adds nullable trigger and timeout fields", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-cron-migration-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = join(dir, "ooda.db");
+  new StateDb(filename).close();
+  const old = new DatabaseSync(filename);
+  try {
+    const columns = old.prepare("PRAGMA table_info(cron_jobs)").all();
+    for (const name of ["trigger_script", "trigger_state_json", "timeout_sec"]) {
+      if (columns.some((column) => column.name === name)) old.exec(`ALTER TABLE cron_jobs DROP COLUMN ${name}`);
+    }
+    old.exec(`INSERT INTO cron_jobs (id, name, enabled, schedule_kind, schedule_expr, timezone,
+      payload_kind, payload_text, session_target, delivery_mode, created_at, updated_at, next_run_at)
+      VALUES ('legacy', 'Legacy', 1, 'every', '1h', 'UTC', 'agentTurn', 'Keep me', 'isolated', 'none', 1, 1, 42)`);
+  } finally {
+    old.close();
+  }
+  for (let i = 0; i < 2; i++) {
+    const upgraded = new StateDb(filename);
+    try {
+      const job = upgraded.getCronJob("legacy");
+      assert.ok(job);
+      assert.equal(job.payloadText, "Keep me");
+      assert.equal(job.nextRunAt, 42);
+      assert.equal(job.triggerScript, null);
+      assert.deepEqual(job.triggerState, i === 0 ? null : { count: 4 });
+      assert.equal(job.timeoutSec, i === 0 ? null : 0);
+      if (i === 0) upgraded.upsertCronJob({ ...job, triggerState: { count: 4 }, timeoutSec: 0 });
+    } finally {
+      upgraded.close();
+    }
+  }
+});
+
 test("an interval cron skips missed ticks without shifting cadence and can target an existing session", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const now = Date.parse("2026-01-15T14:29:50Z");
@@ -249,9 +369,11 @@ test("cron aliases share open defaults and enforce tightened management, command
   }
   await rejects("automations", add, /allowFrom/, "charlie");
   await rejects("cron", { ...add, ...shell }, /allowCommandPayload/);
+  await rejects("cron", { ...add, ...agent, triggerScript: "return { fire: false }" }, /allowCommandPayload/);
   assert.equal((await f.call("cron", { ...add, ...agent, id: "owned", createdBy: "bob" })).isError, false);
   assert.equal(f.scheduler.getJob("owned")?.createdBy, "alice");
   await rejects("cron", { action: "update", id: "owned", ...shell }, /allowCommandPayload/);
+  await rejects("cron", { action: "update", id: "owned", triggerScript: "return { fire: false }" }, /allowCommandPayload/);
   await rejects("automations", { action: "update", id: "owned", name: "Hijack" }, /access denied/, "bob");
   await rejects("cron", { action: "remove", id: "owned" }, /access denied/, "bob");
   assert.equal((await f.call("cron", { action: "update", id: "owned", name: "Updated" })).isError, false);

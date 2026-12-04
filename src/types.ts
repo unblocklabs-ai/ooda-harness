@@ -56,6 +56,7 @@ export interface PermissionsConfig {
 export interface CronConfig {
   enabled: boolean;
   pollIntervalMs: number;
+  triggerTimeoutSec?: number; // Default 60; 0 = unlimited.
   heartbeat: {
     enabled: boolean;
     everySec: number;
@@ -142,6 +143,9 @@ export interface CronJobSpec {
   timezone?: string;
   payloadKind: "agentTurn" | "command" | "heartbeat";
   payloadText: string;
+  triggerScript?: string | null;
+  triggerState?: Record<string, unknown> | null;
+  timeoutSec?: number | null; // 0 = unlimited.
   sessionTarget?: string;
   deliveryMode?: "none" | "announce";
   deliveryMedium?: string | null;
@@ -153,7 +157,12 @@ export interface CronJobSpec {
   ownerPluginId?: string | null;
 }
 
-export interface CronJobRecord extends Required<Omit<CronJobSpec, "deliveryMedium" | "deliveryChannel" | "deliveryThreadTs" | "runner" | "model" | "createdBy" | "ownerPluginId">> {
+export interface CronJobRecord extends CronJobSpec {
+  id: string;
+  enabled: boolean;
+  timezone: string;
+  sessionTarget: string;
+  deliveryMode: CronDeliveryMode;
   deliveryMedium: string | null;
   deliveryChannel: string | null;
   deliveryThreadTs: string | null;

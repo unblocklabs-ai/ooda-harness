@@ -149,6 +149,7 @@ export function defaultConfig(): OodaConfig {
     cron: {
       enabled: true,
       pollIntervalMs: 5000,
+      triggerTimeoutSec: 60,
       heartbeat: {
         enabled: true,
         everySec: 1800,
@@ -248,6 +249,7 @@ const reloadableSchemas = {
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: 2_147_483_647 }),
+    triggerTimeoutSec: Type.Optional(Type.Number({ minimum: 0, maximum: 2_147_483.647 })),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),

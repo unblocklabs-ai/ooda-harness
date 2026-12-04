@@ -149,6 +149,10 @@ export class StateDb {
   private applySchema(): void {
     const upgraded = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ingress_dispatches'").get();
     this.db.exec(schema);
+    const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
+    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"]]) {
+      if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
+    }
     // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
     if (!upgraded) this.db.exec("DELETE FROM backend_handles");
   }
@@ -485,8 +489,9 @@ export class StateDb {
           id, name, enabled, schedule_kind, schedule_expr, timezone,
           payload_kind, payload_text, session_target, delivery_mode,
           delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
-          created_at, updated_at, last_run_at, next_run_at, last_status, last_error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
+          trigger_script, trigger_state_json, timeout_sec
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -506,7 +511,10 @@ export class StateDb {
           last_run_at = excluded.last_run_at,
           next_run_at = excluded.next_run_at,
           last_status = excluded.last_status,
-          last_error = excluded.last_error`,
+          last_error = excluded.last_error,
+          trigger_script = excluded.trigger_script,
+          trigger_state_json = excluded.trigger_state_json,
+          timeout_sec = excluded.timeout_sec`,
       )
       .run(
         job.id,
@@ -532,12 +540,23 @@ export class StateDb {
         job.nextRunAt,
         job.lastStatus,
         job.lastError,
+        job.triggerScript ?? null,
+        job.triggerState == null ? null : JSON.stringify(job.triggerState),
+        job.timeoutSec ?? null,
       );
   }
 
   getCronJob(id: string): CronJobRecord | null {
     const row = this.db.prepare("SELECT * FROM cron_jobs WHERE id = ?").get(id);
     return row ? this.mapCronJobRecord(row) : null;
+  }
+
+  updateCronTriggerState(job: CronJobRecord, stateJson: string): void {
+    // A trigger finishing after an edit must not restore old script state.
+    this.db.prepare(`UPDATE cron_jobs SET trigger_state_json = ?
+      WHERE id = ? AND created_at = ? AND trigger_script IS ? AND trigger_state_json IS ?`)
+      .run(stateJson, job.id, job.createdAt, job.triggerScript ?? null,
+        job.triggerState == null ? null : JSON.stringify(job.triggerState));
   }
 
   listCronJobs(includeDisabled = true): CronJobRecord[] {
@@ -632,6 +651,9 @@ export class StateDb {
       timezone: String(row.timezone),
       payloadKind: String(row.payload_kind) as CronJobRecord["payloadKind"],
       payloadText: String(row.payload_text),
+      triggerScript: textOrNull(row.trigger_script),
+      triggerState: row.trigger_state_json == null ? null : JSON.parse(String(row.trigger_state_json)),
+      timeoutSec: row.timeout_sec == null ? null : Number(row.timeout_sec),
       sessionTarget: String(row.session_target),
       deliveryMode: String(row.delivery_mode) as CronJobRecord["deliveryMode"],
       deliveryMedium: textOrNull(row.delivery_medium),

@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { deadline, runShell, signalProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
 
 interface ManagedProcess {
@@ -16,13 +17,7 @@ interface ManagedProcess {
 }
 
 function signalProcess(rec: ManagedProcess, signal: NodeJS.Signals): void {
-  if (!rec.pid || rec.exitedAt !== null) return;
-  if (process.platform === "win32") {
-    rec.child.kill(signal);
-    return;
-  }
-  try { process.kill(-rec.pid, signal); }
-  catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err; }
+  if (rec.exitedAt === null) signalProcessGroup(rec.child, signal);
 }
 
 function failure(text: string): ToolExecutionResult {
@@ -54,11 +49,13 @@ function walkSkillFiles(dirs: string[]): Array<{ name: string; file: string; des
 
 export class ProcessManager {
   private readonly processes = new Map<string, ManagedProcess>();
+  private readonly foreground = new Set<Promise<unknown>>();
   private seq = 0;
-  private stopping = false;
+  private readonly shutdown = new AbortController();
 
   async stop(): Promise<void> {
-    this.stopping = true;
+    this.shutdown.abort(new Error("Process manager is stopping"));
+    await Promise.allSettled(this.foreground);
     await Promise.all([...this.processes.values()].map(async (rec) => {
       signalProcess(rec, "SIGKILL");
       await rec.closed;
@@ -72,22 +69,37 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Start, poll, inspect logs, send stdin, list, or kill long-running background shell processes.",
+        "Run a shell command and wait for its result (run), or start, inspect, write to, list, or kill background processes.",
       parameters: {
         type: "object", required: ["action"], properties: {
-          action: { type: "string", enum: ["start", "list", "log", "write", "kill"] },
+          action: { type: "string", enum: ["run", "start", "list", "log", "write", "kill"] },
           id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string" }, tailChars: { type: "number" },
+          timeoutSec: { type: "number", minimum: 0, maximum: 2_147_483.647, description: "Run timeout in seconds (default 30; 0 = unlimited)." },
         },
       },
       execute: async (params, ctx) => {
         const action = String(params.action);
-        if (action === "start") {
-          if (this.stopping) return failure("Process manager is stopping");
+        if (action === "run" || action === "start") {
+          if (this.shutdown.signal.aborted) return failure("Process manager is stopping");
           const command = String(params.command ?? "").trim();
           if (!command) return failure("command is required");
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
           const cwd = givenCwd ? path.resolve(ctx.workspace, givenCwd) : ctx.workspace;
+          if (action === "run") {
+            const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
+            const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : 30, "Process", ...parents);
+            try {
+              const running = runShell(command, cwd, timer.signal, cfg.tools.processRetentionChars);
+              this.foreground.add(running);
+              void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
+              const { exitCode, signal, output } = await running;
+              const details = { exitCode, signal, timedOut: timer.timedOut(), output };
+              return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+            } finally {
+              timer.clear();
+            }
+          }
           const id = `proc_${++this.seq}_${Date.now().toString(36)}`;
           const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
           const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));

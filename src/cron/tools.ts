@@ -20,10 +20,18 @@ const parameters = Type.Object({
   timezone: Type.Optional(text),
   payloadKind: Type.Optional(Type.Union([Type.Literal("agentTurn"), Type.Literal("command"), Type.Literal("heartbeat")])),
   payloadText: Type.Optional(Type.String()),
+  triggerScript: Type.Optional(Type.Union([Type.String({
+    description: "Async JavaScript body with trigger ({ state, jobId, now }) and exec({ command, cwd?, timeoutSeconds?, yieldMs? }). Return { fire, state?, message? }. Null removes the trigger.",
+  }), Type.Null()])),
+  triggerState: Type.Optional(Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()])),
+  timeoutSec: Type.Optional(Type.Union([Type.Number({
+    minimum: 0, maximum: 2_147_483.647, description: "Command or agent turn timeout in seconds; 0 = unlimited, null = default.",
+  }), Type.Null()])),
   sessionTarget: Type.Optional(text),
   deliveryMode: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("announce")])),
   deliveryChannel: Type.Optional(nullableText),
   deliveryThreadTs: Type.Optional(nullableText),
+  deliveryThreadId: Type.Optional(nullableText),
   deliveryMedium: Type.Optional(nullableText),
   runner: Type.Optional(nullableText),
   model: Type.Optional(nullableText),
@@ -59,7 +67,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         if (!manageAll && (!principal.userId || candidate.createdBy !== principal.userId || candidate.ownerPluginId)) {
           return "Cron job access denied";
         }
-        if (!canRunCommand && candidate.payloadKind === "command") return commandDenied;
+        if (!canRunCommand && (candidate.payloadKind === "command" || candidate.triggerScript != null)) return commandDenied;
       };
       const visibleJobs = (includeDisabled?: boolean) =>
         scheduler.listJobs(includeDisabled).filter((candidate) => !accessError(candidate));
@@ -68,7 +76,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         if (error) return denied(error);
         if (job.ownerPluginId && (action === "update" || action === "remove")) return denied("Cron job is managed by a plugin");
       }
-      if (!canRunCommand && rawFields.payloadKind === "command") return denied(commandDenied);
+      if (!canRunCommand && (rawFields.payloadKind === "command" || rawFields.triggerScript !== undefined)) return denied(commandDenied);
       switch (action) {
         case "list": return result({ jobs: visibleJobs(includeDisabled) });
         case "get": return job ? result({ job }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
@@ -99,8 +107,10 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
         // Pick writable fields explicitly. A tool caller cannot supply creator or runtime state.
         const { name, enabled, scheduleKind, scheduleExpr, timezone, payloadText, sessionTarget, deliveryMode,
-          deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model } = rawFields;
-        const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText,
+          deliveryChannel, deliveryThreadId, deliveryThreadTs: legacyThreadTs, deliveryMedium, runner, model,
+          triggerScript, triggerState, timeoutSec } = rawFields;
+        const deliveryThreadTs = deliveryThreadId ?? legacyThreadTs;
+        const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText, triggerScript, triggerState, timeoutSec,
           sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model };
         if ((deliveryMode ?? job?.deliveryMode) === "announce") {
           if (deliveryChannel === undefined && !job?.deliveryChannel) fields.deliveryChannel = principal.channelId;

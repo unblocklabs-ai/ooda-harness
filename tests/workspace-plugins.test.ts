@@ -474,7 +474,23 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
   }
 });
 
-test("compiled MCP plugin filters paginated stdio discovery by raw tool name and stops its child", async (t) => {
+test("process run returns exit and output in one call and reports timeouts", { timeout: 5000 }, async (t) => {
+  const { cfg, dir, context } = await fixture(t);
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const ctx = context("session-a");
+  const run = async (args: Record<string, unknown>) =>
+    JSON.parse(text(await daemon.tools.execute("process", { action: "run", ...args }, ctx)));
+  assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), {
+    exitCode: 7, signal: null, timedOut: false, output: path.basename(dir),
+  });
+  assert.deepEqual(await run({ command: "printf started >&2; sleep 3 & wait; printf finished", timeoutSec: 1 }), {
+    exitCode: null, signal: "SIGKILL", timedOut: true, output: "started",
+  });
+});
+
+test("compiled MCP plugin infers stdio, filters paginated discovery by raw tool name, and stops its child", async (t) => {
   const { cfg, dir, context } = await fixture(t);
   const sdk = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"));
   const stdio = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"));
@@ -497,7 +513,7 @@ test("compiled MCP plugin filters paginated stdio discovery by raw tool name and
   const local = { transport: "stdio", command: process.execPath, args: ["--input-type=module", "-e", server] };
   cfg.plugins = [{ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: { startupTimeoutMs: 0, servers: {
     missing: { transport: "stdio", command: path.join(dir, "does-not-exist") },
-    local,
+    local: { command: local.command, args: local.args },
     include: { ...local, toolFilter: { include: ["inbox.check"] } },
     exclude: { ...local, toolFilter: { exclude: ["inbox.check"] } },
     both: { ...local, toolFilter: { include: ["echo"], exclude: ["echo"] } },

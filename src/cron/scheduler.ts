@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
@@ -7,7 +6,9 @@ import type { OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
 import type { StateDb } from "../store/db.ts";
+import { deadline, runShell } from "../tools/shell.ts";
 import type { CronJob, CronRunRecord, OodaConfig, Principal } from "../types.ts";
+import { runTrigger } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
 type JobFields = Omit<CronJob, "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastStatus" | "lastError">;
@@ -66,22 +67,10 @@ function sameSchedule(a: CronJob, b: CronJob): boolean {
   return a.scheduleKind === b.scheduleKind && a.scheduleExpr === b.scheduleExpr && a.timezone === b.timezone;
 }
 
-function runCommand(text: string, cwd: string, signal: AbortSignal): Promise<CommandResult> {
-  return new Promise((resolve, reject) => {
-    const child = spawn("bash", ["-lc", text], { cwd, stdio: ["ignore", "pipe", "pipe"], signal });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
-    child.once("error", reject);
-    child.once("close", (exitCode, signal) => resolve({ stdout, stderr, exitCode, signal }));
-  });
-}
-
 export class CronScheduler {
   private readonly runningJobs = new Set<string>();
   private readonly operations = new Set<Promise<RunResult>>();
-  private readonly commandAbort = new AbortController();
+  private readonly shutdown = new AbortController();
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setTimeout>;
   private readonly bus?: HarnessEventBus;
@@ -123,7 +112,7 @@ export class CronScheduler {
   }
 
   async drain(): Promise<void> {
-    this.commandAbort.abort();
+    this.shutdown.abort();
     await Promise.allSettled(this.operations);
   }
 
@@ -156,6 +145,9 @@ export class CronScheduler {
       enabled: input.enabled ?? previous?.enabled ?? true,
       timezone: input.timezone ?? previous?.timezone ?? this.cfg.agent.timezone,
       payloadText: input.payloadText ?? previous?.payloadText ?? "",
+      triggerScript: input.triggerScript === undefined ? previous?.triggerScript ?? null : input.triggerScript,
+      triggerState: input.triggerState === undefined ? previous?.triggerState ?? null : input.triggerState,
+      timeoutSec: input.timeoutSec === undefined ? previous?.timeoutSec ?? null : input.timeoutSec,
       sessionTarget: input.sessionTarget ?? previous?.sessionTarget ?? "isolated",
       deliveryMode: input.deliveryMode ?? previous?.deliveryMode ?? "none",
       deliveryChannel: input.deliveryChannel === undefined ? previous?.deliveryChannel ?? null : input.deliveryChannel,
@@ -169,6 +161,9 @@ export class CronScheduler {
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
     if (job.payloadKind !== "heartbeat" && !job.payloadText.trim()) throw new Error("payloadText is required");
+    if (job.timeoutSec != null && (!Number.isFinite(job.timeoutSec) || job.timeoutSec < 0 || job.timeoutSec > 2_147_483.647)) {
+      throw new Error("Invalid cron timeoutSec");
+    }
     const next = nextRun(job, now);
     if (job.enabled) {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
@@ -243,18 +238,25 @@ export class CronScheduler {
         let commandError: string | undefined;
         let noReply = false;
         if (job.payloadKind === "command") {
-          const command = await runCommand(job.payloadText, this.cfg.agent.workspace, this.commandAbort.signal);
-          run.command = command;
-          output = [command.stdout, command.stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
-          run.summary = output || null;
-          if (command.exitCode !== 0) {
-            commandError = command.signal ? `Command terminated by ${command.signal}` : `Command exited with code ${command.exitCode}`;
+          const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
+          try {
+            const { stdout, stderr, exitCode, signal } = await runShell(job.payloadText, this.cfg.agent.workspace, timer.signal);
+            this.shutdown.signal.throwIfAborted();
+            run.command = { stdout, stderr, exitCode, signal };
+            output = [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
+            run.summary = output || null;
+            if (timer.timedOut()) commandError = (timer.signal.reason as Error).message;
+            else if (exitCode !== 0) {
+              commandError = signal ? `Command terminated by ${signal}` : `Command exited with code ${exitCode}`;
+            }
+          } finally {
+            timer.clear();
           }
         } else {
-          const prompt = job.payloadKind === "heartbeat" ? await this.readHeartbeat(heartbeatFile) : job.payloadText;
-          if (!prompt) {
+          const wake = await this.wakePrompt(job, heartbeatFile);
+          if ("skip" in wake) {
             run.status = "skipped";
-            run.summary = "No heartbeat instructions";
+            run.summary = wake.skip;
           } else {
             const target = job.sessionTarget;
             const sessionKey = isolatedKey ??
@@ -266,8 +268,9 @@ export class CronScheduler {
             // A background task announcing to a room must not load private bootstrap files.
             const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
             const turn = await this.engine.runTurn({
-              sessionKey, prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
+              sessionKey, prompt: wake.prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
               lane: job.payloadKind === "heartbeat" ? "heartbeat" : "cron", jobId: job.id,
+              timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,
               principal: publicDelivery ? { ...source, chatType: "channel" } : source,
             });
             run.sessionId = turn.sessionId;
@@ -302,6 +305,27 @@ export class CronScheduler {
     } finally {
       this.runningJobs.delete(job.id);
     }
+  }
+
+  private async wakePrompt(job: CronJob, heartbeatFile: string): Promise<{ prompt: string } | { skip: string }> {
+    let note = "";
+    if (job.triggerScript != null) {
+      try {
+        const result = await runTrigger(job.triggerScript, { state: job.triggerState ?? {}, jobId: job.id, now: Date.now() },
+          this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal);
+        if (result.stateJson !== undefined) this.db.updateCronTriggerState(job, result.stateJson);
+        if (!result.fire) return { skip: "Trigger did not fire" };
+        if (result.message) note = `[Trigger wake reason]\n${result.message}`;
+      } catch (err) {
+        this.shutdown.signal.throwIfAborted();
+        note = `[Trigger error — fail-open]\n${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+    const payload = job.payloadKind === "heartbeat"
+      ? job.payloadText || await this.readHeartbeat(heartbeatFile)
+      : job.payloadText;
+    if (!payload && job.triggerScript == null) return { skip: "No heartbeat instructions" };
+    return { prompt: [payload, note].filter(Boolean).join("\n\n") };
   }
 
   private async readHeartbeat(file: string): Promise<string> {

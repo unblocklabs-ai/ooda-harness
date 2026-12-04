@@ -18,6 +18,7 @@ export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   parentSessionId?: string;
   jobId?: string;
   signal?: AbortSignal;
+  timeoutSec?: number;
 };
 
 type ActiveRun = {
@@ -148,7 +149,7 @@ export class OodaEngine {
   }
 
   private async execute(
-    input: DispatchAcceptedTurnInput & { signal?: AbortSignal }, ingress: CanonicalEvent, jobId?: string, generation?: string,
+    input: DispatchAcceptedTurnInput & { signal?: AbortSignal; timeoutSec?: number }, ingress: CanonicalEvent, jobId?: string, generation?: string,
   ): Promise<RunnerTurnResult> {
     const ingressSeq = ingress.seq;
     const window = this.cfg.runtime.recentEventLimit;
@@ -189,7 +190,9 @@ export class OodaEngine {
     const started = Date.now();
     const abort = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
-    const timeout = cfg.runtime.timeoutSec > 0 ? setTimeout(() => abort.abort(), cfg.runtime.timeoutSec * 1000) : undefined;
+    const timeoutSec = input.timeoutSec ?? cfg.runtime.timeoutSec;
+    const timeoutError = new Error(`Agent turn timed out after ${timeoutSec}s`);
+    const timeout = timeoutSec > 0 ? setTimeout(() => abort.abort(timeoutError), timeoutSec * 1000) : undefined;
     const context: ToolCallContext = {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
     };
@@ -295,8 +298,10 @@ export class OodaEngine {
         cacheReadTokens: result.usage?.cacheReadTokens, cacheWriteTokens: result.usage?.cacheWriteTokens,
         durationMs: result.durationMs, timestampMs: Date.now(),
       });
+      if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) throw timeoutError;
       return result;
     } catch (err) {
+      if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) err = timeoutError;
       error = err instanceof Error ? err.message : String(err);
       console.error("[turn failed]", { sessionId, runId, runner: runner.id, error });
       throw err;
