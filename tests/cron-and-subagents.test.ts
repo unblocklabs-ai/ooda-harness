@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { Check } from "typebox/value";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { CronScheduler } from "../src/cron/scheduler.ts";
@@ -34,6 +34,7 @@ async function fixture(t: TestContext) {
   const subagents = new SubagentManager(cfg, db, engine, bus);
   const requests: TurnRequest[] = [];
   const steering: Array<[string, string]> = [];
+  let acceptsSteering = true;
   let respond = async (_req: TurnRequest): Promise<{ text: string; aborted?: boolean }> => ({ text: "Agent output" });
   const runner: OodaRunner = {
     id: "fixture",
@@ -54,7 +55,7 @@ async function fixture(t: TestContext) {
         if (stop) req.signal?.removeEventListener("abort", stop);
       }
     },
-    async steer(sessionId, text) { steering.push([sessionId, text]); return true; },
+    async steer(sessionId, text) { steering.push([sessionId, text]); return acceptsSteering; },
     async abort() { return true; },
     async dispose() {},
   };
@@ -83,6 +84,7 @@ async function fixture(t: TestContext) {
     await rm(workspace, { recursive: true, force: true });
   });
   return { cfg, db, bus, engine, subagents, scheduler, requests, deliveries, steering, call, parent, registry, ctx,
+    setSteering: (accepted: boolean) => { acceptsSteering = accepted; },
     setResponse: (next: typeof respond) => { respond = next; } };
 }
 
@@ -91,6 +93,221 @@ function gate() {
   const done = new Promise<void>((resolve) => { release = resolve; });
   return { done, release };
 }
+
+function spawnedId(result: Awaited<ReturnType<ToolRegistry["execute"]>>): string {
+  const id = result.structuredContent?.runId;
+  assert.ok(typeof id === "string", JSON.stringify(result.content));
+  return id;
+}
+
+test("delegation config validates partial profiles and preserves explicit zero and empty tool lists", async (t) => {
+  const f = await fixture(t);
+  const configPath = join(f.cfg.agent.workspace, "ooda.json");
+  for (const [key, value] of Object.entries({
+    OODA_MAIN_ROLE: "mouth+recall", OODA_MOUTH_TOOLS: "spawn_orchestrator, orchestrator_status",
+    OODA_RECALL_TOOLS: "memory_search", OODA_CODEMODE_DIRECT_TOOLS: "",
+  })) {
+    const previous = process.env[key];
+    t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    process.env[key] = value;
+  }
+  const profiles = { worker: {
+    runner: "fixture", provider: "worker-provider", model: "worker-model", thinkingLevel: "low",
+    codemode: { mode: "only", inlineBudget: 0 }, timeoutSec: 0, toolsAllow: [], directTools: ["report_progress"],
+  } };
+  const write = (maxDepth: number) => writeFile(configPath, JSON.stringify({
+    runtime: { mainRole: "mouth", recallTools: [] }, subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles },
+  }));
+  await write(0);
+  const { runtime, subagents } = loadConfig(configPath).config;
+  assert.equal(runtime.mainRole, "mouth+recall");
+  assert.deepEqual(runtime.mouthTools, ["spawn_orchestrator", "orchestrator_status"]);
+  assert.deepEqual(runtime.recallTools, ["memory_search"]);
+  assert.deepEqual(runtime.codemode.directTools, []);
+  assert.deepEqual(subagents.profiles, profiles);
+  assert.equal(subagents.maxDepth, 0);
+  assert.equal(subagents.defaultWaitCheckInSec, 0);
+  await write(-1);
+  assert.throws(() => loadConfig(configPath), /Invalid ooda config section: subagents/);
+});
+
+test("an orchestrator fans out workers with profile overrides and enforces configurable depth", { timeout: 5000 }, async (t) => {
+  for (const maxDepth of [2, 0]) await t.test(`maxDepth=${maxDepth}`, async (t) => {
+    const f = await fixture(t);
+    f.cfg.subagents.maxDepth = maxDepth;
+    f.cfg.subagents.profiles.worker = {
+      runner: "fixture", provider: "worker-provider", model: "worker-model", thinkingLevel: "low",
+      systemPrompt: "Own only your work slice.", toolsAllow: ["sessions_spawn", "subagents", "report_progress"],
+      toolsDeny: ["subagents"], timeoutSec: 0, codemode: { mode: "only" }, directTools: ["report_progress"],
+    };
+    const bothStarted = gate();
+    const release = gate();
+    const checked = gate();
+    const workerRequests: TurnRequest[] = [];
+    const call = (req: TurnRequest, name: string, args: Record<string, unknown>) => f.engine.executeTool(name, args, req);
+    f.setResponse(async (req) => {
+      if (req.prompt.startsWith("Objective:")) {
+        assert.match(req.systemPrompt, /OODA Loop Orchestrator/);
+        assert.match(req.prompt, /Verify two slices[\s\S]*current context[\s\S]*keep slices separate/);
+        const runIds = await Promise.all(["left", "right"].map(async (task) => spawnedId(await call(req, "sessions_spawn", {
+          task, profile: "worker", ...(task === "right" && { provider: "explicit-provider", thinkingLevel: "medium" }),
+        }))));
+        const wait = await call(req, "subagents", { action: "wait", runIds, checkInSec: 0 });
+        assert.equal(wait.structuredContent?.wakeReason, "completed");
+        assert.deepEqual((wait.structuredContent?.completed as Array<{ runId: string; resultText: string }>).map(({ runId, resultText }) =>
+          [runId, resultText]), [[runIds[0], "left receipt"], [runIds[1], "right receipt"]]);
+        return { text: "both verified" };
+      }
+      if (req.prompt === "grandchild") return { text: "depth three reached" };
+      workerRequests.push(req);
+      if (workerRequests.length === 2) bothStarted.release();
+      await assert.rejects(call(req, "spawn_orchestrator", { objective: "escape", context: "" }), /not available/);
+      if (req.prompt === "left") {
+        const nested = await call(req, "sessions_spawn", { task: "grandchild" });
+        if (maxDepth) assert.match(JSON.stringify(nested.content), /depth 3 exceeds maxDepth 2/);
+        else assert.equal((await f.subagents.wait(spawnedId(nested)))?.resultText, "depth three reached");
+        checked.release();
+      }
+      await release.done;
+      return { text: `${req.prompt} receipt` };
+    });
+    const runId = spawnedId(await f.call("spawn_orchestrator", {
+      objective: "Verify two slices", context: "current context", constraints: "keep slices separate",
+    }));
+    // Synchronous waits suppress a completion wake even for wakeOnComplete:true.
+    const rootWait = f.subagents.wait(runId);
+    await bothStarted.done;
+    await checked.done;
+    const [status] = f.subagents.getStatus(f.parent.sessionId, runId);
+    assert.equal(status.depth, 1);
+    assert.deepEqual(status.childCounts, { running: 2, completed: 0, failed: 0, killed: 0 });
+    assert.deepEqual(status.workers.map((worker) => [worker.depth, worker.profile]), [[2, "worker"], [2, "worker"]]);
+    assert.deepEqual(workerRequests.map((req) => [req.prompt, req.provider, req.model, req.thinkingLevel]), [
+      ["left", "worker-provider", "worker-model", "low"], ["right", "explicit-provider", "worker-model", "medium"],
+    ]);
+    for (const req of workerRequests) {
+      assert.match(req.systemPrompt, /Own only your work slice/);
+      assert.deepEqual(req.allowedToolNames, ["report_progress", "sessions_spawn"]);
+      assert.deepEqual(Reflect.get(req, "codemodeOverride"), { mode: "only", directTools: ["report_progress"] });
+    }
+    release.release();
+    assert.equal((await rootWait)?.resultText, "both verified");
+    await nextTick();
+    assert.equal(f.requests.filter((req) => req.prompt.startsWith("Internal child completion:")).length, 0);
+    assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, runId)[0].childCounts,
+      { running: 0, completed: 2, failed: 0, killed: 0 });
+  });
+});
+
+test("wait check-in reports live telemetry and a parent correction wakes a parked orchestrator exactly once", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const workerReady = gate();
+  const workerRelease = gate();
+  const parked = gate();
+  const checkedIn = gate();
+  const afterMessage = gate();
+  const finish = gate();
+  const progress: string[] = [];
+  const waitResults: Array<Record<string, unknown>> = [];
+  f.bus.on("child.lifecycle", (event) => {
+    if (event.type === "progress" && event.statusText) progress.push(event.statusText);
+  });
+  const call = (req: TurnRequest, name: string, args: Record<string, unknown>) => f.engine.executeTool(name, args, req);
+  f.setResponse(async (req) => {
+    if (req.prompt === "measure worker") {
+      await call(req, "report_progress", { phase: "observe", summary: "Receipt pending" });
+      req.onEvent?.({ type: "tool_start", toolName: "read", toolCallId: "read-fixture", args: {} });
+      workerReady.release();
+      await workerRelease.done;
+      return { text: "measured" };
+    }
+    const runId = spawnedId(await call(req, "sessions_spawn", { task: "measure worker", profile: "worker" }));
+    await call(req, "report_progress", { phase: "orient", summary: "Measuring" });
+    await workerReady.done;
+    const wait = async (args: Record<string, unknown>) => {
+      const { structuredContent, content } = await call(req, "subagents", { action: "wait", runIds: [runId], ...args });
+      assert.ok(structuredContent, JSON.stringify(content));
+      waitResults.push(structuredContent);
+    };
+    await wait({ checkInSec: 0.025 });
+    checkedIn.release();
+    const pending = wait({ checkInSec: 0 });
+    parked.release();
+    await pending;
+    afterMessage.release();
+    await finish.done;
+    await wait({ timeoutMs: 0 });
+    await wait({ wakeOn: "any", checkInSec: 0 });
+    return { text: "verified" };
+  });
+  const runId = spawnedId(await f.call("spawn_orchestrator", { objective: "Measure", context: "" }));
+  const rootWait = f.subagents.wait(runId);
+  await checkedIn.done;
+  await parked.done;
+  const [status] = f.subagents.getStatus(f.parent.sessionId, runId);
+  assert.deepEqual([status.phase, status.progressNote], ["orient", "Measuring"]);
+  assert.deepEqual(progress.sort(), ["[observe] Receipt pending", "[orient] Measuring"]);
+  assert.equal(waitResults[0].wakeReason, "check_in");
+  assert.deepEqual(waitResults[0].completed, []);
+  const [checkIn] = waitResults[0].stillRunning as typeof status.workers;
+  assert.deepEqual([checkIn.runId, checkIn.phase, checkIn.lastTool], [status.workers[0].runId, "observe", "read"]);
+  assert.ok(checkIn.elapsedSec >= 0.02 && checkIn.lastActivitySec >= 0.02);
+  const outsider = await f.registry.execute("message_orchestrator", { runId, message: "ignored" }, { ...f.ctx, sessionId: "outsider" });
+  assert.equal(outsider.isError, true);
+  const start = performance.now();
+  assert.deepEqual((await f.call("message_orchestrator", { runId, message: "Use metric units." })).structuredContent,
+    { delivered: true, mode: "woke_wait" });
+  await afterMessage.done;
+  assert.ok(performance.now() - start < 500);
+  assert.equal(waitResults[1].wakeReason, "parent_message");
+  assert.deepEqual(waitResults[1].parentMessages, ["Use metric units."]);
+  assert.equal(waitResults[1].interruptedByParent, true);
+  assert.deepEqual(f.steering, []);
+  assert.equal((await f.call("message_orchestrator", { runId, message: "Steer once" })).structuredContent?.mode, "steered");
+  f.setSteering(false);
+  assert.equal((await f.call("message_orchestrator", { runId, message: "Queue this" })).structuredContent?.mode, "queued");
+  finish.release();
+  workerRelease.release();
+  assert.equal((await rootWait)?.resultText, "verified");
+  assert.deepEqual(waitResults[2].parentMessages, ["Queue this"]);
+  assert.equal(waitResults[3].wakeReason, "any");
+});
+
+test("terminating an orchestrator aborts active workers, kills queued workers, and never wakes the Mouth", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 2;
+  const parked = gate();
+  const workerStarted = gate();
+  const runIds: string[] = [];
+  let wakeReason: unknown;
+  f.setResponse(async (req) => {
+    if (req.prompt === "active worker") {
+      workerStarted.release();
+      return new Promise(() => {});
+    }
+    assert.match(req.prompt, /^Objective:/);
+    for (const task of ["active worker", "queued worker"]) {
+      runIds.push(spawnedId(await f.engine.executeTool("sessions_spawn", { task, profile: "worker" }, req)));
+    }
+    const wait = f.engine.executeTool("subagents", { action: "wait", checkInSec: 0 }, req);
+    parked.release();
+    wakeReason = (await wait).structuredContent?.wakeReason;
+    return { text: "interrupted" };
+  });
+  const rootId = spawnedId(await f.call("spawn_orchestrator", { objective: "Hold workers", context: "" }));
+  await parked.done;
+  await workerStarted.done;
+  assert.deepEqual((await f.call("terminate_orchestrator", { runId: rootId, reason: "changed plans" })).structuredContent,
+    { terminated: true, killedCount: 3 });
+  const killed = await Promise.all([rootId, ...runIds].map((id) => f.subagents.wait(id)));
+  assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(3).fill(["killed", "changed plans"]));
+  await nextTick();
+  assert.equal(wakeReason, "aborted");
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests.every(({ signal }) => signal?.aborted));
+  assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, rootId)[0].childCounts,
+    { running: 0, completed: 0, failed: 0, killed: 2 });
+});
 
 test("cron resolves wall time and durations; an overlapping poll never repeats a one-shot turn", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);

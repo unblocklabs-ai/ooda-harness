@@ -5,6 +5,9 @@
   },
   "runtime": {
     "backend": "pi",
+    "mainRole": "full",
+    "mouthTools": ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator"],
+    "recallTools": ["memory_search", "memory_get"],
     "responder": null,
     "contextStrategy": "append",
     "codemode": {
@@ -12,7 +15,16 @@
       "inlineBudget": 3000,
       "maxWorkers": 4,
       "maxOutputTokens": 10000,
-      "models": false
+      "models": false,
+      "directTools": ["sessions_spawn", "subagents", "report_progress"]
+    }
+  },
+  "subagents": {
+    "maxDepth": 2,
+    "defaultWaitCheckInSec": 120,
+    "profiles": {
+      "orchestrator": { "codemode": { "mode": "only" } },
+      "worker": {}
     }
   },
   "permissions": {

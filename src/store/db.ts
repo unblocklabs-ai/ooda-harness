@@ -3,13 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CanonicalEvent, ChildRunInfo, InboundAttachment, IngestCommitReceipt, IngestMessageInput, PendingIngressDispatch,
-  OodaHostContext, Principal, RunnerTurnRequest, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
+  CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, PendingIngressDispatch,
+  OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
-import type { CronJobRecord, CronRunRecord, OodaConfig } from "../types.ts";
+import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, OodaConfig, RunnerTurnRequest } from "../types.ts";
 import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
 import { schema, sessionColumns } from "./schema.ts";
@@ -152,6 +152,9 @@ export class StateDb {
     const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
     for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
       if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
+    }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('child_runs') WHERE name = 'telemetry_json'").get()) {
+      this.db.exec("ALTER TABLE child_runs ADD COLUMN telemetry_json TEXT");
     }
     // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
     if (!upgraded) this.db.exec("DELETE FROM backend_handles");
@@ -677,20 +680,31 @@ export class StateDb {
   }
 
   // --- Child Runs (Subagents) ---
-  upsertChildRun(run: ChildRunInfo): void {
+  listDescendantSessionIds(sessionId: string): string[] {
+    return this.db.prepare(`
+      WITH RECURSIVE descendants(session_id) AS (
+        SELECT session_id FROM sessions WHERE parent_session_id = ?
+        UNION
+        SELECT s.session_id FROM sessions s JOIN descendants d ON s.parent_session_id = d.session_id
+      ) SELECT session_id FROM descendants
+    `).all(sessionId).map((row) => String(row.session_id));
+  }
+
+  upsertChildRun(run: ChildRunRecord): void {
     this.db
       .prepare(
         `INSERT INTO child_runs (
           run_id, child_session_id, parent_session_id, label, task, runner, model,
           status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
-          result_text, error
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          result_text, error, telemetry_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
           status = excluded.status,
           card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
           ended_at = excluded.ended_at,
           result_text = excluded.result_text,
-          error = excluded.error`,
+          error = excluded.error,
+          telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json)`,
       )
       .run(
         run.runId,
@@ -709,15 +723,16 @@ export class StateDb {
         run.endedAt,
         run.resultText,
         run.error,
+        run.telemetry ? JSON.stringify(run.telemetry) : null,
       );
   }
 
-  getChildRun(runId: string): ChildRunInfo | null {
+  getChildRun(runId: string): ChildRunRecord | null {
     const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
     return row ? this.mapChildRun(row) : null;
   }
 
-  listChildRuns(parentSessionId?: string, limit = 50): ChildRunInfo[] {
+  listChildRuns(parentSessionId?: string, limit = 50): ChildRunRecord[] {
     const rows = parentSessionId
       ? (this.db
           .prepare(
@@ -730,7 +745,7 @@ export class StateDb {
     return rows.map((r) => this.mapChildRun(r));
   }
 
-  private mapChildRun(row: Row): ChildRunInfo {
+  private mapChildRun(row: Row): ChildRunRecord {
     return {
       runId: String(row.run_id),
       childSessionId: String(row.child_session_id),
@@ -739,7 +754,7 @@ export class StateDb {
       task: String(row.task),
       runner: String(row.runner),
       model: row.model ? String(row.model) : null,
-      status: String(row.status) as ChildRunInfo["status"],
+      status: String(row.status) as ChildRunRecord["status"],
       medium: textOrNull(row.medium),
       channelId: textOrNull(row.channel_id),
       threadId: textOrNull(row.thread_ts),
@@ -748,6 +763,7 @@ export class StateDb {
       endedAt: row.ended_at != null ? Number(row.ended_at) : null,
       resultText: row.result_text ? String(row.result_text) : null,
       error: row.error ? String(row.error) : null,
+      ...(typeof row.telemetry_json === "string" && { telemetry: JSON.parse(row.telemetry_json) as ChildRunTelemetry }),
     };
   }
 

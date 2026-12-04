@@ -70,7 +70,8 @@ export class OodaDaemon {
     const l2 = createEventTools(this.db.dbPath);
     this.closeEventTools = l2.close;
     this.tools.registerMany(l2.tools);
-    this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus);
+    this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus, async (medium, target, text) =>
+      this.mediums.get(medium)?.deliver(target, text));
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
       async (id, target) => this.cronMedium(id).previewDelivery?.(target));

@@ -20,7 +20,10 @@ function contentText(parts: readonly { type: string }[]): string {
 
 const WAKE_CONTEXT = "ooda-context";
 
-function codemodeExtension(mode: "on" | "only", config: CodemodeConfig): ExtensionFactory {
+type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
+
+function codemodeExtension(mode: "on" | "only", config: CodemodeConfig, admit?: CodemodeAdmission): ExtensionFactory {
+  const directTools = new Set(config.directTools);
   const load = createCodemodeExtension({
     mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
   });
@@ -29,15 +32,24 @@ function codemodeExtension(mode: "on" | "only", config: CodemodeConfig): Extensi
     registerTool(tool) {
       pi.registerTool({
         ...tool,
+        prepareLoadout(loadout) {
+          const changes = tool.prepareLoadout?.(loadout);
+          return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) };
+        },
         async execute(id, params, signal, update, ctx) {
-          // Pi takes its output budget from the first-line directive, not settings.
-          // A native 0 truncates all text; use the largest representable budget instead.
-          const { code, options } = parseCodemodeSource(String(params.code ?? ""));
-          const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
-          const budget = Math.min(options.maxOutputTokens || max, max);
-          const directive = JSON.stringify({ max_output_tokens: budget, timeout_ms: options.timeoutMs });
-          const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
-          return tool.execute(id, { ...params, code: source }, signal, update, ctx);
+          const release = await admit?.(signal);
+          try {
+            // Pi takes its output budget from the first-line directive, not settings.
+            // A native 0 truncates all text; use the largest representable budget instead.
+            const { code, options } = parseCodemodeSource(String(params.code ?? ""));
+            const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
+            const budget = Math.min(options.maxOutputTokens || max, max);
+            const directive = JSON.stringify({ max_output_tokens: budget, timeout_ms: options.timeoutMs });
+            const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
+            return await tool.execute(id, { ...params, code: source }, signal, update, ctx);
+          } finally {
+            release?.();
+          }
         },
       });
     },
@@ -132,6 +144,7 @@ export class PiRunner implements OodaRunner {
     enforcesHarnessToolList: true, supportsImages: true,
   };
   private readonly active = new Map<string, ActiveTurn>();
+  private readonly codemodeScopes = new Map<string, { active: number; waiting: Set<() => void> }>();
   private runtime?: { providers: OodaConfig["runtime"]["providers"]; value: Promise<ModelRuntime> };
   private disposed = false;
 
@@ -143,6 +156,37 @@ export class PiRunner implements OodaRunner {
     this.cfg = cfg;
     this.db = db;
     this.tools = tools;
+  }
+
+  // Pi's workers are process-wide. An explicit profile limit is an independent
+  // ceiling within that pool, not a write to a global knob from a child turn.
+  private async reserveCodemodeSlot(scope: string, max: number, signal: AbortSignal): Promise<() => void> {
+    signal.throwIfAborted();
+    let pool = this.codemodeScopes.get(scope);
+    if (!pool) this.codemodeScopes.set(scope, pool = { active: 0, waiting: new Set() });
+    const { waiting } = pool;
+    const slots = pool;
+    if (slots.active < max && !waiting.size) slots.active++;
+    else await new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        waiting.delete(admit);
+        signal.removeEventListener("abort", abort);
+      };
+      const abort = () => { cleanup(); reject(signal.reason); };
+      const admit = () => {
+        if (slots.active >= max) return;
+        cleanup();
+        slots.active++;
+        resolve();
+      };
+      waiting.add(admit);
+      signal.addEventListener("abort", abort, { once: true });
+    });
+    return () => {
+      slots.active--;
+      for (const admit of waiting) admit();
+      if (!slots.active && !waiting.size) this.codemodeScopes.delete(scope);
+    };
   }
 
   private async createRuntime(providers: OodaConfig["runtime"]["providers"]): Promise<ModelRuntime> {
@@ -213,9 +257,13 @@ export class PiRunner implements OodaRunner {
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory();
-      const { codemode } = settings;
+      const codemode = { ...settings.codemode, ...req.codemodeOverride };
       const availableTools = this.tools.list(req.allowedToolNames);
-      const codemodeFactory = codemode.mode === "off" ? undefined : codemodeExtension(codemode.mode, codemode);
+      const profileWorkers = req.codemodeOverride?.maxWorkers;
+      const codemodeFactory = codemode.mode === "off" ? undefined : codemodeExtension(codemode.mode, codemode,
+        profileWorkers && profileWorkers > 0 ? (toolSignal) => this.reserveCodemodeSlot(
+          req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
+        ) : undefined);
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -310,8 +358,8 @@ export class PiRunner implements OodaRunner {
         sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
       }));
       if (codemodeFactory) {
-        configurePiCodemodeWorkers(codemode.maxWorkers);
-        // In "only", Pi hides direct declarations but keeps the active tools callable.
+        configurePiCodemodeWorkers(settings.codemode.maxWorkers);
+        // Keep script tools active; prepareLoadout hides all but the configured direct declarations.
         session.setActiveToolsByName([...availableTools.map(({ name }) => name), "codemode"]);
       }
       if (situated) session.setAutoCompactionEnabled(false);

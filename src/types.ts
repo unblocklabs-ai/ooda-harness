@@ -1,5 +1,5 @@
-import type { ContextStrategy, TurnLane } from "@unblocklabs/ooda-sdk";
-export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult, ChildRunInfo as ChildRunRecord } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, RunnerTurnRequest as SdkRunnerTurnRequest, TurnLane } from "@unblocklabs/ooda-sdk";
+export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 import type { ThinkingLevel } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
@@ -10,7 +10,40 @@ export interface CodemodeConfig {
   maxWorkers: number; // 0 = Pi default
   maxOutputTokens: number; // 0 = unlimited
   models: boolean;
+  directTools?: string[];
 }
+
+export type RunnerTurnRequest = SdkRunnerTurnRequest & {
+  codemodeOverride?: Partial<CodemodeConfig>;
+  codemodeScope?: string;
+};
+
+export type MainRole = "full" | "mouth" | "mouth+recall";
+
+export interface SubagentProfileConfig {
+  runner?: BackendKind;
+  provider?: string;
+  model?: string;
+  thinkingLevel?: ThinkingLevel;
+  codemode?: Partial<CodemodeConfig>;
+  toolsAllow?: string[];
+  toolsDeny?: string[];
+  timeoutSec?: number; // 0 = unlimited
+  systemPrompt?: string;
+  directTools?: string[];
+}
+
+export interface ChildRunTelemetry {
+  depth: number;
+  profile: string | null;
+  isOrchestrator: boolean;
+  phase: string | null;
+  progressNote: string | null;
+  lastActivityAt: number;
+  lastTool: string | null;
+}
+
+export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry };
 
 export interface CustomModelConfig {
   id: string;
@@ -79,6 +112,9 @@ export interface SubagentsConfig {
   maxConcurrent: number; // 0 = unlimited
   defaultBackend: BackendKind | null;
   defaultModel: string | null;
+  maxDepth: number; // 0 = unlimited
+  defaultWaitCheckInSec: number; // 0 = no timer
+  profiles: Record<string, SubagentProfileConfig>;
 }
 
 export interface PluginConfig {
@@ -117,6 +153,9 @@ export interface OodaConfig {
     provider: string;
     model: string;
     thinkingLevel: ThinkingLevel;
+    mainRole: MainRole;
+    mouthTools: string[];
+    recallTools: string[];
     responder: null;
     contextStrategy: ContextStrategy;
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;

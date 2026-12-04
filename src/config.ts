@@ -11,6 +11,9 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
+export const mouthLifecycleTools = ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator"] as const;
+export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress"] as const;
+
 export function expandHome(input: string): string {
   if (!input) return input;
   if (input === "~") return os.homedir();
@@ -98,11 +101,15 @@ export function defaultConfig(): OodaConfig {
       provider: "codex-lb",
       model: "gpt-6.2-sol",
       thinkingLevel: "high",
+      mainRole: "full",
+      mouthTools: [...mouthLifecycleTools],
+      recallTools: ["memory_search", "memory_get"],
       responder: null,
       contextStrategy: "append",
       recentEventLimit: 40,
       timeoutSec: 0,
-      codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false },
+      codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
+        directTools: [...codemodeDirectTools] },
       providers: {
         "codex-lb": {
           baseUrl: process.env.CODEX_LB_BASE_URL || "http://192.168.1.27:2455/backend-api/codex",
@@ -166,6 +173,9 @@ export function defaultConfig(): OodaConfig {
       maxConcurrent: 0,
       defaultBackend: null,
       defaultModel: null,
+      maxDepth: 2,
+      defaultWaitCheckInSec: 120,
+      profiles: {},
     },
     api: {
       enabled: true,
@@ -192,6 +202,18 @@ export const defaultBootstrapLanes: readonly TurnLane[] = ["user", "heartbeat", 
 const turnLane = Type.Union([...defaultBootstrapLanes, "subagent"].map((lane) => Type.Literal(lane)));
 const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const codemodeSchema = Type.Object({
+  mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
+  inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
+  models: Type.Boolean(), directTools: Type.Optional(strings),
+}, { additionalProperties: false });
+const subagentProfileSchema = Type.Object({
+  runner: Type.Optional(nonempty), provider: Type.Optional(nonempty), model: Type.Optional(nonempty),
+  thinkingLevel: Type.Optional(thinkingLevelSchema), codemode: Type.Optional(Type.Partial(codemodeSchema)),
+  toolsAllow: Type.Optional(strings), toolsDeny: Type.Optional(strings),
+  timeoutSec: Type.Optional(Type.Number({ minimum: 0 })), systemPrompt: Type.Optional(Type.String()),
+  directTools: Type.Optional(strings),
+}, { additionalProperties: false });
 const reloadableSchemas = {
   config: Type.Object({
     hotReload: Type.Boolean(),
@@ -215,12 +237,10 @@ const reloadableSchemas = {
     recentEventLimit: Type.Integer({ minimum: 0 }),
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
+    mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
+    mouthTools: strings, recallTools: strings,
     timeoutSec: Type.Number({ minimum: 0 }),
-    codemode: Type.Object({
-      mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
-      inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
-      models: Type.Boolean(),
-    }, { additionalProperties: false }),
+    codemode: codemodeSchema,
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: Type.Union(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"].map((api) => Type.Literal(api))),
@@ -261,7 +281,8 @@ const reloadableSchemas = {
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
-    defaultBackend: nullableString, defaultModel: nullableString }),
+    defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
+    defaultWaitCheckInSec: nonnegativeInt, profiles: Type.Record(nonempty, subagentProfileSchema) }),
 } satisfies Partial<Record<keyof OodaConfig, object>>;
 
 // Pi reads its worker pool size from process.env. Don't treat our own write as
@@ -279,6 +300,10 @@ export function configurePiCodemodeWorkers(maxWorkers: number): void {
   else process.env.PI_CODEMODE_MAX_WORKERS = managedPiWorkers;
 }
 
+function toolListEnv(value: string | undefined): string[] | undefined {
+  return value?.split(",").map((name) => name.trim()).filter(Boolean);
+}
+
 function codemodeEnv() {
   const { OODA_CODEMODE_MODE, OODA_CODEMODE_INLINE_BUDGET, OODA_CODEMODE_MAX_WORKERS,
     OODA_CODEMODE_MAX_OUTPUT_TOKENS, OODA_CODEMODE_MODELS } = process.env;
@@ -288,6 +313,7 @@ function codemodeEnv() {
     inlineBudget: integer(OODA_CODEMODE_INLINE_BUDGET),
     maxWorkers: integer(piWorkersOverride() ?? OODA_CODEMODE_MAX_WORKERS),
     maxOutputTokens: integer(OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+    directTools: toolListEnv(process.env.OODA_CODEMODE_DIRECT_TOOLS),
     models: OODA_CODEMODE_MODELS === undefined ? undefined
       : /^(true|1)$/i.test(OODA_CODEMODE_MODELS) ? true
       : /^(false|0)$/i.test(OODA_CODEMODE_MODELS) ? false : OODA_CODEMODE_MODELS,
@@ -315,6 +341,11 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
+  if (isPlainObject(cfg.runtime)) cfg.runtime = deepMerge(cfg.runtime, {
+    mainRole: process.env.OODA_MAIN_ROLE,
+    mouthTools: toolListEnv(process.env.OODA_MOUTH_TOOLS),
+    recallTools: toolListEnv(process.env.OODA_RECALL_TOOLS),
+  });
   if (isPlainObject(cfg.runtime?.codemode)) {
     cfg.runtime.codemode = deepMerge(cfg.runtime.codemode, codemodeEnv());
   }

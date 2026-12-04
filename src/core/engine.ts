@@ -1,25 +1,36 @@
 import { randomUUID } from "node:crypto";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
-  ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnRequest, RunnerTurnResult,
+  ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnResult,
   ToolCallContext, TurnEvent, TurnLane, WakeContext, WakeContribution, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
-import type { OodaConfig } from "../types.ts";
+import { isAdminPrincipal, matchesPrincipalList, mouthLifecycleTools } from "../config.ts";
+import type { OodaConfig, RunnerTurnRequest } from "../types.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { KeyedQueue } from "./queue.ts";
 import { isSilentSentinel } from "./sentinels.ts";
+import { startTimer } from "./timer.ts";
 
-export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
-  Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & {
-  parentSessionId?: string;
-  jobId?: string;
+type TurnOverrides = {
+  provider?: string;
+  systemPromptAddition?: string;
+  allowedToolNames?: string[];
+  deniedToolNames?: string[];
+  codemodeOverride?: RunnerTurnRequest["codemodeOverride"];
+  codemodeScope?: string;
   signal?: AbortSignal;
   timeoutSec?: number;
 };
+export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
+  Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & TurnOverrides & {
+  parentSessionId?: string;
+  jobId?: string;
+};
+
+const mouthDirective = "Mouth role: Answer conversational or memory questions directly. Delegate work, research, coding, and file, shell, browser, or API tasks to spawn_orchestrator({ objective, context, label?, constraints? }); acknowledge immediately without waiting. Use orchestrator_status for progress, message_orchestrator for corrections or follow-ups, and terminate_orchestrator to cancel.";
 
 type ActiveRun = {
   runner: OodaRunner;
@@ -149,7 +160,7 @@ export class OodaEngine {
   }
 
   private async execute(
-    input: DispatchAcceptedTurnInput & { signal?: AbortSignal; timeoutSec?: number }, ingress: CanonicalEvent, jobId?: string, generation?: string,
+    input: DispatchAcceptedTurnInput & TurnOverrides, ingress: CanonicalEvent, jobId?: string, generation?: string,
   ): Promise<RunnerTurnResult> {
     const ingressSeq = ingress.seq;
     const window = this.cfg.runtime.recentEventLimit;
@@ -183,7 +194,19 @@ export class OodaEngine {
     }
     const agentId = cfg.agent.id;
     const runId = randomUUID();
-    const allowedToolNames = this.tools.available(principal, jobId);
+    const mouth = (lane === "user" || lane === "cli") && cfg.runtime.mainRole !== "full";
+    if (mouth && !runner.capabilities.enforcesHarnessToolList) {
+      throw new Error(`Mouth requires a runner that enforces the harness tool list; ${runner.id} does not`);
+    }
+    const mouthTools = mouth ? new Set([...cfg.runtime.mouthTools,
+      ...(cfg.runtime.mainRole === "mouth+recall" ? cfg.runtime.recallTools : [])]) : undefined;
+    const childMouthTools = lane === "subagent" ? new Set([...mouthLifecycleTools, ...cfg.runtime.mouthTools]) : undefined;
+    const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
+      (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
+      !input.deniedToolNames?.includes(name) &&
+      (!mouthTools || mouthTools.has(name)) &&
+      (!childMouthTools?.has(name) || input.allowedToolNames?.includes(name)));
+    const codemodeOverride = mouth ? { ...input.codemodeOverride, mode: "off" as const } : input.codemodeOverride;
     if (!this.db.claimIngressDispatch(ingress.eventId, runId)) {
       return { runId, sessionId, text: "", runner: runner.id, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true };
     }
@@ -192,7 +215,7 @@ export class OodaEngine {
     const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
     const timeoutSec = input.timeoutSec ?? cfg.runtime.timeoutSec;
     const timeoutError = new Error(`Agent turn timed out after ${timeoutSec}s`);
-    const timeout = timeoutSec > 0 ? setTimeout(() => abort.abort(timeoutError), timeoutSec * 1000) : undefined;
+    const stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
     const context: ToolCallContext = {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
     };
@@ -252,20 +275,22 @@ export class OodaEngine {
       signal.throwIfAborted();
       const systemPrompt = [
         await buildSystemPrompt(cfg, principal, undefined, lane),
-        ...(runner.id === "pi" && cfg.runtime.codemode.mode !== "off" ? [
+        ...(runner.id === "pi" && (codemodeOverride?.mode ?? cfg.runtime.codemode.mode) !== "off" ? [
           "Prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.",
         ] : []),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
+        input.systemPromptAddition,
+        mouth ? mouthDirective : undefined,
       ].filter(Boolean).join("\n\n");
       signal.throwIfAborted();
       const req: RunnerTurnRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt, images: input.images, principal: { ...principal },
-        provider: cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
+        provider: input.provider ?? cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
         recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
-        allowedToolNames: [...allowedToolNames], signal, onEvent: publish,
+        allowedToolNames: [...allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope, signal, onEvent: publish,
       };
       const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({
         ...request,
@@ -320,7 +345,7 @@ export class OodaEngine {
       console.error("[turn failed]", { sessionId, runId, runner: runner.id, error });
       throw err;
     } finally {
-      clearTimeout(timeout);
+      stopTimeout?.();
       unScope?.();
       this.active.delete(sessionId);
       this.activeByRunId.delete(runId);

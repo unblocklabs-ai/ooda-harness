@@ -27,10 +27,20 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
 - `runtime.codemode.mode` enables Pi QuickJS: `off` (default), `on` (alongside direct tools), or
-  `only` (only codemode is declared; permitted tools are callable inside scripts).
+  `only` (codemode and the tools in `runtime.codemode.directTools` are declared).
+  Call `subagents` waits directly; they do not use a QuickJS worker.
   Override with `OODA_CODEMODE_MODE`, `OODA_CODEMODE_INLINE_BUDGET`, `OODA_CODEMODE_MAX_WORKERS`,
-  `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, and `OODA_CODEMODE_MODELS`. Zero means unlimited for the inline
-  and output budgets; zero workers uses Pi's default. An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence.
+  `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, `OODA_CODEMODE_MODELS`, and `OODA_CODEMODE_DIRECT_TOOLS`.
+  Zero means unlimited for the inline and output budgets; zero runtime workers uses Pi's default.
+  An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence for the process-wide pool.
+- `runtime.mainRole` (or `OODA_MAIN_ROLE`) is `full` by default. Set it to `mouth` or `mouth+recall`
+  to delegate work from user and CLI turns without enabling codemode on those turns. Mouth requires Pi
+  or another runner that enforces the harness tool list.
+  `OODA_MOUTH_TOOLS`, `OODA_RECALL_TOOLS`, and `OODA_CODEMODE_DIRECT_TOOLS` accept comma-separated names
+  or an empty value to clear the list.
+- `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
+  A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
+  `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 120 (0 disables the timer).
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.

@@ -187,7 +187,8 @@ export const schema = `
     started_at INTEGER NOT NULL,
     ended_at INTEGER,
     result_text TEXT,
-    error TEXT
+    error TEXT,
+    telemetry_json TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
 

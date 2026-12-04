@@ -282,14 +282,15 @@ test("codemode config merges partial JSON and environment overrides without drop
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
-  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false });
+  const directTools = ["sessions_spawn", "subagents", "report_progress"];
+  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false, directTools });
   await writeFile(configPath, JSON.stringify({ runtime: { codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0 } } }));
-  assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, models: false });
+  assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, models: false, directTools });
   Object.assign(process.env, {
     OODA_CODEMODE_MODE: "only", OODA_CODEMODE_INLINE_BUDGET: "160", OODA_CODEMODE_MAX_WORKERS: "8",
     OODA_CODEMODE_MAX_OUTPUT_TOKENS: "0", OODA_CODEMODE_MODELS: "true",
   });
-  assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0, models: true });
+  assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0, models: true, directTools });
   process.env.PI_CODEMODE_MAX_WORKERS = "0";
   assert.equal(read().maxWorkers, 0);
   process.env.OODA_CODEMODE_MODELS = "maybe";

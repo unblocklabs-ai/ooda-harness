@@ -55,7 +55,7 @@ async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli
     await writeFile(file, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
     return file;
   };
-  return { cfg, db, engine, tools, calls, start, command, dir, transcripts };
+  return { cfg, db, engine, tools, calls, start, command, dir, transcripts, subagents: daemon.subagents };
 }
 
 function toolEvents(events: TurnEvent[]) {
@@ -1032,5 +1032,182 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
       assert.doesNotMatch(JSON.stringify(persisted), /RAW_TOOL_TEXT|RAW_STRUCTURED_FIELD|"nestedCalls"|"calls":\[/);
       assert.ok(!JSON.stringify(persisted).includes(nested.toolCallId!));
     }
+  });
+});
+
+type PiFixtureRequest = {
+  model: string;
+  tools: { name: string }[];
+  input: Array<{ role?: string; type?: string; output?: string; content?: unknown }>;
+};
+type PiFixtureReply = string | { name: string; args: Record<string, unknown> };
+
+test("Mouth refuses a runner that can expose native tools outside the scoped loadout", async (t) => {
+  const { cfg, engine, start, command, dir } = await fixture(t, "codex-cli");
+  const started = join(dir, "codex-started");
+  cfg.runtime.codexCli.command = await command(`
+    import { writeFileSync } from "node:fs";
+    writeFileSync(${JSON.stringify(started)}, "started");
+  `);
+  cfg.runtime.mainRole = "mouth";
+  await start();
+  await assert.rejects(engine.runTurn({ sessionKey: "mouth:codex", lane: "user", principal, prompt: "Delegate" }),
+    /Mouth requires a runner that enforces the harness tool list/);
+  await assert.rejects(access(started), { code: "ENOENT" });
+});
+
+async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest) => PiFixtureReply | Promise<PiFixtureReply>) {
+  let index = 0;
+  const server = createServer(async (req, res) => {
+    try {
+      req.setEncoding("utf8");
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const response = await reply(JSON.parse(body));
+      const id = ++index;
+      const item = typeof response === "string"
+        ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+          content: [{ type: "output_text", text: response, annotations: [] }] }
+        : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.name,
+          arguments: JSON.stringify(response.args), status: "completed" };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+      emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
+      emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
+      if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
+      emit("response.output_item.done", { output_index: 0, item });
+      emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
+        usage: { input_tokens: 10, output_tokens: 5 } } });
+      res.end();
+    } catch (err) {
+      res.writeHead(400);
+      res.end(String(err));
+    }
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+test("Pi Mouth roles delegate without blocking and only the orchestrator completion replies in the originating thread", { timeout: 12000 }, async (t) => {
+  for (const [mainRole, lane] of [["mouth", "cli"], ["mouth+recall", "user"]] as const) await t.test(mainRole, async (t) => {
+    const { cfg, dir, engine, start, subagents, tools } = await fixture(t, "pi");
+    cfg.runtime.mainRole = mainRole;
+    cfg.runtime.codemode.mode = "only";
+    cfg.runtime.codemode.maxWorkers = 1;
+    cfg.runtime.recallTools.push("not_registered", "scoped_recall");
+    cfg.subagents.profiles = {
+      orchestrator: { model: "orchestrator-model", codemode: { mode: "only" }, directTools: ["sessions_spawn", "subagents"] },
+      worker: { model: "worker-model", codemode: { mode: "only" } },
+    };
+    for (const name of ["memory_search", "memory_get", "scoped_recall"]) tools.register({
+      name, label: name, description: "Recall fixture memory", parameters: { type: "object" },
+      ...(name === "scoped_recall" && { scopedJobId: "other-job" }),
+      async execute() { return { content: [{ type: "text", text: "recalled" }] }; },
+    });
+    const delivered = join(dir, "deliveries.jsonl");
+    await writeFile(delivered, "");
+    await writeFile(join(dir, "ooda.plugin.json"), JSON.stringify({
+      id: "fixture-slack", name: "Fixture Slack", version: "1.0.0", sdkApiVersion: 1, entry: "slack.mjs",
+    }));
+    await writeFile(join(dir, "slack.mjs"), `
+      import { appendFile } from "node:fs/promises";
+      export default { register({ registerMedium }) {
+        registerMedium({ id: "slack", async start() {}, async stop() {},
+          async deliver(target, text) {
+            await appendFile(${JSON.stringify(delivered)}, JSON.stringify({ target, text }) + "\\n");
+            return { messageId: "posted" };
+          },
+        });
+      }};
+    `);
+    cfg.plugins.push({ id: "fixture-slack", package: dir });
+
+    const abortTest = AbortSignal.timeout(6000);
+    let parentSessionId: string | undefined;
+    let wakeRequests = 0;
+    let workerRanWhileWaiting = false;
+    let releaseWorker!: () => void;
+    const workerAllowed = new Promise<void>((resolve) => { releaseWorker = resolve; });
+    const baseUrl = await piFixtureEndpoint(t, async ({ model, tools, input }) => {
+      const declared = tools.map(({ name }) => name).sort();
+      const raw = JSON.stringify(input);
+      const user = JSON.stringify(input.findLast(({ role }) => role === "user"));
+      const output = input.at(-1)?.output;
+      if (model === "mouth-model") {
+        assert.deepEqual(declared, [...cfg.runtime.mouthTools, ...(mainRole === "mouth+recall" ? ["memory_search", "memory_get"] : [])].sort());
+        assert.match(raw, /Mouth role/);
+        assert.doesNotMatch(raw, /Prefer codemode/);
+        if (user.includes("Internal child completion:")) {
+          wakeRequests++;
+          assert.match(user, /orchestrator receipt verified/);
+          return "Verified and complete.";
+        }
+        if (user.includes("Can you still respond?")) return "Yes.";
+        if (output) {
+          assert.equal(JSON.parse(output).status, "running");
+          return "Delegated.";
+        }
+        return { name: "spawn_orchestrator", args: { objective: "Verify the fixture", context: "Use a worker" } };
+      }
+      if (model === "orchestrator-model") {
+        assert.deepEqual(declared, ["codemode", "sessions_spawn", "subagents"]);
+        if (!output) return { name: "sessions_spawn", args: { task: "Return a receipt", profile: "worker" } };
+        const data = JSON.parse(output);
+        if (data.runId) return { name: "subagents", args: { action: "wait", runIds: [data.runId], checkInSec: 0 } };
+        assert.equal(data.wakeReason, "completed");
+        assert.equal(data.completed[0].resultText, "worker receipt verified");
+        assert.equal(wakeRequests, 0, "worker completion must not wake Mouth");
+        return "orchestrator receipt verified";
+      }
+      assert.equal(model, "worker-model");
+      assert.deepEqual(declared, ["codemode", "report_progress", "sessions_spawn", "subagents"]);
+      if (output) {
+        assert.match(output, /worker script completed/);
+        assert.ok(parentSessionId);
+        workerRanWhileWaiting = subagents.getStatus(parentSessionId)[0]?.lastTool === "subagents";
+        return "worker receipt verified";
+      }
+      await workerAllowed;
+      return { name: "codemode", args: { code: `
+        const progress = await tools.report_progress({ phase: "verify", summary: "receipt generated" });
+        if (!progress.reported) throw new Error("Expected structured report_progress result");
+        const [wait] = await Promise.allSettled([tools.subagents({ action: "wait", checkInSec: 0 })]);
+        if (wait.status !== "rejected") throw new Error("Nested waits must not hold a codemode slot");
+        return "worker script completed";
+      ` } };
+    });
+    cfg.runtime.model = "mouth-model";
+    cfg.runtime.providers["codex-lb"] = {
+      api: "openai-responses", baseUrl, apiKey: "fixture",
+      models: ["mouth-model", "orchestrator-model", "worker-model"].map((id) => ({ id })),
+    };
+    await start();
+    const input = {
+      sessionKey: `slack:fixture:${lane}`, lane,
+      principal: { medium: "slack", chatType: "channel", channelId: "C-fixture", threadId: "1.23" } as const,
+      signal: abortTest,
+    };
+    const acknowledged = await engine.runTurn({ ...input, prompt: "Please delegate the work." });
+    parentSessionId = acknowledged.sessionId;
+    assert.equal(acknowledged.text, "Delegated.");
+    assert.equal(subagents.getStatus(parentSessionId)[0].status, "running");
+    assert.equal((await engine.runTurn({ ...input, prompt: "Can you still respond?" })).text, "Yes.");
+    while (subagents.getStatus(parentSessionId)[0]?.lastTool !== "subagents") await delay(5, undefined, { signal: abortTest });
+    assert.equal(wakeRequests, 0);
+    releaseWorker();
+    let deliveryText: string;
+    while (!(deliveryText = await readFile(delivered, "utf8")).endsWith("\n")) await delay(5, undefined, { signal: abortTest });
+    assert.equal(workerRanWhileWaiting, true, "worker codemode must finish while the orchestrator's direct wait is still parked");
+    assert.equal(wakeRequests, 1);
+    assert.deepEqual(deliveryText.trim().split("\n").map((line) => JSON.parse(line)), [
+      { target: { channelId: "C-fixture", threadId: "1.23" }, text: "Verified and complete." },
+    ]);
+    assert.equal(subagents.getStatus(parentSessionId)[0].workers.length, 0);
   });
 });
