@@ -6,6 +6,9 @@ import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal } from "./types.ts";
 
+export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
+type ConfigPreset = typeof configPresets[number];
+
 export function expandHome(input: string): string {
   if (!input) return input;
   if (input === "~") return os.homedir();
@@ -40,6 +43,37 @@ function deepMerge<T>(base: T, override: unknown): T {
     result[k] = deepMerge(prev, v);
   }
   return result as T;
+}
+
+export function applyConfigPreset(example: unknown, preset: ConfigPreset): unknown {
+  // Keep the example's portable paths, environment placeholders, and bundled plugins.
+  if (!isPlainObject(example) || !Array.isArray(example.plugins)) throw new Error("Invalid ooda.example.json");
+  const sessionRecall = preset === "autonomous-ops"
+    ? { scope: "audience", scopeByChatType: { direct: "all", internal: "all", channel: "audience" } }
+    : { scope: preset === "solo-ea" ? "all" : "audience" };
+  const plugins: OodaConfig["plugins"] = [
+    { id: "unblock-memory", package: "@unblocklabs/unblock-memory", config: { sessionRecall } },
+  ];
+  if (preset !== "autonomous-ops") {
+    plugins.push({
+      id: "ooda-slack",
+      package: "@unblocklabs/ooda-slack",
+      config: {
+        appToken: "${SLACK_APP_TOKEN}",
+        botToken: "${SLACK_BOT_TOKEN}",
+        ...(preset === "solo-ea"
+          ? { dmPolicy: "open", groupPolicy: "disabled" }
+          : { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true }),
+      },
+    });
+  }
+  return deepMerge(example, {
+    plugins: [...example.plugins, ...plugins],
+    ...(preset === "autonomous-ops" ? {
+      permissions: { mode: "autonomous", autoApproveRunnerPrompts: true },
+      runtime: { thinkingLevel: "low", contextStrategy: "append" },
+    } : {}),
+  });
 }
 
 export function defaultConfig(): OodaConfig {

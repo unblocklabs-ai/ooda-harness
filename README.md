@@ -19,6 +19,10 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
 
 ## Configuration
 
+- `ooda init-config --preset <name>` accepts `autonomous-ops`, `solo-ea`, and
+  `team-channel`. Presets use the separately installed Unblock Memory plugin;
+  `solo-ea` and `team-channel` also use OODA Slack with `SLACK_APP_TOKEN` and
+  `SLACK_BOT_TOKEN`. Configure Slack's allowlists before admitting team traffic.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
@@ -39,6 +43,9 @@ Add entries to `plugins` in `ooda.json`:
 ```json
 { "id": "ooda-mcp", "package": "@unblocklabs/ooda-mcp", "enabled": true, "config": { "servers": {} } }
 ```
+
+Each MCP server can set `toolFilter.include` and/or `toolFilter.exclude` using
+raw tool names. An empty include list allows all names; exclusions always win.
 
 The loader accepts npm names and local paths relative to `ooda.json`. Ship a
 compiled JS entry and an `ooda.plugin.json` manifest or default SDK definition.

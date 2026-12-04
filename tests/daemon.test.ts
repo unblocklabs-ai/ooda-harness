@@ -9,15 +9,73 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settled, setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
-import { defaultConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 
 const exec = promisify(execFile);
+const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 const pluginId = "fixture-medium";
 const principal = { medium: "fixture", channelId: "room", chatType: "channel", userId: "user" } as const;
+
+test("compiled init-config writes schema-valid fleet presets", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "ooda-config-presets-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "init-config", ...args], { cwd: root });
+  const cases = [
+    {
+      name: "autonomous-ops",
+      recall: { scope: "audience", scopeByChatType: { direct: "all", internal: "all", channel: "audience" } },
+      slack: undefined,
+    },
+    { name: "solo-ea", recall: { scope: "all" }, slack: { dmPolicy: "open", groupPolicy: "disabled" } },
+    {
+      name: "team-channel", recall: { scope: "audience" },
+      slack: { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true },
+    },
+  ];
+  for (const { name, recall, slack } of cases) {
+    await t.test(name, async () => {
+      const target = join(root, `${name}.json`);
+      const args = name === "solo-ea" ? [target, "--preset", name] : ["--preset", name, target];
+      await cli(...args);
+      const { config } = loadConfig(target, { required: true });
+      const memory = config.plugins.find(({ id }) => id === "unblock-memory");
+      assert.equal(memory?.package, "@unblocklabs/unblock-memory");
+      assert.deepEqual(memory.config?.sessionRecall, recall);
+      const slackPlugin = config.plugins.find(({ id }) => id === "ooda-slack");
+      if (slack) {
+        assert.equal(slackPlugin?.package, "@unblocklabs/ooda-slack");
+        assert.ok(slackPlugin.config);
+        for (const [key, value] of Object.entries(slack)) assert.equal(slackPlugin.config[key], value, key);
+      }
+      if (name === "autonomous-ops") {
+        assert.equal(config.permissions.mode, "autonomous");
+        assert.equal(config.permissions.autoApproveRunnerPrompts, true);
+        assert.equal(config.runtime.thinkingLevel, "low");
+        assert.equal(config.runtime.contextStrategy, "append");
+      }
+    });
+  }
+});
+
+test("compiled init-config preserves the example without a preset and refuses invalid names or overwrites", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "ooda-init-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "init-config", ...args], { cwd: root });
+  const target = join(root, "ooda.json");
+  const example = fs.readFileSync(new URL("../ooda.example.json", import.meta.url));
+  await assert.rejects(cli("--preset", "unknown"), /Unknown preset: unknown\. Valid presets: autonomous-ops, solo-ea, team-channel/);
+  await assert.rejects(cli("--preset"), /Missing preset name\. Valid presets: autonomous-ops, solo-ea, team-channel/);
+  assert.deepEqual(fs.readdirSync(root), []);
+  await cli();
+  assert.deepEqual(fs.readFileSync(target), example);
+  await assert.rejects(cli("--preset", "solo-ea"), /Refusing to overwrite existing/);
+  assert.deepEqual(fs.readFileSync(target), example);
+});
 
 async function fixture(t: TestContext, sdkApiVersion = 1) {
   const root = await mkdtemp(join(tmpdir(), "ooda-daemon-test-"));

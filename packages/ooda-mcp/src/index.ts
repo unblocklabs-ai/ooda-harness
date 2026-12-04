@@ -18,14 +18,33 @@ function stringMap(value: unknown): Record<string, string> | undefined {
   }));
 }
 
+interface ToolFilter {
+  include?: string[];
+  exclude?: string[];
+}
+
+function stringArray(value: unknown, field: string): string[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.every((entry): entry is string => typeof entry === "string")) {
+    throw new Error(`MCP ${field} must contain strings`);
+  }
+  return value;
+}
+
+function parseToolFilter(value: unknown): ToolFilter {
+  if (value === undefined) return {};
+  const { include, exclude } = configObject(value);
+  return {
+    include: stringArray(include, "toolFilter.include"),
+    exclude: stringArray(exclude, "toolFilter.exclude"),
+  };
+}
+
 function transportFor(server: Record<string, unknown>) {
   if (server.transport === "stdio") {
     const { command, args } = server;
     if (typeof command !== "string" || !command) throw new Error("stdio transport requires a command");
-    if (args !== undefined && (!Array.isArray(args) || !args.every((arg): arg is string => typeof arg === "string"))) {
-      throw new Error("MCP command args must contain strings");
-    }
-    return new StdioClientTransport({ command, args, env: stringMap(server.env) });
+    return new StdioClientTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
   }
   if (server.transport !== "http" || typeof server.url !== "string") throw new Error("http transport requires a URL");
   return new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: stringMap(server.headers) } });
@@ -121,7 +140,7 @@ class McpManager {
     this.closing.add(closing);
   }
 
-  private async discover(client: Client, namespace: string, signal: AbortSignal): Promise<OodaTool[]> {
+  private async discover(client: Client, namespace: string, filter: ToolFilter, signal: AbortSignal): Promise<OodaTool[]> {
     // Zero disables our total deadline; the MCP SDK still has its own per-request timeout.
     const options = { timeout: this.startupTimeoutMs || undefined };
     if (!client.getServerCapabilities()?.tools) return [];
@@ -131,7 +150,11 @@ class McpManager {
     do {
       const page = await client.listTools({ cursor }, options);
       signal.throwIfAborted();
-      tools.push(...page.tools.map((tool) => wrapTool(() => this.connect(namespace), namespace, tool)));
+      for (const tool of page.tools) {
+        if (filter.include?.length && !filter.include.includes(tool.name)) continue;
+        if (filter.exclude?.includes(tool.name)) continue;
+        tools.push(wrapTool(() => this.connect(namespace), namespace, tool));
+      }
       cursor = page.nextCursor;
       if (cursor !== undefined) {
         if (seen.has(cursor)) throw new Error("listTools returned a repeated pagination cursor");
@@ -161,13 +184,15 @@ class McpManager {
     const timer = timeout > 0 ? setTimeout(() => deadline.abort(new Error(`MCP startup timed out after ${timeout} ms`)), timeout) : undefined;
     try {
       signal.throwIfAborted();
-      const transport = transportFor(configObject(this.servers[namespace]));
+      const server = configObject(this.servers[namespace]);
+      const filter = parseToolFilter(server.toolFilter);
+      const transport = transportFor(server);
       // The transport startup and initialized notification are not covered by MCP request timeouts.
       const tools = await Promise.race([
         (async () => {
           await client.connect(transport, { timeout: timeout || undefined });
           signal.throwIfAborted();
-          return discover ? this.discover(client, namespace, signal) : [];
+          return discover ? this.discover(client, namespace, filter, signal) : [];
         })(),
         new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
       ]);

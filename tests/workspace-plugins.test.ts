@@ -474,7 +474,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
   }
 });
 
-test("compiled MCP plugin discovers tools over stdio, preserves the input schema and stops its child", async (t) => {
+test("compiled MCP plugin filters paginated stdio discovery by raw tool name and stops its child", async (t) => {
   const { cfg, dir, context } = await fixture(t);
   const sdk = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"));
   const stdio = JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"));
@@ -485,22 +485,33 @@ test("compiled MCP plugin discovers tools over stdio, preserves the input schema
     import { ListToolsRequestSchema, CallToolRequestSchema } from ${schemas};
     const server = new Server({ name: "inline", version: "1" }, { capabilities: { tools: {} } });
     const echo = { name: "echo", inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] } };
+    const other = { name: "inbox.check", inputSchema: { type: "object" } };
     server.setRequestHandler(ListToolsRequestSchema, ({ params }) => params?.cursor
       ? { tools: [echo] }
-      : { tools: [], nextCursor: "more" });
+      : { tools: [other], nextCursor: "more" });
     server.setRequestHandler(CallToolRequestSchema, ({ params }) => ({
       content: [{ type: "text", text: JSON.stringify({ echoed: params.arguments.text, pid: process.pid }) }],
     }));
     await server.connect(new StdioServerTransport());
   `;
+  const local = { transport: "stdio", command: process.execPath, args: ["--input-type=module", "-e", server] };
   cfg.plugins = [{ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: { startupTimeoutMs: 0, servers: {
     missing: { transport: "stdio", command: path.join(dir, "does-not-exist") },
-    local: { transport: "stdio", command: process.execPath, args: ["--input-type=module", "-e", server] },
+    local,
+    include: { ...local, toolFilter: { include: ["inbox.check"] } },
+    exclude: { ...local, toolFilter: { exclude: ["inbox.check"] } },
+    both: { ...local, toolFilter: { include: ["echo"], exclude: ["echo"] } },
+    empty: { ...local, toolFilter: { include: [] } },
+    malformed: { ...local, toolFilter: { include: [42] } },
   } } }];
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
-  const tool = daemon.tools.list().find((entry) => entry.name === "local__echo");
+  const tools = daemon.tools.list();
+  assert.deepEqual(tools.map(({ name }) => name).filter((name) => name.includes("__")).sort(), [
+    "empty__echo", "empty__inbox_check", "exclude__echo", "include__inbox_check", "local__echo", "local__inbox_check",
+  ]);
+  const tool = tools.find((entry) => entry.name === "local__echo");
   assert.ok(tool);
   assert.deepEqual(tool.parameters, { type: "object", properties: { text: { type: "string" } }, required: ["text"] });
   const result = JSON.parse(text(await daemon.tools.execute("local__echo", { text: "hello MCP" }, context("session-a"))));

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { loadConfig } from "./config.ts";
+import { applyConfigPreset, configPresets, loadConfig } from "./config.ts";
 import { OodaDaemon } from "./daemon.ts";
 import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind, TurnResult } from "./types.ts";
 
@@ -251,13 +251,27 @@ async function main(): Promise<void> {
   if (cmd === "cron") return cmdCron(rest, configPathArg);
   if (cmd === "backup") return cmdBackup(rest[0], configPathArg);
   if (cmd === "init-config") {
+    const presetIndex = rest.indexOf("--preset");
+    const name = rest[presetIndex + 1];
+    const preset = presetIndex < 0 ? undefined : configPresets.find((entry) => entry === name);
+    if (presetIndex >= 0 && !preset) {
+      const problem = name && !name.startsWith("--") ? `Unknown preset: ${name}` : "Missing preset name";
+      throw new Error(`${problem}. Valid presets: ${configPresets.join(", ")}`);
+    }
+    if (preset) rest.splice(presetIndex, 2);
     const target = path.resolve(rest[0] ?? "ooda.json");
     const example = path.resolve(import.meta.dirname, "../ooda.example.json");
-    if (fs.existsSync(target)) {
-      console.error(`Refusing to overwrite existing ${target}`);
-      process.exit(1);
+    try {
+      if (preset) {
+        const config = applyConfigPreset(JSON.parse(fs.readFileSync(example, "utf8")), preset);
+        fs.writeFileSync(target, JSON.stringify(config, null, 2) + "\n", { flag: "wx" });
+      } else {
+        fs.copyFileSync(example, target, fs.constants.COPYFILE_EXCL);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EEXIST") throw new Error(`Refusing to overwrite existing ${target}`);
+      throw err;
     }
-    fs.copyFileSync(example, target);
     console.log(`Created ${target}`);
     return;
   }
@@ -270,7 +284,8 @@ Commands:
   ooda chat [--backend ...] <prompt>     Run a single turn locally (pi | claude-cli | codex-cli)
   ooda cron list|add|run [...]           Inspect, create, or trigger cron jobs
   ooda backup <destPath>                 Back up the live SQLite database
-  ooda init-config [ooda.json]           Copy ooda.example.json to target path`);
+  ooda init-config [path] [--preset <name>]  Write a starter config
+    Presets: ${configPresets.join(", ")}`);
 }
 
 main().catch((err) => {
