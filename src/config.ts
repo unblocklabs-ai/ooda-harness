@@ -173,6 +173,7 @@ export function defaultConfig(): OodaConfig {
     },
     subagents: {
       enabled: true,
+      notifyOnRestartInterrupt: true,
       maxConcurrent: 0,
       defaultBackend: null,
       defaultModel: null,
@@ -292,7 +293,7 @@ const reloadableSchemas = {
     triggerTimeoutSec: Type.Optional(seconds),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString }) }),
-  subagents: Type.Object({ enabled: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
+  subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
     defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),

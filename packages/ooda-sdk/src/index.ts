@@ -418,7 +418,7 @@ export type ObservationSignal =
     }
   | {
       kind: "child_run";
-      phase: "spawned" | "progress" | "completed" | "failed" | "killed";
+      phase: "spawned" | "progress" | "completed" | "failed" | "killed" | "interrupted";
       agentId: string;
       runId: string;
       childSessionId: string;
@@ -529,7 +529,7 @@ export interface ChildRunInfo {
   runner: string;
   model: string | null;
   /** Open in SDK 1.x; tolerate unknown statuses. */
-  status: "running" | "completed" | "failed" | "killed";
+  status: "running" | "completed" | "failed" | "killed" | "interrupted";
   medium: string | null;
   channelId: string | null;
   threadId: string | null;

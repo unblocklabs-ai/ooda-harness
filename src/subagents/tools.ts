@@ -32,6 +32,8 @@ const childRef = { runId: text, childSessionId: text, status };
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
+  parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()), interruptedByShutdown: Type.Optional(Type.Boolean()),
+  wakeNotified: Type.Optional(Type.Boolean()),
   unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
 const childRecord = Type.Object({

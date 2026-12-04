@@ -297,7 +297,8 @@ class OtelExporter implements ObservationSink {
         break;
       }
       case "child_run": {
-        if (phase !== "spawned" && phase !== "progress" && phase !== "completed" && phase !== "failed" && phase !== "killed") return;
+        if (phase !== "spawned" && phase !== "progress" && phase !== "completed" && phase !== "failed" &&
+          phase !== "killed" && phase !== "interrupted") return;
         terminal = phase !== "spawned" && phase !== "progress";
         const parent = this.turnBySession.get(signal.parentSessionId);
         entry = this.children.get(runId) ?? {
@@ -306,7 +307,7 @@ class OtelExporter implements ObservationSink {
         };
         name = "ooda.child";
         toolName = signal.toolName;
-        status = phase === "killed" ? "aborted" : phase === "failed" || signal.isError ? "error" : "ok";
+        status = phase === "killed" || phase === "interrupted" ? "aborted" : phase === "failed" || signal.isError ? "error" : "ok";
         if (phase === "spawned") {
           this.children.set(runId, entry);
           this.childBySession.set(sessionId, entry);

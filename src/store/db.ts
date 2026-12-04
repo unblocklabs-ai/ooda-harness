@@ -14,6 +14,8 @@ import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKe
 import type { Row } from "./records.ts";
 import { schema, sessionColumns } from "./schema.ts";
 
+export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
+
 export type CanonicalEventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<
   Pick<CanonicalEvent, "parentEventId" | "runId" | "senderId" | "senderName" | "trustTier" | "visibility" | "occurredAt" | "idempotencyKey">
 > & { searchableText?: string };
@@ -295,7 +297,8 @@ export class StateDb {
       const now = Date.now();
       this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
       this.db.prepare("UPDATE cron_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
-      this.db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
+      this.db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ? WHERE status = 'running'")
+        .run(now, CHILD_RESTART_ERROR);
       this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
     });
   }
@@ -732,6 +735,23 @@ export class StateDb {
 
   getChildRun(runId: string): ChildRunRecord | null {
     const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
+    return row ? this.mapChildRun(row) : null;
+  }
+
+  claimInterruptedOrchestrator(mediums: readonly string[]): ChildRunRecord | null {
+    // Commit the claim before running Mouth; replay could duplicate an already sent reply.
+    const [row] = this.db.prepare(`
+      UPDATE child_runs SET telemetry_json = json_set(telemetry_json, '$.wakeNotified', json('true'))
+      WHERE run_id = (
+        SELECT run_id FROM child_runs
+        WHERE status = 'interrupted' AND channel_id IS NOT NULL AND medium IN (SELECT value FROM json_each(?))
+          AND json_type(telemetry_json, '$.isOrchestrator') = 'true'
+          AND json_extract(telemetry_json, '$.depth') = 1
+          AND json_type(telemetry_json, '$.wakeOnComplete') IS NOT 'false'
+          AND json_type(telemetry_json, '$.wakeNotified') IS NOT 'true'
+        ORDER BY started_at, rowid LIMIT 1
+      ) RETURNING *
+    `).all(JSON.stringify(mediums));
     return row ? this.mapChildRun(row) : null;
   }
 

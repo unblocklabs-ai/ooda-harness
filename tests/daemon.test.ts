@@ -96,7 +96,9 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   if (sdkApiVersion === 1) await writeFile(join(pkg, "main.js"), `
     export default {
       register({host, registerRunner, registerWakeContributor, registerObservationSink, registerTool, registerMedium, registerService}) {
-        const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [], ephemeral: [] };
+        const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [], ephemeral: [], restartPrompts: [] };
+        const mediumId = host.pluginConfig.medium ?? 'fixture';
+        let connected = false;
         host.onEphemeralSessionEnded?.((event) => state.ephemeral.push(event));
         const boot = host.pluginConfig.boot;
         if (boot) registerService({ id: 'stall-startup',
@@ -134,6 +136,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             enforcesHarnessToolList: true, supportsImages: false},
           async runTurn(req) {
             state.handles.push([id, req.nativeHandleId ?? null]);
+            const reply = text => ({ runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text });
             if (req.prompt === 'lost handle' && req.nativeHandleId) {
               throw Object.assign(Error('fixture lost its native handle'), { code: 'MISSING_NATIVE_HANDLE' });
             }
@@ -188,6 +191,34 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             if (req.prompt.includes('Internal child completion:') && req.prompt.includes('receipt verified')) {
               return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text: 'Verified the receipt.'};
             }
+            if (req.prompt === 'Start restart probe') {
+              state.restartPrompts.push({ system: req.systemPrompt });
+              const spawned = await host.executeTool('spawn_orchestrator', {
+                objective: 'Hold until restart', context: '', label: 'Restart probe',
+              }, {runId: req.runId});
+              if (spawned.isError) throw Error(JSON.stringify(spawned.content));
+              return reply(spawned.structuredContent.runId);
+            }
+            if (req.lane === 'subagent' && req.prompt.includes('Hold until restart')) {
+              const progress = await host.executeTool('report_progress', { phase: 'verify', summary: 'One check left.' }, {runId: req.runId});
+              if (progress.isError) throw Error(JSON.stringify(progress.content));
+              await new Promise(resolve => {
+                if (req.signal.aborted) resolve();
+                else req.signal.addEventListener('abort', resolve, {once: true});
+              });
+              return reply('');
+            }
+            if (req.prompt.startsWith('Cancel restart probe ')) {
+              const cancelled = await host.executeTool('terminate_orchestrator', {
+                runId: req.prompt.slice('Cancel restart probe '.length), reason: 'changed plans',
+              }, {runId: req.runId});
+              if (cancelled.isError) throw Error(JSON.stringify(cancelled.content));
+              return reply('Cancelled.');
+            }
+            if (req.prompt.includes('Interrupted by daemon restart')) {
+              state.restartPrompts.push({ system: req.systemPrompt, prompt: req.prompt, sessionId: req.sessionId });
+              return reply('The restart interrupted my check. Want me to retry?');
+            }
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
               ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
@@ -224,14 +255,19 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
           async execute({runId}) { return host.executeTool('fixture_tool_context', {}, { runId }); }});
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
           async execute() { return { content: [], details: { ...structuredClone(state), pluginConfig: host.pluginConfig } } }});
-        registerMedium({id: 'fixture', async start() { state.pendingOnStart = host.listPendingIngress?.('fixture') }, async stop() {},
+        registerMedium({id: mediumId, async start() { connected = true; state.pendingOnStart = host.listPendingIngress?.(mediumId) },
+          async stop() { connected = false },
           async previewDelivery(target) { return { ...target, channelId: 'resolved-' + target.channelId } },
           async onConfigReload(plugin) {
             await new Promise((resolve) => setTimeout(resolve, 20));
             if (plugin.copy === 'reject') throw Error('fixture rejects update');
             state.reload.push(plugin.copy);
           },
-          async deliver(target, text) { state.deliveries.push({target, text}); return {messageId: 'platform-receipt'} }});
+          async deliver(target, text) {
+            if (!connected) throw Error('medium is offline');
+            state.deliveries.push({target, text});
+            return {messageId: 'platform-receipt'};
+          }});
       }
     };
   `);
@@ -600,6 +636,89 @@ test("daemon reclaims a crashed socket and stale PID, fences a second owner, and
   assert.equal((await fetch(base + "/status")).status, 200);
   await daemon.stop();
   await assert.rejects(access(lock), { code: "ENOENT" });
+});
+
+test("daemon boot recovers interrupted orchestrators once in their originating Slack thread", { timeout: 15_000 }, async (t) => {
+  for (const mode of ["shutdown", "hard crash", "cancelled", "opt-out"] as const) await t.test(mode, async (t) => {
+    const { cfg, configPath } = await fixture(t);
+    const slack = { medium: "slack", accountId: "T1", channelId: "C1", threadId: "123.456", chatType: "channel", userId: "U1" } as const;
+    cfg.plugins[0].config = { medium: slack.medium };
+    cfg.runtime.mainRole = "mouth";
+    cfg.cron.enabled = false;
+    await writeFile(configPath, JSON.stringify({
+      ...cfg, subagents: { ...cfg.subagents, ...(mode === "opt-out" && { notifyOnRestartInterrupt: false }) },
+    }));
+    const newDaemon = () => {
+      const daemon = new OodaDaemon(loadConfig(configPath, { required: true }).config, { configPath });
+      t.after(() => daemon.stop());
+      return daemon;
+    };
+    const first = newDaemon();
+    await first.start();
+    const ready = new Promise<void>((resolve) => first.bus.on("child.lifecycle", (event) => {
+      if (event.type === "progress" && event.statusText === "[verify] One check left.") resolve();
+    }));
+    const input = { sessionKey: "slack:C1:123.456", principal: slack };
+    const parent = await first.engine.runTurn({ ...input, prompt: "Start restart probe" });
+    const runId = parent.text;
+    const capture = (daemon: OodaDaemon) => daemon.tools.execute("fixture_capture", {}, {
+      ...daemon.transcripts.getSession(parent.sessionId)!, agentId: cfg.agent.id, workspace: cfg.agent.workspace,
+      principal: slack, runId: parent.runId,
+    });
+    await ready;
+    const running = first.db.getChildRun(runId);
+    assert.equal(running?.status, "running");
+    assert.ok(running);
+    const { details: original } = await capture(first);
+    assert.deepEqual(original?.deliveries, []);
+    const [{ system }] = original?.restartPrompts as Array<{ system: string }>;
+    if (mode === "cancelled") await first.engine.runTurn({ ...input, prompt: `Cancel restart probe ${runId}` });
+    await first.stop();
+
+    const recovered = newDaemon();
+    // Model the durable SQLite state left by SIGKILL: no shutdown handler ran.
+    if (mode === "hard crash") recovered.db.upsertChildRun(running);
+    const before = recovered.db.getChildRun(runId);
+    if (mode === "cancelled") {
+      assert.equal(before?.status, "killed");
+      assert.equal(before?.error, "changed plans");
+    } else if (mode !== "hard crash") {
+      assert.equal(before?.status, "interrupted");
+      assert.equal(before?.telemetry?.interruptedByShutdown, true);
+      assert.equal(before?.telemetry?.wakeNotified, false);
+    }
+    await recovered.start();
+    await recovered.subagents.settleSession(parent.sessionId);
+    const after = recovered.db.getChildRun(runId);
+    assert.equal(after?.status, mode === "cancelled" ? "killed" : "interrupted");
+    assert.ok(after?.endedAt);
+    if (mode !== "cancelled") assert.equal(after?.error, "Interrupted by daemon restart");
+    const { details } = await capture(recovered);
+    if (mode === "shutdown" || mode === "hard crash") {
+      assert.equal(after?.telemetry?.wakeNotified, true);
+      const prompts = details?.restartPrompts as Array<{ system: string; sessionId: string; prompt: string }>;
+      assert.equal(prompts.length, 1);
+      assert.equal(prompts[0].system, system);
+      assert.equal(prompts[0].sessionId, parent.sessionId);
+      for (const part of [runId, "Restart probe", "verify", "One check left."]) assert.ok(prompts[0].prompt.includes(part), part);
+      assert.deepEqual(details?.deliveries, [{
+        target: { accountId: slack.accountId, channelId: slack.channelId, threadId: slack.threadId },
+        text: "The restart interrupted my check. Want me to retry?",
+      }]);
+    } else {
+      assert.notEqual(after?.telemetry?.wakeNotified, true);
+      assert.deepEqual(details?.restartPrompts, []);
+      assert.deepEqual(details?.deliveries, []);
+    }
+    await recovered.stop();
+
+    const next = newDaemon();
+    await next.start();
+    await next.subagents.settleSession(parent.sessionId);
+    const { details: repeated } = await capture(next);
+    assert.deepEqual(repeated?.restartPrompts, []);
+    assert.deepEqual(repeated?.deliveries, []);
+  });
 });
 
 test("Unix API creates a private socket directory and closes on socket chmod failure", {

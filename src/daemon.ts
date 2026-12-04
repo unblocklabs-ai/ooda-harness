@@ -320,6 +320,8 @@ export class OodaDaemon {
       await medium.start();
     }
     const bound = await this.api.start();
+    void this.subagents.recoverInterrupted([...this.mediums.keys()])
+      .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
     this.started = true;
     this.watchConfig();

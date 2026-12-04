@@ -43,6 +43,10 @@ export interface ChildRunTelemetry {
   progressNote: string | null;
   lastActivityAt: number;
   lastTool: string | null;
+  parentUserId?: string;
+  wakeOnComplete?: boolean;
+  interruptedByShutdown?: boolean;
+  wakeNotified?: boolean;
   unconsumedParentMessages?: string[];
 }
 
@@ -113,6 +117,7 @@ export interface CronConfig {
 
 export interface SubagentsConfig {
   enabled: boolean;
+  notifyOnRestartInterrupt: boolean;
   maxConcurrent: number; // 0 = unlimited
   defaultBackend: BackendKind | null;
   defaultModel: string | null;

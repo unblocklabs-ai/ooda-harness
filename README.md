@@ -41,6 +41,7 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 120 (0 disables the timer).
+  Set `subagents.notifyOnRestartInterrupt` to `false` to suppress restart notices for interrupted orchestrators.
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.
