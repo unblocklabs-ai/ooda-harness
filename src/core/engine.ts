@@ -203,7 +203,9 @@ export class OodaEngine {
     const turn = { agentId, runId, sessionId, lane, runner: runner.id };
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
-    const actions = new Map<string, ObservationSignal>();
+    // Emit completed actions in start order so a tool's span precedes its children.
+    const actions = new Map<string, Extract<ObservationSignal, { kind: "action" }> | undefined>();
+    const correlatedCalls = new Set<string>();
     let outputStarted = false;
     let afterTool = false;
     let terminalText = "";
@@ -211,14 +213,23 @@ export class OodaEngine {
       if (event.type === "delta" || event.type === "thinking") outputStarted = true;
       if (event.type === "tool_start" || event.type === "tool_end") {
         active.toolCalled = true;
-        afterTool = event.type === "tool_end";
-        terminalText = "";
+        if (!event.nested) {
+          afterTool = event.type === "tool_end";
+          terminalText = "";
+        }
       }
+      if (event.type === "tool_start" && !actions.has(event.toolCallId)) actions.set(event.toolCallId, undefined);
       if (event.type === "delta" && afterTool) terminalText += event.text;
       if (event.type === "tool_end") {
+        if (event.parentToolCallId !== undefined) {
+          correlatedCalls.add(event.parentToolCallId);
+          correlatedCalls.add(event.toolCallId);
+        }
         actions.set(event.toolCallId, {
           kind: "action", agentId, runId, sessionId, toolName: event.toolName, isError: event.isError,
           disposition: "executed", durationMs: event.durationMs, timestampMs: Date.now(),
+          ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId }),
+          ...(event.nested !== undefined && { nested: event.nested }),
         });
       }
       try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
@@ -241,6 +252,9 @@ export class OodaEngine {
       signal.throwIfAborted();
       const systemPrompt = [
         await buildSystemPrompt(cfg, principal, undefined, lane),
+        ...(runner.id === "pi" && cfg.runtime.codemode.mode !== "off" ? [
+          "Prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.",
+        ] : []),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
       ].filter(Boolean).join("\n\n");
       signal.throwIfAborted();
@@ -287,7 +301,7 @@ export class OodaEngine {
           ? { ...result, nativeHandleId: null } : result);
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
-        if (!actions.has(toolCallId)) actions.set(toolCallId, {
+        if (!actions.get(toolCallId)) actions.set(toolCallId, {
           kind: "action", agentId, sessionId, runId, toolName, isError, durationMs,
           disposition: "executed", timestampMs: Date.now(),
         });
@@ -311,7 +325,9 @@ export class OodaEngine {
       this.active.delete(sessionId);
       this.activeByRunId.delete(runId);
       if (error !== undefined || result?.aborted) this.db.settleIngressDispatch(ingress.eventId, "interrupted");
-      for (const action of actions.values()) this.observe(action);
+      for (const [toolCallId, action] of actions) {
+        if (action) this.observe(correlatedCalls.has(toolCallId) ? { ...action, toolCallId } : action);
+      }
       const finalResult = result ?? {
         runId, sessionId, runner: runner.id, text: "", model: input.model ?? cfg.runtime.model,
         durationMs: Date.now() - started, aborted: signal.aborted,

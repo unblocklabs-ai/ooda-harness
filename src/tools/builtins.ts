@@ -78,6 +78,15 @@ export class ProcessManager {
           timeoutSec: { type: "number", minimum: 0, maximum: 2_147_483.647, description: "Run timeout in seconds (default 30; 0 = unlimited)." },
         },
       },
+      outputSchema: {
+        type: "object", required: ["action"], properties: {
+          action: { type: "string" }, id: { type: "string" }, status: { type: "string" },
+          pid: { type: "integer" }, cwd: { type: "string" }, command: { type: "string" }, running: { type: "boolean" },
+          exitCode: { type: ["integer", "null"] }, signal: { type: ["string", "null"] },
+          timedOut: { type: "boolean" }, output: { type: "string" },
+          processes: { type: "array", items: { type: "object" } },
+        },
+      },
       execute: async (params, ctx) => {
         const action = String(params.action);
         if (action === "run" || action === "start") {
@@ -95,7 +104,8 @@ export class ProcessManager {
               void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
               const { exitCode, signal, output } = await running;
               const details = { exitCode, signal, timedOut: timer.timedOut(), output };
-              return { content: [{ type: "text", text: JSON.stringify(details) }], details };
+              return { content: [{ type: "text", text: JSON.stringify(details) }], details,
+                structuredContent: { action, ...details } };
             } finally {
               timer.clear();
             }
@@ -146,6 +156,7 @@ export class ProcessManager {
           return {
             content: [{ type: "text", text: JSON.stringify({ id, pid: rec.pid, cwd, command }) }],
             details: { id, pid: rec.pid },
+            structuredContent: { action, id, pid: rec.pid, cwd, command, status: "started" },
           };
         }
         if (action === "list") {
@@ -157,7 +168,8 @@ export class ProcessManager {
             exitCode: p.exitCode,
             startedAt: p.startedAt,
           }));
-          return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
+          return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }],
+            structuredContent: { action, processes: list } };
         }
         const id = String(params.id ?? "").trim();
         const rec = processes.get(id);
@@ -168,28 +180,23 @@ export class ProcessManager {
           const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
             ? params.tailChars : 16_000;
           const snippet = tail ? rec.output.slice(-tail) : rec.output;
+          const details = { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet };
           return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(
-                  { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet },
-                  null,
-                  2,
-                ),
-              },
-            ],
+            content: [{ type: "text", text: JSON.stringify(details, null, 2) }],
+            structuredContent: { action, ...details, status: details.running ? "running" : "exited" },
           };
         }
         if (action === "write") {
           const stdin = rec.child.stdin;
           if (!stdin?.writable || rec.exitedAt !== null) return failure(`Process stdin is closed: ${id}`);
           stdin.write(String(params.input ?? ""));
-          return { content: [{ type: "text", text: `Sent input to ${id}` }] };
+          return { content: [{ type: "text", text: `Sent input to ${id}` }],
+            structuredContent: { action, id, status: "sent" } };
         }
         if (action === "kill") {
           signalProcess(rec, "SIGTERM");
-          return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }] };
+          return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }],
+            structuredContent: { action, id, status: "signaled", signal: "SIGTERM" } };
         }
         return failure(`Unknown action: ${action}`);
       },
@@ -202,7 +209,15 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
     name: "web_fetch",
     label: "Web Fetch",
     description: "Fetch a URL over HTTP(S) and return readable text or raw response body.",
-    parameters: { type: "object", required: ["url"], properties: { url: { type: "string" }, maxChars: { type: "number" } } },
+    parameters: { type: "object", required: ["url"], properties: {
+      url: { type: "string" }, maxChars: { type: "number", description: "Maximum body characters; 0 keeps the full response." },
+    } },
+    outputSchema: {
+      type: "object", required: ["url", "status", "contentType", "text", "truncated"], properties: {
+        url: { type: "string" }, status: { type: "integer" }, contentType: { type: "string" },
+        text: { type: "string" }, truncated: { type: "boolean" },
+      },
+    },
     async execute(params, ctx) {
       const url = String(params.url);
       const res = await fetch(url, {
@@ -213,16 +228,20 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
       let body = await res.text();
       if (contentType.includes("text/html")) {
         body = body
-          .replace(/<script[\s\S]*?<\/script>/gi, " ")
-          .replace(/<style[\s\S]*?<\/style>/gi, " ")
+          .replace(/<(script|style|noscript|svg|nav|header|footer)\b[\s\S]*?<\/\1>/gi, "\n")
+          .replace(/<\/?(?:p|div|li|tr|section|article|main|aside|blockquote|pre|h[1-6]|br|hr)\b[^>]*>/gi, "\n")
           .replace(/<[^>]+>/g, " ")
-          .replace(/\s+/g, " ")
+          .replace(/[ \t\f\v]+/g, " ")
+          .replace(/ *\n */g, "\n")
+          .replace(/\n{3,}/g, "\n\n")
           .trim();
       }
-      const maxChars = typeof params.maxChars === "number" && params.maxChars > 0 ? params.maxChars : 40_000;
-      const truncated = body.length > maxChars ? `${body.slice(0, maxChars)}\n...[truncated]` : body;
+      const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : 40_000;
+      const truncated = maxChars > 0 && body.length > maxChars;
+      const text = truncated ? body.slice(0, maxChars) : body;
       return {
-        content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${truncated}` }],
+        content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated ? "\n...[truncated]" : ""}` }],
+        structuredContent: { url, status: res.status, contentType, text, truncated },
         isError: !res.ok,
       };
     },
@@ -233,6 +252,16 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
     label: "Web Search",
     description: "Search the web using Brave Search API (BRAVE_API_KEY) or DuckDuckGo HTML fallback.",
     parameters: { type: "object", required: ["query"], properties: { query: { type: "string" }, count: { type: "number" } } },
+    outputSchema: {
+      type: "object", required: ["query", "count", "results"], properties: {
+        query: { type: "string" }, count: { type: "integer" },
+        results: { type: "array", items: {
+          type: "object", required: ["title", "url", "snippet"], properties: {
+            title: { type: "string" }, url: { type: "string" }, snippet: { type: "string" },
+          },
+        } },
+      },
+    },
     async execute(params, ctx) {
       const query = String(params.query ?? "").trim();
       if (!query) return failure("query is required");
@@ -260,8 +289,11 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
         const json = (await res.json()) as {
           web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
         };
-        const items = (json.web?.results ?? []).slice(0, braveCount).map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
-        return { content: [{ type: "text", text: items.join("\n\n") || "No results." }] };
+        const rows = (json.web?.results ?? []).slice(0, braveCount);
+        const results = rows.map(({ title, url, description }) => ({ title: title ?? "", url: url ?? "", snippet: description ?? "" }));
+        const items = rows.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
+        return { content: [{ type: "text", text: items.join("\n\n") || "No results." }],
+          structuredContent: { query, count: results.length, results } };
       }
       const u = new URL("https://html.duckduckgo.com/html/");
       u.searchParams.set("q", query);
@@ -274,11 +306,10 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
         0,
         count || undefined,
       );
-      const lines = matches.map((m, i) => {
-        const title = m[2].replace(/<[^>]+>/g, "").trim();
-        return `${i + 1}. ${title}\n   ${m[1]}`;
-      });
-      return { content: [{ type: "text", text: lines.join("\n\n") || "No results found." }] };
+      const results = matches.map((m) => ({ title: m[2].replace(/<[^>]+>/g, "").trim(), url: m[1], snippet: "" }));
+      const lines = results.map(({ title, url }, i) => `${i + 1}. ${title}\n   ${url}`);
+      return { content: [{ type: "text", text: lines.join("\n\n") || "No results found." }],
+        structuredContent: { query, count: results.length, results } };
     },
   };
 

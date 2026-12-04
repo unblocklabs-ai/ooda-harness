@@ -164,12 +164,16 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             }
             req.onEvent?.({ type: 'tool_end', toolCallId: 'tool-call', toolName: 'example', isError: false,
               durationMs: 1, summary: 'private-tool-output' });
-            const text = details ? JSON.stringify(details) : req.prompt === 'silent' ? 'NO_REPLY' : req.prompt === 'queued user prompt' ? 'Codex B reply' :
+            if (req.prompt === 'slow CLI request') await new Promise(resolve => setTimeout(resolve, 300));
+            const cliProbe = req.prompt === 'chat contract';
+            const text = cliProbe
+              ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
+              : details ? JSON.stringify(details) : req.prompt === 'silent' ? 'NO_REPLY' : req.prompt === 'queued user prompt' ? 'Codex B reply' :
               [req.prompt, ...req.wakeContextBlocks, req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|');
             const toolCalls = req.prompt === 'queued user prompt' ? Array.from({length: 6}, (_, n) => ({
               toolCallId: 'call-' + n, toolName: 'codex_lookup', args: { never: 'raw-tool-arguments' },
               resultText: 'foreign-result-' + n + ' ' + 'z'.repeat(16000), isError: false, durationMs: 1,
-            })) : undefined;
+            })) : cliProbe ? [] : undefined;
             return {runId: req.runId, sessionId: req.sessionId, text, runner: id,
               model: 'fixture', nativeHandleId: id + '-thread', durationMs: 2, usage: {inputTokens: 7}, toolCalls};
           },
@@ -211,6 +215,86 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   await writeFile(configPath, JSON.stringify(cfg));
   return { cfg, configPath };
 }
+
+test("compiled chat aliases preserve flags across Unix, HTTP, and local turns", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiPort } = await daemon.start();
+  const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "--config", configPath, ...args]);
+  const prompt = "chat contract";
+  const userId = "U09FU0EL0JD";
+  const read = (stdout: string) => {
+    const turn: RunnerTurnResult = JSON.parse(stdout);
+    assert.ok(turn.sessionId && turn.runId);
+    assert.equal(typeof turn.durationMs, "number");
+    assert.equal(turn.usage?.inputTokens, 7);
+    assert.deepEqual(turn.toolCalls, []);
+    return { turn, request: JSON.parse(turn.text) };
+  };
+  const ask = async () => read((await cli("ask", "--message", prompt, "--thinking", "low", "--user", userId,
+    "--new", "--json", "--timeout", "0")).stdout);
+  const first = await ask();
+  const second = await ask();
+  assert.match(first.request.sessionKey, /^cli:\d+-[\w-]+$/);
+  assert.notEqual(first.request.sessionKey, second.request.sessionKey);
+  assert.notEqual(first.turn.sessionId, second.turn.sessionId);
+  assert.equal(first.request.thinkingLevel, "low");
+  assert.equal(first.request.principal.userId, userId);
+  assert.equal(first.request.principal.medium, "cli");
+
+  const fixed = read((await cli("chat", "--prompt", prompt, "--thinking", "off", "--json",
+    "--new", "--session", first.request.sessionKey)).stdout);
+  assert.equal(fixed.turn.sessionId, first.turn.sessionId);
+  assert.equal(fixed.request.thinkingLevel, "off");
+  await assert.rejects(cli("chat", "slow CLI request", "--timeout", "0.03"), /HTTP socket timed out/);
+
+  const post = (thinking: object) => fetch(`http://127.0.0.1:${apiPort}/v1/turns`, {
+    method: "POST", headers: { authorization: "Bearer fixture-token", "content-type": "application/json" },
+    body: JSON.stringify({ prompt, userId, ...thinking }),
+  });
+  for (const [flags, expected] of [[{ thinking: "medium" }, "medium"],
+    [{ thinking: "low", thinkingLevel: "high" }, "high"]] as const) {
+    const response = await post(flags);
+    assert.equal(response.status, 200);
+    const { request } = read(await response.text());
+    assert.equal(request.thinkingLevel, expected);
+    assert.equal(request.principal.userId, userId);
+    assert.equal(request.principal.medium, "api");
+  }
+  assert.equal((await post({ thinking: "unrecognized" })).status, 400);
+
+  await daemon.stop();
+  const local = read((await cli("agent", prompt, "--thinking", "minimal", "--user", userId, "--json")).stdout);
+  assert.equal(local.request.thinkingLevel, "minimal");
+  assert.equal(local.request.principal.userId, userId);
+  assert.equal(local.request.sessionKey, "cli:default");
+});
+
+test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
+  for (const name of ["OODA_CODEMODE_MODE", "OODA_CODEMODE_INLINE_BUDGET", "OODA_CODEMODE_MAX_WORKERS",
+    "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "PI_CODEMODE_MAX_WORKERS"]) {
+    const saved = process.env[name];
+    t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
+    delete process.env[name];
+  }
+  const root = await mkdtemp(join(tmpdir(), "ooda-codemode-config-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "ooda.json");
+  const read = () => loadConfig(configPath).config.runtime.codemode;
+  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false });
+  await writeFile(configPath, JSON.stringify({ runtime: { codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0 } } }));
+  assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, models: false });
+  Object.assign(process.env, {
+    OODA_CODEMODE_MODE: "only", OODA_CODEMODE_INLINE_BUDGET: "160", OODA_CODEMODE_MAX_WORKERS: "8",
+    OODA_CODEMODE_MAX_OUTPUT_TOKENS: "0", OODA_CODEMODE_MODELS: "true",
+  });
+  assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0, models: true });
+  process.env.PI_CODEMODE_MAX_WORKERS = "0";
+  assert.equal(read().maxWorkers, 0);
+  process.env.OODA_CODEMODE_MODELS = "maybe";
+  assert.throws(read, /Invalid ooda config section: runtime/);
+});
 
 test("daemon loads a compiled node_modules plugin and unifies ingress, loopback, cron and subagents", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);

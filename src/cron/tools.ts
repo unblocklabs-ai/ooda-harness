@@ -43,7 +43,7 @@ const parameters = Type.Object({
 });
 
 function result(details: Record<string, unknown>, isError = false): ToolExecutionResult {
-  return { content: [{ type: "text", text: JSON.stringify(details) }], details, isError };
+  return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError };
 }
 
 function denied(error: string): ToolExecutionResult {
@@ -56,6 +56,15 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
     label: "Cron",
     description: "Manage cron jobs, read run history, or test a gate and preview delivery without running the payload.",
     parameters: toolParameters(parameters),
+    outputSchema: {
+      type: "object", properties: {
+        job: { type: "object" }, jobs: { type: "array", items: { type: "object" } },
+        run: { type: "object" }, runs: { type: "array", items: { type: "object" } },
+        gate: { type: ["object", "null"] }, delivery: { type: ["object", "null"] }, removed: { type: "boolean" },
+        enabled: { type: "boolean" }, heartbeatEnabled: { type: "boolean" },
+        totalJobs: { type: "integer" }, enabledJobs: { type: "integer" },
+      },
+    },
     async execute(raw, ctx) {
       const principal = ctx.principal;
       if (!canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");

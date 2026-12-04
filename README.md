@@ -26,6 +26,11 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
+- `runtime.codemode.mode` enables Pi QuickJS: `off` (default), `on` (alongside direct tools), or
+  `only` (only codemode is declared; permitted tools are callable inside scripts).
+  Override with `OODA_CODEMODE_MODE`, `OODA_CODEMODE_INLINE_BUDGET`, `OODA_CODEMODE_MAX_WORKERS`,
+  `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, and `OODA_CODEMODE_MODELS`. Zero means unlimited for the inline
+  and output budgets; zero workers uses Pi's default. An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence.
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.

@@ -148,8 +148,8 @@ export class OodaDaemon {
       map.set(item.id, item);
     };
     const logger: OodaLogger = {
-      debug: (msg, meta) => console.debug(`[${plugin.id}] ${msg}`, meta ?? ""),
-      info: (msg, meta) => console.info(`[${plugin.id}] ${msg}`, meta ?? ""),
+      debug: (msg, meta) => (this.options.localOnly ? console.error : console.debug)(`[${plugin.id}] ${msg}`, meta ?? ""),
+      info: (msg, meta) => (this.options.localOnly ? console.error : console.info)(`[${plugin.id}] ${msg}`, meta ?? ""),
       warn: (msg, meta) => console.warn(`[${plugin.id}] ${msg}`, meta ?? ""),
       error: (msg, meta) => console.error(`[${plugin.id}] ${msg}`, meta ?? ""),
     };
@@ -182,14 +182,20 @@ export class OodaDaemon {
       steerSession: (id, text) => engine.steer(id, text),
       abortSession: (id) => engine.abort(id),
       executeTool: (name, params, call) => engine.executeTool(name, params, call),
-      listTools: (allowedNames) => tools.list(allowedNames).map(({ name, label, description, parameters }) => ({
+      listTools: (allowedNames) => tools.list(allowedNames).map(({ name, label, description, parameters, outputSchema }) => ({
         name, label, description, parameters: structuredClone(parameters),
+        ...(outputSchema && { outputSchema: structuredClone(outputSchema) }),
       })),
       recordOutboundIntent: (intent) => this.db.recordOutboundIntent(intent),
     };
     return {
       host,
       registerTool: (tool) => tools.register(tool),
+      registerToolResultTransform: (transform) => {
+        const dispose = tools.registerResultTransform(transform);
+        this.cleanups.push(async () => { dispose(); });
+        return dispose;
+      },
       registerMedium: (medium) => {
         register(this.mediums, medium);
         if (medium.onConfigReload) addReload((next) => medium.onConfigReload?.(next));

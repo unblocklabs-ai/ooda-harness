@@ -13,15 +13,16 @@
     "oodad": "./dist/main.js"
   },
   "scripts": {
-    "build": "npm run build -w @unblocklabs/ooda-sdk -w @unblocklabs/ooda-browser -w @unblocklabs/ooda-mcp -w @unblocklabs/ooda-otel -w @unblocklabs/ooda-runner-claude -w @unblocklabs/ooda-runner-codex && tsc -p tsconfig.build.json",
+    "build": "npm run build -w @unblocklabs/ooda-sdk -w @unblocklabs/ooda-browser -w @unblocklabs/ooda-decisions -w @unblocklabs/ooda-mcp -w @unblocklabs/ooda-otel -w @unblocklabs/ooda-runner-claude -w @unblocklabs/ooda-runner-codex && tsc -p tsconfig.build.json",
     "start": "node --env-file-if-exists=.env dist/main.js",
     "cli": "node --env-file-if-exists=.env dist/cli.js",
     "typecheck": "tsc --project tsconfig.json && npm run typecheck --workspaces --if-present",
-    "test": "node --test tests/*.test.ts"
+    "test": "node --test tests/*.test.ts packages/ooda-decisions/tests/*.test.ts"
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-codemode": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
     "@unblocklabs/ooda-sdk": "0.1.0",
     "croner": "^9.0.0",

@@ -6,7 +6,14 @@
   "runtime": {
     "backend": "pi",
     "responder": null,
-    "contextStrategy": "append"
+    "contextStrategy": "append",
+    "codemode": {
+      "mode": "off",
+      "inlineBudget": 3000,
+      "maxWorkers": 4,
+      "maxOutputTokens": 10000,
+      "models": false
+    }
   },
   "permissions": {
     "mode": "autonomous",

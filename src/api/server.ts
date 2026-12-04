@@ -2,10 +2,11 @@ import fs from "node:fs";
 import http from "node:http";
 import { createConnection, type ListenOptions } from "node:net";
 import { dirname } from "node:path";
+import { thinkingLevels } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import type { CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
-import type { OodaConfig, Principal, ThinkingLevel } from "../types.ts";
+import type { OodaConfig, Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
@@ -210,6 +211,12 @@ export class LocalApiServer {
           this.sendJson(res, 400, { error: "prompt is required" });
           return;
         }
+        const thinking = body.thinkingLevel ?? body.thinking;
+        const thinkingLevel = thinkingLevels.find((level) => level === thinking);
+        if (thinking != null && !thinkingLevel) {
+          this.sendJson(res, 400, { error: `thinking must be one of: ${thinkingLevels.join(", ")}` });
+          return;
+        }
         const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
         const principal: Principal = cli ? {
           medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
@@ -228,9 +235,7 @@ export class LocalApiServer {
           principal,
           runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
           model: body.model ? String(body.model) : undefined,
-          thinkingLevel: body.thinkingLevel
-            ? (String(body.thinkingLevel) as ThinkingLevel)
-            : undefined,
+          thinkingLevel,
         });
         this.sendJson(res, 200, result);
         return;

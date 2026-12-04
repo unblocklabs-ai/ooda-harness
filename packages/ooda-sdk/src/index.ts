@@ -79,6 +79,8 @@ export type ToolContentItem = ToolTextContent | ToolImageContent;
 
 export interface ToolExecutionResult {
   content: ToolContentItem[];
+  /** JSON object matching the tool's outputSchema, when declared. */
+  structuredContent?: Record<string, unknown>;
   details?: Record<string, unknown>;
   isError?: boolean;
 }
@@ -90,6 +92,8 @@ export interface ToolCallContext {
   conversationId: string;
   runId: string;
   readonly toolCallId?: string;
+  readonly parentToolCallId?: string;
+  readonly isCodemodeNested?: boolean;
   lane: TurnLane;
   principal: Principal;
   workspace: string;
@@ -101,13 +105,14 @@ export interface OodaTool {
   label: string;
   description: string;
   parameters: JsonSchemaObject;
+  outputSchema?: JsonSchemaObject;
   execute(
     params: Record<string, unknown>,
     ctx: ToolCallContext,
   ): Promise<ToolExecutionResult>;
 }
 
-export type OodaToolDescriptor = Pick<OodaTool, "name" | "label" | "description" | "parameters">;
+export type OodaToolDescriptor = Pick<OodaTool, "name" | "label" | "description" | "parameters" | "outputSchema">;
 
 // ---------------------------------------------------------------------------
 // Canonical SQLite Store Records (Read-Only View Exposed to Plugins)
@@ -247,7 +252,7 @@ export interface InboundAttachment {
 export type TurnEvent =
   | { type: "delta"; text: string }
   | { type: "thinking"; text: string }
-  | { type: "tool_start"; toolCallId: string; toolName: string; args: Record<string, unknown> }
+  | { type: "tool_start"; toolCallId: string; toolName: string; args: Record<string, unknown>; parentToolCallId?: string; nested?: boolean }
   | {
       type: "tool_end";
       toolCallId: string;
@@ -255,6 +260,8 @@ export type TurnEvent =
       isError: boolean;
       durationMs: number;
       summary?: string;
+      parentToolCallId?: string;
+      nested?: boolean;
     }
   | { type: "status"; text: string };
 
@@ -400,6 +407,10 @@ export type ObservationSignal =
       runId: string;
       sessionId: string;
       toolName: string;
+      /** Present when needed for parent/child tool span correlation. */
+      toolCallId?: string;
+      parentToolCallId?: string;
+      nested?: boolean;
       disposition: "executed" | "blocked" | "duplicate" | "reconciled";
       isError: boolean;
       durationMs: number;
@@ -636,9 +647,21 @@ export interface OodaHostContext {
 
 }
 
+export interface ToolResultTransformInput {
+  toolName: string;
+  params: Record<string, unknown>;
+  result: ToolExecutionResult;
+  ctx: ToolCallContext;
+}
+
+export type ToolResultTransform = (
+  input: ToolResultTransformInput,
+) => ToolExecutionResult | Promise<ToolExecutionResult>;
+
 export interface OodaPluginApi {
   readonly host: OodaHostContext;
   registerTool(tool: OodaTool): void;
+  registerToolResultTransform?(transform: ToolResultTransform): () => void;
   registerMedium(medium: OodaMedium): void;
   registerRunner(runner: OodaRunner): void;
   registerWakeContributor(contributor: WakeContributor): void;

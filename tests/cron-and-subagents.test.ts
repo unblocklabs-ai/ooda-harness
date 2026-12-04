@@ -424,7 +424,9 @@ test("cron aliases share open defaults and enforce tightened management, command
   assert.equal(open.deliveryThreadTs, "102.1");
   assert.equal((await f.call("cron", { action: "run", jobId: "open" })).isError, false);
   assert.deepEqual(f.deliveries, [["C1", "ready", "102.1"]]);
-  assert.equal((await f.call("automations", { action: "remove", id: "open" })).details?.removed, true);
+  const removed = await f.call("automations", { action: "remove", id: "open" });
+  assert.equal(removed.details?.removed, true);
+  assert.deepEqual(removed.structuredContent, { removed: true });
 
   f.cfg.permissions.cron = { allowFrom: ["alice", "bob"], allowCommandPayload: ["bob"], manageAll: [] };
   async function rejects(tool: string, params: Record<string, unknown>, reason: RegExp, userId?: string) {

@@ -102,6 +102,7 @@ export function defaultConfig(): OodaConfig {
       contextStrategy: "append",
       recentEventLimit: 40,
       timeoutSec: 0,
+      codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false },
       providers: {
         "codex-lb": {
           baseUrl: process.env.CODEX_LB_BASE_URL || "http://192.168.1.27:2455/backend-api/codex",
@@ -215,6 +216,11 @@ const reloadableSchemas = {
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
     timeoutSec: Type.Number({ minimum: 0 }),
+    codemode: Type.Object({
+      mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
+      inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
+      models: Type.Boolean(),
+    }, { additionalProperties: false }),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: Type.Union(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"].map((api) => Type.Literal(api))),
@@ -258,6 +264,36 @@ const reloadableSchemas = {
     defaultBackend: nullableString, defaultModel: nullableString }),
 } satisfies Partial<Record<keyof OodaConfig, object>>;
 
+// Pi reads its worker pool size from process.env. Don't treat our own write as
+// an operator override when loading a changed config.
+let managedPiWorkers: string | undefined;
+function piWorkersOverride(): string | undefined {
+  const value = process.env.PI_CODEMODE_MAX_WORKERS;
+  return value === managedPiWorkers ? undefined : value;
+}
+
+export function configurePiCodemodeWorkers(maxWorkers: number): void {
+  if (piWorkersOverride() !== undefined) return;
+  managedPiWorkers = maxWorkers > 0 ? String(maxWorkers) : undefined;
+  if (managedPiWorkers === undefined) delete process.env.PI_CODEMODE_MAX_WORKERS;
+  else process.env.PI_CODEMODE_MAX_WORKERS = managedPiWorkers;
+}
+
+function codemodeEnv() {
+  const { OODA_CODEMODE_MODE, OODA_CODEMODE_INLINE_BUDGET, OODA_CODEMODE_MAX_WORKERS,
+    OODA_CODEMODE_MAX_OUTPUT_TOKENS, OODA_CODEMODE_MODELS } = process.env;
+  const integer = (value: string | undefined) => value === undefined ? undefined : value.trim() ? Number(value) : NaN;
+  return {
+    mode: OODA_CODEMODE_MODE,
+    inlineBudget: integer(OODA_CODEMODE_INLINE_BUDGET),
+    maxWorkers: integer(piWorkersOverride() ?? OODA_CODEMODE_MAX_WORKERS),
+    maxOutputTokens: integer(OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+    models: OODA_CODEMODE_MODELS === undefined ? undefined
+      : /^(true|1)$/i.test(OODA_CODEMODE_MODELS) ? true
+      : /^(false|0)$/i.test(OODA_CODEMODE_MODELS) ? false : OODA_CODEMODE_MODELS,
+  };
+}
+
 export function loadConfig(explicitPath?: string, { required = false } = {}): { config: OodaConfig; configPath: string } {
   const configPath = resolveConfigPath(explicitPath);
   const base = defaultConfig();
@@ -279,6 +315,9 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
+  if (isPlainObject(cfg.runtime?.codemode)) {
+    cfg.runtime.codemode = deepMerge(cfg.runtime.codemode, codemodeEnv());
+  }
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);

@@ -480,8 +480,12 @@ test("process run returns exit and output in one call and reports timeouts", { t
   t.after(() => daemon.stop());
   await daemon.start();
   const ctx = context("session-a");
-  const run = async (args: Record<string, unknown>) =>
-    JSON.parse(text(await daemon.tools.execute("process", { action: "run", ...args }, ctx)));
+  const run = async (args: Record<string, unknown>) => {
+    const result = await daemon.tools.execute("process", { action: "run", ...args }, ctx);
+    const direct = JSON.parse(text(result));
+    assert.deepEqual(result.structuredContent, { action: "run", ...direct });
+    return direct;
+  };
   assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), {
     exitCode: 7, signal: null, timedOut: false, output: path.basename(dir),
   });
@@ -651,8 +655,11 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
       enforcesHarnessToolList: true, supportsImages: false,
     },
     async runTurn(req) {
-      req.onEvent?.({ type: "tool_start", toolCallId: "tool1", toolName: "event_search", args: { query: "SENSITIVE_ARGS" } });
-      req.onEvent?.({ type: "tool_end", toolCallId: "tool1", toolName: "event_search", isError: true, durationMs: 7, summary: "SENSITIVE_SUMMARY" });
+      req.onEvent?.({ type: "tool_start", toolCallId: "script", toolName: "codemode", args: {} });
+      const nested = { toolCallId: "tool1", toolName: "event_search", parentToolCallId: "script", nested: true };
+      req.onEvent?.({ type: "tool_start", ...nested, args: { query: "SENSITIVE_ARGS" } });
+      req.onEvent?.({ type: "tool_end", ...nested, isError: true, durationMs: 7, summary: "SENSITIVE_SUMMARY" });
+      req.onEvent?.({ type: "tool_end", toolCallId: "script", toolName: "codemode", isError: false, durationMs: 10 });
       const child = { agentId: req.agentId, runId: "child1", childSessionId: "child-session", parentSessionId: req.sessionId, label: "SENSITIVE_LABEL" };
       daemon.engine.observe({ kind: "child_run", phase: "spawned", ...child, timestampMs: Date.now() });
       daemon.engine.observe({ kind: "child_run", phase: "completed", ...child, timestampMs: Date.now() });
@@ -707,14 +714,15 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
   }
   const turn = spans.find((span) => span.name === "ooda.turn");
   const model = spans.find((span) => span.name === "ooda.model");
-  const tool = spans.find((span) => span.name === "ooda.tool");
-  assert.ok(turn && model && tool);
+  const tool = spans.find((span) => span.name === "ooda.tool" && otlpLabels(span)["gen_ai.tool.name"] === "event_search");
+  const script = spans.find((span) => span.name === "ooda.tool" && otlpLabels(span)["gen_ai.tool.name"] === "codemode");
+  assert.ok(turn && model && tool && script);
   assert.match(turn.traceId, /^[0-9a-f]{32}$/);
   assert.equal(turn.parentSpanId, undefined);
-  assert.equal(spans.length, 5);
+  assert.equal(spans.length, 6);
   for (const span of spans.filter((span) => span !== turn)) {
     assert.equal(span.traceId, turn.traceId);
-    assert.equal(span.parentSpanId, turn.spanId);
+    assert.equal(span.parentSpanId, span === tool ? script.spanId : turn.spanId);
     assert.match(span.spanId, /^[0-9a-f]{16}$/);
   }
   assert.equal(otlpLabels(turn)["openclaw.lane"], "cli");
@@ -742,9 +750,10 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
   assert.deepEqual(Object.fromEntries(tokens.map((point) => [otlpLabels(point)["gen_ai.token.type"], point.asInt])), {
     input: "23", output: "9", cache_read: "2", cache_write: "3",
   });
-  const [toolCount] = counter("ooda_tool_calls_total");
-  assert.equal(toolCount.asInt, "1");
-  assert.equal(otlpLabels(toolCount)["gen_ai.tool.name"], "event_search");
+  const toolCounts = counter("ooda_tool_calls_total");
+  assert.deepEqual(Object.fromEntries(toolCounts.map((point) => [otlpLabels(point)["gen_ai.tool.name"], point.asInt])),
+    { codemode: "1", event_search: "1" });
+  const toolCount = toolCounts.find((point) => otlpLabels(point)["gen_ai.tool.name"] === "event_search")!;
   assert.equal(otlpLabels(toolCount).result, "executed");
   assert.deepEqual(Object.fromEntries(counter("ooda_child_runs_total").map((point) => [otlpLabels(point).status, point.asInt])),
     { ok: "1", aborted: "1" });
@@ -756,7 +765,9 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
     const histogram = metrics.find((metric) => metric.name === name)?.histogram;
     assert.ok(histogram);
     assert.equal(histogram.aggregationTemporality, 2);
-    const [point] = histogram.dataPoints;
+    const point = name === "ooda_tool_duration_ms"
+      ? histogram.dataPoints.find((point) => otlpLabels(point)["gen_ai.tool.name"] === "event_search")!
+      : histogram.dataPoints[0];
     assert.equal(point.count, "1");
     assert.deepEqual(point.explicitBounds, bounds);
     assert.equal(typeof point.sum, "number");
@@ -772,10 +783,10 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
     assert.equal(log.traceId, turn.traceId);
     assert.ok(spans.some((span) => span.spanId === log.spanId));
   }
-  const logFor = (kind: string, phase?: string) => {
+  const logFor = (kind: string, phase?: string, toolName?: string) => {
     const log = logs.find(({ body }) => {
       const summary = JSON.parse(body.stringValue);
-      return summary.kind === kind && summary.phase === phase;
+      return summary.kind === kind && summary.phase === phase && (!toolName || summary.toolName === toolName);
     });
     assert.ok(log, `missing ${kind} ${phase ?? ""} log`);
     return { log, summary: JSON.parse(log.body.stringValue) };
@@ -789,7 +800,7 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
     runner: runner.id, model: "model", durationMs: 1100, inputTokens: 23, outputTokens: 9,
     cacheReadTokens: 2, cacheWriteTokens: 3, cacheHitPct: 2 / 28 * 100, status: "ok",
   });
-  const actionLog = logFor("action");
+  const actionLog = logFor("action", undefined, "event_search");
   assert.equal(actionLog.log.spanId, tool.spanId);
   assert.equal(actionLog.log.severityNumber, 17);
   assert.equal(actionLog.log.severityText, "ERROR");
@@ -800,7 +811,7 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
   assert.equal(aborted.log.severityText, "WARN");
   assert.equal(aborted.summary.status, "aborted");
   const failure = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP export failed"));
-  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 5, error: "HTTP 503" });
+  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 6, error: "HTTP 503" });
 });
 
 test("OTLP periodically exports cumulative metrics while active or dirty and stays quiet when unchanged", async (t) => {

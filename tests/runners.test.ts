@@ -7,7 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import type { ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
+import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
@@ -903,4 +903,134 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.doesNotMatch(JSON.stringify(transcripts.readActiveBranch(aborted.sessionId)), /discard this undelivered steering|reject steering after abort/);
   await engine.runTurn({ ...input, sessionKey: "abort", prompt: "clean next turn" });
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /discard this undelivered steering|reject steering after abort/);
+});
+
+test("Pi codemode runs permitted structured tools without replaying nested calls", async (t) => {
+  for (const mode of ["on", "only"] as const) await t.test(mode, async (t) => {
+    const { cfg, db, engine, tools, start, transcripts } = await fixture(t, "pi");
+    const nestedContexts: ToolCallContext[] = [];
+    tools.register({
+      name: "facts", label: "Facts", description: "Retrieve facts",
+      parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+      outputSchema: { type: "object", properties: { answer: { type: "integer" }, raw: { type: "string" } }, required: ["answer", "raw"] },
+      async execute(_args, ctx) {
+        nestedContexts.push(ctx);
+        return {
+          content: [{ type: "text", text: "RAW_TOOL_TEXT" }],
+          structuredContent: { answer: 41, raw: "RAW_STRUCTURED_FIELD" },
+        };
+      },
+    });
+    tools.register({
+      name: "scoped_secret", label: "Secret", description: "Scoped secret", parameters: { type: "object" },
+      scopedJobId: "different-job",
+      async execute() { assert.fail("job-scoped tool must not execute"); },
+    });
+    const actions: Extract<ObservationSignal, { kind: "action" }>[] = [];
+    engine.registerObservationSink({ id: "codemode-observer", offer(signal) {
+      if (signal.kind === "action") actions.push(signal);
+    } });
+    const extraOutput = "X".repeat(1_024);
+    const code = `// @options: {"max_output_tokens":100000}
+      const found = (await searchTools("facts")).some(x => x.name === "facts");
+      const described = (await describeTool("facts")).includes("answer");
+      const all = ALL_TOOLS.map(x => x.name);
+      const [facts, denied] = await Promise.allSettled([
+        tools.facts({ query: "RAW_NESTED_ARGUMENT" }),
+        Promise.resolve().then(() => tools.scoped_secret({}))
+      ]);
+      if (!found || !described || !all.includes("facts") || all.includes("scoped_secret")
+        || denied.status !== "rejected" || facts.status !== "fulfilled" || typeof facts.value !== "object"
+        || typeof models !== "undefined") throw new Error("unexpected codemode contract");
+      return "distilled:" + (facts.value.answer + 1) + ":" + "${extraOutput}";`;
+    const wire: Array<{
+      body: { tools: { name: string; description: string }[]; input: unknown; prompt_cache_key: string };
+      sessionHeader: string | string[] | undefined;
+    }> = [];
+    const server = createServer(async (req, res) => {
+      req.setEncoding("utf8");
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      wire.push({ body: JSON.parse(body), sessionHeader: req.headers.session_id });
+      const attempt = wire.length;
+      const item = attempt === 1
+        ? { type: "function_call", id: "fc_code", call_id: "call_code", name: "codemode",
+          arguments: JSON.stringify({ code }), status: "completed" }
+        : { type: "message", id: "msg_done", role: "assistant", status: "completed",
+          content: [{ type: "output_text", text: "done", annotations: [] }] };
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+      emit("response.created", { response: { id: `response_${attempt}`, status: "in_progress" } });
+      emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
+      if (item.type === "message") emit("response.output_text.delta", { output_index: 0, delta: "done" });
+      emit("response.output_item.done", { output_index: 0, item });
+      emit("response.completed", { response: { id: `response_${attempt}`, status: "completed", output: [item],
+        usage: { input_tokens: 10, output_tokens: 5 } } });
+      res.end();
+    });
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    t.after(() => {
+      server.closeAllConnections();
+      return new Promise<void>((resolve) => server.close(() => resolve()));
+    });
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    cfg.runtime.model = "fixture-codemode";
+    cfg.runtime.providers["codex-lb"] = {
+      api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "fixture",
+      models: [{ id: cfg.runtime.model }],
+    };
+    cfg.runtime.codemode = { mode, inlineBudget: 0, maxWorkers: 0, maxOutputTokens: mode === "on" ? 32 : 0, models: false };
+    await start();
+    const events: TurnEvent[] = [];
+    const result = await engine.runTurn({ sessionKey: "pi-codemode", principal, prompt: "Find facts",
+      onEvent: (event) => events.push(event) });
+    assert.equal(result.text, "done");
+    assert.equal(wire.length, 2);
+    const declared = wire[0].body.tools.map(({ name }) => name);
+    if (mode === "on") {
+      assert.ok(declared.includes("codemode") && declared.includes("facts"));
+      assert.ok(!declared.includes("scoped_secret") && !declared.includes("tool_search"));
+    } else {
+      assert.deepEqual(declared, ["codemode"]);
+      assert.match(wire[0].body.tools[0].description, /\bfacts\(args:.*query: string/);
+    }
+    for (const { sessionHeader, body } of wire) {
+      assert.equal(sessionHeader, result.sessionId);
+      assert.equal(body.prompt_cache_key, result.sessionId);
+    }
+    assert.match(JSON.stringify(wire[0].body.input), /Promise\.allSettled/);
+    const modelOutput = JSON.stringify(wire[1].body.input);
+    assert.match(modelOutput, /distilled:42/);
+    assert.doesNotMatch(modelOutput, /RAW_TOOL_TEXT|RAW_STRUCTURED_FIELD/);
+    assert.equal(result.toolCalls?.length, 1);
+    assert.equal(result.toolCalls[0].toolName, "codemode");
+    const scriptOutput = result.toolCalls[0].resultText;
+    if (mode === "on") {
+      assert.match(scriptOutput, /truncated output/);
+      assert.ok(!scriptOutput.includes(extraOutput));
+    } else assert.ok(scriptOutput.includes(extraOutput));
+
+    const parent = result.toolCalls[0].toolCallId;
+    assert.equal(nestedContexts.length, 1);
+    const [nested] = nestedContexts;
+    assert.equal(nested.parentToolCallId, parent);
+    assert.equal(nested.isCodemodeNested, true);
+    assert.equal(nested.principal.userId, principal.userId);
+    assert.deepEqual(events.filter((e) => (e.type === "tool_start" || e.type === "tool_end") && e.nested)
+      .map((e) => "toolCallId" in e && [e.type, e.toolCallId, e.parentToolCallId]),
+    [["tool_start", nested.toolCallId, parent], ["tool_end", nested.toolCallId, parent]]);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(actions.map(({ toolName, toolCallId, parentToolCallId }) => [toolName, toolCallId, parentToolCallId]),
+      [["codemode", parent, undefined], ["facts", nested.toolCallId, parent]]);
+    const branch = transcripts.readActiveBranch(result.sessionId)?.events ?? [];
+    assert.deepEqual(branch.map(({ kind, visibility }) => [kind, visibility.sourceTool]), [
+      ["user", undefined], ["tool_call", "codemode"], ["tool_result", "codemode"], ["assistant", undefined],
+    ]);
+    assert.match(JSON.stringify(branch), /distilled:42/);
+    for (const persisted of [branch, db.loadPiSession(result.sessionId)]) {
+      assert.doesNotMatch(JSON.stringify(persisted), /RAW_TOOL_TEXT|RAW_STRUCTURED_FIELD|"nestedCalls"|"calls":\[/);
+      assert.ok(!JSON.stringify(persisted).includes(nested.toolCallId!));
+    }
+  });
 });

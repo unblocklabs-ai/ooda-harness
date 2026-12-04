@@ -44,6 +44,7 @@ interface SessionSpan {
   ref: SpanRef;
   sessionId: string;
   route: Route;
+  tools?: Map<string, SpanRef>;
 }
 
 function spanRef(startedAt: number, parent?: SpanRef): SpanRef {
@@ -333,8 +334,12 @@ class OtelExporter implements ObservationSink {
           if (durationMs !== undefined) this.metrics.record("ooda_model_duration_ms", fields, durationMs, modelBuckets);
         }
         break;
-      case "action":
-        entry = { ref: spanRef(at - (durationMs ?? 0), turn?.ref), sessionId, route: turn?.route ?? {} };
+      case "action": {
+        const parent = signal.parentToolCallId === undefined ? undefined : turn?.tools?.get(signal.parentToolCallId);
+        entry = { ref: spanRef(at - (durationMs ?? 0), parent ?? turn?.ref), sessionId, route: turn?.route ?? {} };
+        if (turn && signal.toolCallId !== undefined && (this.cfg.enabled.traces || this.cfg.enabled.logs)) {
+          (turn.tools ??= new Map()).set(signal.toolCallId, entry.ref);
+        }
         name = "ooda.tool";
         toolName = signal.toolName;
         result = signal.disposition;
@@ -345,6 +350,7 @@ class OtelExporter implements ObservationSink {
           if (durationMs !== undefined) this.metrics.record("ooda_tool_duration_ms", fields, durationMs, toolBuckets);
         }
         break;
+      }
       default:
         return;
     }

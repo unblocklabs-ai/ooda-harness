@@ -4,6 +4,14 @@ import type { ThinkingLevel } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
 
+export interface CodemodeConfig {
+  mode: "off" | "on" | "only";
+  inlineBudget: number; // 0 = unlimited
+  maxWorkers: number; // 0 = Pi default
+  maxOutputTokens: number; // 0 = unlimited
+  models: boolean;
+}
+
 export interface CustomModelConfig {
   id: string;
   name?: string;
@@ -114,6 +122,7 @@ export interface OodaConfig {
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
     timeoutSec: number; // 0 = unlimited
+    codemode: CodemodeConfig;
     providers: Record<string, CustomProviderConfig>;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;

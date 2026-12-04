@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -10,7 +11,7 @@ import { serializeCronJob } from "./cron/scheduler.ts";
 import { OodaDaemon } from "./daemon.ts";
 import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind, TurnResult } from "./types.ts";
 
-async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object): Promise<T | undefined> {
+async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object, timeoutMs = 0): Promise<T | undefined> {
   if (!socketPath) return undefined;
   const payload = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -32,6 +33,7 @@ async function unixRequest<T>(socketPath: string | null, endpoint: string, body?
       if (err.syscall === "connect" && (err.code === "ENOENT" || err.code === "ECONNREFUSED")) resolve(undefined);
       else reject(err);
     });
+    if (timeoutMs > 0) req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP socket timed out after ${timeoutMs / 1000}s`)));
     req.end(payload);
   });
 }
@@ -105,27 +107,34 @@ async function cmdStatus(configPathArg?: string): Promise<void> {
 }
 
 async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
-  const values = new Set(["--runner", "--backend", "--model", "--session", "--prompt"]);
-  const positional: string[] = [];
-  for (let i = 0; i < args.length; i++) {
-    if (values.has(args[i])) i++;
-    else positional.push(args[i]);
-  }
-  const prompt = argValue(args, "--prompt") ?? positional.join(" ").trim();
-  if (!prompt) {
-    console.error("Usage: ooda chat [--backend pi|claude-cli|codex-cli] [--model <id>] [--session <key>] <prompt>");
-    process.exit(1);
+  const { values, positionals } = parseArgs({
+    args, allowPositionals: true, options: {
+      runner: { type: "string" }, backend: { type: "string" }, model: { type: "string" },
+      session: { type: "string" }, prompt: { type: "string" }, message: { type: "string" },
+      thinking: { type: "string" }, user: { type: "string" }, timeout: { type: "string" },
+      new: { type: "boolean" }, json: { type: "boolean" },
+    },
+  });
+  const prompt = values.prompt ?? values.message ?? positionals.join(" ").trim();
+  if (!prompt.trim()) throw new Error("Usage: ooda chat [options] <prompt> (or --message <prompt>)");
+  const thinkingLevel = thinkingLevels.find((level) => level === values.thinking);
+  if (values.thinking !== undefined && !thinkingLevel) throw new Error(`Invalid --thinking: use ${thinkingLevels.join(", ")}`);
+  const timeoutMs = Number(values.timeout ?? 0) * 1000;
+  // Node socket timers only support signed 32-bit millisecond delays.
+  if (values.timeout?.trim() === "" || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
+    throw new Error("--timeout must be a number of seconds from 0 to 2147483.647 (0 = no timeout)");
   }
   const { config, configPath } = loadConfig(configPathArg);
-  const backend = argValue(args, "--runner") ?? argValue(args, "--backend");
-  const model = argValue(args, "--model");
-  const sessionKey = argValue(args, "--session") ?? "cli:default";
-  const userId = process.env.USER ?? "cli";
+  const runner = values.runner ?? values.backend;
+  const { model } = values;
+  const sessionKey = values.session ?? (values.new ? `cli:${Date.now()}-${randomUUID()}` : "cli:default");
+  const userId = values.user ?? process.env.USER ?? "cli";
   const remote = config.api.enabled ? await unixRequest<TurnResult>(config.api.socketPath, "/v1/turns", {
-    sessionKey, lane: "cli", prompt, userId, runner: backend, model,
-  }) : undefined;
+    sessionKey, lane: "cli", prompt, userId, runner, model, thinkingLevel,
+  }, timeoutMs) : undefined;
   const print = (result: TurnResult) => {
-    if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
+    if (values.json) console.log(JSON.stringify(result));
+    else if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
   };
   if (remote) return print(remote);
 
@@ -137,8 +146,9 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
       lane: "cli",
       prompt,
       principal: { medium: "cli", userId, chatType: "direct" },
-      runner: backend,
+      runner,
       model,
+      thinkingLevel,
     }));
   } finally {
     await daemon.stop();
@@ -254,7 +264,7 @@ async function main(): Promise<void> {
 
   if (cmd === "doctor") return cmdDoctor(configPathArg, rest.includes("--permissions"));
   if (cmd === "status") return cmdStatus(configPathArg);
-  if (cmd === "chat") return cmdChat(rest, configPathArg);
+  if (cmd === "chat" || cmd === "ask" || cmd === "agent") return cmdChat(rest, configPathArg);
   if (cmd === "cron") return cmdCron(rest, configPathArg);
   if (cmd === "backup") return cmdBackup(rest[0], configPathArg);
   if (cmd === "init-config") {
@@ -288,7 +298,9 @@ async function main(): Promise<void> {
 Commands:
   ooda doctor [--permissions]          Check runtime configuration or show effective permissions
   ooda status [--config path]            Query running daemon /status
-  ooda chat [--backend ...] <prompt>     Run a single turn locally (pi | claude-cli | codex-cli)
+  ooda chat|ask|agent [options] <prompt>  Send a message to OODA
+    --message <prompt> (alias --prompt), --thinking <level>, --user <id>
+    --session <key> or --new, --runner <id>, --model <id>, --json, --timeout <sec> (0 = no socket timeout)
   ooda cron list|add|update|run [...]    Manage cron jobs (add/update: --thinking <level|null>)
   ooda cron test <id> [--persist-state] [--sample-text <text>]  Test a gate and preview delivery
   ooda backup <destPath>                 Back up the live SQLite database

@@ -1,4 +1,4 @@
-import type { OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { Check } from "typebox/value";
 import { matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
@@ -16,6 +16,7 @@ function matchesJobScope(tool: RegisteredTool, jobId?: string): boolean {
 export class ToolRegistry {
   private readonly tools = new Map<string, RegisteredTool>();
   private readonly jobRuns = new Map<string, string>();
+  private readonly resultTransforms = new Set<ToolResultTransform>();
   private readonly cfg: OodaConfig;
 
   constructor(cfg: OodaConfig) {
@@ -30,6 +31,13 @@ export class ToolRegistry {
 
   registerMany(tools: OodaTool[]): void {
     for (const tool of tools) this.register(tool);
+  }
+
+  registerResultTransform(transform: ToolResultTransform): () => void {
+    this.resultTransforms.add(transform);
+    return () => {
+      this.resultTransforms.delete(transform);
+    };
   }
 
   list(allowedNames?: string[]): OodaTool[] {
@@ -54,7 +62,17 @@ export class ToolRegistry {
     }
     try {
       if (!Check(tool.parameters, params)) return failure(`Invalid arguments for ${name}`);
-      return await tool.execute(params, ctx);
+      let result = await tool.execute(params, ctx);
+      if (!result.isError && this.resultTransforms.size > 0) {
+        for (const transform of this.resultTransforms) {
+          try {
+            result = await transform({ toolName: name, params, result, ctx });
+          } catch {
+            // Fail-open: never break a successful tool call if an output transform fails.
+          }
+        }
+      }
+      return result;
     } catch (err) {
       return failure(`Tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`);
     }

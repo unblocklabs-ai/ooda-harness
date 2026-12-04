@@ -1,22 +1,56 @@
 import {
-  createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
+  createAgentSession, createCodemodeExtension, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentSession, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import type { CanonicalEvent, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { configurePiCodemodeWorkers } from "../config.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
 import { omitImageBlocks, type CanonicalEventInput, type StateDb, type TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import type { OodaConfig } from "../types.ts";
+import type { CodemodeConfig, OodaConfig } from "../types.ts";
 
 function contentText(parts: readonly { type: string }[]): string {
   return parts.flatMap((part) => part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("");
 }
 
 const WAKE_CONTEXT = "ooda-context";
+
+function codemodeExtension(mode: "on" | "only", config: CodemodeConfig): ExtensionFactory {
+  const load = createCodemodeExtension({
+    mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
+  });
+  return (pi) => load({
+    ...pi,
+    registerTool(tool) {
+      pi.registerTool({
+        ...tool,
+        async execute(id, params, signal, update, ctx) {
+          // Pi takes its output budget from the first-line directive, not settings.
+          // A native 0 truncates all text; use the largest representable budget instead.
+          const { code, options } = parseCodemodeSource(String(params.code ?? ""));
+          const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
+          const budget = Math.min(options.maxOutputTokens || max, max);
+          const directive = JSON.stringify({ max_output_tokens: budget, timeout_ms: options.timeoutMs });
+          const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
+          return tool.execute(id, { ...params, code: source }, signal, update, ctx);
+        },
+      });
+    },
+  });
+}
+
+function withoutNestedRecords(entry: SessionEntry): SessionEntry {
+  if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "codemode") return entry;
+  // Pi attaches nested arguments/errors and renderer previews to the outer result.
+  // Keep the script's emitted content and usage, not those diagnostic records.
+  const { nestedCalls: _calls, details: _details, ...message } = entry.message;
+  return { ...entry, message };
+}
 
 function foreignToolContext(events: readonly CanonicalEvent[]): string[] {
   const lines: string[] = [];
@@ -179,6 +213,12 @@ export class PiRunner implements OodaRunner {
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory();
+      const { codemode } = settings;
+      const availableTools = this.tools.list(req.allowedToolNames);
+      const codemodeFactory = codemode.mode === "off" ? undefined : codemodeExtension(codemode.mode, codemode);
+      if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
+        throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
+      }
       const situated = req.contextStrategy === "situated";
       const saved = !situated && req.nativeHandleId ? this.db.loadPiSession(req.sessionId) : null;
       if (!situated && req.nativeHandleId && !saved) {
@@ -214,9 +254,13 @@ export class PiRunner implements OodaRunner {
         ...(situated && missedHistory.length ? [`Recent transcript (context only):\n${JSON.stringify(
           missedHistory.map(({ role, text, timestamp }) => ({ role, text, timestamp })),
         )}`] : [])].filter(Boolean).join("\n\n");
+      const toolStarts = new Map<string, { time: number; args: Record<string, unknown>; parentToolCallId?: string }>();
       const turnExtension: ExtensionFactory = (pi) => {
         pi.on("before_agent_start", (event) => {
           event.systemPromptOptions.customPrompt = req.systemPrompt;
+        });
+        if (provider === "codex-lb") pi.on("before_provider_headers", ({ headers }) => {
+          if (!Object.keys(headers).some((key) => key.toLowerCase() === "session_id")) headers.session_id = req.sessionId;
         });
         if (context) pi.on("context", ({ messages }) => {
           // This projection is used for the model call, not appended to the session.
@@ -225,18 +269,29 @@ export class PiRunner implements OodaRunner {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
           }, ...messages.slice(afterPrompt)] };
         });
-        for (const tool of this.tools.list(req.allowedToolNames)) {
+        for (const tool of availableTools) {
           pi.registerTool({
             name: tool.name, label: tool.label, description: tool.description,
             parameters: Type.Unsafe<Record<string, unknown>>(tool.parameters),
+            outputSchema: tool.outputSchema && Type.Unsafe(tool.outputSchema),
             execute: async (toolCallId, args, toolSignal) => {
+              // NestedToolCallRunner emits start (including the exact caller id)
+              // before invoking the same registered execute callback as a direct call.
+              const parentToolCallId = toolStarts.get(toolCallId)?.parentToolCallId;
               const output = await this.tools.execute(tool.name, args, {
                 agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
                 runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
+                ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
                 signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
               });
-              if (output.isError) throw new Error(contentText(output.content) || `Tool ${tool.name} failed`);
-              return { content: output.content, details: output.details ?? {} };
+              if (output.isError && output.structuredContent === undefined) {
+                throw new Error(contentText(output.content) || `Tool ${tool.name} failed`);
+              }
+              return {
+                content: output.content, details: output.details ?? {}, isError: output.isError,
+                // The SDK contract requires JSON values; Pi serializes them into QuickJS.
+                structuredContent: output.structuredContent as AgentToolResult["structuredContent"],
+              };
             },
           });
         }
@@ -244,7 +299,7 @@ export class PiRunner implements OodaRunner {
       const resourceLoader = new DefaultResourceLoader({
         cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noSkills: true,
         disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
-        extensionFactories: [turnExtension],
+        extensionFactories: codemodeFactory ? [turnExtension, codemodeFactory] : [turnExtension],
       });
       await resourceLoader.reload();
       if (signal.aborted) return result("");
@@ -254,11 +309,15 @@ export class PiRunner implements OodaRunner {
         thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
         sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
       }));
+      if (codemodeFactory) {
+        configurePiCodemodeWorkers(codemode.maxWorkers);
+        // In "only", Pi hides direct declarations but keeps the active tools callable.
+        session.setActiveToolsByName([...availableTools.map(({ name }) => name), "codemode"]);
+      }
       if (situated) session.setAutoCompactionEnabled(false);
       turn.session = session;
       if (signal.aborted) return result("");
       signal.addEventListener("abort", abort, { once: true });
-      const toolStarts = new Map<string, { time: number; args: Record<string, unknown> }>();
       const toolCalls: RunnerRecordedToolCall[] = [];
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       const messages: string[] = [];
@@ -286,18 +345,22 @@ export class PiRunner implements OodaRunner {
             break;
           }
           case "tool_execution_start":
-            toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args });
-            req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args });
+            toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args, parentToolCallId: event.parentToolCallId });
+            req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args,
+              ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId, nested: true }),
+            });
             break;
           case "tool_execution_end": {
             const started = toolStarts.get(event.toolCallId);
             const durationMs = started ? Date.now() - started.time : 0;
-            const summary = contentText(event.result.content);
-            toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
+            const parentToolCallId = event.parentToolCallId;
+            const summary = parentToolCallId === undefined ? contentText(event.result.content) : undefined;
+            if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
               args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
             req.onEvent?.({
               type: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError,
               durationMs, summary,
+              ...(parentToolCallId !== undefined && { parentToolCallId, nested: true }),
             });
             toolStarts.delete(event.toolCallId);
             break;
@@ -315,12 +378,15 @@ export class PiRunner implements OodaRunner {
       const final = { ...result(text), usage, noReply, toolCalls,
         nativeHandleId: situated || providerError ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted) {
+        const newEntries = entries.slice(beforePrompt);
+        const turnEntries = codemodeFactory ? newEntries.map(withoutNestedRecords) : newEntries;
         const commitContext = req.commitContext && {
           ...req.commitContext, representedEventIds: situated ? [] : missedHistory.map(({ eventId }) => eventId),
         };
         this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, {
-          header: sessionManager.getHeader(), entries: entries.slice(persistedCount), activeLeafId: sessionManager.getLeafId(),
-          events: mapPiEntriesToCanonicalEvents(entries.slice(beforePrompt), req, noReply), reset: !saved,
+          header: sessionManager.getHeader(), entries: [...entries.slice(persistedCount, beforePrompt), ...turnEntries],
+          activeLeafId: sessionManager.getLeafId(),
+          events: mapPiEntriesToCanonicalEvents(turnEntries, req, noReply), reset: !saved,
         });
       }
       if (providerError && !signal.aborted) throw new Error(providerError);
