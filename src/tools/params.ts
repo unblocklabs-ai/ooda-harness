@@ -8,7 +8,7 @@ export function omitBlankOptionalStrings(
   return Object.fromEntries(Object.entries(params).filter(([key, value]) =>
     typeof value !== "string" || value.trim() || required.includes(key)));
 }
-/** Runner bridges validate the advertised schema before core normalizes the arguments. */
+/** Advertise blank optional strings so callers can omit them during execution. */
 export function toolParameters(parameters: TObject): JsonSchemaObject {
   const schema: JsonSchemaObject = JSON.parse(JSON.stringify(parameters));
   const { properties = {}, required = [] } = schema;

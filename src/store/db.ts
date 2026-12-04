@@ -3,13 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CanonicalEvent, ChildRunInfo, IngestCommitReceipt, IngestMessageInput,
+  CanonicalEvent, ChildRunInfo, InboundAttachment, IngestCommitReceipt, IngestMessageInput, PendingIngressDispatch,
   OodaHostContext, Principal, RunnerTurnRequest, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
+import { isSilentSentinel } from "../core/sentinels.ts";
 import type { CronJobRecord, CronRunRecord, OodaConfig } from "../types.ts";
-import { getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
 import { schema, sessionColumns } from "./schema.ts";
 
@@ -28,11 +29,27 @@ export interface PiSessionDelta {
   entries: Array<{ id: string }>;
   activeLeafId: string | null;
   events?: CanonicalEventInput[];
+  reset?: boolean;
+}
+
+function omittedImage({ mimeType, data }: { mimeType: string; data: string }) {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return { mimeType, bytes: Math.floor(data.length * 3 / 4) - padding, omitted: true };
+}
+
+export function omitImageBlocks(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(omitImageBlocks);
+  if (!value || typeof value !== "object") return value;
+  const record = value as Record<string, unknown>;
+  if (record.type === "image" && typeof record.mimeType === "string" && typeof record.data === "string") {
+    return { type: "image", ...omittedImage({ mimeType: record.mimeType, data: record.data }) };
+  }
+  return Object.fromEntries(Object.entries(record).map(([key, part]) => [key, omitImageBlocks(part)]));
 }
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
 export type TurnCommitRequest = RunnerTurnRequest & {
-  commitContext?: { rewriteGeneration: string; throughSeq: number };
+  commitContext?: { rewriteGeneration: string; ingressEventId: string; representedEventIds: readonly string[] };
 };
 type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
 const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
@@ -69,13 +86,44 @@ export class StateDb {
 
   close(): void { this.db.close(); }
 
+  acquireDaemonLock(): () => void {
+    const lock = path.join(path.dirname(this.dbPath), "ooda.lock");
+    // SQLite serializes stale-lock reclamation across contenders. A plain
+    // read-PID/unlink/retry can unlink a different daemon's newly acquired lock.
+    return this.write(() => {
+      const existing = fs.lstatSync(lock, { throwIfNoEntry: false });
+      if (existing) {
+        if (!existing.isFile()) throw new Error(`Invalid daemon lock: ${lock}`);
+        const pid = Number(fs.readFileSync(lock, "utf8").trim());
+        if (Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff) {
+          try {
+            process.kill(pid, 0);
+            throw new Error(`Daemon already running (PID ${pid}): ${lock}`);
+          } catch (err) {
+            if ((err as NodeJS.ErrnoException).code === "EPERM") {
+              throw new Error(`Daemon already running (PID ${pid}): ${lock}`);
+            }
+            if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+          }
+        }
+        fs.unlinkSync(lock);
+      }
+      fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+      const owner = fs.lstatSync(lock);
+      return () => this.write(() => {
+        const current = fs.lstatSync(lock, { throwIfNoEntry: false });
+        if (current?.ino === owner.ino && current.dev === owner.dev) fs.unlinkSync(lock);
+      });
+    });
+  }
+
   private initializeSchema(): void {
     // SQLite cannot drop an auto-index created for a column-level UNIQUE.
     const legacyUnique = this.db.prepare(`
       SELECT 1 FROM pragma_index_list('sessions') AS i, pragma_index_info(i.name) AS c
       WHERE i.origin = 'u' AND c.name = 'session_key'`).get();
     if (!legacyUnique) {
-      this.write(() => this.db.exec(schema));
+      this.write(() => this.applySchema());
       return;
     }
     this.db.exec("PRAGMA foreign_keys = OFF");
@@ -87,8 +135,8 @@ export class StateDb {
           SELECT session_id, session_key, conversation_id, lane, parent_session_id,
             active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at FROM sessions;
           DROP TABLE sessions;
-          ALTER TABLE sessions_v1 RENAME TO sessions;
-          ${schema}`);
+          ALTER TABLE sessions_v1 RENAME TO sessions;`);
+        this.applySchema();
         if (this.db.prepare("PRAGMA foreign_key_check").get()) {
           throw new Error("Session migration would violate database foreign keys");
         }
@@ -96,6 +144,13 @@ export class StateDb {
     } finally {
       this.db.exec("PRAGMA foreign_keys = ON");
     }
+  }
+
+  private applySchema(): void {
+    const upgraded = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ingress_dispatches'").get();
+    this.db.exec(schema);
+    // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
+    if (!upgraded) this.db.exec("DELETE FROM backend_handles");
   }
 
   private write<T>(transaction: (committed: TranscriptCommitEvent[]) => T): T {
@@ -181,10 +236,60 @@ export class StateDb {
         trustTier: principal.trustTier,
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
         visibility: { display, attachments: input.attachments, isBot },
-        payload: { text: display, prompt: input.prompt, images: input.images, messageId, isBot, principal, lane },
+        payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane },
       }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
+      this.db.prepare(`INSERT INTO ingress_dispatches
+        (event_id, session_id, session_key, conversation_id, seq, medium, account_id, status, recovery_meta_json, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
+        .run(event.eventId, session.sessionId, session.sessionKey, session.conversationId, event.seq, medium, accountId ?? null,
+          input.recoveryMeta === undefined ? null : JSON.stringify(input.recoveryMeta), now, now);
       return { accepted: true, sessionId: session.sessionId, conversationId: session.conversationId, eventId: event.eventId, seq: event.seq };
+    });
+  }
+
+  claimIngressDispatch(eventId: string, runId: string): boolean {
+    return this.db.prepare(`UPDATE ingress_dispatches SET status = 'dispatched', run_id = ?, updated_at = ?
+      WHERE event_id = ? AND status = 'queued'`).run(runId, Date.now(), eventId).changes > 0;
+  }
+
+  settleIngressDispatch(eventId: string, status: "settled" | "interrupted"): void {
+    this.db.prepare("UPDATE ingress_dispatches SET status = ?, updated_at = ? WHERE event_id = ? AND status = 'dispatched'")
+      .run(status, Date.now(), eventId);
+  }
+
+  listPendingIngress(mediumId: string, opts?: { accountId?: string }): PendingIngressDispatch[] {
+    return this.db.prepare(`SELECT d.*, e.payload_json, e.visibility_json, e.occurred_at, e.sender_id, e.sender_name, e.trust_tier,
+        c.chat_type, c.native_channel_id, c.thread_id
+      FROM ingress_dispatches d JOIN events e USING (event_id) JOIN conversations c ON c.conversation_id = d.conversation_id
+      WHERE d.medium = ? AND d.status = 'queued' AND (? IS NULL OR d.account_id = ?)
+      ORDER BY d.session_id, d.seq`)
+      .all(mediumId, opts?.accountId ?? null, opts?.accountId ?? null).map((row) => {
+        const payload = JSON.parse(String(row.payload_json)) as Record<string, unknown>;
+        const visibility = JSON.parse(String(row.visibility_json)) as CanonicalEvent["visibility"];
+        const principal = (payload.principal as Principal | undefined) ?? {
+          medium: mediumId, accountId: textOrNull(row.account_id) ?? undefined, chatType: row.chat_type as Principal["chatType"],
+          channelId: textOrNull(row.native_channel_id) ?? undefined, threadId: textOrNull(row.thread_id) ?? undefined,
+          userId: textOrNull(row.sender_id) ?? undefined, userName: textOrNull(row.sender_name) ?? undefined,
+          trustTier: row.trust_tier as Principal["trustTier"],
+        };
+        return {
+          eventId: String(row.event_id), sessionId: String(row.session_id), sessionKey: String(row.session_key),
+          conversationId: String(row.conversation_id), seq: Number(row.seq),
+          prompt: String(payload.prompt ?? payload.text ?? ""), principal, occurredAt: Number(row.occurred_at),
+          attachments: visibility.attachments?.filter((attachment): attachment is InboundAttachment => typeof attachment.localPath === "string"),
+          recoveryMeta: row.recovery_meta_json === null ? undefined : JSON.parse(String(row.recovery_meta_json)) as Record<string, unknown>,
+        };
+      });
+  }
+
+  sweepInterruptedOnBoot(): void {
+    this.write(() => {
+      const now = Date.now();
+      this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
+      this.db.prepare("UPDATE cron_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
+      this.db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
+      this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
     });
   }
 
@@ -262,6 +367,10 @@ export class StateDb {
     } : null;
   }
 
+  clearBackendHandle(sessionId: string, backend: string): void {
+    this.updateBackendHandle(sessionId, backend, null);
+  }
+
   loadPiSession(sessionId: string): { header: unknown; entries: unknown[]; activeLeafId: string | null } | null {
     // One statement keeps the header/leaf and entries under the same read snapshot.
     const rows = this.db.prepare(`SELECT m.header_json, m.active_leaf_id, e.entry_json
@@ -282,12 +391,11 @@ export class StateDb {
       if (commitContext && this.getSessionById(req.sessionId)?.rewriteGeneration !== commitContext.rewriteGeneration) {
         throw new Error("Session branch changed during the turn");
       }
-      // Resume coverage is a prefix; an unread ingress bisecting this turn
-      // cannot be represented by one sequence watermark.
-      const unseenIngress = commitContext && this.db.prepare(
-        "SELECT 1 FROM events WHERE session_id = ? AND seq > ? AND kind = 'user' LIMIT 1",
-      ).get(req.sessionId, commitContext.throughSeq);
-      if (pi) {
+      if (pi && req.contextStrategy === "append") {
+        if (pi.reset) {
+          this.db.prepare("DELETE FROM pi_session_meta WHERE session_id = ?").run(req.sessionId);
+          this.db.prepare("DELETE FROM pi_entries WHERE session_id = ?").run(req.sessionId);
+        }
         const nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(req.sessionId)?.seq ?? 0) + 1;
         const insert = this.db.prepare("INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)");
         pi.entries.forEach((entry, index) => insert.run(req.sessionId, nextSeq + index, entry.id, JSON.stringify(entry)));
@@ -297,15 +405,28 @@ export class StateDb {
       }
 
       const events = pi?.events ?? this.turnEvents(result);
+      const represented = new Set(commitContext?.representedEventIds);
+      if (commitContext) represented.add(commitContext.ingressEventId);
       for (const [index, event] of events.entries()) {
-        this.insertEvent(req.sessionId, { ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}` }, committed);
+        represented.add(this.insertEvent(req.sessionId, {
+          ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}`,
+        }, committed).eventId);
       }
-      if (req.contextStrategy === "append") {
-        this.updateBackendHandle(req.sessionId, result.runner,
-          result.aborted || unseenIngress ? null : result.nativeHandleId);
-      } else if (pi) {
-        this.updateBackendHandle(req.sessionId, result.runner, null);
+      const aborted = result.aborted || req.signal?.aborted;
+      if (req.contextStrategy === "situated" || result.nativeHandleId === null) {
+        this.clearBackendHandle(req.sessionId, result.runner);
+      } else if (result.nativeHandleId) {
+        const stored = req.nativeHandleId ? this.getBackendHandle(req.sessionId, result.runner) : null;
+        const baseSeq = stored && stored.nativeHandleId === req.nativeHandleId &&
+          stored.coveredThroughSeq === req.coveredThroughSeq ? stored.coveredThroughSeq : 0;
+        const session = this.getSessionById(req.sessionId)!;
+        const gap = this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?${VISIBLE}
+          AND e.kind IN ('user', 'assistant') AND json_type(e.payload_json, '$.text') = 'text'
+          AND e.event_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
+          .get(req.sessionId, session.activeLeafEventId, baseSeq + 1, baseSeq + 1, JSON.stringify([...represented]));
+        this.updateBackendHandle(req.sessionId, result.runner, gap ? null : result.nativeHandleId);
       }
+      if (commitContext) this.settleIngressDispatch(commitContext.ingressEventId, aborted ? "interrupted" : "settled");
     });
   }
 
@@ -330,11 +451,11 @@ export class StateDb {
       events.push(
         { kind: "tool_call", role: "assistant", payload: { toolCallId, toolName, args }, searchableText: toolName },
         { kind: "tool_result", role: "tool", trustTier: "tool_output", visibility: { sourceTool: toolName },
-          payload: { toolCallId, toolName, text: resultText, isError, durationMs } },
+          payload: { toolCallId, toolName, text: resultText, isError, durationMs, runner: result.runner } },
       );
     }
     if (result.text.trim()) {
-      const noReply = result.noReply || result.text.trim() === "NO_REPLY";
+      const noReply = result.noReply || isSilentSentinel(result.text, "NO_REPLY");
       events.push({
         kind: "assistant", role: "assistant", visibility: { display: result.text, isHidden: noReply },
         payload: { text: result.text, runner: result.runner, model: result.model, aborted: result.aborted },
@@ -431,6 +552,31 @@ export class StateDb {
   deleteCronJob(id: string): boolean {
     const res = this.db.prepare("DELETE FROM cron_jobs WHERE id = ?").run(id);
     return Number(res.changes) > 0;
+  }
+
+  claimCronSlot(job: CronJobRecord, run: CronRunRecord, nextRunAt: number | null): boolean {
+    return this.write(() => {
+      const claimed = this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?, enabled = ?, updated_at = ?
+        WHERE id = ? AND created_at = ? AND enabled = 1 AND next_run_at = ? AND next_run_at <= ?
+          AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
+        .run(nextRunAt, job.scheduleKind === "at" ? 0 : 1, run.startedAt, job.id, job.createdAt, job.nextRunAt, run.startedAt,
+          job.scheduleKind, job.scheduleExpr, job.timezone);
+      if (!claimed.changes) return false;
+      this.recordCronRun(run);
+      return true;
+    });
+  }
+
+  finishCronRun(run: CronRunRecord, job: CronJobRecord, skip?: { from: number; to: number | null }): void {
+    this.write(() => {
+      this.recordCronRun(run);
+      this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND created_at = ?")
+        .run(run.startedAt, run.status, run.error, job.id, job.createdAt);
+      if (skip) this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?
+        WHERE id = ? AND created_at = ? AND enabled = 1 AND next_run_at = ?
+          AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
+        .run(skip.to, job.id, job.createdAt, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
+    });
   }
 
   recordCronRun(run: CronRunRecord): void {

@@ -9,14 +9,15 @@ import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
-import type { HarnessEventBus } from "./events.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { KeyedQueue } from "./queue.ts";
+import { isSilentSentinel } from "./sentinels.ts";
 
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & {
   parentSessionId?: string;
   jobId?: string;
+  signal?: AbortSignal;
 };
 
 type ActiveRun = {
@@ -24,6 +25,7 @@ type ActiveRun = {
   abort: AbortController;
   context: ToolCallContext;
   allowedToolNames: string[];
+  toolCalled: boolean;
 };
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
@@ -64,15 +66,13 @@ export class OodaEngine {
   private readonly db: StateDb;
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
-  private readonly bus: HarnessEventBus;
   private stopping = false;
 
-  constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry, bus: HarnessEventBus) {
+  constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry) {
     this.cfg = cfg;
     this.db = db;
     this.transcripts = transcripts;
     this.tools = tools;
-    this.bus = bus;
   }
 
   registerRunner(runner: OodaRunner): void {
@@ -117,6 +117,7 @@ export class OodaEngine {
   runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
     if (matchesPrincipalList(this.cfg.permissions.deny, input.principal)) return Promise.reject(new Error("Turn denied by permissions.deny"));
     return this.enqueue(input.sessionKey, () => {
+      input.signal?.throwIfAborted();
       const receipt = this.db.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
       const turn = { ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
@@ -147,7 +148,7 @@ export class OodaEngine {
   }
 
   private async execute(
-    input: DispatchAcceptedTurnInput, ingress: CanonicalEvent, jobId?: string, generation?: string,
+    input: DispatchAcceptedTurnInput & { signal?: AbortSignal }, ingress: CanonicalEvent, jobId?: string, generation?: string,
   ): Promise<RunnerTurnResult> {
     const ingressSeq = ingress.seq;
     const window = this.cfg.runtime.recentEventLimit;
@@ -172,6 +173,8 @@ export class OodaEngine {
       : principal.trustTier === "internal" ? "internal" : "external_untrusted";
     if (matchesPrincipalList(cfg.permissions.deny, principal)) throw new Error("Turn denied by permissions.deny");
     const lane = (ingress.payload.lane as TurnLane | undefined) ?? session.lane;
+    const committedText = ingress.payload.prompt ?? ingress.payload.text;
+    const prompt = input.ingressEventId !== undefined && typeof committedText === "string" ? committedText : input.prompt;
     const contextStrategy = input.contextStrategy ?? cfg.runtime.contextStrategyByLane?.[lane] ?? cfg.runtime.contextStrategy;
     const runner = this.getRunner(input.runner);
     if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
@@ -179,14 +182,18 @@ export class OodaEngine {
     }
     const agentId = cfg.agent.id;
     const runId = randomUUID();
+    const allowedToolNames = this.tools.available(principal, jobId);
+    if (!this.db.claimIngressDispatch(ingress.eventId, runId)) {
+      return { runId, sessionId, text: "", runner: runner.id, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true };
+    }
     const started = Date.now();
     const abort = new AbortController();
+    const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
     const timeout = cfg.runtime.timeoutSec > 0 ? setTimeout(() => abort.abort(), cfg.runtime.timeoutSec * 1000) : undefined;
     const context: ToolCallContext = {
-      agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal: abort.signal,
+      agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
     };
-    const allowedToolNames = this.tools.available(principal, jobId);
-    const active = { runner, abort, context, allowedToolNames };
+    const active = { runner, abort, context, allowedToolNames, toolCalled: false };
     this.active.set(sessionId, active);
     this.activeByRunId.set(runId, active);
     const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
@@ -194,7 +201,17 @@ export class OodaEngine {
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
     const actions = new Map<string, ObservationSignal>();
+    let outputStarted = false;
+    let afterTool = false;
+    let terminalText = "";
     const publish = (event: TurnEvent) => {
+      if (event.type === "delta" || event.type === "thinking") outputStarted = true;
+      if (event.type === "tool_start" || event.type === "tool_end") {
+        active.toolCalled = true;
+        afterTool = event.type === "tool_end";
+        terminalText = "";
+      }
+      if (event.type === "delta" && afterTool) terminalText += event.text;
       if (event.type === "tool_end") {
         actions.set(event.toolCallId, {
           kind: "action", agentId, runId, sessionId, toolName: event.toolName, isError: event.isError,
@@ -204,43 +221,68 @@ export class OodaEngine {
       try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
     };
     try {
-      this.bus.emit("turn.started", { runId, sessionId, source: input.principal });
+      signal.throwIfAborted();
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
 
-      const handle = contextStrategy === "append" && runner.capabilities.supportsNativeResume
+      const candidate = contextStrategy === "append" && runner.capabilities.supportsNativeResume
         ? this.db.getBackendHandle(sessionId, runner.id) : null;
+      const handle = candidate?.nativeHandleId && candidate.rewriteGeneration === snapshot.rewriteGeneration
+        && candidate.coveredThroughSeq < ingressSeq ? candidate : null;
       const recentEvents = snapshot.events;
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt: input.prompt, principal: { ...principal }, recentEvents, deadlineMs: 0, signal: abort.signal,
+        prompt, principal: { ...principal }, recentEvents, deadlineMs: 0, signal,
       };
       const contributions = await Promise.all([...this.contributors.values()]
         .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
-      abort.signal.throwIfAborted();
+      signal.throwIfAborted();
       const systemPrompt = [
-        await buildSystemPrompt(cfg, principal),
+        await buildSystemPrompt(cfg, principal, undefined, lane),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
       ].filter(Boolean).join("\n\n");
-      abort.signal.throwIfAborted();
+      signal.throwIfAborted();
       const req: RunnerTurnRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt: input.prompt, images: input.images, principal: { ...principal },
+        prompt, images: input.images, principal: { ...principal },
         provider: cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
         recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
-        allowedToolNames: [...allowedToolNames], signal: abort.signal, onEvent: publish,
+        allowedToolNames: [...allowedToolNames], signal, onEvent: publish,
       };
-      const commitRequest: TurnCommitRequest = {
-        ...req, commitContext: { rewriteGeneration: snapshot.rewriteGeneration, throughSeq: ingressSeq },
-      };
-      result = await runner.runTurn(runner.id === "pi" ? commitRequest : req);
+      const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({
+        ...request,
+        commitContext: {
+          rewriteGeneration: snapshot.rewriteGeneration, ingressEventId: ingress.eventId,
+          representedEventIds: recentEvents.filter((event) => event.seq > (request.coveredThroughSeq ?? 0) &&
+            (event.kind === "user" || event.kind === "assistant") && typeof event.payload.text === "string")
+            .map((event) => event.eventId),
+        },
+      });
+      let commitRequest = commit(req);
+      try {
+        result = await runner.runTurn(runner.id === "pi" ? commitRequest : req);
+      } catch (err) {
+        const missing = (err as { code?: unknown } | null)?.code === "MISSING_NATIVE_HANDLE";
+        if (!req.nativeHandleId || !missing || active.toolCalled || outputStarted || signal.aborted) throw err;
+        this.db.clearBackendHandle(sessionId, runner.id);
+        const fresh = { ...req, nativeHandleId: undefined, coveredThroughSeq: undefined };
+        commitRequest = commit(fresh);
+        result = await runner.runTurn(runner.id === "pi" ? commitRequest : fresh);
+      }
       if (result.runner !== runner.id) throw new Error(`Runner returned a different id: ${result.runner}`);
-      if (result.text.trim() === "NO_REPLY") {
+      if (signal.aborted && !result.aborted) result = { ...result, aborted: true };
+      const terminal = terminalText.trim() && result.text.trimEnd().endsWith(terminalText.trim()) ? terminalText : result.text;
+      if (runner.id !== "pi" && (isSilentSentinel(terminal, "NO_REPLY") ||
+        ((lane === "cron" || lane === "heartbeat") && isSilentSentinel(terminal, "HEARTBEAT_OK")))) {
         result = { ...result, noReply: true };
       }
       // The built-in Pi runner commits entry deltas and canonical events in one transaction.
-      if (runner.id !== "pi") this.db.finishTurn(commitRequest, result);
+      if (runner.id !== "pi") {
+        // An interrupted runner may return the old handle without ever sending this prompt.
+        this.db.finishTurn(commitRequest, result.aborted && !outputStarted && !active.toolCalled
+          ? { ...result, nativeHandleId: null } : result);
+      }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
         if (!actions.has(toolCallId)) actions.set(toolCallId, {
           kind: "action", agentId, sessionId, runId, toolName, isError, durationMs,
@@ -256,16 +298,18 @@ export class OodaEngine {
       return result;
     } catch (err) {
       error = err instanceof Error ? err.message : String(err);
+      console.error("[turn failed]", { sessionId, runId, runner: runner.id, error });
       throw err;
     } finally {
       clearTimeout(timeout);
       unScope?.();
       this.active.delete(sessionId);
       this.activeByRunId.delete(runId);
+      if (error !== undefined || result?.aborted) this.db.settleIngressDispatch(ingress.eventId, "interrupted");
       for (const action of actions.values()) this.observe(action);
       const finalResult = result ?? {
         runId, sessionId, runner: runner.id, text: "", model: input.model ?? cfg.runtime.model,
-        durationMs: Date.now() - started, aborted: abort.signal.aborted,
+        durationMs: Date.now() - started, aborted: signal.aborted,
       };
       this.observe({
         kind: "turn", phase: "end", ...turn, model: finalResult.model, isError: error !== undefined,
@@ -279,8 +323,10 @@ export class OodaEngine {
   ) {
     const active = this.activeByRunId.get(runId);
     if (!active || !active.allowedToolNames.includes(name)) throw new Error(`Tool ${name} is not available for run ${runId}`);
-    const runSignal = signal ? AbortSignal.any([active.abort.signal, signal]) : active.abort.signal;
+    const turnSignal = active.context.signal ?? active.abort.signal;
+    const runSignal = signal ? AbortSignal.any([turnSignal, signal]) : turnSignal;
     runSignal.throwIfAborted();
+    active.toolCalled = true;
     return this.tools.execute(name, params, { ...active.context, principal: { ...active.context.principal }, toolCallId, signal: runSignal });
   }
 

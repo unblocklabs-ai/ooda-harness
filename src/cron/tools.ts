@@ -1,5 +1,4 @@
-import { Type } from "typebox";
-import { Check } from "typebox/value";
+import { Type, type Static } from "typebox";
 import { canManageAllCrons, canManageCron, canRunCommandCron } from "../config.ts";
 import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
@@ -49,8 +48,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
     async execute(raw, ctx) {
       const principal = ctx.principal;
       if (!canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");
-      const params = omitBlankOptionalStrings(raw, parameters.required);
-      if (!Check(parameters, params)) return denied("Invalid cron action or arguments");
+      const params = omitBlankOptionalStrings(raw, parameters.required) as Static<typeof parameters>;
       const { action, jobId, id: paramId, limit, includeDisabled, ...rawFields } = params;
       const id = jobId ?? paramId;
       const job = id ? scheduler.getJob(id) : null;
@@ -63,10 +61,8 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
         if (!canRunCommand && candidate.payloadKind === "command") return commandDenied;
       };
-      const visibleJobs = (includeDisabled?: boolean) => {
-        const jobs = scheduler.listJobs(includeDisabled);
-        return manageAll ? jobs : jobs.filter((candidate) => !accessError(candidate));
-      };
+      const visibleJobs = (includeDisabled?: boolean) =>
+        scheduler.listJobs(includeDisabled).filter((candidate) => !accessError(candidate));
       if (job) {
         const error = accessError(job);
         if (error) return denied(error);
@@ -77,8 +73,8 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         case "list": return result({ jobs: visibleJobs(includeDisabled) });
         case "get": return job ? result({ job }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
         case "runs": {
-          if (!manageAll && id && !job) return denied(`Cron job not found: ${id}`);
-          const scope = manageAll || id ? id : visibleJobs().map(({ id }) => id);
+          if (id && !job) return denied(`Cron job not found: ${id}`);
+          const scope = id ?? visibleJobs().map(({ id }) => id);
           return result({ runs: scheduler.listRuns(scope, limit) });
         }
         case "status": {

@@ -29,6 +29,10 @@ interface ActiveSpan {
   startedAt: number;
 }
 
+interface SessionSpan extends ActiveSpan {
+  sessionId: string;
+}
+
 interface FinishedSpan extends SpanIdentity {
   name: string;
   kind: 1;
@@ -64,11 +68,15 @@ interface ExportConfig {
   endpoint: URL;
   serviceName: string;
   headers: Headers;
+  activeSpanTtlMs: number;
 }
 
 function exportConfig(host: OodaHostContext): ExportConfig {
-  const { endpoint, serviceName = host.agentId, headers: rawHeaders } = host.pluginConfig;
+  const { endpoint, serviceName = host.agentId, headers: rawHeaders, activeSpanTtlMs = 3_600_000 } = host.pluginConfig;
   if (typeof endpoint !== "string" || typeof serviceName !== "string") throw new Error("Otel requires endpoint and serviceName strings");
+  if (typeof activeSpanTtlMs !== "number" || !Number.isFinite(activeSpanTtlMs) || activeSpanTtlMs < 0) {
+    throw new Error("Otel activeSpanTtlMs must be a nonnegative number");
+  }
   const url = new URL(endpoint);
   if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Otel endpoint must use HTTP(S)");
   if (url.username || url.password) throw new Error("Otel endpoint credentials must be supplied in headers");
@@ -87,27 +95,35 @@ function exportConfig(host: OodaHostContext): ExportConfig {
       }
     }
   }
-  return { endpoint: url, serviceName, headers };
+  return { endpoint: url, serviceName, headers, activeSpanTtlMs };
 }
 
 class OtelExporter implements ObservationSink {
   readonly id = "ooda-otel";
   private readonly cfg: ExportConfig;
   private readonly logger: OodaLogger;
-  private readonly turns = new Map<string, ActiveSpan>();
-  private readonly turnBySession = new Map<string, ActiveSpan>();
-  private readonly children = new Map<string, ActiveSpan>();
-  private readonly childBySession = new Map<string, ActiveSpan>();
+  private readonly turns = new Map<string, SessionSpan>();
+  private readonly turnBySession = new Map<string, SessionSpan>();
+  private readonly children = new Map<string, SessionSpan>();
+  private readonly childBySession = new Map<string, SessionSpan>();
   private readonly pending: FinishedSpan[] = [];
   private readonly timer: ReturnType<typeof setInterval>;
   private inFlight?: Promise<void>;
   private disposing?: Promise<void>;
+  private queueDrops = 0;
+  private orphanedSpans = 0;
+  private exportDrops = 0;
   private failedExports = 0;
+  private exportError?: string;
+  private nextWarningAt = 0;
 
   constructor(cfg: ExportConfig, logger: OodaLogger) {
     this.cfg = cfg;
     this.logger = logger;
-    this.timer = setInterval(() => { void this.flush(); }, 1000);
+    this.timer = setInterval(() => {
+      this.evictExpired();
+      void this.flush().then(() => this.warnLoss());
+    }, 1000);
     this.timer.unref();
   }
 
@@ -118,6 +134,7 @@ class OtelExporter implements ObservationSink {
     if (signal.kind === "child_run") {
       const { childSessionId, parentSessionId, runId, phase } = signal;
       const child = this.children.get(runId) ?? {
+        sessionId: childSessionId,
         identity: spanIdentity(this.turnBySession.get(parentSessionId)?.identity),
         startedAt: at - (signal.durationMs ?? 0),
       };
@@ -139,6 +156,7 @@ class OtelExporter implements ObservationSink {
     const turn = this.turns.get(runId);
     if (signal.kind === "turn") {
       const span = turn ?? {
+        sessionId,
         identity: spanIdentity(this.childBySession.get(sessionId)?.identity),
         startedAt: at - (signal.phase === "start" ? 0 : signal.durationMs ?? 0),
       };
@@ -170,6 +188,38 @@ class OtelExporter implements ObservationSink {
 
   private enqueue(span: FinishedSpan): void {
     if (this.pending.length < 2048) this.pending.push(span);
+    else this.queueDrops++;
+  }
+
+  private evictExpired(): void {
+    if (this.cfg.activeSpanTtlMs === 0) return;
+    const cutoff = Date.now() - this.cfg.activeSpanTtlMs;
+    for (const [byRun, bySession] of [[this.turns, this.turnBySession], [this.children, this.childBySession]]) {
+      for (const [runId, span] of byRun) {
+        if (span.startedAt > cutoff) continue;
+        byRun.delete(runId);
+        if (bySession.get(span.sessionId) === span) bySession.delete(span.sessionId);
+        this.orphanedSpans++;
+      }
+    }
+  }
+
+  private warnLoss(): void {
+    const now = Date.now();
+    const droppedSpans = this.queueDrops + this.orphanedSpans + this.exportDrops;
+    if (!droppedSpans || now < this.nextWarningAt) return;
+    const { failedExports, queueDrops, orphanedSpans, exportError: error } = this;
+    this.nextWarningAt = now + 60_000;
+    this.queueDrops = this.orphanedSpans = this.exportDrops = this.failedExports = 0;
+    this.exportError = undefined;
+    try {
+      this.logger.warn(failedExports ? "OTLP export failed" : "OTLP spans dropped", {
+        droppedSpans,
+        ...(failedExports && { failedExports, error }),
+        ...(queueDrops && { queueDrops }),
+        ...(orphanedSpans && { orphanedSpans }),
+      });
+    } catch { /* Telemetry and its diagnostics are best-effort. */ }
   }
 
   private async post(spans: FinishedSpan[]): Promise<void> {
@@ -181,14 +231,15 @@ class OtelExporter implements ObservationSink {
           scopeSpans: [{ scope: { name: "ooda-otel" }, spans }],
         }] }),
       });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error(`HTTP ${response.status}`);
+      }
       await response.body?.cancel();
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
     } catch (error) {
-      this.logger.warn("OTLP export failed", {
-        failedExports: ++this.failedExports,
-        droppedSpans: spans.length,
-        error: error instanceof Error ? error.message : String(error),
-      });
+      this.failedExports++;
+      this.exportDrops += spans.length;
+      this.exportError = error instanceof Error ? error.message : String(error);
     }
   }
 
@@ -207,6 +258,7 @@ class OtelExporter implements ObservationSink {
     clearInterval(this.timer);
     await this.inFlight;
     await this.flush();
+    this.warnLoss();
     this.turns.clear();
     this.turnBySession.clear();
     this.children.clear();

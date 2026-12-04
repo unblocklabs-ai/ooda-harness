@@ -4,17 +4,7 @@ import type {
   OodaTranscriptReader as TranscriptContract, Principal, SessionRecord, TranscriptCommitEvent, TurnLane, VisibleDeltaPage,
 } from "@unblocklabs/ooda-sdk";
 import type { HarnessEventBus } from "../core/events.ts";
-import { getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly } from "./records.ts";
-
-// The sequence number is an append cursor. Parent links, not unrelated rows with
-// neighboring sequence numbers, define a transcript's history.
-const ACTIVE_BRANCH = `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth) AS (
-  SELECT event_id, parent_event_id, seq, 0 FROM events WHERE session_id = ? AND event_id = ?
-  UNION ALL
-  SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1
-    FROM branch b JOIN events e ON e.event_id = b.parent_event_id
-    WHERE e.seq < b.seq AND e.seq >= ?
-) SELECT e.* FROM branch b JOIN events e USING (event_id)`;
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly } from "./records.ts";
 
 export class OodaTranscriptReader implements TranscriptContract {
   readonly agentId: string;
@@ -71,8 +61,10 @@ export class OodaTranscriptReader implements TranscriptContract {
   ): CanonicalEvent | undefined {
     const leaf = this.getSession(sessionId)?.activeLeafEventId ?? null;
     const row = eventId !== undefined
-      ? this.db.prepare(`${ACTIVE_BRANCH} WHERE e.event_id = ? AND e.kind = 'user'`).get(sessionId, leaf, 0, eventId)
+      ? this.db.prepare(`${ACTIVE_BRANCH} WHERE e.event_id = ? AND e.kind = 'user'
+        AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0`).get(sessionId, leaf, 0, eventId)
       : this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind = 'user' AND e.sender_id IS ?
+      AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
       AND CASE WHEN ? IS NULL THEN json_extract(e.payload_json, '$.prompt') = ?
                ELSE json_extract(e.payload_json, '$.messageId') = ? END
       ORDER BY b.depth LIMIT 1`).get(sessionId, leaf, 0,
@@ -91,16 +83,43 @@ export class OodaTranscriptReader implements TranscriptContract {
       const leaf = session.activeLeafEventId;
       const maxSeq = this.leafSeq(leaf);
       const start = opts.fromSeq ?? 0;
-      const visible = opts.forContext ? `
-        AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
-        AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
-        AND coalesce(json_extract(e.visibility_json, '$.deliveryMirror'), 0) = 0` : "";
+      const visible = opts.forContext ? VISIBLE : "";
       const events = leaf === null ? [] : this.db.prepare(`${ACTIVE_BRANCH}
         WHERE b.seq >= ?${visible} AND (? IS NULL OR e.kind != 'user' OR b.seq < ?)
         ORDER BY b.depth ${opts.tail ? "ASC" : "DESC"} LIMIT ?`)
         .all(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, opts.limit ?? -1).map(mapEvent);
       if (opts.tail) events.reverse();
       return { session, conversation, rewriteGeneration: session.rewriteGeneration, maxSeq, events };
+    });
+  }
+
+  searchSessions(query: string, medium: string | undefined, limit: number) {
+    return this.snapshot(() => {
+      const phrase = `"${query.replaceAll('"', '""')}"`;
+      const candidates = new Map<string, string[]>();
+      const rows = this.db.prepare(`SELECT e.session_id, e.event_id FROM events_fts
+        JOIN events e USING (event_id) JOIN sessions s ON e.session_id = s.session_id
+        JOIN conversations c USING (conversation_id)
+        WHERE events_fts MATCH ? AND (? IS NULL OR c.medium = ?)${VISIBLE}`)
+        .iterate(phrase, medium ?? null, medium ?? null);
+      for (const { session_id, event_id } of rows) {
+        const id = String(session_id);
+        const matches = candidates.get(id);
+        if (matches) matches.push(String(event_id));
+        else candidates.set(id, [String(event_id)]);
+      }
+      const results: Array<{ session: SessionRecord; matchedMetadata: boolean; entries: CanonicalEvent[] }> = [];
+      const matchBranch = this.db.prepare(`${ACTIVE_BRANCH}
+        WHERE e.event_id IN (SELECT value FROM json_each(?)) ORDER BY b.depth DESC`);
+      for (const session of this.listSessions({ medium })) {
+        const matchedMetadata = Object.values(session).some((value) => typeof value === "string" && value.toLowerCase().includes(query));
+        const ids = candidates.get(session.sessionId);
+        const entries = ids && session.activeLeafEventId
+          ? matchBranch.all(session.sessionId, session.activeLeafEventId, 0, JSON.stringify(ids)).map(mapEvent) : [];
+        if (matchedMetadata || entries.length) results.push({ session, matchedMetadata, entries });
+        if (results.length >= limit) break;
+      }
+      return results;
     });
   }
 

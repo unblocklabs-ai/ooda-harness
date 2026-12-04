@@ -24,10 +24,6 @@ export class KeyedQueue {
       });
   }
 
-  isBusy(key: string): boolean {
-    return this.tails.has(key);
-  }
-
   activeKeys(): string[] {
     return Array.from(this.tails.keys());
   }

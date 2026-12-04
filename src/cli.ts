@@ -1,10 +1,38 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { loadConfig } from "./config.ts";
 import { OodaDaemon } from "./daemon.ts";
-import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind } from "./types.ts";
+import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind, TurnResult } from "./types.ts";
+
+async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object): Promise<T | undefined> {
+  if (!socketPath) return undefined;
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request({
+      socketPath, path: endpoint, method: payload === undefined ? "GET" : "POST",
+      headers: payload === undefined ? undefined : {
+        "content-type": "application/json", "content-length": Buffer.byteLength(payload),
+      },
+    }, async (res) => {
+      try {
+        let text = "";
+        res.setEncoding("utf8");
+        for await (const chunk of res) text += chunk;
+        if (res.statusCode !== 200) throw new Error(`HTTP ${res.statusCode}: ${text}`);
+        resolve(JSON.parse(text) as T);
+      } catch (err) { reject(err); }
+    });
+    req.once("error", (err: NodeJS.ErrnoException) => {
+      if (err.syscall === "connect" && (err.code === "ENOENT" || err.code === "ECONNREFUSED")) resolve(undefined);
+      else reject(err);
+    });
+    req.end(payload);
+  });
+}
 
 function argValue(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
@@ -53,6 +81,15 @@ async function cmdDoctor(configPathArg?: string, permissions = false): Promise<v
 
 async function cmdStatus(configPathArg?: string): Promise<void> {
   const { config } = loadConfig(configPathArg);
+  if (!config.api.enabled) {
+    console.log("API disabled");
+    return;
+  }
+  const local = await unixRequest(config.api.socketPath, "/status");
+  if (local !== undefined) {
+    console.log(JSON.stringify(local, null, 2));
+    return;
+  }
   const url = `http://${config.api.host}:${config.api.port}/status`;
   const headers: Record<string, string> = {};
   if (config.api.token) headers.authorization = `Bearer ${config.api.token}`;
@@ -81,22 +118,26 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
   const backend = argValue(args, "--runner") ?? argValue(args, "--backend");
   const model = argValue(args, "--model");
   const sessionKey = argValue(args, "--session") ?? "cli:default";
+  const userId = process.env.USER ?? "cli";
+  const remote = config.api.enabled ? await unixRequest<TurnResult>(config.api.socketPath, "/v1/turns", {
+    sessionKey, lane: "cli", prompt, userId, runner: backend, model,
+  }) : undefined;
+  const print = (result: TurnResult) => {
+    if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
+  };
+  if (remote) return print(remote);
 
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   await daemon.start();
   try {
-    const result = await daemon.engine.runTurn({
+    print(await daemon.engine.runTurn({
       sessionKey,
       lane: "cli",
       prompt,
-      principal: { medium: "cli", userId: process.env.USER ?? "cli", chatType: "direct" },
+      principal: { medium: "cli", userId, chatType: "direct" },
       runner: backend,
       model,
-      onEvent(ev) {
-        if (ev.type === "delta") process.stdout.write(ev.text);
-      },
-    });
-    if (!result.text.endsWith("\n")) process.stdout.write("\n");
+    }));
   } finally {
     await daemon.stop();
   }
@@ -105,6 +146,15 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
 async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const sub = args[0] ?? "list";
   const { config, configPath } = loadConfig(configPathArg);
+  if (sub === "run") {
+    const jobId = args[1];
+    if (!jobId) throw new Error("Usage: ooda cron run <jobId>");
+    const remote = config.api.enabled ? await unixRequest(config.api.socketPath, "/v1/cron/run", { jobId }) : undefined;
+    if (remote !== undefined) {
+      console.log(JSON.stringify(remote, null, 2));
+      return;
+    }
+  }
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {
     if (sub === "list") {
@@ -139,13 +189,8 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
       return;
     }
     if (sub === "run") {
-      const id = args[1];
-      if (!id) {
-        console.error("Usage: ooda cron run <jobId>");
-        process.exit(1);
-      }
       await daemon.start();
-      const run = await daemon.cron.runNow(id);
+      const run = await daemon.cron.runNow(args[1]);
       console.log(JSON.stringify(run, null, 2));
       return;
     }
@@ -154,6 +199,36 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   } finally {
     await daemon.stop();
   }
+}
+
+function cmdBackup(destPath: string | undefined, configPathArg?: string): void {
+  if (!destPath) throw new Error("Usage: ooda backup <destPath>");
+  const { config } = loadConfig(configPathArg);
+  const compressed = destPath.endsWith(".zst");
+  const zstd = compressed ? checkBin("zstd") : null;
+  const raw = compressed ? destPath.slice(0, -4) : destPath;
+  const dest = path.resolve(compressed && !zstd ? (raw.endsWith(".db") ? raw : raw + ".db") : destPath);
+  const temp = fs.mkdtempSync(path.join(path.dirname(dest), ".ooda-backup-"));
+  try {
+    const snapshot = path.join(temp, "snapshot.db");
+    const db = new DatabaseSync(path.join(config.agent.stateDir, "ooda.db"), { readOnly: true });
+    try {
+      db.exec("PRAGMA busy_timeout = 5000");
+      db.prepare("VACUUM INTO ?").run(snapshot);
+    } finally { db.close(); }
+    fs.chmodSync(snapshot, 0o600);
+    let output = snapshot;
+    if (zstd) {
+      output = path.join(temp, "snapshot.db.zst");
+      const result = spawnSync(zstd, ["-q", "-o", output, snapshot], { stdio: "inherit" });
+      if (result.error) throw result.error;
+      if (result.status !== 0) throw new Error("zstd could not compress the backup");
+      fs.chmodSync(output, 0o600);
+    }
+    // Publish a complete snapshot atomically without overwriting an existing file.
+    fs.linkSync(output, dest);
+    console.log(dest);
+  } finally { fs.rmSync(temp, { recursive: true, force: true }); }
 }
 
 async function main(): Promise<void> {
@@ -174,6 +249,7 @@ async function main(): Promise<void> {
   if (cmd === "status") return cmdStatus(configPathArg);
   if (cmd === "chat") return cmdChat(rest, configPathArg);
   if (cmd === "cron") return cmdCron(rest, configPathArg);
+  if (cmd === "backup") return cmdBackup(rest[0], configPathArg);
   if (cmd === "init-config") {
     const target = path.resolve(rest[0] ?? "ooda.json");
     const example = path.resolve(import.meta.dirname, "../ooda.example.json");
@@ -193,6 +269,7 @@ Commands:
   ooda status [--config path]            Query running daemon /status
   ooda chat [--backend ...] <prompt>     Run a single turn locally (pi | claude-cli | codex-cli)
   ooda cron list|add|run [...]           Inspect, create, or trigger cron jobs
+  ooda backup <destPath>                 Back up the live SQLite database
   ooda init-config [ooda.json]           Copy ooda.example.json to target path`);
 }
 

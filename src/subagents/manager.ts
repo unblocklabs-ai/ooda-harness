@@ -18,7 +18,7 @@ interface ChildWork {
   child: ChildRunRecord;
   turn: DispatchTurnInput;
   killed: boolean;
-  started: boolean;
+  abort: AbortController;
   done: Promise<ChildRunRecord>;
   resolve: (child: ChildRunRecord) => void;
   reject: (err: unknown) => void;
@@ -62,10 +62,11 @@ export class SubagentManager {
       threadId: threadId ?? null, cardMessageId: null, startedAt: Date.now(),
       endedAt: null, resultText: null, error: null,
     };
+    const abort = new AbortController();
     const turn: DispatchTurnInput = {
       sessionKey: session.sessionKey, lane: "subagent", prompt: input.task, runner: backend, model: model ?? undefined,
       thinkingLevel: input.thinkingLevel, parentSessionId: input.parentSessionId, title: label,
-      principal,
+      principal, signal: abort.signal,
       onEvent: (event) => { if (!work.killed) this.progress(child, event); },
     };
     let resolve!: ChildWork["resolve"];
@@ -73,7 +74,7 @@ export class SubagentManager {
     const done = new Promise<ChildRunRecord>((yes, no) => { resolve = yes; reject = no; });
     // Spawns are background work; report persistence failures even without a waiter.
     void done.catch((err: unknown) => console.error(`[subagent] ${runId}:`, err));
-    const work: ChildWork = { child, turn, killed: false, started: false, done, resolve, reject };
+    const work: ChildWork = { child, turn, killed: false, abort, done, resolve, reject };
     this.db.upsertChildRun(child);
     this.work.set(runId, work);
     this.pending.add(work);
@@ -90,9 +91,13 @@ export class SubagentManager {
     return this.db.listChildRuns(parentSessionId, -1); // SQLite LIMIT -1: all children
   }
 
-  async wait(runId: string, timeoutMs?: number, signal?: AbortSignal): Promise<ChildRunRecord | null> {
+  async wait(runId: string, timeoutMs?: number, signal?: AbortSignal, requesterSessionId?: string): Promise<ChildRunRecord | null> {
     const work = this.work.get(runId);
     if (!work || signal?.aborted || timeoutMs === 0) return this.get(runId);
+    if (this.cfg.subagents.maxConcurrent === 1 && requesterSessionId && this.pending.has(work) &&
+      [...this.work.values()].some((item) => item.child.childSessionId === requesterSessionId && !this.pending.has(item))) {
+      throw new Error("Cannot wait for a queued child while holding the only subagent slot");
+    }
     if (timeoutMs === undefined && !signal) return work.done;
     if (timeoutMs !== undefined && (!Number.isInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647)) {
       throw new Error("timeoutMs must be within Node's timer range (0–2147483647)");
@@ -112,7 +117,7 @@ export class SubagentManager {
 
   async steer(runId: string, text: string): Promise<boolean> {
     const work = this.work.get(runId);
-    return work?.started && !work.killed ? this.engine.steer(work.child.childSessionId, text) : false;
+    return work && !work.killed && !this.pending.has(work) ? this.engine.steer(work.child.childSessionId, text) : false;
   }
 
   async kill(runId: string): Promise<boolean> {
@@ -121,8 +126,8 @@ export class SubagentManager {
     work.killed = true;
     if (this.pending.delete(work)) {
       this.finish(work, { status: "killed" });
-    } else if (work.started) {
-      this.abort(work);
+    } else {
+      work.abort.abort();
     }
     return true;
   }
@@ -131,12 +136,6 @@ export class SubagentManager {
     const work = [...this.work.values()];
     await Promise.allSettled(work.map((item) => this.kill(item.child.runId)));
     await Promise.allSettled(work.map((item) => item.done));
-  }
-
-  private abort(work: ChildWork): void {
-    void this.engine.abort(work.child.childSessionId).catch((err: unknown) => {
-      console.error(`[subagent] ${work.child.runId}: abort failed`, err);
-    });
   }
 
   private drain(): void {
@@ -153,12 +152,6 @@ export class SubagentManager {
   }
 
   private async execute(work: ChildWork): Promise<void> {
-    // The engine acquires its keyed queue asynchronously. Handle kills between dispatch and start.
-    const unsubscribe = this.bus.on("turn.started", ({ sessionId, source }) => {
-      if (sessionId !== work.child.childSessionId || source !== work.turn.principal) return;
-      work.started = true;
-      if (work.killed) this.abort(work);
-    });
     let outcome: Pick<ChildRunRecord, "status"> & Partial<Pick<ChildRunRecord, "resultText" | "error">>;
     try {
       const result = await this.engine.runTurn(work.turn);
@@ -166,8 +159,6 @@ export class SubagentManager {
         : { status: "completed", resultText: result.text };
     } catch (err) {
       outcome = { status: "failed", error: err instanceof Error ? err.message : String(err) };
-    } finally {
-      unsubscribe();
     }
     this.finish(work, work.killed ? { status: "killed" } : outcome);
   }
@@ -179,6 +170,7 @@ export class SubagentManager {
       const stored = this.get(child.runId) ?? child; // Preserve a delivery card set while the child ran.
       work.resolve(stored);
       this.bus.emit("child.lifecycle", { type: "ended", child: stored });
+      this.bus.emit("session.ephemeralEnded", { sessionId: child.childSessionId, sessionKey: work.turn.sessionKey, lane: "subagent" });
     } catch (err) {
       work.reject(err);
       throw err;

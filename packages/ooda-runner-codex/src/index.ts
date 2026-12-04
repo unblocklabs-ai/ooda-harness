@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
 import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
-import type { OodaHostContext, OodaPluginManifest, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import type { OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type TurnRequest = RunnerTurnRequest;
 type TurnResult = RunnerTurnResult;
@@ -41,6 +41,20 @@ const turnNotifications = new Set([
   "turn/started", "turn/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
   "item/reasoning/summaryTextDelta", "item/started", "item/completed", "thread/tokenUsage/updated", "error",
 ]);
+
+function killProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
+  if (child.pid && process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (error) {
+      if (object(error).code === "ESRCH") return;
+    }
+  }
+  child.kill(signal);
+}
+
+class RpcError extends Error {}
 
 class AppServer {
   private readonly child: ChildProcessWithoutNullStreams;
@@ -81,7 +95,7 @@ class AppServer {
         const request = this.pending.get(message.id);
         if (!request) return;
         this.pending.delete(message.id);
-        if (message.error) request.reject(new Error(String(object(message.error).message ?? "Codex RPC error")));
+        if (message.error) request.reject(new RpcError(String(object(message.error).message ?? "Codex RPC error")));
         else request.resolve(message.result);
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
@@ -113,18 +127,89 @@ class AppServer {
   }
 
   async close(): Promise<void> {
-    const kill = (sig: NodeJS.Signals) => {
-      if (this.child.pid && process.platform !== "win32") {
-        try { process.kill(-this.child.pid, sig); } catch (err) {
-          if (object(err).code !== "ESRCH") this.child.kill(sig);
-        }
-      } else this.child.kill(sig);
-    };
     this.lines.close();
     this.child.stdin.end();
-    const term = setTimeout(() => kill("SIGTERM"), 250);
-    const force = setTimeout(() => kill("SIGKILL"), 1_250);
+    const term = setTimeout(() => killProcessGroup(this.child, "SIGTERM"), 250);
+    const force = setTimeout(() => killProcessGroup(this.child, "SIGKILL"), 1_250);
     try { await this.closed; } finally { clearTimeout(term); clearTimeout(force); }
+  }
+}
+
+function wireTools(tools: OodaToolDescriptor[]): Map<string, OodaToolDescriptor> {
+  const valid = /^[A-Za-z0-9_-]{1,64}$/;
+  const registry = new Map(tools.filter(({ name }) => valid.test(name)).map((tool) => [tool.name, tool]));
+  for (const tool of tools) {
+    if (valid.test(tool.name)) continue;
+    const stem = tool.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 29);
+    const hash = createHash("sha256").update(tool.name).digest("hex").slice(0, 24);
+    const alias = `ooda_tool_${stem}_${hash}`;
+    let wireName = alias;
+    for (let suffix = 1; registry.has(wireName); suffix++) {
+      const tail = `_${suffix}`;
+      wireName = alias.slice(0, 64 - tail.length) + tail;
+    }
+    registry.set(wireName, tool);
+  }
+  return registry;
+}
+
+const tokenKeys = { inputTokens: "inputTokens", outputTokens: "outputTokens", cachedInputTokens: "cacheReadTokens" } as const;
+
+class TurnTracker {
+  readonly toolCalls: RunnerRecordedToolCall[] = [];
+  private readonly messages = new Map<string, string>();
+  private readonly baseline: NonNullable<TurnResult["usage"]> = {};
+  private readonly resumed: boolean;
+  private readonly onEvent: TurnRequest["onEvent"];
+  private usage?: TurnResult["usage"];
+
+  constructor(resumed: boolean, onEvent: TurnRequest["onEvent"]) {
+    this.resumed = resumed;
+    this.onEvent = onEvent;
+  }
+
+  startMessage(id: string): void {
+    if (!this.messages.has(id)) this.messages.set(id, "");
+  }
+
+  appendMessage(id: string, delta: string): void {
+    this.messages.set(id, (this.messages.get(id) ?? "") + delta);
+    this.onEvent?.({ type: "delta", text: delta });
+  }
+
+  completeMessage(id: string, text: string): void {
+    const streamed = this.messages.get(id) ?? "";
+    if (text.startsWith(streamed) && text.length > streamed.length) this.appendMessage(id, text.slice(streamed.length));
+    this.messages.set(id, text);
+  }
+
+  updateUsage(tokenUsage: unknown): void {
+    const { total, last } = object(tokenUsage);
+    const totals = object(total);
+    const latest = object(last);
+    for (const [wireKey, key] of Object.entries(tokenKeys)) {
+      const count = totals[wireKey];
+      const step = latest[wireKey];
+      if (typeof count === "number") {
+        // Metadata-only resume does not replay totals. The first live total minus
+        // its last model request gives the cumulative baseline before this turn.
+        const baseline = this.baseline[key] ??= this.resumed && typeof step === "number" ? Math.max(0, count - step) : 0;
+        (this.usage ??= {})[key] = Math.max(0, count - baseline);
+      } else if (typeof step === "number" && this.baseline[key] === undefined) {
+        (this.usage ??= {})[key] = step;
+      }
+    }
+  }
+
+  result(): Pick<TurnResult, "text" | "noReply" | "usage" | "toolCalls"> {
+    const messages = [...this.messages.values()];
+    const terminal = messages.at(-1)?.trim();
+    return {
+      text: messages.filter(Boolean).join("\n\n"),
+      ...(terminal === "NO_REPLY" || terminal === "`NO_REPLY`" ? { noReply: true } : {}),
+      ...(this.usage && { usage: this.usage }),
+      toolCalls: this.toolCalls,
+    };
   }
 }
 
@@ -181,24 +266,16 @@ class CodexCliRunner implements OodaRunner {
     const autoApprove = req.autoApproveRunnerPrompts ?? this.host.defaults.autoApproveRunnerPrompts;
     const situated = req.contextStrategy === "situated";
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
-    const messages = new Map<string, string>();
-    const toolCalls: RunnerRecordedToolCall[] = [];
-    let usage: TurnResult["usage"];
+    const tracker = new TurnTracker(Boolean(nativeHandleId), req.onEvent);
     const result = (aborted: boolean): TurnResult => ({
-      runId: req.runId, sessionId: req.sessionId, runner: this.id, model, nativeHandleId: situated ? undefined : nativeHandleId, toolCalls,
-      text: [...messages.values()].filter(Boolean).join("\n\n"), durationMs: Date.now() - started,
-      ...(usage && { usage }),
+      runId: req.runId, sessionId: req.sessionId, runner: this.id, model, nativeHandleId: situated ? undefined : nativeHandleId,
+      ...tracker.result(), durationMs: Date.now() - started,
       ...(aborted && { aborted: true }),
     });
     if (signal.aborted) return result(true);
     const toolAbort = new AbortController();
     const toolSignal = AbortSignal.any([signal, toolAbort.signal]);
-    const registry = new Map(this.host.listTools(req.allowedToolNames).map((tool) => {
-      const prefix = "ooda_tool_";
-      const alias = /^[A-Za-z0-9_-]{1,64}$/.test(tool.name) && !tool.name.startsWith(prefix) ? tool.name :
-        `${prefix}${tool.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 29)}_${createHash("sha256").update(tool.name).digest("hex").slice(0, 24)}`;
-      return [alias, tool];
-    }));
+    const registry = wireTools(this.host.listTools(req.allowedToolNames));
     const tools = new Map<string, Promise<unknown>>();
     const nativeTools = new Map<string, { time: number; args: Record<string, unknown> }>();
     const endedTools = new Set<string>();
@@ -221,9 +298,11 @@ class CodexCliRunner implements OodaRunner {
     const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
 
     const toolFailure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
-    const callTool = async (candidateTurnId: string, callId: string, name: string, raw: unknown) => {
-      const tool = registry.get(name);
-      if (!tool) return toolFailure(`Unknown tool: ${name}`);
+    const callTool = async (candidateTurnId: string, callId: string, wireName: string, raw: unknown) => {
+      const tool = registry.get(wireName);
+      if (!tool) return toolFailure(`Unknown tool: ${wireName}`);
+      const { name } = tool;
+      // Reject malformed RPC input before emitting a tool event or invoking the host.
       if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !Check(tool.parameters, raw)) {
         return toolFailure(`Invalid ${name} arguments`);
       }
@@ -232,12 +311,12 @@ class CodexCliRunner implements OodaRunner {
       const time = Date.now();
       req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
       toolSignal.throwIfAborted();
-      const output = await this.host.executeTool(tool.name, args, {
+      const output = await this.host.executeTool(name, args, {
         runId: req.runId, toolCallId: callId, signal: toolSignal,
       });
       const durationMs = Date.now() - time;
       const resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-      if (!finished) toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError: output.isError ?? false, durationMs });
+      if (!finished) tracker.toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError: output.isError ?? false, durationMs });
       if (!finished) req.onEvent?.({ type: "tool_end", toolCallId: callId, toolName: name,
         isError: output.isError ?? false, durationMs, summary: resultText });
       const contentItems = [];
@@ -248,18 +327,11 @@ class CodexCliRunner implements OodaRunner {
       return { success: !output.isError, contentItems };
     };
 
-    const delta = (itemId: string, text: string) => {
-      messages.set(itemId, (messages.get(itemId) ?? "") + text);
-      req.onEvent?.({ type: "delta", text });
-    };
     const handleItem = (item: Record<string, unknown>, complete: boolean) => {
       if (typeof item.id !== "string") return;
       if (item.type === "agentMessage") {
-        if (complete && typeof item.text === "string") {
-          const streamed = messages.get(item.id) ?? "";
-          if (item.text.startsWith(streamed) && item.text.length > streamed.length) delta(item.id, item.text.slice(streamed.length));
-          messages.set(item.id, item.text);
-        }
+        if (complete && typeof item.text === "string") tracker.completeMessage(item.id, item.text);
+        else if (!complete) tracker.startMessage(item.id);
         return;
       }
       const name = toolName(item);
@@ -277,7 +349,7 @@ class CodexCliRunner implements OodaRunner {
           Boolean(item.error) || (typeof item.exitCode === "number" && item.exitCode !== 0);
         const output = item.aggregatedOutput ?? item.result ?? item.error ?? "";
         const resultText = typeof output === "string" ? output : JSON.stringify(output);
-        toolCalls.push({ toolCallId: item.id, toolName: name, args: start?.args ?? args, resultText, isError, durationMs });
+        tracker.toolCalls.push({ toolCallId: item.id, toolName: name, args: start?.args ?? args, resultText, isError, durationMs });
         req.onEvent?.({ type: "tool_end", toolCallId: item.id, toolName: name,
           durationMs, isError, summary: resultText });
       }
@@ -361,7 +433,7 @@ class CodexCliRunner implements OodaRunner {
       if (signal.aborted) interrupt();
       switch (method) {
         case "item/agentMessage/delta":
-          if (typeof params.itemId === "string" && typeof params.delta === "string") delta(params.itemId, params.delta);
+          if (typeof params.itemId === "string" && typeof params.delta === "string") tracker.appendMessage(params.itemId, params.delta);
           break;
         case "item/reasoning/textDelta": case "item/reasoning/summaryTextDelta":
           if (typeof params.delta === "string") req.onEvent?.({ type: "thinking", text: params.delta });
@@ -372,16 +444,9 @@ class CodexCliRunner implements OodaRunner {
         case "turn/completed":
           completeTurn(turn);
           break;
-        case "thread/tokenUsage/updated": {
-          const last = object(object(params.tokenUsage).last);
-          const inputTokens = typeof last.inputTokens === "number" ? last.inputTokens : undefined;
-          const outputTokens = typeof last.outputTokens === "number" ? last.outputTokens : undefined;
-          const cacheReadTokens = typeof last.cachedInputTokens === "number" ? last.cachedInputTokens : undefined;
-          if (inputTokens !== undefined || outputTokens !== undefined || cacheReadTokens !== undefined) {
-            usage = { inputTokens, outputTokens, cacheReadTokens };
-          }
+        case "thread/tokenUsage/updated":
+          tracker.updateUsage(params.tokenUsage);
           break;
-        }
         case "error":
           if (params.willRetry !== true) settle(new Error(String(object(params.error).message ?? "Codex turn failed")));
           break;
@@ -403,7 +468,12 @@ class CodexCliRunner implements OodaRunner {
         lockedThreadId = nativeHandleId;
       }
       const thread = await (nativeHandleId
-        ? peer.request("thread/resume", { ...common, threadId: nativeHandleId, excludeTurns: true })
+        ? peer.request("thread/resume", { ...common, threadId: nativeHandleId, excludeTurns: true }).catch((error: unknown) => {
+          if (error instanceof RpcError && /^(?:thread not found\s*(?::|$)|no rollout found for thread id\s+)/i.test(error.message)) {
+            Object.assign(error, { code: "MISSING_NATIVE_HANDLE" });
+          }
+          throw error;
+        })
         : peer.request("thread/start", { ...common, ephemeral: situated, dynamicTools: [...registry].map(([name, tool]) => ({
           type: "function", name, description: tool.description, inputSchema: tool.parameters,
         })) }));
@@ -453,6 +523,7 @@ class CodexCliRunner implements OodaRunner {
       return await Promise.race([completion, ...(finished ? [] : [start()])]);
     } catch (err) {
       if (signal.aborted) return result(true);
+      if (err instanceof Error && tracker.toolCalls.length) Object.assign(err, { partialToolCalls: tracker.toolCalls });
       throw err;
     } finally {
       finished = true;

@@ -11,45 +11,50 @@ function parseConfigFlag(argv: string[]): string | undefined {
 async function main(): Promise<void> {
   const { config, configPath } = loadConfig(parseConfigFlag(process.argv.slice(2)));
   const daemon = new OodaDaemon(config, { configPath });
-  const bound = await daemon.start();
-
-  console.log(
-    JSON.stringify({
-      event: "ooda_daemon_started",
-      agent: config.agent.id,
-      backend: config.runtime.backend,
-      model: config.runtime.model,
-      configPath,
-      tools: daemon.tools.list().length,
-      apiPort: bound.apiPort,
-      apiSocket: bound.apiSocket,
-      pid: process.pid,
-    }),
-  );
-
   let shuttingDown = false;
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) return;
+  const shutdown = (signal: string) => {
+    if (shuttingDown) fatal("second shutdown signal", signal);
     shuttingDown = true;
     console.log(JSON.stringify({ event: "ooda_daemon_stopping", signal }));
-    await daemon.stop();
-    process.exit(0);
+    const timeout = setTimeout(() => fatal("shutdown timed out", signal), 15_000);
+    void daemon.stop().then(() => {
+      clearTimeout(timeout);
+      process.exit(0);
+    }, (error: unknown) => fatal("shutdown failed", error));
   };
 
-  process.on("SIGINT", () => void shutdown("SIGINT"));
-  process.on("SIGTERM", () => void shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("unhandledRejection", (error) => fatal("unhandled rejection", error));
+  process.on("uncaughtException", (error) => fatal("uncaught exception", error));
   process.on("SIGHUP", async () => {
     if (shuttingDown) return;
     try {
-      const { restartRequired } = await daemon.reloadConfig();
-      console.log(JSON.stringify({ event: "ooda_config_reloaded", restartRequired }));
+      const result = await daemon.reloadConfig();
+      console.log(JSON.stringify({ event: "ooda_config_reloaded", ...result }));
     } catch (err) {
       console.error("[config] reload failed:", err);
     }
   });
+
+  const bound = await daemon.start();
+  if (shuttingDown) return;
+  console.log(JSON.stringify({
+    event: "ooda_daemon_started",
+    agent: config.agent.id,
+    backend: config.runtime.backend,
+    model: config.runtime.model,
+    configPath,
+    tools: daemon.tools.list().length,
+    apiPort: bound.apiPort,
+    apiSocket: bound.apiSocket,
+    pid: process.pid,
+  }));
 }
 
-main().catch((err) => {
-  console.error("[ooda-harness] fatal startup error:", err);
+function fatal(reason: string, error: unknown): never {
+  console.error(`[ooda-harness] fatal: ${reason}:`, error);
   process.exit(1);
-});
+}
+
+main().catch((err) => fatal("startup failed", err));

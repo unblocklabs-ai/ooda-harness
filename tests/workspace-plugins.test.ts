@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { chromium, type Browser } from "playwright-core";
-import type { OodaRunner, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { ChildLifecycleEvent, EphemeralSessionEndedEvent, OodaHostContext, OodaRunner, OodaService, OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import browserPlugin from "@unblocklabs/ooda-browser";
 import { BrowserManager, installLinuxDesktopLauncher } from "../packages/ooda-browser/src/manager.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
@@ -65,6 +68,7 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   const pages = new Map<string, CdpPage>();
   class CdpPage extends EventEmitter {
     readonly id = String(pages.size + 1);
+    parent?: CdpPage;
     private currentUrl = "about:blank";
     url = () => this.currentUrl;
     title = async () => this.currentUrl;
@@ -72,12 +76,15 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     bringToFront = async () => {};
     setDefaultTimeout = () => {};
     isClosed = () => !pages.has(this.id);
+    opener = async () => this.parent?.isClosed() ? null : this.parent ?? null;
     close = async () => {
+      this.emit("closing");
       pages.delete(this.id);
       this.emit("close");
     };
   }
-  const chrome = {
+  let missTarget = false;
+  const chrome = Object.assign(new EventEmitter(), {
     pages: () => [...pages.values()],
     newPage: async () => {
       const page = new CdpPage();
@@ -85,16 +92,20 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
       return page;
     },
     newCDPSession: async (page: CdpPage) => ({
-      send: async () => ({ targetInfo: { targetId: page.id } }),
+      send: async () => {
+        if (missTarget && page.id === "1") throw new Error("Transient CDP target lookup failure");
+        return { targetInfo: { targetId: page.id } };
+      },
       detach: async () => {},
     }),
-  };
+  });
   t.mock.method(chromium, "connectOverCDP", async () => {
     const connection = new EventEmitter();
     let connected = true;
     return Object.assign(connection, {
       contexts: () => [chrome],
       isConnected: () => connected,
+      newBrowserCDPSession: async () => ({ send: async () => {}, detach: async () => {} }),
       close: async () => { connected = false; connection.emit("disconnected"); },
     }) as unknown as Browser;
   });
@@ -138,14 +149,329 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   }
   daemon = new OodaDaemon(cfg);
   await daemon.start();
+  missTarget = true;
+  await exec("session-a", { action: "start" });
+  assert.deepEqual(await exec("session-a", { action: "tabs" }), []);
+  missTarget = false;
   assert.deepEqual(await exec("session-a", { action: "tabs" }), [
     { targetId: first.targetId, url: "data:text/plain,A2", title: "data:text/plain,A2", active: true },
   ]);
+  const parent = pages.get(first.targetId);
+  assert.ok(parent);
+  const popup = new CdpPage();
+  popup.parent = parent;
+  parent.once("closing", () => {
+    pages.set(popup.id, popup);
+    chrome.emit("page", popup);
+  });
   await exec("session-a", { action: "stop" });
   assert.deepEqual(await exec("session-b", { action: "tabs" }), [
     { targetId: second.targetId, url: "data:text/plain,B", title: "data:text/plain,B", active: true },
   ]);
   assert.deepEqual(await exec("session-a", { action: "tabs" }), []);
+  assert.ok(popup.isClosed(), "a popup arriving during session teardown must not be orphaned");
+});
+
+test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async (t) => {
+  const { cfg, dir, context } = await fixture(t);
+  const profileDir = path.join(dir, "chrome");
+  const bundled = chromium.executablePath();
+  const systemChrome = existsSync(bundled) ? undefined : [
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+  ].find((candidate) => existsSync(candidate));
+  const launchOpts = {
+    timeout: 10_000,
+    ...(systemChrome ? { executablePath: systemChrome, args: ["--remote-debugging-port=0"] }
+      : { args: ["--remote-debugging-port=0", "--single-process", "--no-zygote"] }),
+  };
+  const chrome = await chromium.launchPersistentContext(profileDir, launchOpts);
+  // Leave dialogs for the CDP client under test, not the fixture's launcher connection.
+  chrome.on("dialog", () => {});
+  let arrive!: () => void;
+  const gateReached = new Promise<void>((resolve) => { arrive = resolve; });
+  let release!: () => void;
+  const releaseGate = new Promise<void>((resolve) => { release = resolve; });
+  const server = createServer(async (req, res) => {
+    if (req.url === "/gate") {
+      arrive();
+      await releaseGate;
+      res.end("released");
+    } else if (req.url === "/file") {
+      res.writeHead(200, { "content-disposition": 'attachment; filename="report.txt"' }).end("download contents");
+    } else if (req.url?.startsWith("/missing")) res.writeHead(404).end("missing");
+    else if (req.url === "/failed") req.socket.destroy();
+    else res.writeHead(200, { "content-type": "text/html" }).end(`
+      <main><h1>Fixture page ${req.url}</h1><p>Stable content before</p>
+      <button onclick="document.querySelector('output').textContent = 'clicked'">Count: clicks</button>
+      <output>untouched</output><p>Stable content after</p></main><footer>Outside scope</footer>
+      <button id="modal" onclick="document.querySelector('output').textContent = prompt('Name?', 'default')">Prompt</button>
+      <a href="/file">Download</a>
+      ${req.url === "/opens-popup" ? "<script>window.open('/popup')</script>" : ""}`);
+  }).listen(0, "127.0.0.1");
+  let daemon: OodaDaemon | undefined;
+  try {
+    await once(server, "listening");
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const base = `http://127.0.0.1:${addr.port}`;
+    const [port] = (await readFile(path.join(profileDir, "DevToolsActivePort"), "utf8")).split("\n");
+    cfg.plugins = [{ id: "ooda-browser", package: "@unblocklabs/ooda-browser", config: {
+      mode: "managed-main", profiles: { main: { cdpPort: Number(port), userDataDir: profileDir } },
+    } }];
+    daemon = new OodaDaemon(cfg);
+    await daemon.start();
+    const exec = async (session: string, params: Record<string, unknown>, signal?: AbortSignal) => {
+      assert.ok(daemon);
+      return text(await daemon.tools.execute("browser", params, { ...context(session), signal }));
+    };
+    const open = async (owner: string, route: string): Promise<string> =>
+      JSON.parse(await exec(owner, { action: "open", url: base + route })).targetId;
+    const refOf = (snapshot: string) => {
+      const match = /Count: clicks"'? \[ref=([^\]]+)\]/.exec(snapshot);
+      assert.ok(match, snapshot);
+      return match[1];
+    };
+    const poll = async <T>(read: () => Promise<T | undefined>): Promise<T> => {
+      const signal = AbortSignal.timeout(3000);
+      while (true) {
+        const value = await read();
+        if (value !== undefined) return value;
+        await delay(20, undefined, { signal });
+      }
+    };
+    const deadline = async <T>(operation: Promise<T>, message: string): Promise<T> => {
+      const timer = new AbortController();
+      try {
+        return await Promise.race([operation, delay(3000, undefined, { signal: timer.signal }).then(() => assert.fail(message))]);
+      } finally { timer.abort(); }
+    };
+
+    await t.test("only the latest scope authorizes refs, while diffs keep separate baselines", async () => {
+      const owner = "latest-snapshot";
+      const targetId = await open(owner, "/latest-snapshot");
+      const call = (action: string, extra: Record<string, unknown> = {}, signal?: AbortSignal) =>
+        exec(owner, { action, targetId, ...extra }, signal);
+      const click = (ref: string) => call("act", { request: { kind: "click", ref, timeoutMs: 0 } }, AbortSignal.timeout(4000));
+      const full = await call("snapshot");
+      assert.match(await call("snapshot", { selector: "footer" }), /Outside scope/);
+      await deadline(assert.rejects(click(refOf(full)), /stale browser ref/), "stale ref reached Playwright's locator wait");
+      await call("act", { request: { kind: "evaluate", fn: "() => { document.querySelector('footer').textContent = 'Updated footer'; }" } });
+      const footer = await call("snapshot", { selector: "footer", diff: true });
+      assert.match(footer, /^@@ /);
+      assert.match(footer, /\+.*Updated footer/);
+      assert.doesNotMatch(footer, /Count: clicks/);
+      const diff = await call("snapshot", { diff: true });
+      assert.match(diff, /^@@ /);
+      assert.match(diff, /\+.*Updated footer/);
+      assert.doesNotMatch(diff, /Count: clicks/);
+
+      const ref = refOf(await call("snapshot"));
+      await assert.rejects(call("snapshot", { selector: ":invalid-pseudo-for-snapshot" }), /pseudo|selector/i);
+      await deadline(assert.rejects(click(ref), /stale browser ref/), "failed snapshot left its predecessor's refs actionable");
+    });
+
+    await t.test("native refs bind to their owning tab, session, document, and connection; scoped diffs reset on navigation", async () => {
+      const first = await open("alice", "/one");
+      const second = await open("alice", "/two");
+      const snapshot = { action: "snapshot", selector: "main" };
+      const a = await exec("alice", { ...snapshot, targetId: first });
+      const b = await exec("alice", { action: "snapshot", targetId: second });
+      const ref = refOf(a);
+      assert.notEqual(refOf(b), ref);
+      assert.doesNotMatch(a, /Outside scope/);
+      const click = { action: "act", request: { kind: "click", ref, timeoutMs: 1000 } };
+      await assert.rejects(exec("alice", { ...click, targetId: second }), /different tab/);
+      await assert.rejects(exec("bob", click), /another session/);
+      await exec("alice", click); // Tab 2 is active; the ref must still click Tab 1.
+      assert.match(await exec("alice", { action: "text", targetId: first }), /clicked/);
+      assert.match(await exec("alice", { action: "text", targetId: second }), /untouched/);
+      const diff = await exec("alice", { ...snapshot, targetId: first, diff: true });
+      assert.match(diff, /^@@ /);
+      assert.match(diff, /\+.*clicked/);
+      assert.doesNotMatch(diff, /Stable content|Fixture page/);
+      await exec("alice", { action: "act", targetId: first, request: { kind: "evaluate", fn:
+        "() => { document.querySelector('h1').textContent = 'Updated heading'; document.querySelector('output').textContent = 'Updated output'; }" } });
+      const disjoint = await exec("alice", { ...snapshot, targetId: first, diff: true });
+      assert.match(disjoint, /\+.*Updated heading/);
+      assert.match(disjoint, /\+.*Updated output/);
+      assert.doesNotMatch(disjoint, /Stable content/);
+      await exec("alice", { action: "navigate", targetId: first, url: base + "/three" });
+      await assert.rejects(exec("alice", click), /stale browser ref/);
+      const full = await exec("alice", { ...snapshot, targetId: first, diff: true });
+      assert.match(full, /Fixture page \/three/);
+      assert.doesNotMatch(full, /^@@ /);
+      await daemon?.stop();
+      daemon = new OodaDaemon(cfg);
+      await daemon.start();
+      await assert.rejects(exec("alice", { ...click, request: { ...click.request, ref: refOf(full) } }), /stale browser ref/);
+    });
+
+    await t.test("queued abort never clicks; a slow tab does not block another session or same-tab work after cancellation", async () => {
+      const first = await open("queue-a", "/queue-a");
+      const second = await open("queue-b", "/queue-b");
+      const controller = new AbortController();
+      const running = exec("queue-a", { action: "act", targetId: first,
+        request: { kind: "evaluate", fn: "async () => (await fetch('/gate')).text()", timeoutMs: 0 } }, controller.signal);
+      void running.catch(() => undefined);
+      const queued = new AbortController();
+      try {
+        await deadline(gateReached, "the browser never reached the held response");
+        const pending = exec("queue-a", { action: "act", targetId: first,
+          request: { kind: "click", selector: "main button" } }, queued.signal);
+        const rejected = assert.rejects(pending, /cancel queued action/);
+        await delay(25);
+        queued.abort(new Error("cancel queued action"));
+        await deadline(rejected, "queued action did not reject promptly");
+        assert.match(await deadline(exec("queue-b", { action: "text", targetId: second }), "another session's tab was blocked"), /queue-b/);
+        controller.abort(new Error("interrupt running action"));
+        await assert.rejects(running, /interrupt running action/);
+        assert.match(await deadline(exec("queue-a", { action: "text", targetId: first }), "cancelled action still held the tab"), /untouched/);
+      } finally {
+        release();
+        controller.abort(new Error("interrupt running action"));
+        queued.abort(new Error("cancel queued action"));
+      }
+    });
+
+    await t.test("initial-navigation popups inherit ownership; unrelated tabs stay unowned", async () => {
+      const human = await chrome.newPage();
+      await human.goto(base + "/human");
+      await open("popups", "/opens-popup");
+      const tabs = () => exec("popups", { action: "tabs" }).then((value) => JSON.parse(value) as Array<{ url: string }>);
+      const owned = await poll(async () => {
+        const current = await tabs();
+        return current.some(({ url }) => url === base + "/popup") ? current : undefined;
+      });
+      assert.deepEqual(owned.map(({ url }) => url).sort(), [base + "/opens-popup", base + "/popup"]);
+      assert.deepEqual(JSON.parse(await exec("other", { action: "tabs" })), []);
+    });
+
+    await t.test("an owned modal can be resolved; downloads and request failures are observable", async () => {
+      const owner = "diagnostics";
+      const targetId = await open(owner, "/diagnostics");
+      const call = (action: string, extra: Record<string, unknown> = {}) => exec(owner, { action, targetId, ...extra });
+      await assert.rejects(call("act", { request: { kind: "click", selector: "#modal" } }), /dialog pending/);
+      const info = JSON.parse(await call("dialog"));
+      assert.deepEqual(info.dialog, { type: "prompt", message: "Name?", defaultValue: "default" });
+      await call("dialog", { accept: true, promptText: "answered" });
+      assert.match(await call("text"), /answered/);
+      await call("act", { request: { kind: "click", selector: 'a[href="/file"]' } });
+      const downloaded = await poll(async () => JSON.parse(await call("downloads"))[0]);
+      assert.equal(downloaded.path, path.join(dir, "browser-downloads", owner, "report.txt"), JSON.stringify(downloaded));
+      assert.equal(await readFile(downloaded.path, "utf8"), "download contents");
+      const since = Date.now() - 1;
+      await call("act", { request: { kind: "evaluate", fn: "() => Promise.allSettled([fetch('/missing?token=secret'), fetch('/failed')])" } });
+      const logs = JSON.parse(await call("console", { since })) as Array<{ type: string; url: string; method: string; status: number | null; failure: string | null; timestamp: number }>;
+      assert.ok(logs.some((entry) => entry.status === 404 && entry.url === base + "/missing" && entry.method === "GET"));
+      assert.ok(logs.some((entry) => entry.type === "requestfailed" && entry.url === base + "/failed" && entry.failure));
+      assert.deepEqual(JSON.parse(await call("console", { since: logs.at(-1)?.timestamp })), []);
+    });
+
+    await t.test("daemon shutdown dismisses a modal and interrupts a tab wait", async () => {
+      const waiting = await open("shutdown-wait", "/shutdown-wait");
+      const modal = await open("shutdown-modal", "/shutdown-modal");
+      const blocked = exec("shutdown-wait", { action: "act", targetId: waiting,
+        request: { kind: "wait", selector: "#never-visible", timeoutMs: 0 } });
+      const interrupted = assert.rejects(blocked, /shutting down|disconnected/);
+      void interrupted.catch(() => undefined);
+      await assert.rejects(exec("shutdown-modal", { action: "act", targetId: modal,
+        request: { kind: "click", selector: "#modal" } }), /dialog pending/);
+      const page = chrome.pages().find((candidate) => candidate.url() === base + "/shutdown-modal");
+      assert.ok(page);
+      assert.ok(daemon);
+      await deadline(daemon.stop(), "daemon shutdown waited for a browser action");
+      await interrupted;
+      assert.equal(await page.locator("output").innerText({ timeout: 1000 }), "");
+    });
+
+    await t.test("terminal SDK events reap both profiles and leave idle Slack tabs alone", async () => {
+      const secondProfile = path.join(dir, "chrome-secondary");
+      const secondary = await chromium.launchPersistentContext(secondProfile, launchOpts);
+      let service: OodaService | undefined;
+      try {
+        const [secondPort] = (await readFile(path.join(secondProfile, "DevToolsActivePort"), "utf8")).split("\n");
+        const stateDir = path.join(dir, "lifecycle");
+        await mkdir(stateDir);
+        const children = new Set<(ev: ChildLifecycleEvent) => void | Promise<void>>();
+        const ephemeral = new Set<(ev: EphemeralSessionEndedEvent) => void | Promise<void>>();
+        const host: Pick<OodaHostContext, "stateDir" | "pluginConfig" | "logger" | "children" | "onEphemeralSessionEnded" | "isSessionRunning"> = {
+          stateDir,
+          pluginConfig: { mode: "attach", profiles: {
+            main: { cdpUrl: `http://127.0.0.1:${port}`, userDataDir: profileDir },
+            secondary: { cdpUrl: `http://127.0.0.1:${secondPort}`, userDataDir: secondProfile },
+          } },
+          logger: { debug() {}, info() {}, warn: console.warn, error: console.error },
+          children: {
+            onEvent(listener) { children.add(listener); return () => children.delete(listener); },
+            setCardMessageId() {},
+          },
+          onEphemeralSessionEnded(listener) { ephemeral.add(listener); return () => ephemeral.delete(listener); },
+          isSessionRunning: () => false,
+        };
+        let tool: OodaTool | undefined;
+        await browserPlugin.register({
+          host: host as OodaHostContext, registerService: (value) => { service = value; },
+          registerTool: (value) => { tool = value; },
+          registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
+        });
+        assert.ok(service && tool);
+        await service.start();
+        const sessions = [
+          { ...context("child"), sessionKey: "subagent:child", lane: "subagent" },
+          { ...context("isolated-cron"), sessionKey: "cron:job:isolated", lane: "cron" },
+          { ...context("slack-idle"), sessionKey: "slack:channel:thread", lane: "user", principal: { medium: "slack", chatType: "channel" } },
+        ] satisfies ToolCallContext[];
+        for (const [profile, browser] of [["main", chrome], ["secondary", secondary]] as const) {
+          assert.ok(tool);
+          for (const session of sessions) {
+            text(await tool.execute({ action: "open", profile, url: `${base}/${session.sessionId}` }, session));
+            assert.ok(browser.pages().some((page) => page.url() === `${base}/${session.sessionId}`));
+          }
+        }
+        const child = {
+          runId: "child-run", childSessionId: sessions[0].sessionId, parentSessionId: sessions[2].sessionId,
+          label: "Child", task: "Test", runner: "test", model: null, status: "completed", medium: null,
+          channelId: null, threadId: null, cardMessageId: null, startedAt: 1, endedAt: 2, resultText: null, error: null,
+        } as const;
+        const expectClosed = async (owner: string) => {
+          await poll(async () => [chrome, secondary].every((browser) =>
+            browser.pages().every((page) => page.url() !== `${base}/${owner}`)) || undefined);
+          for (const browser of [chrome, secondary]) {
+            assert.ok(browser.pages().some((page) => page.url() === `${base}/slack-idle`));
+          }
+        };
+        for (const notify of children) void notify({ type: "ended", child });
+        await expectClosed("child");
+        for (const notify of ephemeral) void notify(sessions[1]);
+        await expectClosed("isolated-cron");
+
+        // This attach profile already has a download destination set by the fixture's client.
+        const human = await secondary.newPage();
+        await human.goto(`${base}/human-download`);
+        const [download] = await Promise.all([
+          human.waitForEvent("download", { timeout: 3000 }), human.getByRole("link", { name: "Download" }).click(),
+        ]);
+        assert.equal(await readFile(await download.path(), "utf8"), "download contents");
+        await service.stop();
+        service = undefined;
+        assert.equal(children.size + ephemeral.size, 0);
+      } finally {
+        try { await service?.stop(); }
+        finally { await secondary.close(); }
+      }
+    });
+  } finally {
+    release();
+    try { await daemon?.stop(); }
+    finally {
+      await chrome.close().catch(() => undefined);
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
 });
 
 test("compiled MCP plugin discovers tools over stdio, preserves the input schema and stops its child", async (t) => {
@@ -174,10 +500,10 @@ test("compiled MCP plugin discovers tools over stdio, preserves the input schema
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
-  const tool = daemon.tools.list().find((entry) => entry.name === "local.echo");
+  const tool = daemon.tools.list().find((entry) => entry.name === "local__echo");
   assert.ok(tool);
   assert.deepEqual(tool.parameters, { type: "object", properties: { text: { type: "string" } }, required: ["text"] });
-  const result = JSON.parse(text(await daemon.tools.execute("local.echo", { text: "hello MCP" }, context("session-a"))));
+  const result = JSON.parse(text(await daemon.tools.execute("local__echo", { text: "hello MCP" }, context("session-a"))));
   assert.equal(result.echoed, "hello MCP");
   assert.ok(Number.isInteger(result.pid));
   await daemon.stop();

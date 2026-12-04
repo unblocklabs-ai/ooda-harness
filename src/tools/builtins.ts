@@ -6,17 +6,24 @@ import type { HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
 interface ManagedProcess {
   id: string;
   command: string;
-  cwd: string;
   pid: number | undefined;
   startedAt: number;
   exitedAt: number | null;
   exitCode: number | null;
   output: string;
   child: ChildProcess;
+  closed: Promise<void>;
 }
 
-const processes = new Map<string, ManagedProcess>();
-let procSeq = 0;
+function signalProcess(rec: ManagedProcess, signal: NodeJS.Signals): void {
+  if (!rec.pid || rec.exitedAt !== null) return;
+  if (process.platform === "win32") {
+    rec.child.kill(signal);
+    return;
+  }
+  try { process.kill(-rec.pid, signal); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err; }
+}
 
 function failure(text: string): ToolExecutionResult {
   return { content: [{ type: "text", text }], isError: true };
@@ -45,114 +52,140 @@ function walkSkillFiles(dirs: string[]): Array<{ name: string; file: string; des
   return results;
 }
 
-export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
-  const processTool: HarnessTool = {
-    name: "process",
-    label: "Process Manager",
-    description:
-      "Start, poll, inspect logs, send stdin, list, or kill long-running background shell processes.",
-    parameters: {
-      type: "object", required: ["action"], properties: {
-        action: { type: "string", enum: ["start", "list", "log", "write", "kill"] },
-        id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
-        input: { type: "string" }, tailChars: { type: "number" },
-      },
-    },
-    async execute(params, ctx) {
-      const action = String(params.action);
-      if (action === "start") {
-        const command = String(params.command ?? "").trim();
-        if (!command) return failure("command is required");
-        const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
-        const cwd = givenCwd ? path.resolve(ctx.workspace, givenCwd) : ctx.workspace;
-        const id = `proc_${++procSeq}_${Date.now().toString(36)}`;
-        const child = spawn("bash", ["-lc", command], { cwd, env: process.env });
-        const rec: ManagedProcess = {
-          id,
-          command,
-          cwd,
-          pid: child.pid,
-          startedAt: Date.now(),
-          exitedAt: null,
-          exitCode: null,
-          output: "",
-          child,
-        };
-        const appendOutput = (text: string) => {
-          rec.output += text;
-          // Retention is measured in UTF-16 code units; zero keeps all output.
-          const max = cfg.tools.processRetentionChars;
-          if (max > 0 && rec.output.length > max) rec.output = rec.output.slice(-max);
-        };
-        child.stdout.setEncoding("utf8").on("data", appendOutput);
-        child.stderr.setEncoding("utf8").on("data", appendOutput);
-        const spawnError = new Promise<Error | undefined>((resolve) => {
-          child.once("spawn", () => resolve(undefined));
-          child.on("error", (err) => {
-            appendOutput(`\n[process] ${err.message}\n`);
-            resolve(err);
-          });
-        });
-        child.stdin?.on("error", (err) => appendOutput(`\n[stdin] ${err.message}\n`));
-        child.on("close", (code) => {
-          rec.exitedAt = Date.now();
-          rec.exitCode = code ?? -1;
-        });
-        const error = await spawnError;
-        if (error) return failure(`Process failed to start: ${error.message}`);
-        processes.set(id, rec);
-        return {
-          content: [{ type: "text", text: JSON.stringify({ id, pid: rec.pid, cwd, command }) }],
-          details: { id, pid: rec.pid },
-        };
-      }
-      if (action === "list") {
-        const list = Array.from(processes.values()).map((p) => ({
-          id: p.id,
-          pid: p.pid,
-          command: p.command,
-          running: p.exitedAt === null,
-          exitCode: p.exitCode,
-          startedAt: p.startedAt,
-        }));
-        return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
-      }
-      const id = String(params.id ?? "").trim();
-      const rec = processes.get(id);
-      if (!rec) {
-        return failure(`Process not found: ${id}`);
-      }
-      if (action === "log") {
-        const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
-          ? params.tailChars : 16_000;
-        const snippet = tail ? rec.output.slice(-tail) : rec.output;
-        return {
-          content: [
-            {
-              type: "text",
-              text: JSON.stringify(
-                { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet },
-                null,
-                2,
-              ),
-            },
-          ],
-        };
-      }
-      if (action === "write") {
-        const stdin = rec.child.stdin;
-        if (!stdin?.writable || rec.exitedAt !== null) return failure(`Process stdin is closed: ${id}`);
-        stdin.write(String(params.input ?? ""));
-        return { content: [{ type: "text", text: `Sent input to ${id}` }] };
-      }
-      if (action === "kill") {
-        rec.child.kill("SIGTERM");
-        return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }] };
-      }
-      return failure(`Unknown action: ${action}`);
-    },
-  };
+export class ProcessManager {
+  private readonly processes = new Map<string, ManagedProcess>();
+  private seq = 0;
+  private stopping = false;
 
+  async stop(): Promise<void> {
+    this.stopping = true;
+    await Promise.all([...this.processes.values()].map(async (rec) => {
+      signalProcess(rec, "SIGKILL");
+      await rec.closed;
+    }));
+    this.processes.clear();
+  }
+
+  tool(cfg: OodaConfig): HarnessTool {
+    const processes = this.processes;
+    return {
+      name: "process",
+      label: "Process Manager",
+      description:
+        "Start, poll, inspect logs, send stdin, list, or kill long-running background shell processes.",
+      parameters: {
+        type: "object", required: ["action"], properties: {
+          action: { type: "string", enum: ["start", "list", "log", "write", "kill"] },
+          id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
+          input: { type: "string" }, tailChars: { type: "number" },
+        },
+      },
+      execute: async (params, ctx) => {
+        const action = String(params.action);
+        if (action === "start") {
+          if (this.stopping) return failure("Process manager is stopping");
+          const command = String(params.command ?? "").trim();
+          if (!command) return failure("command is required");
+          const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
+          const cwd = givenCwd ? path.resolve(ctx.workspace, givenCwd) : ctx.workspace;
+          const id = `proc_${++this.seq}_${Date.now().toString(36)}`;
+          const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
+          const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+          const rec: ManagedProcess = {
+            id,
+            command,
+            pid: child.pid,
+            startedAt: Date.now(),
+            exitedAt: null,
+            exitCode: null,
+            output: "",
+            child,
+            closed,
+          };
+          const appendOutput = (text: string) => {
+            rec.output += text;
+            // Retention is measured in UTF-16 code units; zero keeps all output.
+            const max = cfg.tools.processRetentionChars;
+            if (max > 0 && rec.output.length > max) rec.output = rec.output.slice(-max);
+          };
+          child.stdout.setEncoding("utf8").on("data", appendOutput);
+          child.stderr.setEncoding("utf8").on("data", appendOutput);
+          const spawnError = new Promise<Error | undefined>((resolve) => {
+            child.once("spawn", () => resolve(undefined));
+            child.on("error", (err) => {
+              appendOutput(`\n[process] ${err.message}\n`);
+              resolve(err);
+            });
+          });
+          child.stdin?.on("error", (err) => appendOutput(`\n[stdin] ${err.message}\n`));
+          child.on("close", (code) => {
+            // A shell can exit while a redirected background descendant still owns its group.
+            try { signalProcess(rec, "SIGKILL"); }
+            catch (err) { appendOutput(`\n[process] ${String(err)}\n`); }
+            rec.exitedAt = Date.now();
+            rec.exitCode = code ?? -1;
+          });
+          processes.set(id, rec);
+          const error = await spawnError;
+          if (error) {
+            processes.delete(id);
+            return failure(`Process failed to start: ${error.message}`);
+          }
+          return {
+            content: [{ type: "text", text: JSON.stringify({ id, pid: rec.pid, cwd, command }) }],
+            details: { id, pid: rec.pid },
+          };
+        }
+        if (action === "list") {
+          const list = Array.from(processes.values()).map((p) => ({
+            id: p.id,
+            pid: p.pid,
+            command: p.command,
+            running: p.exitedAt === null,
+            exitCode: p.exitCode,
+            startedAt: p.startedAt,
+          }));
+          return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }] };
+        }
+        const id = String(params.id ?? "").trim();
+        const rec = processes.get(id);
+        if (!rec) {
+          return failure(`Process not found: ${id}`);
+        }
+        if (action === "log") {
+          const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
+            ? params.tailChars : 16_000;
+          const snippet = tail ? rec.output.slice(-tail) : rec.output;
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          };
+        }
+        if (action === "write") {
+          const stdin = rec.child.stdin;
+          if (!stdin?.writable || rec.exitedAt !== null) return failure(`Process stdin is closed: ${id}`);
+          stdin.write(String(params.input ?? ""));
+          return { content: [{ type: "text", text: `Sent input to ${id}` }] };
+        }
+        if (action === "kill") {
+          signalProcess(rec, "SIGTERM");
+          return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }] };
+        }
+        return failure(`Unknown action: ${action}`);
+      },
+    };
+  }
+}
+
+export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): HarnessTool[] {
   const webFetchTool: HarnessTool = {
     name: "web_fetch",
     label: "Web Fetch",
@@ -271,5 +304,5 @@ export function createBuiltinTools(cfg: OodaConfig): HarnessTool[] {
     },
   };
 
-  return [processTool, webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
+  return [processes.tool(cfg), webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
 }

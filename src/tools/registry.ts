@@ -1,4 +1,5 @@
 import type { OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import { Check } from "typebox/value";
 import { matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
 
@@ -22,6 +23,7 @@ export class ToolRegistry {
   }
 
   register(tool: RegisteredTool): void {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(tool.name)) throw new Error(`Invalid tool name: ${tool.name}`);
     if (this.tools.has(tool.name)) throw new Error(`Tool already registered: ${tool.name}`);
     this.tools.set(tool.name, tool);
   }
@@ -51,6 +53,7 @@ export class ToolRegistry {
       return failure(`Tool not available: ${name}`);
     }
     try {
+      if (!Check(tool.parameters, params)) return failure(`Invalid arguments for ${name}`);
       return await tool.execute(params, ctx);
     } catch (err) {
       return failure(`Tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`);

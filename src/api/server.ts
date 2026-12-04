@@ -1,23 +1,58 @@
 import fs from "node:fs";
 import http from "node:http";
-import type { ListenOptions } from "node:net";
+import { createConnection, type ListenOptions } from "node:net";
+import { dirname } from "node:path";
 import type { OodaEngine } from "../core/engine.ts";
+import type { CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
 import type { OodaConfig, Principal, ThinkingLevel } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
-  reloadConfig?(): Promise<{ restartRequired: string[] }>;
+  reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
+  runCron?: CronScheduler["runNow"];
 }
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
   return new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(options, () => {
-      server.off("error", reject);
+    const onError = (err: Error) => {
+      server.off("listening", onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off("error", onError);
       resolve();
-    });
+    };
+    server.once("error", onError);
+    server.once("listening", onListening);
+    server.listen(options);
   });
+}
+
+async function bindUnix(server: http.Server, path: string): Promise<void> {
+  try {
+    await bind(server, { path });
+    return;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+    const entry = fs.lstatSync(path, { throwIfNoEntry: false });
+    if (entry && !entry.isSocket()) throw err;
+    const stale = await new Promise<boolean>((resolve, reject) => {
+      const socket = createConnection(path);
+      socket.once("connect", () => { socket.destroy(); resolve(false); });
+      socket.once("error", (error: NodeJS.ErrnoException) => {
+        if (error.code === "ECONNREFUSED" || error.code === "ENOENT") resolve(true);
+        else reject(error);
+      });
+    });
+    if (!stale) throw err;
+    const current = fs.lstatSync(path, { throwIfNoEntry: false });
+    if (current) {
+      if (!entry || !current.isSocket() || current.ino !== entry.ino || current.dev !== entry.dev) throw err;
+      fs.unlinkSync(path);
+    }
+    await bind(server, { path });
+  }
 }
 
 export class LocalApiServer {
@@ -45,32 +80,32 @@ export class LocalApiServer {
       return { port: null, socketPath: null };
     }
 
-    const handler = (req: http.IncomingMessage, res: http.ServerResponse) => {
-      void this.handleRequest(req, res);
-    };
-
-    let boundPort: number | null = null;
-    if (this.cfg.api.port >= 0) {
-      this.httpServer = http.createServer(handler);
-      await bind(this.httpServer, { port: this.cfg.api.port, host: this.cfg.api.host });
-      const addr = this.httpServer.address();
-      boundPort = typeof addr === "object" && addr ? addr.port : this.cfg.api.port;
-    }
-
-    let boundSocket: string | null = null;
-    const socketPath = this.cfg.api.socketPath;
-    if (socketPath) {
-      this.unixServer = http.createServer(handler);
-      await bind(this.unixServer, { path: socketPath });
-      try {
-        fs.chmodSync(socketPath, 0o600);
-      } catch {
-        // Ignore chmod failure on platforms without Unix permissions.
+    try {
+      let boundPort: number | null = null;
+      if (this.cfg.api.port >= 0) {
+        this.httpServer = http.createServer((req, res) => void this.handleRequest(req, res, false));
+        await bind(this.httpServer, { port: this.cfg.api.port, host: this.cfg.api.host });
+        const addr = this.httpServer.address();
+        boundPort = typeof addr === "object" && addr ? addr.port : this.cfg.api.port;
       }
-      boundSocket = socketPath;
-    }
 
-    return { port: boundPort, socketPath: boundSocket };
+      const socketPath = this.cfg.api.socketPath;
+      if (socketPath) {
+        fs.mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
+        let ready = false;
+        this.unixServer = http.createServer((req, res) => {
+          if (!ready) req.destroy();
+          else void this.handleRequest(req, res, true);
+        });
+        await bindUnix(this.unixServer, socketPath);
+        if (process.platform !== "win32") fs.chmodSync(socketPath, 0o600);
+        ready = true;
+      }
+      return { port: boundPort, socketPath };
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
   }
 
   async stop(): Promise<void> {
@@ -85,9 +120,7 @@ export class LocalApiServer {
 
   private isAuthorized(req: http.IncomingMessage): boolean {
     const token = this.cfg.api.token?.trim();
-    if (!token) return true;
-    const auth = req.headers.authorization ?? "";
-    return auth === `Bearer ${token}`;
+    return Boolean(token) && req.headers.authorization === `Bearer ${token}`;
   }
 
   private async readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -112,15 +145,25 @@ export class LocalApiServer {
   private async handleRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
+    unix: boolean,
   ): Promise<void> {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
-      if (req.method === "GET" && url.pathname === "/healthz") {
+      if (req.headers.origin !== undefined) {
+        this.sendJson(res, 403, { error: "origin_not_allowed" });
+        return;
+      }
+      if (req.method === "POST" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+        this.sendJson(res, 415, { error: "application_json_required" });
+        return;
+      }
+      const readOnly = req.method === "GET";
+      if (readOnly && (url.pathname === "/health" || url.pathname === "/healthz")) {
         this.sendJson(res, 200, { ok: true, agent: this.cfg.agent.id, pid: process.pid });
         return;
       }
 
-      if (!this.isAuthorized(req)) {
+      if (!unix && !(readOnly && url.pathname === "/status") && !this.isAuthorized(req)) {
         this.sendJson(res, 401, { error: "unauthorized" });
         return;
       }
@@ -160,13 +203,16 @@ export class LocalApiServer {
 
       if (req.method === "POST" && url.pathname === "/v1/turns") {
         const body = await this.readJsonBody(req);
-        const prompt = String(body.prompt ?? "").trim();
-        if (!prompt) {
+        const cli = unix && body.lane === "cli";
+        const prompt = String(body.prompt ?? "");
+        if (!prompt.trim()) {
           this.sendJson(res, 400, { error: "prompt is required" });
           return;
         }
         const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
-        const principal: Principal = {
+        const principal: Principal = cli ? {
+          medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
+        } : {
           medium: "api",
           userId: body.userId ? String(body.userId) : undefined,
           userName: body.userName ? String(body.userName) : undefined,
@@ -176,8 +222,8 @@ export class LocalApiServer {
         };
         const result = await this.engine.runTurn({
           sessionKey,
-          lane: "api",
-          prompt,
+          lane: cli ? "cli" : "api",
+          prompt: cli ? prompt : prompt.trim(),
           principal,
           runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
           model: body.model ? String(body.model) : undefined,
@@ -186,6 +232,12 @@ export class LocalApiServer {
             : undefined,
         });
         this.sendJson(res, 200, result);
+        return;
+      }
+
+      if (unix && req.method === "POST" && url.pathname === "/v1/cron/run" && this.statusProvider?.runCron) {
+        const { jobId } = await this.readJsonBody(req);
+        this.sendJson(res, 200, await this.statusProvider.runCron(String(jobId ?? "")));
         return;
       }
 

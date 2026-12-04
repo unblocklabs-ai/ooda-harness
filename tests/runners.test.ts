@@ -4,15 +4,24 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import type { Principal, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
+import type { ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
+import otelPlugin from "@unblocklabs/ooda-otel";
+import claudePlugin from "@unblocklabs/ooda-runner-claude";
+import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig } from "../src/config.ts";
 import { buildSystemPrompt } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
+
+async function registerFixturePlugin(plugin: OodaPluginDefinition, host: Partial<OodaHostContext>,
+  registrations: Partial<Omit<OodaPluginApi, "host">>): Promise<void> {
+  await plugin.register({ host, ...registrations } as OodaPluginApi);
+}
 
 async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli", toolName = "lookup") {
   const dir = await mkdtemp(join(tmpdir(), "ooda-runners-test-"));
@@ -26,6 +35,11 @@ async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli
   }
   const daemon = new OodaDaemon(cfg, { localOnly: true });
   const { db, engine, tools, transcripts } = daemon;
+  t.after(async () => {
+    try { await daemon.stop(); } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
   const calls: ToolCallContext[] = [];
   tools.register({
     name: toolName, label: "Lookup", description: "Retrieve a value",
@@ -34,11 +48,6 @@ async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli
       calls.push(ctx);
       return { content: [{ type: "text", text: `${ctx.principal.userId}:${args.key}` }] };
     },
-  });
-  t.after(async () => {
-    try { await daemon.stop(); } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
   });
   const start = () => daemon.start();
   const command = async (script: string, filename = "mock.mjs") => {
@@ -211,7 +220,8 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, first.nativeHandleId);
   assert.deepEqual(events.filter((e) => e.type === "delta").map((e) => e.text), ["work", "test-user:claude"]);
   assert.ok(events.some((e) => e.type === "thinking" && e.text === "checking"));
-  assert.deepEqual(toolEvents(events), [["tool_start", "mcp__ooda__lookup", "c1"], ["tool_end", "mcp__ooda__lookup", "c1"]]);
+  assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "c1"], ["tool_end", "lookup", "c1"]]);
+  assert.deepEqual(first.toolCalls?.map((call) => call.toolName), ["lookup"]);
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
@@ -241,7 +251,8 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
 test("Claude interrupts an idle child with no core turn timeout", { timeout: 12_000 }, async (t) => {
   const { cfg, db, engine, start, command, dir } = await fixture(t, "claude-cli");
   cfg.runtime.timeoutSec = 0;
-  cfg.runtime.claudeCli.idleTimeoutSec = 3;
+  cfg.runtime.claudeCli.idleTimeoutSec = 12;
+  cfg.plugins[0].config = { idleTimeoutSec: 1 };
   cfg.runtime.claudeCli.command = await command(`
     import { writeFileSync } from 'node:fs';
     import { createInterface } from 'node:readline';
@@ -266,11 +277,91 @@ test("Claude interrupts an idle child with no core turn timeout", { timeout: 12_
     const result = await engine.runTurn({ sessionKey, prompt: "wait silently", principal });
     assert.equal(watchdogFired, false, "runner should interrupt the child before the test watchdog");
     assert.equal(result.aborted, true);
+    assert.equal("idleTimedOut" in result && result.idleTimedOut, true);
     assert.equal(await readFile(join(dir, "idle-prompt"), "utf8"), "received");
     assert.equal(await readFile(join(dir, "idle-interrupted"), "utf8"), "SIGINT");
   } finally {
     clearTimeout(watchdog);
   }
+});
+
+test("Claude applies the configured permission policy and pauses idle expiry during MCP execution", { timeout: 10_000 }, async (t) => {
+  const { command, dir } = await fixture(t, "claude-cli");
+  const executable = await command(String.raw`
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const args = process.argv.slice(2);
+    const arg = (flag) => args[args.indexOf(flag) + 1];
+    if (args.includes('--resume')) {
+      console.error('No conversation found with session ID: ' + arg('--resume'));
+      process.exit(1);
+    }
+    const { mcpServers: { ooda: bridge } } = JSON.parse(readFileSync(arg('--mcp-config'), 'utf8'));
+    const send = (event) => console.log(JSON.stringify(event));
+    const rpc = async (method, params) => {
+      const response = await fetch(bridge.url, {
+        method: 'POST', headers: { ...bridge.headers, 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      });
+      assert.equal(response.status, 200);
+      return (await response.json()).result;
+    };
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { type, request_id, message } = JSON.parse(line);
+      if (type === 'control_request') {
+        send({ type: 'control_response', response: { subtype: 'success', request_id } });
+        continue;
+      }
+      const scenario = message.content[0].text;
+      if (scenario === 'slow tool') {
+        const { tools: [tool] } = await rpc('tools/list');
+        send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'slow', name: 'mcp__ooda__' + tool.name, input: {} }] } });
+        const { content } = await rpc('tools/call', { name: tool.name, arguments: {} });
+        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'slow', content }] } });
+        assert.equal(content[0].text, 'tool finished');
+      }
+      if (scenario === 'idle disabled') await delay(1250);
+      send({ type: 'result', subtype: 'success', result: arg('--permission-mode') });
+    }
+  `);
+  const pluginConfig: Record<string, unknown> = { command: executable, idleTimeoutSec: 1 };
+  let runner!: OodaRunner;
+  await registerFixturePlugin(claudePlugin, {
+    workspace: dir, pluginConfig, defaults: { autoApproveRunnerPrompts: true, claudeIdleTimeoutSec: 5, thinkingLevel: "off" },
+    listTools: () => [{ name: "remote.slow", label: "Slow", description: "Slow tool", parameters: { type: "object" } }],
+    async executeTool(name) {
+      assert.equal(name, "remote.slow");
+      await delay(1250);
+      return { content: [{ type: "text", text: "tool finished" }] };
+    },
+    logger: console,
+  }, {
+    registerRunner(value: OodaRunner) { runner = value; },
+  });
+  t.after(() => runner.dispose());
+  const events: TurnEvent[] = [];
+  const req: RunnerTurnRequest = {
+    agentId: "agent", sessionId: "session", sessionKey: "session", conversationId: "conversation", runId: "run",
+    lane: "api", contextStrategy: "append", principal, prompt: "slow tool", idleTimeoutSec: 1,
+    systemPrompt: "", wakeContextBlocks: [], signal: t.signal, onEvent: (event) => events.push(event),
+  };
+  const result = await runner.runTurn(req);
+  assert.equal(result.aborted, undefined);
+  assert.equal(result.text, "bypassPermissions");
+  assert.deepEqual(result.toolCalls?.map((call) => call.toolName), ["remote.slow"]);
+  assert.deepEqual(toolEvents(events), [["tool_start", "remote.slow", "slow"], ["tool_end", "remote.slow", "slow"]]);
+
+  pluginConfig.idleTimeoutSec = 0;
+  assert.equal((await runner.runTurn({ ...req, prompt: "idle disabled", autoApproveRunnerPrompts: false })).text, "default");
+  for (const permissionMode of ["plan", "default"]) {
+    pluginConfig.permissionMode = permissionMode;
+    assert.equal((await runner.runTurn({ ...req, prompt: "restrictive" })).text, permissionMode);
+  }
+  pluginConfig.permissionMode = "bypassPermissions";
+  assert.equal((await runner.runTurn({ ...req, prompt: "restricted", autoApproveRunnerPrompts: false })).text, "default");
+  await assert.rejects(runner.runTurn({ ...req, nativeHandleId: "missing" }), { code: "MISSING_NATIVE_HANDLE" });
 });
 
 const codexScript = String.raw`
@@ -317,6 +408,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(initialized);
       assert.equal(params.threadId, threadId);
       assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nUpdated persona');
+      if (readFileSync('persisted-tool', 'utf8') === 'missing') {
+        send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } });
+        break;
+      }
       tool = readFileSync('persisted-tool', 'utf8');
       resumed = true;
       reply(id, { thread: { id: threadId } });
@@ -331,7 +426,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else if (input === 'disabled') {
         approve('approval-disabled', 'item/commandExecution/requestApproval');
       } else if (resumed) {
-        assert.equal(input, 'next');
+        assert.ok(input === 'next' || input === 'fail');
+        if (input === 'fail') responses = -1;
+        notify('item/agentMessage/delta', { itemId: 'narration', delta: 'Checking first' });
+        notify('thread/tokenUsage/updated', { tokenUsage: {
+          total: { inputTokens: 2500, outputTokens: 90, cachedInputTokens: 1800 },
+          last: { inputTokens: 100, outputTokens: 10, cachedInputTokens: 20 },
+        } });
         send({ id: 'resumedTool', method: 'item/tool/call', params: { threadId, turnId, callId: 'c2', tool, arguments: { key: 'resumed' } } });
       } else {
         assert.equal(input, 'lookup');
@@ -368,13 +469,25 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (id === 'approval-form' || id === 'approval-node-repl') assert.deepEqual(result, { action: 'accept', content: { confirm: true }, _meta: null });
         else if (id === 'approval-url' || id === 'approval-untrusted') assert.deepEqual(result, { action: 'decline', content: null, _meta: null });
         else assert.deepEqual(result, { decision: id === 'approval-command' || id === 'approval-file' ? 'accept' : 'decline' });
-        if (id === 'approval-disabled') complete('completed', [{ type: 'agentMessage', id: 'm', text: 'approval disabled' }]);
+        if (id === 'approval-disabled') {
+          notify('thread/tokenUsage/updated', { tokenUsage: { last: { outputTokens: 3 } } });
+          complete('completed', [{ type: 'agentMessage', id: 'm', text: 'approval disabled' }]);
+        }
         ++approvals;
         break;
       }
       if (id === 'resumedTool') {
         assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:resumed' }] });
-        complete('completed', [{ type: 'agentMessage', id: 'm', text: 'resumed' }]);
+        if (responses === -1) {
+          notify('error', { error: { message: 'failed after tool' } });
+          break;
+        }
+        notify('thread/tokenUsage/updated', { tokenUsage: {
+          total: { inputTokens: 2700, outputTokens: 120, cachedInputTokens: 1840 },
+          last: { inputTokens: 200, outputTokens: 30, cachedInputTokens: 40 },
+        } });
+        complete('completed', [{ type: 'agentMessage', id: 'narration', text: 'Checking first' },
+          { type: 'agentMessage', id: 'm', text: String.fromCharCode(96) + 'NO_REPLY' + String.fromCharCode(96) }]);
         break;
       }
       assert.ok(id === 'tool1' || id === 'retry1');
@@ -382,7 +495,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:codex' }] });
       if (++responses === 2) {
         assert.equal(approvals, 8);
-        notify('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 1200, outputTokens: 45, cachedInputTokens: 900 } } });
+        notify('thread/tokenUsage/updated', { tokenUsage: {
+          total: { inputTokens: 2400, outputTokens: 80, cachedInputTokens: 1780 },
+          last: { inputTokens: 1200, outputTokens: 45, cachedInputTokens: 900 },
+        } });
         notify('item/agentMessage/delta', { itemId: 'm', delta: result.contentItems[0].text });
         complete('completed', [{ type: 'agentMessage', id: 'm', text: 'checking test-user:codex' }]);
       }
@@ -390,12 +506,14 @@ for await (const line of createInterface({ input: process.stdin })) {
 }`;
 
 test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and interrupts", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, engine, calls, start, command, dir } = await fixture(t, "codex-cli", "remote.lookup");
+  const { cfg, db, engine, calls, start, command, dir } = await fixture(t, "codex-cli");
   cfg.runtime.codexCli.command = await command(codexScript);
   cfg.agent.systemPrompt = "test instructions";
   await writeFile(join(dir, "SOUL.md"), "Original persona");
   await start();
   const input = { sessionKey: "codex", principal };
+  const runner = engine.getRunner("codex-cli");
+  const runTurn = t.mock.method(runner, "runTurn");
   const events: TurnEvent[] = [];
   let steering: Promise<boolean> | undefined;
   const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
@@ -409,17 +527,23 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.equal(db.getBackendHandle(sessionId, "codex-cli")?.nativeHandleId, first.nativeHandleId);
   assert.deepEqual(events.filter((e) => e.type === "delta").map((e) => e.text), ["checking ", "test-user:codex"]);
   const toolName = await readFile(join(dir, "persisted-tool"), "utf8");
-  assert.deepEqual(toolEvents(events), [["tool_start", toolName, "c1"], ["tool_end", toolName, "c1"]]);
+  assert.equal(toolName, "lookup");
+  assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "c1"], ["tool_end", "lookup", "c1"]]);
+  assert.deepEqual(first.toolCalls?.map((call) => call.toolName), ["lookup"]);
+  assert.deepEqual(first.usage, { inputTokens: 2400, outputTokens: 80, cacheReadTokens: 1780 });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "c1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
-  assert.equal(resumed.text, "resumed");
+  assert.equal((await runTurn.mock.calls[1].result)?.noReply, true);
+  assert.deepEqual(resumed.usage, { inputTokens: 300, outputTokens: 40, cacheReadTokens: 60 });
   assert.equal(resumed.nativeHandleId, first.nativeHandleId);
   assert.equal(calls[1]?.runId, resumed.runId);
   cfg.permissions.autoApproveRunnerPrompts = false;
-  assert.equal((await engine.runTurn({ ...input, prompt: "disabled" })).text, "approval disabled");
+  const disabled = await engine.runTurn({ ...input, prompt: "disabled" });
+  assert.equal(disabled.text, "approval disabled");
+  assert.equal(disabled.usage?.outputTokens, 3);
   let aborting: Promise<boolean> | undefined;
   const aborted = await engine.runTurn({ ...input, prompt: "stop", onEvent(event) {
     if (event.type === "delta" && !aborting) aborting = engine.abort(sessionId);
@@ -427,10 +551,77 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.equal(await aborting, true);
   assert.equal(aborted.aborted, true);
   assert.equal(aborted.text, "interrupted over RPC");
+  await assert.rejects(engine.runTurn({ ...input, prompt: "fail" }), (error: unknown) => {
+    assert.ok(error instanceof Error && error.message === "failed after tool");
+    assert.ok("partialToolCalls" in error && Array.isArray(error.partialToolCalls));
+    assert.deepEqual(error.partialToolCalls.map(({ toolName, resultText }) => [toolName, resultText]), [["lookup", "test-user:resumed"]]);
+    return true;
+  });
+  await writeFile(join(dir, "persisted-tool"), "missing");
+  await assert.rejects(runner.runTurn({
+    ...input, agentId: cfg.agent.id, sessionId, runId: "resume-check", conversationId: "conversation",
+    lane: "api", contextStrategy: "append", prompt: "next", nativeHandleId: first.nativeHandleId,
+    systemPrompt: "test instructions\n\n## SOUL.md\n\nUpdated persona", wakeContextBlocks: [],
+  }), { code: "MISSING_NATIVE_HANDLE" });
+});
+
+test("Codex keeps fallback tool aliases on the app-server wire", { timeout: 5_000 }, async (t) => {
+  const { command, dir } = await fixture(t, "codex-cli");
+  const executable = await command(`
+    import assert from 'node:assert/strict';
+    import { createInterface } from 'node:readline';
+    const send = (msg) => console.log(JSON.stringify(msg));
+    const threadId = 'thread', turnId = 'turn';
+    let tool;
+    const call = (id, value) => send({ id, method: 'item/tool/call',
+      params: { threadId, turnId, callId: id, tool, arguments: { key: value } } });
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params, result } = JSON.parse(line);
+      if (method === 'initialize') send({ id, result: {} });
+      else if (method === 'thread/start') {
+        tool = params.dynamicTools[0].name;
+        assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
+        send({ id, result: { thread: { id: threadId } } });
+      } else if (method === 'turn/start') {
+        send({ id, result: { turn: { id: turnId, status: 'inProgress' } } });
+        call('invalid', 42);
+      } else if (id === 'invalid') {
+        assert.equal(result.success, false);
+        call('lookup', 'test');
+      } else if (id === 'lookup') {
+        assert.equal(result.success, true);
+        send({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } });
+      }
+    }
+  `);
+  let runner!: OodaRunner;
+  await registerFixturePlugin(codexPlugin, {
+    workspace: dir, pluginConfig: { command: executable },
+    defaults: { autoApproveRunnerPrompts: false, claudeIdleTimeoutSec: 0, thinkingLevel: "off" },
+    listTools: () => [{ name: "remote.lookup", label: "Lookup", description: "Remote lookup", parameters: {
+      type: "object", properties: { key: { type: "string" } }, required: ["key"],
+    } }],
+    async executeTool(name, args) {
+      assert.equal(name, "remote.lookup");
+      assert.deepEqual(args, { key: "test" });
+      return { content: [{ type: "text", text: "found" }] };
+    },
+  }, {
+    registerRunner(value: OodaRunner) { runner = value; },
+  });
+  t.after(() => runner.dispose());
+  const events: TurnEvent[] = [];
+  const result = await runner.runTurn({
+    agentId: "agent", sessionId: "session", sessionKey: "session", conversationId: "conversation", runId: "run",
+    lane: "api", contextStrategy: "append", principal, prompt: "lookup",
+    systemPrompt: "", wakeContextBlocks: [], signal: t.signal, onEvent: (event) => events.push(event),
+  });
+  assert.deepEqual(toolEvents(events), [["tool_start", "remote.lookup", "lookup"], ["tool_end", "remote.lookup", "lookup"]]);
+  assert.deepEqual(result.toolCalls?.map((call) => [call.toolName, call.resultText]), [["remote.lookup", "found"]]);
 });
 
 test("Codex ignores unsupported requests and notifications before the turn ID is known", { timeout: 10_000 }, async (t) => {
-  const { cfg, engine, start, command } = await fixture(t, "codex-cli");
+  const { cfg, engine, start, command } = await fixture(t, "codex-cli", "ooda_tool_lookup");
   cfg.runtime.codexCli.command = await command(`
     import assert from 'node:assert/strict';
     import { createInterface } from 'node:readline';
@@ -445,7 +636,10 @@ test("Codex ignores unsupported requests and notifications before the turn ID is
       switch (method) {
         case 'initialize': send({ id, result: {} }); break;
         case 'initialized': break;
-        case 'thread/start': send({ id, result: { thread: { id: threadId } } }); break;
+        case 'thread/start':
+          assert.ok(params.dynamicTools.some((tool) => tool.name === 'ooda_tool_lookup'));
+          send({ id, result: { thread: { id: threadId } } });
+          break;
         case 'turn/start': {
           const request = params.input[0].text === 'unsupported request';
           if (request) pending = id;
@@ -466,8 +660,64 @@ test("Codex ignores unsupported requests and notifications before the turn ID is
   }
 });
 
+test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", { timeout: 8_000 }, async (t) => {
+  const packets: Array<Array<{ name: string; parentSpanId?: string }>> = [];
+  const warnings: Array<{ message: string; meta?: Record<string, unknown> }> = [];
+  let notifyFirstExport!: () => void;
+  const firstExport = new Promise<void>((resolve) => { notifyFirstExport = resolve; });
+  const server = createServer(async (req, res) => {
+    req.setEncoding("utf8");
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    packets.push(JSON.parse(body).resourceSpans[0].scopeSpans[0].spans);
+    res.writeHead(503).end();
+    if (packets.length === 1) notifyFirstExport();
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  let sink!: ObservationSink;
+  await registerFixturePlugin(otelPlugin, {
+    agentId: "test-agent",
+    pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100 },
+    logger: { ...console, warn(message, meta) { warnings.push({ message, meta }); } },
+  }, {
+    registerObservationSink(value: ObservationSink) { sink = value; },
+  });
+  t.after(() => sink.dispose?.());
+  const turn = { kind: "turn", agentId: "agent", runId: "old-turn", sessionId: "parent", lane: "api" } as const;
+  const at = Date.now();
+  sink.offer({ ...turn, phase: "start", timestampMs: at });
+  sink.offer({ kind: "child_run", phase: "spawned", agentId: "agent", runId: "old-child",
+    childSessionId: "child", parentSessionId: "parent", label: "", timestampMs: at });
+  const action = { kind: "action", agentId: "agent", runId: turn.runId, sessionId: turn.sessionId,
+    toolName: "lookup", durationMs: 1, isError: false, disposition: "executed" } as const;
+  // Saturate the queue without completing the orphaned spans.
+  for (let i = 0; i < 2050; i++) sink.offer({ ...action, timestampMs: at });
+  await firstExport;
+
+  sink.offer({ ...action, timestampMs: Date.now() });
+  sink.offer({ ...turn, runId: "new-turn", sessionId: "child", phase: "start", timestampMs: Date.now() });
+  sink.offer({ ...turn, runId: "new-turn", sessionId: "child", phase: "end", timestampMs: Date.now() });
+  await sink.dispose?.();
+
+  assert.equal(packets.length, 2);
+  assert.deepEqual(packets[1].map((span) => [span.name, span.parentSpanId]),
+    [["ooda.tool", undefined], ["ooda.turn", undefined]]);
+  assert.deepEqual(warnings.map(({ meta }) => meta), [
+    { droppedSpans: 2052, queueDrops: 2, orphanedSpans: 2, failedExports: 1, error: "HTTP 503" },
+  ]);
+});
+
 test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh situated frame", { timeout: 15_000 }, async (t) => {
-  const { cfg, db, engine, calls, start, command, dir, transcripts } = await fixture(t, "pi");
+  const { cfg, db, engine, calls, start, command, dir, transcripts, tools } = await fixture(t, "pi");
   for (const id of ["ooda-runner-codex", "ooda-runner-claude"]) cfg.plugins.push({ id, package: `@unblocklabs/${id}` });
   cfg.runtime.codexCli.command = await command(`
     import assert from 'node:assert/strict';
@@ -519,7 +769,10 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
     };
     const thought = { type: "reasoning", id: "rs_1", summary: [{ type: "summary_text", text: "need lookup" }] };
     const tool = { type: "function_call", id: "fc_1", call_id: "call_1", name: "lookup", arguments: '{"key":"pi"}', status: "completed" };
-    const output = attempt === 1 ? [thought, tool] : [message];
+    const userMessage = (JSON.parse(body).input as Array<{ role?: string }>).findLast(({ role }) => role === "user");
+    const output = attempt === 1 ? [thought, tool] : JSON.stringify(userMessage)?.includes("trigger an external abort") ? [{
+      ...tool, id: "fc_abort", call_id: "call_abort", name: "abort_gate", arguments: "{}",
+    }] : [message];
     res.writeHead(200, { "content-type": "text/event-stream" });
     const event = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     event("response.created", { response: { id: `resp_${attempt}`, status: "in_progress" } });
@@ -628,4 +881,24 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /first prompt|second prompt|branched prompt|turn-local context/);
   assert.ok((await readdir(dir, { recursive: true })).every((file) => !file.endsWith(".jsonl")));
   assert.equal(fleetFetches, 1);
+
+  const controller = new AbortController();
+  const steered: boolean[] = [];
+  tools.register({
+    name: "abort_gate", label: "Abort gate", description: "Abort while a steer is waiting for this tool",
+    parameters: { type: "object" },
+    async execute(_, { sessionId }) {
+      const pi = engine.getRunner("pi");
+      steered.push(await pi.steer(sessionId, "discard this undelivered steering"));
+      controller.abort();
+      steered.push(await pi.steer(sessionId, "reject steering after abort"));
+      return { content: [] };
+    },
+  });
+  const aborted = await engine.runTurn({ ...input, sessionKey: "abort", prompt: "trigger an external abort", signal: controller.signal });
+  assert.equal(aborted.aborted, true);
+  assert.deepEqual(steered, [true, false]);
+  assert.doesNotMatch(JSON.stringify(transcripts.readActiveBranch(aborted.sessionId)), /discard this undelivered steering|reject steering after abort/);
+  await engine.runTurn({ ...input, sessionKey: "abort", prompt: "clean next turn" });
+  assert.doesNotMatch(wire.at(-1)?.body ?? "", /discard this undelivered steering|reject steering after abort/);
 });

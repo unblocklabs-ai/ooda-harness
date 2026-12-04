@@ -26,7 +26,7 @@ export interface CustomProviderConfig {
 export interface ClaudeCliConfig {
   command: string;
   model: string;
-  permissionMode: string;
+  permissionMode: string | null;
   idleTimeoutSec: number;
   configDir: string | null;
   extraArgs?: string[];
@@ -99,7 +99,7 @@ export interface OodaConfig {
     stateDir: string;
     skillsDirs: string[];
     systemPrompt: string;
-    bootstrapFiles: Array<{ path: string; privateOnly?: boolean }>;
+    bootstrapFiles: Array<{ path: string; privateOnly?: boolean; lanes?: TurnLane[] }>;
     fleetPromptUrl: string | null;
     timezone: string;
   };
@@ -176,7 +176,7 @@ export interface CronRunRecord {
   jobId: string;
   startedAt: number;
   endedAt: number | null;
-  status: "running" | "ok" | "error" | "skipped";
+  status: "running" | "ok" | "error" | "skipped" | "interrupted";
   summary: string | null;
   error: string | null;
   sessionId: string | null;

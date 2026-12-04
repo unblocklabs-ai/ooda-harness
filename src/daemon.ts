@@ -17,7 +17,7 @@ import { StateDb } from "./store/db.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
 import { SubagentManager } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools } from "./subagents/tools.ts";
-import { createBuiltinTools } from "./tools/builtins.ts";
+import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig } from "./types.ts";
@@ -29,6 +29,7 @@ export interface OodaDaemonOptions {
 
 type Reload = NonNullable<OodaService["onConfigReload"]>;
 type Bound = { apiPort: number | null; apiSocket: string | null };
+type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
 
 export class OodaDaemon {
   readonly cfg: OodaConfig;
@@ -43,6 +44,8 @@ export class OodaDaemon {
 
   private readonly options: OodaDaemonOptions;
   private readonly closeEventTools: () => void;
+  private readonly processes = new ProcessManager();
+  private releaseLock?: () => void;
   private readonly mediums = new Map<string, OodaMedium>();
   private readonly services = new Map<string, OodaService>();
   private readonly cleanups: (() => Promise<void>)[] = [];
@@ -61,18 +64,19 @@ export class OodaDaemon {
     this.db = new StateDb(path.join(cfg.agent.stateDir, "ooda.db"), this.bus);
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
     this.tools = new ToolRegistry(cfg);
-    this.engine = new OodaEngine(cfg, this.db, this.transcripts, this.tools, this.bus);
+    this.engine = new OodaEngine(cfg, this.db, this.transcripts, this.tools);
     this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
-    this.tools.registerMany(createBuiltinTools(cfg));
+    this.tools.registerMany(createBuiltinTools(cfg, this.processes));
     const l2 = createEventTools(this.db.dbPath);
     this.closeEventTools = l2.close;
     this.tools.registerMany(l2.tools);
     this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
-    this.cron = new CronScheduler(cfg, this.db, this.engine, this.bus, (job, run, text) => this.deliverCron(job, run, text));
+    this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus);
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
+      runCron: (id) => this.cron.runNow(id),
       getExtraStatus: () => ({
         toolsRegistered: this.tools.list().length,
         mediums: [...this.mediums.keys()],
@@ -124,13 +128,11 @@ export class OodaDaemon {
     this.db.recordOutboundIntent({ ...receipt, status: "committed", platformReceipt: message });
   }
 
-  private resolvedPluginConfig(plugin: PluginConfig): Record<string, unknown> {
+  private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {
     // Preserve legacy CLI settings only for the matching runner plugin.
-    const runtime = this.cfg.runtime;
     const runnerConfig = plugin.id === "ooda-runner-claude" ? runtime.claudeCli
       : plugin.id === "ooda-runner-codex" ? runtime.codexCli : {};
-    const current = this.cfg.plugins.find((item) => item.id === plugin.id);
-    return structuredClone({ ...runnerConfig, ...current?.config });
+    return structuredClone({ ...runnerConfig, ...plugin.config });
   }
 
   private pluginApi(plugin: PluginConfig): OodaPluginApi {
@@ -160,13 +162,15 @@ export class OodaDaemon {
         provider: cfg.runtime.provider, model: cfg.runtime.model, thinkingLevel: cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, claudeIdleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
       }; },
-      get pluginConfig() { return daemon.resolvedPluginConfig(plugin); },
+      get pluginConfig() { return daemon.resolvedPluginConfig(cfg.plugins.find((item) => item.id === plugin.id) ?? plugin); },
       logger, transcripts: this.transcripts.pluginView(),
       children: {
         onEvent: (listener) => this.bus.on("child.lifecycle", (event) => listener(structuredClone(event))),
         setCardMessageId: (id, messageId) => this.db.setChildCardMessageId(id, messageId),
       },
       commitIngress: (input) => engine.commitIngress(input),
+      listPendingIngress: (mediumId, opts) => this.db.listPendingIngress(mediumId, opts),
+      onEphemeralSessionEnded: (listener) => this.bus.on("session.ephemeralEnded", (event) => listener({ ...event })),
       dispatchTurn: (input) => engine.dispatchTurn(input),
       isSessionRunning: (id) => engine.isRunning(id),
       steerSession: (id, text) => engine.steer(id, text),
@@ -195,14 +199,14 @@ export class OodaDaemon {
     };
   }
 
-  reloadConfig(): Promise<{ restartRequired: string[] }> {
+  reloadConfig(): Promise<ReloadResult> {
     if (this.stopPromise) return Promise.reject(new Error("Daemon closed"));
     const reload = this.reloadTail.then(() => this.applyReload());
     this.reloadTail = reload.catch(() => {});
     return reload;
   }
 
-  private async applyReload(): Promise<{ restartRequired: string[] }> {
+  private async applyReload(): Promise<ReloadResult> {
     const { configPath } = this.options;
     if (!configPath) throw new Error("No config file was configured for this daemon");
     const { config: next } = loadConfig(configPath, { required: true });
@@ -220,15 +224,28 @@ export class OodaDaemon {
     };
     const restartRequired = (Object.keys(applied) as (keyof OodaConfig)[])
       .filter((section) => !isDeepStrictEqual(applied[section], next[section]));
-    Object.assign(cfg, applied);
-    for (const plugin of plugins) {
-      for (const listener of this.reloadHandlers.get(plugin.id) ?? []) {
-        try { await listener(this.resolvedPluginConfig(plugin)); }
-        catch (err) { console.warn(`[reload:${plugin.id}]`, err); }
+    const reloaded: string[] = [];
+    const failedPlugins: string[] = [];
+    for (const [i, plugin] of plugins.entries()) {
+      const handlers = this.reloadHandlers.get(plugin.id);
+      if (!handlers?.size) continue;
+      const previous = this.resolvedPluginConfig(cfg.plugins[i]);
+      const updated = this.resolvedPluginConfig(plugin, next.runtime);
+      if (isDeepStrictEqual(previous, updated)) continue;
+      try {
+        for (const listener of handlers) await listener(structuredClone(updated));
+        reloaded.push(plugin.id);
+      } catch (err) {
+        plugins[i] = cfg.plugins[i];
+        if (plugin.id === "ooda-runner-claude") applied.runtime = { ...applied.runtime, claudeCli: cfg.runtime.claudeCli };
+        if (plugin.id === "ooda-runner-codex") applied.runtime = { ...applied.runtime, codexCli: cfg.runtime.codexCli };
+        failedPlugins.push(plugin.id);
+        console.warn(`[reload:${plugin.id}]`, err);
       }
     }
+    Object.assign(cfg, applied);
     this.watchConfig();
-    return { restartRequired };
+    return { reloaded, restartRequired, failedPlugins };
   }
 
   private watchConfig(): void {
@@ -274,6 +291,8 @@ export class OodaDaemon {
   }
 
   private async boot(): Promise<Bound> {
+    this.releaseLock = this.db.acquireDaemonLock();
+    this.db.sweepInterruptedOnBoot();
     const dir = this.options.configPath ? path.dirname(this.options.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
       if (plugin.enabled !== false) await loadPlugin(plugin, dir, this.pluginApi(plugin));
@@ -304,12 +323,13 @@ export class OodaDaemon {
     this.closeConfigWatcher();
     await this.reloadTail;
     this.cron.stop();
-    await Promise.allSettled([this.api.stop(), this.subagents.dispose(), this.engine.dispose(), this.cron.drain()]);
+    await Promise.allSettled([this.api.stop(), this.subagents.dispose(), this.engine.dispose(), this.cron.drain(), this.processes.stop()]);
     for (const stop of this.cleanups.reverse()) {
       try { await stop(); } catch (err) { console.warn("[plugin stop]", err); }
     }
     this.closeEventTools();
     this.transcripts.close();
-    this.db.close();
+    try { this.releaseLock?.(); }
+    finally { this.db.close(); }
   }
 }

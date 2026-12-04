@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
+import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal } from "./types.ts";
 
 export function expandHome(input: string): string {
@@ -86,7 +87,7 @@ export function defaultConfig(): OodaConfig {
       claudeCli: {
         command: "claude",
         model: "claude-opus-5-5",
-        permissionMode: "default",
+        permissionMode: null,
         idleTimeoutSec: 600,
         configDir: null,
       },
@@ -149,6 +150,8 @@ export function resolveConfigPath(explicit?: string): string {
 const strings = Type.Array(Type.String());
 const nullableString = Type.Union([Type.String(), Type.Null()]);
 const contextStrategy = Type.Union([Type.Literal("append"), Type.Literal("situated")]);
+export const defaultBootstrapLanes: readonly TurnLane[] = ["user", "heartbeat", "cron", "api", "cli"];
+const turnLane = Type.Union([...defaultBootstrapLanes, "subagent"].map((lane) => Type.Literal(lane)));
 const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const reloadableSchemas = {
@@ -159,7 +162,9 @@ const reloadableSchemas = {
   agent: Type.Object({
     id: nonempty, name: nonempty, workspace: nonempty, stateDir: nonempty, timezone: nonempty,
     systemPrompt: Type.String(), fleetPromptUrl: nullableString, skillsDirs: strings,
-    bootstrapFiles: Type.Array(Type.Object({ path: Type.String({ minLength: 1 }), privateOnly: Type.Optional(Type.Boolean()) })),
+    bootstrapFiles: Type.Array(Type.Object({
+      path: Type.String({ minLength: 1 }), privateOnly: Type.Optional(Type.Boolean()), lanes: Type.Optional(Type.Array(turnLane)),
+    })),
   }),
   runtime: Type.Object({
     backend: nonempty,
@@ -186,7 +191,7 @@ const reloadableSchemas = {
       })),
     })),
     claudeCli: Type.Object({
-      command: Type.String(), model: Type.String(), permissionMode: Type.String(), idleTimeoutSec: Type.Number({ minimum: 0 }),
+      command: Type.String(), model: Type.String(), permissionMode: nullableString, idleTimeoutSec: Type.Number({ minimum: 0 }),
       configDir: nullableString, extraArgs: Type.Optional(strings),
     }),
     codexCli: Type.Object({
@@ -241,6 +246,7 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);
   }
   if (!["127.0.0.1", "::1", "localhost"].includes(cfg.api.host)) throw new Error("API host must be loopback");
+  cfg.api.token = cfg.api.token.trim();
   if (new Set(cfg.plugins.map(({ id }) => id)).size !== cfg.plugins.length) throw new Error("Duplicate plugin id");
   for (const { path: file } of cfg.agent.bootstrapFiles) {
     if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
@@ -265,14 +271,11 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
 }
 
 export function ensureHarnessDirs(cfg: OodaConfig): void {
+  fs.mkdirSync(cfg.agent.stateDir, { recursive: true, mode: 0o700 });
   const dirs = [
     cfg.agent.workspace,
-    cfg.agent.stateDir,
     ...cfg.agent.skillsDirs,
   ];
-  if (cfg.api.socketPath) {
-    dirs.push(path.dirname(cfg.api.socketPath));
-  }
   for (const d of dirs) {
     fs.mkdirSync(d, { recursive: true });
   }

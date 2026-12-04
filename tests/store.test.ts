@@ -5,7 +5,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
-import type { IngestMessageInput, RunnerTurnRequest, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { IngestMessageInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
@@ -42,17 +42,33 @@ test("ingress is durable and deduped across connections; a rolled-back claim can
 
   assert.throws(() => db.commitIngress(ingress, "unknown-parent"), /FOREIGN KEY/);
   assert.equal(reader.getSessionByKey(ingress.sessionKey), null);
-  const accepted = other.commitIngress(ingress);
+  const recoveryMeta = { envelope: { timestamp: "1.0" } };
+  const attachments = [{ name: "brief.txt", localPath: "/tmp/brief.txt" }];
+  const accepted = other.commitIngress({ ...ingress, recoveryMeta, attachments, displayText: "display only" });
   assert.equal(accepted.accepted, true);
   assert.deepEqual(db.commitIngress({ ...ingress, sessionKey: "wrong-key" }), { ...accepted, accepted: false });
   assert.equal(reader.getSessionByKey("wrong-key"), null);
   const branch = reader.readActiveBranch(accepted.sessionId);
-  assert.equal(branch?.events[0].payload.text, ingress.prompt);
+  assert.equal(branch?.events[0].payload.text, "display only");
   assert.equal(branch?.events[0].occurredAt, 100);
   assert.equal(branch?.events[0].senderName, "Ada");
   assert.equal(branch?.conversation.accountId, "work");
   assert.equal(branch?.conversation.threadId, "100.0");
   assert.deepEqual(reader.listSessions({ limit: 1, lane: "user", medium: "example-chat" }), [branch?.session]);
+  const next = db.commitIngress({ ...ingress, eventKey: "msg-2" });
+  db.commitIngress({ ...ingress, eventKey: "msg-other", sessionKey: "other", principal: { ...ingress.principal, accountId: "personal" } });
+  const queued = db.listPendingIngress("example-chat", { accountId: "work" });
+  assert.deepEqual(queued.map(({ eventId }) => eventId), [accepted.eventId, next.eventId]);
+  assert.deepEqual(queued[0], {
+    eventId: accepted.eventId, sessionId: accepted.sessionId, conversationId: accepted.conversationId,
+    seq: accepted.seq, sessionKey: ingress.sessionKey, prompt: ingress.prompt,
+    principal: { ...ingress.principal, trustTier: "external_untrusted" }, occurredAt: 100, recoveryMeta, attachments,
+  });
+  assert.ok(accepted.eventId);
+  assert.equal(other.claimIngressDispatch(accepted.eventId, "winner"), true);
+  assert.equal(db.claimIngressDispatch(accepted.eventId, "loser"), false);
+  assert.deepEqual(db.listPendingIngress("example-chat", { accountId: "work" }).map(({ eventId }) => eventId), [next.eventId]);
+  assert.deepEqual(db.listPendingIngress("unrelated"), []);
 });
 
 test("visible cursors page the selected branch, skip hidden events and reset after a rewrite", (t) => {
@@ -96,13 +112,16 @@ test("visible cursors page the selected branch, skip hidden events and reset aft
 
 test("a failure committing canonical output rolls back the Pi entry delta", (t) => {
   const { db, reader } = fixture(t);
-  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const { sessionId, conversationId, eventId } = db.commitIngress(ingress);
+  assert.ok(eventId);
+  assert.equal(db.claimIngressDispatch(eventId, "atomic-test"), true);
   const hinted: string[] = [];
   t.after(reader.onCommitted(({ eventId }) => { hinted.push(eventId); }));
-  const req: RunnerTurnRequest = {
+  const req: TurnCommitRequest = {
     sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
     agentId: "test-agent", runId: "atomic-test", lane: "user", contextStrategy: "append",
     systemPrompt: "", wakeContextBlocks: [],
+    commitContext: { rewriteGeneration: "0", ingressEventId: eventId, representedEventIds: [] },
   };
   assert.throws(() => db.finishTurn(req, {
     runId: req.runId, sessionId, text: "not committed", model: "test-model", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
@@ -116,31 +135,44 @@ test("a failure committing canonical output rolls back the Pi entry delta", (t) 
   assert.equal(db.loadPiSession(sessionId), null);
   assert.equal(db.getBackendHandle(sessionId, "pi"), null);
   assert.deepEqual(hinted, []);
+  const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+  t.after(() => sql.close());
+  const status = () => sql.prepare("SELECT status FROM ingress_dispatches WHERE event_id = ?").get(eventId)?.status;
+  assert.equal(status(), "dispatched");
   assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map((event) => event.payload.text), [ingress.prompt]);
+  const settledStatuses: string[] = [];
+  t.after(reader.onCommitted(() => { settledStatuses.push(String(status())); }));
+  db.finishTurn(req, {
+    runId: req.runId, sessionId, text: "committed", model: "test-model", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
+  });
+  assert.equal(settledStatuses.at(-1), "settled");
 });
 
-test("resume coverage cannot skip a concurrent ingress or survive a branch rewrite", (t) => {
+test("queued ingress preserves existing prefixes, but a new handle cannot cover unseen input", (t) => {
   const { db, reader } = fixture(t);
   const first = db.commitIngress(ingress);
   const { sessionId, conversationId } = first;
-  const finish = (runner: string, throughSeq: number, runId: string) => {
+  assert.ok(first.eventId);
+  const eventId = first.eventId;
+  const finish = (runner: string, runId: string) => {
     const req: TurnCommitRequest = {
       sessionId, conversationId, runId, sessionKey: ingress.sessionKey, prompt: ingress.prompt,
       principal: ingress.principal, agentId: "test-agent", lane: "user", contextStrategy: "append",
-      systemPrompt: "", wakeContextBlocks: [], commitContext: { rewriteGeneration: "0", throughSeq },
+      systemPrompt: "", wakeContextBlocks: [], commitContext: { rewriteGeneration: "0", ingressEventId: eventId, representedEventIds: [] },
     };
     db.finishTurn(req, { runId, sessionId, runner, text: runId, nativeHandleId: runner, model: "test-model", durationMs: 0 });
   };
-  finish("claude-cli", first.seq!, "claude output");
+  finish("claude-cli", "claude output");
   const queued = db.commitIngress({ ...ingress, eventKey: "msg-2", prompt: "queued", principal: { ...ingress.principal, messageId: "2" } });
-  finish("codex-cli", first.seq!, "codex output");
+  finish("codex-cli", "codex output");
   assert.equal(db.getBackendHandle(sessionId, "codex-cli"), null);
   assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, "claude-cli");
   assert.equal(reader.findActiveIngress(sessionId, "reformatted", { ...ingress.principal, messageId: "2" })?.seq, queued.seq);
   assert.ok(queued.eventId && queued.seq);
   db.setActiveLeaf(sessionId, queued.eventId);
-  assert.throws(() => finish("codex-cli", queued.seq!, "stale output"), /branch changed/);
+  assert.throws(() => finish("codex-cli", "stale output"), /branch changed/);
   assert.equal(db.getBackendHandle(sessionId, "claude-cli"), null);
+  assert.equal(db.getBackendHandle(sessionId, "codex-cli"), null);
   assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), [ingress.prompt, "claude output", "queued"]);
 });
 
@@ -186,19 +218,31 @@ test("L2 tools read canonical metadata, ranked FTS and verbatim ranges without a
   const select = "/* aggregate */ SELECT c.medium, COUNT(*) AS n FROM conversations c JOIN sessions s USING (conversation_id) JOIN events e USING (session_id);";
   assert.deepEqual((await exec("events_query", { sql: select })).details?.rows, [{ medium: "example-chat", n: 2 }]);
   assert.deepEqual((await exec("events_query", { sql: "SELECT 'a;b' AS text" })).details?.rows, [{ text: "a;b" }]);
+  assert.deepEqual((await exec("events_query", { sql: "SELECT 'sqlite_version' AS label" })).details?.rows, [{ label: "sqlite_version" }]);
   for (const sql of [
     "UPDATE events SET payload_json = '{}'",
     "PRAGMA query_only = OFF",
     "ATTACH DATABASE ':memory:' AS other",
     "SELECT 1; DELETE FROM events",
     "SELECT * FROM main.[pi_entries]",
+    "SELECT * FROM sqlite_master",
     "SELECT * FROM pragma_table_info('events')",
   ]) {
     const result = await exec("events_query", { sql });
     assert.equal(result.isError, true, sql);
     assert.match(result.content[0].type === "text" ? result.content[0].text : "", /Only a single SELECT|SQL may only read/);
   }
+  assert.equal((await exec("events_query", { sql: "SELECT * FROM main.'pi_entries'" })).isError, true);
   assert.deepEqual((await exec("events_query", { sql: select })).details?.rows, [{ medium: "example-chat", n: 2 }]);
+});
+
+test("visible transcript pages retain image metadata without inline image bytes", (t) => {
+  const { db, reader } = fixture(t);
+  const data = Buffer.alloc(512 * 1024).toString("base64");
+  const { sessionId } = db.commitIngress({ ...ingress, images: [{ mimeType: "image/png", data }] });
+  const page = reader.readVisibleDelta({ sessionId });
+  assert.equal(page.status, "ok");
+  assert.deepEqual(page.events[0]?.payload.images, [{ mimeType: "image/png", bytes: 512 * 1024, omitted: true }]);
 });
 
 test("opening an old pilot database refuses migration without discarding it", (t) => {
@@ -219,13 +263,15 @@ test("an existing globally unique session key can be reused after archiving with
   const legacy = new DatabaseSync(dbPath);
   try {
     legacy.exec(schema.replace("session_key TEXT NOT NULL", "session_key TEXT UNIQUE NOT NULL"));
-    legacy.exec(`DROP INDEX IF EXISTS idx_sessions_active_key;
+    legacy.exec(`DROP TABLE ingress_dispatches;
+      DROP INDEX IF EXISTS idx_sessions_active_key;
       INSERT INTO conversations (conversation_id, medium, chat_type, created_at, updated_at)
         VALUES ('legacy-conversation', 'example-chat', 'channel', 0, 0);
       INSERT INTO sessions (session_id, session_key, conversation_id, lane, created_at, updated_at)
         VALUES ('legacy-session', 'chat', 'legacy-conversation', 'user', 0, 0);
       INSERT INTO events (event_id, session_id, seq, kind, role, trust_tier, payload_json, visibility_json, searchable_text, occurred_at, observed_at)
         VALUES ('legacy-event', 'legacy-session', 1, 'user', 'user', 'external_untrusted', '{"text":"keep me"}', '{}', 'keep me', 0, 0);
+      INSERT INTO backend_handles VALUES ('legacy-session', 'pi', 'legacy-handle', 1, 0, 0);
       UPDATE sessions SET active_leaf_event_id = 'legacy-event', status = 'archived' WHERE session_id = 'legacy-session';`);
   } finally {
     legacy.close();
@@ -237,4 +283,6 @@ test("an existing globally unique session key can be reused after archiving with
   const newer = db.commitIngress(ingress);
   assert.equal(reader.getSessionByKey(ingress.sessionKey)?.sessionId, newer.sessionId);
   assert.equal(reader.readActiveBranch("legacy-session")?.events[0].payload.text, "keep me");
+  assert.equal(db.getBackendHandle("legacy-session", "pi"), null);
+  assert.deepEqual(db.listPendingIngress("example-chat").map(({ eventId }) => eventId), [newer.eventId]);
 });

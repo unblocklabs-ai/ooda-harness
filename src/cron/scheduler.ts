@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import { Cron } from "croner";
 import type { OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
+import { isSilentSentinel } from "../core/sentinels.ts";
 import type { StateDb } from "../store/db.ts";
 import type { CronJob, CronRunRecord, OodaConfig, Principal } from "../types.ts";
 
@@ -20,8 +21,13 @@ interface CommandResult {
   signal: NodeJS.Signals | null;
 }
 type RunResult = CronRunRecord & { command?: CommandResult };
+type ClaimedSlot = { run: RunResult; nextRunAt: number | null };
 
 const heartbeatId = "builtin:heartbeat";
+
+function newRun(jobId: string, startedAt = Date.now()): RunResult {
+  return { id: randomUUID(), jobId, startedAt, endedAt: null, status: "running", summary: null, error: null, sessionId: null };
+}
 
 function intervalMs(expr: string): number {
   const match = /^(\d+(?:\.\d+)?)([smh])?$/i.exec(expr);
@@ -78,25 +84,25 @@ export class CronScheduler {
   private readonly commandAbort = new AbortController();
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setTimeout>;
+  private readonly bus?: HarnessEventBus;
 
   constructor(
     cfg: OodaConfig,
     db: StateDb,
     engine: OodaEngine,
-    bus: HarnessEventBus,
     deliverToChannel?: Deliver,
+    bus?: HarnessEventBus,
   ) {
     this.cfg = cfg;
     this.db = db;
     this.engine = engine;
-    this.bus = bus;
     this.deliverToChannel = deliverToChannel;
+    this.bus = bus;
   }
 
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
   private readonly engine: OodaEngine;
-  private readonly bus: HarnessEventBus;
   private readonly deliverToChannel?: Deliver;
 
   start(): void {
@@ -168,14 +174,11 @@ export class CronScheduler {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
     }
     this.db.upsertCronJob(job);
-    this.reconcile();
     return job;
   }
 
   removeJob(id: string): boolean {
-    if (!this.db.deleteCronJob(id)) return false;
-    this.reconcile();
-    return true;
+    return this.db.deleteCronJob(id);
   }
 
   async runNow(jobId: string, principal?: Principal): Promise<RunResult> {
@@ -184,15 +187,20 @@ export class CronScheduler {
     return this.track(job, principal);
   }
 
-  private reconcile(): void {
-    this.bus.emit("cron.reconciled", { jobs: this.listJobs() });
-  }
-
   private poll(): void {
     const now = Date.now();
     for (const job of this.listJobs(false)) {
       if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.id)) {
-        void this.track(job).catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
+        try {
+          const run = newRun(job.id, now);
+          const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
+          if (this.db.claimCronSlot(job, run, nextRunAt)) {
+            void this.track(job, undefined, undefined, { run, nextRunAt })
+              .catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
+          }
+        } catch (err) {
+          console.error(`[cron] ${job.id}:`, err);
+        }
       }
     }
   }
@@ -216,22 +224,20 @@ export class CronScheduler {
     }, Math.min(Math.max(1, due - Date.now()), 2_147_483_647)); // Node timer range
   }
 
-  private track(job: CronJob, principal?: Principal, heartbeatFile?: string): Promise<RunResult> {
-    const promise = this.execute(job, principal, heartbeatFile);
+  private track(job: CronJob, principal?: Principal, heartbeatFile?: string, slot?: ClaimedSlot): Promise<RunResult> {
+    const promise = this.execute(job, principal, heartbeatFile, slot);
     this.operations.add(promise);
     void promise.then(() => this.operations.delete(promise), () => this.operations.delete(promise));
     return promise;
   }
 
-  private async execute(job: CronJob, principal?: Principal, heartbeatFile = "HEARTBEAT.md"): Promise<RunResult> {
+  private async execute(job: CronJob, principal?: Principal, heartbeatFile = "HEARTBEAT.md", slot?: ClaimedSlot): Promise<RunResult> {
     if (this.runningJobs.has(job.id)) throw new Error(`Cron job is already running: ${job.id}`);
     this.runningJobs.add(job.id);
     try {
-      const run: RunResult = {
-        id: randomUUID(), jobId: job.id, startedAt: Date.now(), endedAt: null,
-        status: "running", summary: null, error: null, sessionId: null,
-      };
-      this.db.recordCronRun(run);
+      const run = slot?.run ?? newRun(job.id);
+      if (!slot) this.db.recordCronRun(run); // Manual runs and heartbeat do not consume a persisted slot.
+      const isolatedKey = job.sessionTarget === "isolated" ? `cron:${job.id}:${run.id}` : undefined;
       try {
         let output = "";
         let commandError: string | undefined;
@@ -251,8 +257,8 @@ export class CronScheduler {
             run.summary = "No heartbeat instructions";
           } else {
             const target = job.sessionTarget;
-            const sessionKey = target === "isolated" ? `cron:${job.id}:${run.id}`
-              : target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.sessionKey ?? target;
+            const sessionKey = isolatedKey ??
+              (target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.sessionKey ?? target);
             const source: Principal = principal ?? {
               medium: job.payloadKind === "heartbeat" ? "heartbeat" : "cron",
               userId: job.createdBy ?? undefined, chatType: "internal",
@@ -273,7 +279,7 @@ export class CronScheduler {
         }
         if (run.status !== "skipped") {
           run.error = commandError ?? null;
-          if (job.deliveryMode === "announce" && job.deliveryChannel && !noReply && output.trim() && output.trim() !== "HEARTBEAT_OK") {
+          if (job.deliveryMode === "announce" && job.deliveryChannel && !noReply && output.trim() && !isSilentSentinel(output, "HEARTBEAT_OK")) {
             await this.deliverToChannel?.(job, run, output);
           }
           run.status = commandError ? "error" : "ok";
@@ -284,19 +290,13 @@ export class CronScheduler {
         run.error = run.error ? `${run.error}; delivery failed: ${message}` : message;
       }
       run.endedAt = Date.now();
-      this.db.recordCronRun(run);
-      const current = this.getJob(job.id);
-      if (current && current.createdAt === job.createdAt) {
-        if (sameSchedule(current, job) && current.enabled) {
-          if (current.scheduleKind === "at") {
-            if (run.status === "ok") current.enabled = false;
-            current.nextRunAt = null; // A one-shot failure can be retried explicitly, never on every poll.
-          } else if (current.nextRunAt !== null && current.nextRunAt <= run.endedAt) {
-            current.nextRunAt = nextRun(current, run.endedAt);
-          }
-        }
-        this.db.upsertCronJob({ ...current, lastRunAt: run.startedAt, lastStatus: run.status, lastError: run.error });
-        this.reconcile();
+      if (isolatedKey) run.sessionId ??= this.db.getSessionByKey(isolatedKey)?.sessionId ?? null;
+      const next = slot?.nextRunAt;
+      const skip = next != null && next <= run.endedAt
+        ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
+      this.db.finishCronRun(run, job, skip);
+      if (isolatedKey && run.sessionId) {
+        this.bus?.emit("session.ephemeralEnded", { sessionId: run.sessionId, sessionKey: isolatedKey, lane: "cron" });
       }
       return run;
     } finally {

@@ -10,7 +10,7 @@
  */
 
 export const SDK_API_VERSION = 1 as const;
-export const SDK_MINOR_VERSION = 0 as const;
+export const SDK_MINOR_VERSION = 1 as const;
 
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
 
@@ -460,6 +460,27 @@ export interface IngestMessageInput {
   principal: Principal;
   occurredAt?: number;
   title?: string;
+  /** Optional opaque medium-owned recovery metadata persisted with queued ingress (SDK 1.1). */
+  recoveryMeta?: Record<string, unknown>;
+}
+
+export interface PendingIngressDispatch {
+  eventId: string;
+  sessionId: string;
+  sessionKey: string;
+  conversationId: string;
+  seq: number;
+  prompt: string;
+  principal: Principal;
+  attachments?: InboundAttachment[];
+  recoveryMeta?: Record<string, unknown>;
+  occurredAt: number;
+}
+
+export interface EphemeralSessionEndedEvent {
+  sessionId: string;
+  sessionKey: string;
+  lane: TurnLane;
 }
 
 export interface IngestCommitReceipt {
@@ -604,6 +625,12 @@ export interface OodaHostContext {
     status: "in_flight" | "committed" | "failed" | "unknown";
     platformReceipt?: Record<string, unknown> | null;
   }): void;
+
+  /** List queued, never-started ingress dispatches owned by a medium for crash recovery (SDK 1.1). */
+  listPendingIngress?(mediumId: string, opts?: { accountId?: string }): PendingIngressDispatch[];
+
+  /** Subscribe to terminal completion of ephemeral runs (subagents & isolated cron runs) for resource cleanup (SDK 1.1). */
+  onEphemeralSessionEnded?(listener: (ev: EphemeralSessionEndedEvent) => void | Promise<void>): () => void;
 
 }
 

@@ -53,8 +53,15 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
   return { content, isError: response.isError === true };
 }
 
-function wrapTool(client: Client, namespace: string, remote: RemoteTool): OodaTool {
-  const name = namespace ? `${namespace}.${remote.name}` : remote.name;
+function wireName(namespace: string, remote: string): string {
+  const safe = (part: string) => part.replace(/[^A-Za-z0-9_-]/g, "_");
+  const tool = safe(remote) || "_";
+  const prefix = safe(namespace).slice(0, Math.max(31, 62 - tool.length));
+  return prefix ? `${prefix}__${tool.slice(0, 62 - prefix.length)}` : tool.slice(0, 64);
+}
+
+function wrapTool(getClient: () => Promise<Client>, namespace: string, remote: RemoteTool): OodaTool {
+  const name = wireName(namespace, remote.name);
   return {
     name,
     label: remote.title || name,
@@ -63,6 +70,8 @@ function wrapTool(client: Client, namespace: string, remote: RemoteTool): OodaTo
     // opaque objects. Keep the wire schema intact instead of reconstructing it.
     parameters: remote.inputSchema as JsonSchemaObject,
     async execute(params, ctx) {
+      ctx.signal?.throwIfAborted();
+      const client = await getClient();
       const response = await client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
       return convertResult(response);
     },
@@ -73,7 +82,7 @@ class McpManager {
   private readonly api: OodaPluginApi;
   private readonly servers: Record<string, unknown>;
   private readonly startupTimeoutMs: number;
-  private readonly connections = new Map<Client, string>();
+  private readonly connections = new Map<string, { client: Client; ready: Promise<Client> }>();
   private readonly closing = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
   private starting?: Promise<void>;
@@ -91,23 +100,30 @@ class McpManager {
 
   start(): Promise<void> {
     if (this.shutdown.signal.aborted) return Promise.resolve();
-    return this.starting ??= Promise.all(Object.entries(this.servers)
-      .map(([namespace, server]) => this.connect(namespace, server))).then(() => undefined);
+    return this.starting ??= Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
+      try {
+        if (configObject(input).enabled !== false) await this.connect(namespace, true);
+      } catch (err) { this.warn(namespace, err); }
+    })).then(() => undefined);
   }
 
-  private close(client: Client, label: string): void {
-    this.connections.delete(client);
+  private warn(namespace: string, error: unknown): void {
+    if (!this.shutdown.signal.aborted) {
+      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  private close(namespace: string, client: Client): void {
+    if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
     const closing = client.close().catch((error: unknown) => {
-      this.api.host.logger.warn(`[mcp:${label}] shutdown failed`, { error: String(error) });
+      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] shutdown failed`, { error: String(error) });
     }).finally(() => { this.closing.delete(closing); });
     this.closing.add(closing);
   }
 
-  private async discover(client: Client, transport: ReturnType<typeof transportFor>, namespace: string, signal: AbortSignal): Promise<OodaTool[]> {
+  private async discover(client: Client, namespace: string, signal: AbortSignal): Promise<OodaTool[]> {
     // Zero disables our total deadline; the MCP SDK still has its own per-request timeout.
     const options = { timeout: this.startupTimeoutMs || undefined };
-    await client.connect(transport, options);
-    signal.throwIfAborted();
     if (!client.getServerCapabilities()?.tools) return [];
     const tools: OodaTool[] = [];
     const seen = new Set<string>();
@@ -115,7 +131,7 @@ class McpManager {
     do {
       const page = await client.listTools({ cursor }, options);
       signal.throwIfAborted();
-      tools.push(...page.tools.map((tool) => wrapTool(client, namespace, tool)));
+      tools.push(...page.tools.map((tool) => wrapTool(() => this.connect(namespace), namespace, tool)));
       cursor = page.nextCursor;
       if (cursor !== undefined) {
         if (seen.has(cursor)) throw new Error("listTools returned a repeated pagination cursor");
@@ -125,45 +141,52 @@ class McpManager {
     return tools;
   }
 
-  private async connect(namespace: string, input: unknown): Promise<void> {
-    const label = namespace || "unnamed";
+  private connect(namespace: string, discover = false): Promise<Client> {
+    this.shutdown.signal.throwIfAborted();
+    const existing = this.connections.get(namespace);
+    if (existing) return existing.ready;
     const client = new Client({ name: "ooda-harness", version: "0.1.0" });
-    const warn = (error: unknown) => {
-      if (!this.shutdown.signal.aborted) {
-        this.api.host.logger.warn(`[mcp:${label}] ${error instanceof Error ? error.message : String(error)}`);
-      }
+    client.onclose = () => {
+      if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
     };
-    client.onclose = () => { this.connections.delete(client); };
+    const ready = Promise.resolve().then(() => this.open(client, namespace, discover));
+    this.connections.set(namespace, { client, ready });
+    return ready;
+  }
+
+  private async open(client: Client, namespace: string, discover: boolean): Promise<Client> {
     const deadline = new AbortController();
     const signal = AbortSignal.any([this.shutdown.signal, deadline.signal]);
     const timeout = this.startupTimeoutMs;
     const timer = timeout > 0 ? setTimeout(() => deadline.abort(new Error(`MCP startup timed out after ${timeout} ms`)), timeout) : undefined;
     try {
-      const server = configObject(input);
-      if (server.enabled === false) return;
-      const transport = transportFor(server);
       signal.throwIfAborted();
-      this.connections.set(client, label);
+      const transport = transportFor(configObject(this.servers[namespace]));
       // The transport startup and initialized notification are not covered by MCP request timeouts.
       const tools = await Promise.race([
-        this.discover(client, transport, namespace, signal),
+        (async () => {
+          await client.connect(transport, { timeout: timeout || undefined });
+          signal.throwIfAborted();
+          return discover ? this.discover(client, namespace, signal) : [];
+        })(),
         new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true })),
       ]);
       signal.throwIfAborted();
-      client.onerror = warn;
-      if (!this.connections.has(client)) return;
+      if (this.connections.get(namespace)?.client !== client) throw new Error("MCP connection closed during startup");
+      client.onerror = (error) => this.warn(namespace, error);
       const registered = new Set(this.api.host.listTools().map((tool) => tool.name));
       for (const tool of tools) {
         if (registered.has(tool.name)) {
-          warn(`tool name already registered: ${tool.name}`);
+          this.warn(namespace, `tool name already registered: ${tool.name}`);
           continue;
         }
         this.api.registerTool(tool);
         registered.add(tool.name);
       }
+      return client;
     } catch (error) {
-      warn(error);
-      this.close(client, label);
+      this.close(namespace, client);
+      throw error;
     } finally {
       clearTimeout(timer);
       deadline.abort();
@@ -177,7 +200,8 @@ class McpManager {
   private async shutdownClients(): Promise<void> {
     this.shutdown.abort();
     await this.starting;
-    for (const [client, label] of this.connections) this.close(client, label);
+    await Promise.allSettled([...this.connections.values()].map(({ ready }) => ready));
+    for (const [namespace, { client }] of this.connections) this.close(namespace, client);
     await Promise.all(this.closing);
   }
 }

@@ -1,5 +1,4 @@
 import { Type, type Static, type TObject } from "typebox";
-import { Check } from "typebox/value";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
@@ -21,8 +20,7 @@ function tool<T extends TObject>(
   return {
     name, label: name, description, parameters: toolParameters(parameters),
     async execute(raw, ctx) {
-      const params = omitBlankOptionalStrings(raw, parameters.required);
-      if (!Check(parameters, params)) return fail(`Invalid arguments for ${name}`);
+      const params = omitBlankOptionalStrings(raw, parameters.required) as Static<T>;
       return execute(params, ctx);
     },
   };
@@ -63,14 +61,14 @@ export function createSubagentAndSessionTools(
       if (action === "list") return result({ children: subagents.list(ctx.sessionId) });
       if (action === "wait" && !runId) {
         const children = subagents.list(ctx.sessionId);
-        return result({ children: await Promise.all(children.map((child) => subagents.wait(child.runId, timeoutMs, ctx.signal))) });
+        return result({ children: await Promise.all(children.map((child) => subagents.wait(child.runId, timeoutMs, ctx.signal, ctx.sessionId))) });
       }
       if (!runId) return fail("runId is required");
       const child = subagents.get(runId);
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
       switch (action) {
         case "status": return result({ child });
-        case "wait": return result({ child: await subagents.wait(runId, timeoutMs, ctx.signal) });
+        case "wait": return result({ child: await subagents.wait(runId, timeoutMs, ctx.signal, ctx.sessionId) });
         case "steer": return text?.trim() && await subagents.steer(runId, text)
           ? result({ steered: true }) : fail("Steering requires a running child and nonempty text");
         case "kill": return await subagents.kill(runId) ? result({ killed: true }) : fail("Child is not running");
@@ -86,8 +84,8 @@ export function createSubagentAndSessionTools(
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
-      const events = db.readActiveBranch(session.sessionId)?.events ?? [];
-      return result({ sessionId: session.sessionId, entries: events.slice(-(params.limit ?? 50)) });
+      const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? 50 })?.events ?? [];
+      return result({ sessionId: session.sessionId, entries: events });
     }),
     tool("sessions_send", "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
@@ -108,20 +106,12 @@ export function createSubagentAndSessionTools(
       });
       return result({ sessionId: session.sessionId, status: "queued" });
     }),
-    tool("sessions_search", "Search session metadata and canonical events by case-insensitive text.", Type.Object({
+    tool("sessions_search", "Search session metadata and active transcript text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,
     }), async ({ query, channel, limit = 20 }) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return fail("query is required");
-      const results: Array<{ session: SessionRecord; matchedMetadata: boolean; entries: unknown[] }> = [];
-      for (const session of db.listSessions({ medium: channel })) {
-        const matchedMetadata = Object.values(session).some((value) => typeof value === "string" && value.toLowerCase().includes(needle));
-        const entries = db.readActiveBranch(session.sessionId)?.events ?? [];
-        const matches = entries.filter(({ payload }) => JSON.stringify(payload).toLowerCase().includes(needle));
-        if (matchedMetadata || matches.length) results.push({ session, matchedMetadata, entries: matches });
-        if (results.length === limit) break;
-      }
-      return result({ results });
+      return result({ results: db.searchSessions(needle, channel, limit) });
     }),
     tool("session_status", "Inspect a session's backend, model, active state, and child count.", Type.Object(targetFields),
       async (params, ctx) => {

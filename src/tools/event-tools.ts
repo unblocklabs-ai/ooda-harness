@@ -5,7 +5,7 @@ import { mapEvent, openReadOnly } from "../store/records.ts";
 const publicTables = new Set(["conversations", "sessions", "events", "events_fts"]);
 const sqlTokens = /--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\p{L}\p{N}_$\u0080-\uFFFF]+|[^\s]/gu;
 
-function validateQuery(db: DatabaseSync, sql: string): void {
+function validateQuery(db: DatabaseSync, sql: string): { sql: string; literals: string[] } {
   if (sql.includes("\0")) throw new Error("SQL cannot contain a NUL byte");
   const tokens = (sql.match(sqlTokens) ?? []).filter((token) => !token.startsWith("--") && !token.startsWith("/*"));
   if (tokens.shift()?.toLowerCase() !== "select") throw new Error("Only a single SELECT is permitted");
@@ -16,15 +16,29 @@ function validateQuery(db: DatabaseSync, sql: string): void {
   // virtual tables, and PRAGMA table-valued functions outside the L2 surface.
   const privateObjects = new Set(db.prepare("SELECT lower(name) AS name FROM sqlite_schema WHERE type IN ('table', 'view')")
     .all().map((row) => String(row.name)).filter((name) => !publicTables.has(name)));
+  const literalTokens = new Set<string>();
   for (const token of tokens) {
     const quote = token[0];
     const word = (quote === "[" ? token.slice(1, -1)
       : quote === "'" || quote === '"' || quote === "`" ? token.slice(1, -1).replaceAll(quote + quote, quote)
       : token).toLowerCase();
     if (privateObjects.has(word) || /^(sqlite_|pragma_)/.test(word) || word === "dbstat" || word === "fts5vocab") {
+      // SQLite can reinterpret single-quoted strings as identifiers in FROM.
+      // Bind these values so they are only legal as expressions.
+      if (quote === "'") {
+        literalTokens.add(token);
+        continue;
+      }
       throw new Error("SQL may only read conversations, sessions, events, and events_fts");
     }
   }
+  const literals: string[] = [];
+  const rewritten = literalTokens.size ? sql.replace(sqlTokens, (token) => {
+    if (!literalTokens.has(token)) return token;
+    literals.push(token.slice(1, -1).replaceAll("''", "'"));
+    return "?";
+  }) : sql;
+  return { sql: rewritten, literals };
 }
 
 function success(value: Record<string, unknown>): ToolExecutionResult {
@@ -73,9 +87,9 @@ function tool(
   };
 }
 
-function queryRows(statement: StatementSync, limit: number) {
+function queryRows(statement: StatementSync, limit: number, literals: string[]) {
   const rows = [];
-  for (const row of statement.iterate()) {
+  for (const row of statement.iterate(...literals)) {
     if (limit && rows.length >= limit) return { rows, hasMore: true };
     rows.push({ ...row });
   }
@@ -120,9 +134,8 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
       }),
     tool("events_query", "Query events", "Run one read-only SELECT over conversations, sessions, events, or events_fts.",
       { sql: string, limit }, ["sql"], (params) => {
-        const sql = stringParam(params, "sql");
-        validateQuery(db, sql);
-        return queryRows(db.prepare(sql), intParam(params, "limit", 0, 200));
+        const { sql, literals } = validateQuery(db, stringParam(params, "sql"));
+        return queryRows(db.prepare(sql), intParam(params, "limit", 0, 200), literals);
       }),
   ];
   return { tools, close: () => db.close() };

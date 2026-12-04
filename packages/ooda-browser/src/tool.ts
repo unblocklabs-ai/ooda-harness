@@ -1,9 +1,12 @@
+import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Page } from "playwright-core";
 import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { BrowserManager } from "./manager.ts";
 
 const actions = ["status", "start", "stop", "profiles", "tabs", "open", "focus", "close", "navigate",
-  "snapshot", "screenshot", "console", "text", "pdf", "act"] as const;
+  "snapshot", "screenshot", "console", "text", "pdf", "act", "dialog", "downloads"] as const;
 const kinds = ["click", "clickCoords", "type", "fill", "press", "hover", "scrollIntoView", "select",
   "wait", "evaluate"] as const;
 
@@ -30,19 +33,11 @@ function object(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function withTimeout<T>(operation: Promise<T>, timeout: number): Promise<T> {
-  if (timeout === 0) return operation;
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([operation, new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Browser evaluation timed out after ${timeout} ms`)), timeout);
-  })]).finally(() => clearTimeout(timer));
-}
-
 export function createBrowserTool(manager: BrowserManager): OodaTool {
   return {
     name: "browser",
     label: "Browser",
-    description: "Manage this session's tabs in a shared Chrome profile. Use snapshot to find element refs, then act on them in the same document. Stop closes this session's tabs.",
+    description: "Manage this session's tabs in a shared Chrome profile. Only refs from a tab's latest snapshot are actionable. Use dialog to inspect or resolve a pending modal. Stop closes this session's tabs.",
     parameters: {
       type: "object",
       required: ["action"],
@@ -54,6 +49,11 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
         targetUrl: { type: "string" },
         path: { type: "string" },
         fullPage: { type: "boolean" },
+        selector: { type: "string", description: "Limit a snapshot to this selector." },
+        diff: { type: "boolean", description: "Show changes from the last snapshot of the same document and selector." },
+        since: { type: "number", description: "Console cursor: return entries after this timestamp (Unix milliseconds)." },
+        accept: { type: "boolean", description: "Accept or dismiss the pending dialog. Omit to inspect it." },
+        promptText: { type: "string" },
         request: {
           type: "object",
           required: ["kind"],
@@ -73,7 +73,8 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
       },
     },
     async execute(params, ctx) {
-      ctx.signal?.throwIfAborted();
+      const { signal } = ctx;
+      signal?.throwIfAborted();
       const owner = ctx.sessionId;
       const profile = string(params.profile);
       const id = string(params.targetId);
@@ -81,91 +82,123 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
       const savedPath = string(params.path) ? path.resolve(ctx.workspace, required(params.path, "path")) : undefined;
       switch (params.action) {
         case "status": return result(await manager.status(profile));
-        case "start": return result(await manager.start(profile));
+        case "start": return result(await manager.start(profile, signal));
         case "stop":
-          await manager.closeSession(owner, profile);
+          await manager.closeSession(owner, profile, signal);
           return result(await manager.status(profile));
         case "profiles": return result(await manager.profiles());
-        case "tabs": return result(await manager.tabs(owner, profile));
-        case "open": return result(await manager.open(owner, url, profile));
-        case "focus": return result(await manager.focus(owner, id, profile));
-        case "close": return result(await manager.close(owner, id, profile));
-        case "snapshot": return result(await manager.snapshot(owner, id, profile));
-        case "navigate": return result(await manager.navigate(owner, required(url, "url"), id, profile));
-        case "screenshot": return manager.withTab(owner, profile, id, async ({ page }) => {
-          const image = await page.screenshot({ type: "png", path: savedPath, fullPage: params.fullPage === true });
+        case "tabs": return result(await manager.tabs(owner, profile, signal));
+        case "open": return result(await manager.open(owner, url, profile, signal));
+        case "focus": return result(await manager.focus(owner, id, profile, signal));
+        case "close": return result(await manager.close(owner, id, profile, signal));
+        case "snapshot": return result(await manager.snapshot(owner, id, profile, string(params.selector), params.diff === true, signal));
+        case "navigate": return result(await manager.navigate(owner, required(url, "url"), id, profile, signal));
+        case "dialog": {
+          if (params.accept !== undefined && typeof params.accept !== "boolean") throw new Error("accept must be boolean");
+          return result(await manager.dialog(owner, id, profile, params.accept, string(params.promptText), signal));
+        }
+        case "screenshot": return manager.withTab(owner, profile, id, signal, async ({ page }, actionSignal) => {
+          const image = await page.screenshot({ type: "png", signal: actionSignal, fullPage: params.fullPage === true });
+          if (savedPath) await saveFile(savedPath, image, actionSignal);
           return {
             content: [{ type: "image", data: image.toString("base64"), mimeType: "image/png" }],
             ...(savedPath ? { details: { path: savedPath } } : {}),
           };
         });
-        case "console": return manager.withTab(owner, profile, id, async ({ messages }) => result(messages));
-        case "text": return manager.withTab(owner, profile, id, async ({ page }) => result(await page.locator("body").innerText()));
-        case "pdf": return manager.withTab(owner, profile, id, async ({ page }) => {
+        case "console": return manager.withTab(owner, profile, id, signal, async ({ messages }) => {
+          const since = number(params.since);
+          return result(since === undefined ? messages : messages.filter(({ timestamp }) => timestamp > since));
+        });
+        case "downloads": return manager.withTab(owner, profile, id, signal, async ({ downloads }) => result(downloads));
+        case "text": return manager.withTab(owner, profile, id, signal, async ({ page }, actionSignal) =>
+          result(await page.locator("body").innerText({ signal: actionSignal })));
+        case "pdf": return manager.withTab(owner, profile, id, signal, async ({ page }, actionSignal) => {
           const file = required(savedPath, "path");
-          await page.pdf({ path: file });
+          // Page.pdf() has no signal option; the equivalent CDP command does.
+          const cdp = await page.context().newCDPSession(page);
+          try {
+            const { data } = await cdp.send("Page.printToPDF", { printBackground: false }, { signal: actionSignal, timeout: 10_000 });
+            await saveFile(file, Buffer.from(data, "base64"), actionSignal);
+          } finally {
+            await cdp.detach().catch(() => undefined);
+          }
           return result({ path: file });
         });
-        case "act": return manager.withTab(owner, profile, id, async ({ page, refs }) => {
+        case "act": {
           const request = object(params.request);
           const ref = string(request.ref);
-          const selector = string(request.selector);
-          const timeout = number(request.timeoutMs);
-          if (timeout !== undefined && timeout < 0) throw new Error("timeoutMs must be nonnegative");
-          const element = () => {
-            if (ref) {
-              const entry = refs.get(ref);
-              if (!entry || entry.url !== page.url()) throw new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
-              return page.getByRole(entry.role, { name: entry.name, exact: true }).nth(entry.nth);
-            }
-            if (selector) return page.locator(selector);
-            throw new Error("ref or selector is required");
-          };
-          switch (request.kind) {
-            case "click": await element().click({ timeout }); break;
-            case "clickCoords": {
-              const x = number(request.x), y = number(request.y);
-              if (x === undefined || y === undefined) throw new Error("x and y are required");
-              await page.mouse.click(x, y);
-              break;
-            }
-            case "type": await element().pressSequentially(required(request.text, "text"), { timeout }); break;
-            case "fill": await element().fill(required(request.text ?? request.value, "text"), { timeout }); break;
-            case "press": {
-              const key = required(request.key, "key");
-              if (ref || selector) await element().press(key, { timeout });
-              else await page.keyboard.press(key);
-              break;
-            }
-            case "hover": await element().hover({ timeout }); break;
-            case "scrollIntoView": await element().scrollIntoViewIfNeeded({ timeout }); break;
-            case "select": {
-              const value = request.value;
-              if (typeof value === "string" || (Array.isArray(value) && value.every((item) => typeof item === "string"))) {
-                return result(await element().selectOption(value, { timeout }));
-              }
-              throw new Error("value must be a string or an array of strings");
-            }
-            case "wait":
-              if (ref || selector) await element().waitFor({ state: "visible", timeout });
-              else if (typeof request.text === "string") await page.getByText(request.text).first().waitFor({ timeout });
-              else if (timeout !== undefined) await page.waitForTimeout(timeout);
-              else throw new Error("wait requires ref, selector, text, or timeoutMs");
-              break;
-            case "evaluate": {
-              const expression = `(${required(request.fn, "fn")}\n)`;
-              const value = await withTimeout(page.evaluate(`(() => {
-                const result = ${expression};
-                return typeof result === 'function' ? result() : result;
-              })()`), timeout ?? 10_000);
-              return result(value);
-            }
-            default: throw new Error(`Unknown browser act kind: ${request.kind}`);
-          }
-          return result({ ok: true, url: page.url() });
-        });
+          return ref === undefined
+            ? manager.withTab(owner, profile, id, signal, ({ page }, actionSignal) => act(page, request, actionSignal))
+            : manager.withRef(owner, profile, id, ref, signal, ({ page }, actionSignal, pwRef) => act(page, request, actionSignal, pwRef));
+        }
         default: throw new Error(`Unknown browser action: ${params.action}`);
       }
     },
   };
+}
+
+async function saveFile(file: string, data: Buffer, signal: AbortSignal): Promise<void> {
+  signal.throwIfAborted();
+  await mkdir(path.dirname(file), { recursive: true });
+  await writeFile(file, data, { signal });
+}
+
+async function act(page: Page, request: Record<string, unknown>, signal: AbortSignal, pwRef?: string): Promise<ToolExecutionResult> {
+  const selector = string(request.selector);
+  const timeout = number(request.timeoutMs);
+  if (timeout !== undefined && timeout < 0) throw new Error("timeoutMs must be nonnegative");
+  const options = { timeout, signal };
+  const element = () => {
+    if (pwRef) return page.getByRef(pwRef);
+    if (selector) return page.locator(selector);
+    throw new Error("ref or selector is required");
+  };
+  switch (request.kind) {
+    case "click": await element().click(options); break;
+    case "clickCoords": {
+      const x = number(request.x), y = number(request.y);
+      if (x === undefined || y === undefined) throw new Error("x and y are required");
+      await page.mouse.click(x, y);
+      break;
+    }
+    case "type": await element().pressSequentially(required(request.text, "text"), options); break;
+    case "fill": await element().fill(required(request.text ?? request.value, "text"), options); break;
+    case "press": {
+      const key = required(request.key, "key");
+      if (pwRef || selector) await element().press(key, options);
+      else await page.keyboard.press(key);
+      break;
+    }
+    case "hover": await element().hover(options); break;
+    case "scrollIntoView": await element().scrollIntoViewIfNeeded(options); break;
+    case "select": {
+      const value = request.value;
+      if (typeof value === "string" || (Array.isArray(value) && value.every((item) => typeof item === "string"))) {
+        return result(await element().selectOption(value, options));
+      }
+      throw new Error("value must be a string or an array of strings");
+    }
+    case "wait":
+      if (pwRef || selector) await element().waitFor({ state: "visible", ...options });
+      else if (typeof request.text === "string") await page.getByText(request.text).first().waitFor(options);
+      else if (timeout !== undefined) await delay(timeout, undefined, { signal });
+      else throw new Error("wait requires ref, selector, text, or timeoutMs");
+      break;
+    case "evaluate": {
+      // A truthy wrapper makes this a single evaluation even for undefined/false/zero results.
+      const expression = `(${required(request.fn, "fn")}\n)`;
+      const handle = await page.waitForFunction(async (source) => {
+        const value: unknown = globalThis.eval(source);
+        return [await (typeof value === 'function' ? value() : value)];
+      }, expression, { signal, timeout: timeout ?? 10_000 });
+      try {
+        const value: unknown = await handle.jsonValue();
+        if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
+        return result(value[0]);
+      }
+      finally { await handle.dispose().catch(() => undefined); }
+    }
+    default: throw new Error(`Unknown browser act kind: ${request.kind}`);
+  }
+  return result({ ok: true, url: page.url() });
 }

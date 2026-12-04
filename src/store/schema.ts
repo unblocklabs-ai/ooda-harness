@@ -103,6 +103,21 @@ export const schema = `
     event_id TEXT REFERENCES events(event_id),
     created_at INTEGER NOT NULL
   );
+  CREATE TABLE IF NOT EXISTS ingress_dispatches (
+    event_id TEXT PRIMARY KEY NOT NULL REFERENCES events(event_id),
+    session_id TEXT NOT NULL REFERENCES sessions(session_id),
+    session_key TEXT NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    seq INTEGER NOT NULL,
+    medium TEXT NOT NULL,
+    account_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'dispatched', 'settled', 'interrupted')),
+    run_id TEXT,
+    recovery_meta_json TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_pending ON ingress_dispatches(medium, status, session_id, seq);
   CREATE TABLE IF NOT EXISTS outbound_intents (
     operation_id TEXT PRIMARY KEY NOT NULL,
     session_id TEXT NOT NULL REFERENCES sessions(session_id),

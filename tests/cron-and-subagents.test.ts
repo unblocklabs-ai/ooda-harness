@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { Check } from "typebox/value";
@@ -15,7 +16,7 @@ import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
-import type { ChildLifecycleEvent, ChildRunInfo, OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import type { ChildLifecycleEvent, ChildRunInfo, EphemeralSessionEndedEvent, OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
 async function fixture(t: TestContext) {
   const workspace = await mkdtemp(join(tmpdir(), "ooda-cron-child-test-"));
@@ -29,11 +30,10 @@ async function fixture(t: TestContext) {
   const transcripts = new OodaTranscriptReader(db.dbPath, cfg.agent.id);
   const registry = new ToolRegistry(cfg);
   const bus = new HarnessEventBus();
-  const engine = new OodaEngine(cfg, db, transcripts, registry, bus);
+  const engine = new OodaEngine(cfg, db, transcripts, registry);
   const subagents = new SubagentManager(cfg, db, engine, bus);
   const requests: TurnRequest[] = [];
   const steering: Array<[string, string]> = [];
-  const aborts: string[] = [];
   let respond = async (_req: TurnRequest): Promise<{ text: string; aborted?: boolean }> => ({ text: "Agent output" });
   const runner: OodaRunner = {
     id: "fixture",
@@ -55,14 +55,14 @@ async function fixture(t: TestContext) {
       }
     },
     async steer(sessionId, text) { steering.push([sessionId, text]); return true; },
-    async abort(sessionId) { aborts.push(sessionId); return true; },
+    async abort() { return true; },
     async dispose() {},
   };
   engine.registerRunner(runner);
   const deliveries: Array<[string, string, string | undefined]> = [];
-  const scheduler = new CronScheduler(cfg, db, engine, bus, async (job, _run, text) => {
+  const scheduler = new CronScheduler(cfg, db, engine, async (job, _run, text) => {
     deliveries.push([job.deliveryChannel!, text, job.deliveryThreadTs ?? undefined]);
-  });
+  }, bus);
   registry.registerMany(createCronTools(scheduler, cfg));
   registry.registerMany(createSubagentAndSessionTools(subagents, engine, transcripts, cfg));
   const principal = { medium: "slack", channelId: "C1", threadId: "102.1", userId: "alice", chatType: "channel" } as const;
@@ -82,7 +82,7 @@ async function fixture(t: TestContext) {
     db.close();
     await rm(workspace, { recursive: true, force: true });
   });
-  return { cfg, db, bus, engine, subagents, scheduler, requests, deliveries, steering, aborts, call, parent, registry, ctx,
+  return { cfg, db, bus, engine, subagents, scheduler, requests, deliveries, steering, call, parent, registry, ctx,
     setResponse: (next: typeof respond) => { respond = next; } };
 }
 
@@ -108,33 +108,45 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   }
   const pending = gate();
   const entered = gate();
+  const ephemeral: EphemeralSessionEndedEvent[] = [];
+  f.bus.on("session.ephemeralEnded", (event) => { ephemeral.push(event); });
   f.setResponse(async () => { entered.release(); await pending.done; return { text: "Shipped" }; });
   const at = new Date(now + 1000).toISOString();
   const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "at", scheduleExpr: at,
     runner: "fixture", model: "release-model", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
   assert.equal(job.nextRunAt, Date.parse(at));
-  const completion = new Promise<void>((resolve) => {
-    f.bus.on("cron.reconciled", ({ jobs }) => {
-      if (jobs.some((item) => item.id === job.id && !item.enabled)) resolve();
-    });
-  });
   f.scheduler.start();
   t.mock.timers.tick(900);
   assert.equal(f.scheduler.listRuns(job.id).length, 0);
+  const sql = new DatabaseSync(f.db.dbPath);
+  t.after(() => sql.close());
+  sql.exec("CREATE TRIGGER fail_cron_claim BEFORE INSERT ON cron_runs BEGIN SELECT RAISE(ABORT, 'test claim failure'); END");
+  const errors = t.mock.method(console, "error", () => {});
+  t.mock.timers.tick(100);
+  assert.equal(errors.mock.callCount(), 1);
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, Date.parse(at));
+  assert.equal(f.scheduler.getJob(job.id)?.enabled, true);
+  assert.equal(f.scheduler.listRuns(job.id).length, 0);
+  sql.exec("DROP TRIGGER fail_cron_claim");
   t.mock.timers.tick(100);
   await entered.done;
   t.mock.timers.tick(500);
   await assert.rejects(f.scheduler.runNow(job.id), /already running/);
   const [running] = f.scheduler.listRuns(job.id);
   assert.equal(running.status, "running");
+  assert.equal(f.scheduler.getJob(job.id)?.enabled, false);
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
+  assert.deepEqual(ephemeral, []);
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${running.id}`);
   assert.equal(f.requests[0].model, "release-model");
   assert.equal(f.requests[0].principal.chatType, "channel");
   pending.release();
-  await completion;
+  await nextTick();
+  assert.equal(f.scheduler.getJob(job.id)?.enabled, false);
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
   assert.equal(f.scheduler.listRuns(job.id)[0].status, "ok");
+  assert.deepEqual(ephemeral, [{ sessionId: f.requests[0].sessionId, sessionKey: f.requests[0].sessionKey, lane: "cron" }]);
   assert.deepEqual(f.deliveries, [["C2", "Shipped", "50.2"]]);
   t.mock.timers.tick(1000);
   assert.equal(f.scheduler.listRuns(job.id).length, 1);
@@ -160,23 +172,29 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
   f.cfg.cron.pollIntervalMs = 100;
   const pending = gate();
   const entered = gate();
+  const ephemeral: EphemeralSessionEndedEvent[] = [];
+  f.bus.on("session.ephemeralEnded", (event) => { ephemeral.push(event); });
   f.setResponse(async () => { entered.release(); await pending.done; return { text: "Finished" }; });
   const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1s", payloadKind: "agentTurn",
     payloadText: "Check this thread", sessionTarget: f.parent.sessionId });
-  const ended = gate();
-  f.bus.on("cron.reconciled", ({ jobs }) => {
-    if (jobs.some((item) => item.id === job.id && item.lastStatus === "ok")) ended.release();
-  });
   f.scheduler.start();
   t.mock.timers.tick(1000);
   await entered.done;
+  assert.equal(f.scheduler.listRuns(job.id)[0].status, "running");
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 2000);
   t.mock.timers.tick(1400);
   pending.release();
-  await ended.done;
+  await nextTick();
+  assert.equal(f.scheduler.getJob(job.id)?.lastStatus, "ok");
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 3000);
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].sessionId, f.parent.sessionId);
   assert.equal(f.requests[0].sessionKey, f.parent.sessionKey);
+  const main = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(now + 100).toISOString(),
+    payloadKind: "agentTurn", payloadText: "Reuse the cron session", sessionTarget: "main" });
+  assert.ok((await f.scheduler.runNow(main.id)).sessionId);
+  assert.equal(f.scheduler.getJob(main.id)?.nextRunAt, main.nextRunAt, "manual run must not consume a scheduled slot");
+  assert.deepEqual(ephemeral, []);
 });
 
 test("heartbeat skips missing and comments-only files, runs real instructions, and uses the configured timer file", { timeout: 5000 }, async (t) => {
@@ -279,6 +297,8 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const spawned: ChildRunInfo[] = [];
   const progress: Array<Extract<ChildLifecycleEvent, { type: "progress" }>> = [];
   const ended: ChildRunInfo[] = [];
+  const ephemeral: EphemeralSessionEndedEvent[] = [];
+  f.bus.on("session.ephemeralEnded", (event) => { ephemeral.push(event); });
   f.bus.on("child.lifecycle", (event) => {
     if (event.type === "spawned") spawned.push(event.child);
     else if (event.type === "ended") ended.push(event.child);
@@ -331,6 +351,11 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const active = await f.call("session_status", { sessionId: childSessionId });
   assert.equal(active.details?.running, true);
   assert.equal(active.details?.model, "child-model");
+  const nestedCtx = { ...f.ctx, sessionId: String(childSessionId), lane: "subagent" as const };
+  const nested = await f.registry.execute("sessions_spawn", { task: "nested child" }, nestedCtx);
+  const nestedWait = await f.registry.execute("subagents", { action: "wait", runId: nested.details?.runId }, nestedCtx);
+  assert.match(JSON.stringify(nestedWait.content), /holding the only subagent slot/);
+  await f.registry.execute("subagents", { action: "kill", runId: nested.details?.runId }, nestedCtx);
   assert.equal((await f.call("subagents", { action: "steer", runId, text: "Focus" })).details?.steered, true);
   assert.equal((await f.call("sessions_send", { sessionId: childSessionId, text: "Narrow it", mode: "steer" })).details?.status, "steered");
   assert.deepEqual(f.steering, [[childSessionId, "Focus"], [childSessionId, "Narrow it"]]);
@@ -339,10 +364,27 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const all = await f.call("subagents", { action: "wait", runId: " " });
   assert.ok(Array.isArray(all.details?.children));
   assert.equal(all.details.children.length, 3);
-  assert.deepEqual(f.aborts, [childSessionId]);
+  assert.equal(f.requests[0].signal?.aborted, true);
   assert.deepEqual(f.requests.map((req) => req.prompt), ["hold", "next"]);
-  assert.deepEqual(ended.map((child) => child.status), ["killed", "killed", "completed"]);
-  assert.equal(f.subagents.get(ended[2].runId)?.resultText, "queued work completed");
+  assert.deepEqual(ended.map((child) => child.status), ["killed", "killed", "killed", "completed"]);
+  assert.equal(f.subagents.get(ended[3].runId)?.resultText, "queued work completed");
+  assert.deepEqual(ephemeral, ended.map((child) => ({
+    sessionId: child.childSessionId, sessionKey: `subagent:${child.runId}`, lane: "subagent",
+  })));
+});
+
+test("subagents get only bootstrap files that opt into their lane", async (t) => {
+  const f = await fixture(t);
+  f.cfg.agent.bootstrapFiles = [{ path: "SOUL.md" }, { path: "CHILD.md", lanes: ["subagent"] }];
+  await writeFile(join(f.ctx.workspace, "SOUL.md"), "regular persona");
+  await writeFile(join(f.ctx.workspace, "CHILD.md"), "worker rules");
+  await f.engine.runTurn({ sessionKey: f.parent.sessionKey, principal: f.ctx.principal, prompt: "parent" });
+  const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "child" });
+  assert.equal((await f.subagents.wait(child.runId))?.status, "completed");
+  assert.match(f.requests[0].systemPrompt, /regular persona/);
+  assert.doesNotMatch(f.requests[0].systemPrompt, /worker rules/);
+  assert.match(f.requests[1].systemPrompt, /worker rules/);
+  assert.doesNotMatch(f.requests[1].systemPrompt, /regular persona/);
 });
 
 test("zero child concurrency limit admits multiple active turns", { timeout: 5000 }, async (t) => {
