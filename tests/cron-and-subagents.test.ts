@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -113,7 +113,7 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   f.setResponse(async () => { entered.release(); await pending.done; return { text: "Shipped" }; });
   const at = new Date(now + 1000).toISOString();
   const job = f.scheduler.upsertJob({ ...agent, scheduleKind: "at", scheduleExpr: at,
-    runner: "fixture", model: "release-model", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
+    runner: "fixture", model: "release-model", thinking: "xhigh", deliveryMode: "announce", deliveryChannel: "C2", deliveryThreadTs: "50.2" });
   assert.equal(job.nextRunAt, Date.parse(at));
   f.scheduler.start();
   t.mock.timers.tick(900);
@@ -140,6 +140,7 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${running.id}`);
   assert.equal(f.requests[0].model, "release-model");
+  assert.equal(f.requests[0].thinkingLevel, "xhigh");
   assert.equal(f.requests[0].principal.chatType, "channel");
   pending.release();
   await nextTick();
@@ -171,7 +172,7 @@ test("cron trigger skips without waking, persists state, and wakes with its reas
   const payloadText = "Review the queue";
   const added = await f.call("cron", {
     action: "add", id, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn", payloadText,
-    deliveryMode: "announce", deliveryThreadId: "preferred", deliveryThreadTs: "legacy",
+    deliveryMode: "announce", deliveryThreadId: "preferred", deliveryThreadTs: "legacy", thinking: "low",
     triggerState: { count: 0 },
     triggerScript: `
       const { stdout, stderr, aggregated, exitCode } = await exec({
@@ -184,16 +185,34 @@ test("cron trigger skips without waking, persists state, and wakes with its reas
     `,
   });
   assert.equal(added.isError, false);
-  const skipped = await f.scheduler.runNow(id);
+  for (const res of [added, await f.call("cron", { action: "get", id })]) {
+    const { job } = JSON.parse(res.content[0].type === "text" ? res.content[0].text : "");
+    assert.equal(job.deliveryThreadId, "preferred");
+    assert.equal(job.deliveryThreadTs, "preferred");
+  }
+  const runFromTool = async () => {
+    const receipt = await f.call("cron", { action: "run", id });
+    assert.equal(receipt.isError, false);
+    return receipt.details?.run as Awaited<ReturnType<CronScheduler["runNow"]>>;
+  };
+  const skipped = await runFromTool();
   assert.equal(skipped.status, "skipped");
   assert.equal(skipped.sessionId, null);
+  assert.equal(skipped.triggerFired, false);
+  assert.equal(skipped.triggerStateUpdated, true);
+  assert.deepEqual(skipped.triggerState, { count: 1 });
   assert.equal(f.scheduler.listRuns(id)[0]?.status, "skipped");
   assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 1 });
   assert.equal(f.requests.length, 0);
   assert.equal(f.deliveries.length, 0);
 
-  assert.equal((await f.scheduler.runNow(id)).status, "ok");
+  const fired = await runFromTool();
+  assert.equal(fired.status, "ok");
+  assert.equal(fired.triggerFired, true);
+  assert.equal(fired.triggerStateUpdated, true);
+  assert.deepEqual(fired.triggerState, { count: 2 });
   assert.equal(f.requests[0]?.prompt, `${payloadText}\n\n[Trigger wake reason]\n${basename(f.cfg.agent.workspace)}`);
+  assert.equal(f.requests[0]?.thinkingLevel, "low");
   assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 2 });
   assert.deepEqual(f.deliveries, [["C1", "Agent output", "preferred"]]);
 
@@ -204,6 +223,49 @@ test("cron trigger skips without waking, persists state, and wakes with its reas
   }
   assert.match(f.requests[1]?.prompt ?? "", /sensor offline/);
   assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 2 });
+});
+
+test("cron test evaluates only the gate and writes only changed state on request", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command",
+    payloadText: "touch unexpected-payload", deliveryMode: "announce", deliveryMedium: "slack", deliveryChannel: "C1",
+    triggerScript: `return { fire: true, message: "ready", state: { checked: true } }`,
+  });
+  const dry = await f.scheduler.testJob(job.id);
+  assert.deepEqual(dry.gate, { hasTrigger: true, fire: true, message: "ready", stateBefore: null,
+    stateAfter: { checked: true }, stateChanged: true, stateWritten: false, error: null, durationMs: dry.gate.durationMs });
+  assert.deepEqual(f.scheduler.getJob(job.id), { ...job, triggerState: null });
+  const checked = await f.scheduler.testJob(job.id, { persistState: true });
+  assert.equal(checked.gate.stateWritten, true);
+  assert.deepEqual(f.scheduler.getJob(job.id)?.triggerState, { checked: true });
+  const unchanged = await f.scheduler.testJob(job.id, { persistState: true });
+  assert.equal(unchanged.gate.stateChanged, false);
+  assert.equal(unchanged.gate.stateWritten, false);
+  f.scheduler.upsertJob({ id: job.id, triggerScript: 'return { fire: true, state: { stale: true } }' });
+  const stale = f.scheduler.testJob(job.id, { persistState: true });
+  f.scheduler.upsertJob({ id: job.id, triggerState: { checked: false } });
+  const staleGate = (await stale).gate;
+  assert.equal(staleGate.stateChanged, true);
+  assert.equal(staleGate.stateWritten, false);
+  assert.deepEqual(f.scheduler.getJob(job.id)?.triggerState, { checked: false });
+  f.scheduler.upsertJob({ id: job.id, payloadKind: "agentTurn", triggerScript: 'throw Error("sensor offline")' });
+  const failed = await f.scheduler.testJob(job.id, { persistState: true });
+  assert.equal(failed.gate.error, "sensor offline");
+  assert.equal(failed.gate.stateWritten, false);
+  f.scheduler.upsertJob({ id: job.id, triggerScript: null });
+  const noTrigger = await f.scheduler.testJob(job.id);
+  assert.equal(noTrigger.gate.hasTrigger, false);
+  assert.equal(noTrigger.gate.fire, true);
+  const toolTest = await f.call("cron", { action: "test", id: job.id, sampleText: "", persistState: true });
+  assert.equal(toolTest.isError, false);
+  assert.deepEqual(toolTest.details?.delivery, { mode: "announce", medium: "slack", target: { channelId: "C1", threadId: null },
+    resolved: false, error: null, suppressesNoReply: true, wouldDeliverSample: false });
+  const openGate = await f.scheduler.testJob(f.scheduler.upsertJob({ ...job, id: "agent-gate", payloadKind: "agentTurn" }).id);
+  assert.equal(openGate.gate.fire, true);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.deliveries.length, 0);
+  assert.deepEqual(f.scheduler.listRuns(), []);
+  await assert.rejects(access(join(f.cfg.agent.workspace, "unexpected-payload")), { code: "ENOENT" });
 });
 
 test("trigger shell deadlines are honored and stuck scripts fail open", { timeout: 5000 }, async (t) => {
@@ -251,7 +313,7 @@ test("per-job cron timeout stops commands and overrides the runner deadline, inc
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
 });
 
-test("opening a v2 database twice preserves cron rows and adds nullable trigger and timeout fields", async (t) => {
+test("opening a v2 database twice preserves cron rows and adds nullable trigger, timeout and thinking fields", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ooda-cron-migration-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const filename = join(dir, "ooda.db");
@@ -259,7 +321,7 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger 
   const old = new DatabaseSync(filename);
   try {
     const columns = old.prepare("PRAGMA table_info(cron_jobs)").all();
-    for (const name of ["trigger_script", "trigger_state_json", "timeout_sec"]) {
+    for (const name of ["trigger_script", "trigger_state_json", "timeout_sec", "thinking"]) {
       if (columns.some((column) => column.name === name)) old.exec(`ALTER TABLE cron_jobs DROP COLUMN ${name}`);
     }
     old.exec(`INSERT INTO cron_jobs (id, name, enabled, schedule_kind, schedule_expr, timezone,
@@ -278,7 +340,8 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger 
       assert.equal(job.triggerScript, null);
       assert.deepEqual(job.triggerState, i === 0 ? null : { count: 4 });
       assert.equal(job.timeoutSec, i === 0 ? null : 0);
-      if (i === 0) upgraded.upsertCronJob({ ...job, triggerState: { count: 4 }, timeoutSec: 0 });
+      assert.equal(job.thinking, i === 0 ? null : "max");
+      if (i === 0) upgraded.upsertCronJob({ ...job, triggerState: { count: 4 }, timeoutSec: 0, thinking: "max" });
     } finally {
       upgraded.close();
     }
@@ -320,7 +383,7 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
 test("heartbeat skips missing and comments-only files, runs real instructions, and uses the configured timer file", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "heartbeat",
-    sessionTarget: "main", deliveryMode: "announce", deliveryChannel: "C2" });
+    sessionTarget: "main", deliveryMode: "announce", deliveryChannel: "C2", thinking: "medium" });
   assert.equal((await f.scheduler.runNow(job.id)).status, "skipped");
   const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
   await writeFile(file, "# Heartbeat\n<!-- add checks\n here -->\n");
@@ -331,6 +394,7 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
   assert.equal(f.requests[0].prompt, "Check the queue");
   assert.equal(f.requests[0].sessionKey, `cron:${job.id}:main`);
+  assert.equal(f.requests[0].thinkingLevel, "medium");
   assert.deepEqual(f.deliveries, []);
 
   f.cfg.cron.heartbeat = { enabled: true, everySec: 1, file: "custom-heartbeat.md", targetChannel: "C3", targetMedium: "test" };
@@ -343,6 +407,7 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   await ready.done;
   await nextTick();
   assert.equal(f.requests[1].prompt, "Check the custom checklist");
+  assert.equal(f.requests[1].thinkingLevel, f.cfg.runtime.thinkingLevel);
   assert.deepEqual(f.deliveries, [["C3", "Custom check passed", undefined]]);
   assert.equal(f.scheduler.listRuns().length, 4);
 });
@@ -405,10 +470,11 @@ test("restricted cron lists and history expose only jobs the caller can get", { 
   await f.scheduler.runNow("mine");
   t.mock.timers.tick(1);
   await f.scheduler.runNow("other");
-  assert.deepEqual((await f.call("cron", { action: "list" })).details?.jobs, [f.scheduler.getJob("mine")]);
+  assert.deepEqual((await f.call("cron", { action: "list" })).details?.jobs, [{ ...f.scheduler.getJob("mine"), deliveryThreadId: null }]);
   assert.deepEqual((await f.call("cron", { action: "runs", jobId: " ", limit: 1 })).details?.runs, f.scheduler.listRuns("mine"));
   for (const id of ["other", "plugin", "command"]) {
     assert.equal((await f.call("cron", { action: "get", id })).isError, true);
+    assert.equal((await f.call("cron", { action: "test", id, persistState: true })).isError, true);
     assert.equal((await f.call("cron", { action: "runs", id })).isError, true);
   }
 });

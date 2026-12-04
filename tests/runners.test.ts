@@ -141,6 +141,7 @@ const session_id = resumed ? arg('--resume') : arg('--session-id');
 assert.ok(args.includes('--strict-mcp-config'));
 assert.equal(arg('--permission-prompt-tool'), 'stdio');
 assert.equal(arg('--model'), 'fixture-claude');
+assert.equal(process.env.CLAUDE_CODE_EFFORT_LEVEL, resumed ? 'high' : 'max');
 assert.equal(arg('--system-prompt-snapshot'), 'off');
 assert.match(session_id, /^[a-f0-9-]{36}$/);
 const { mcpServers: { ooda: bridge } } = JSON.parse(readFileSync(arg('--mcp-config'), 'utf8'));
@@ -208,7 +209,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   const events: TurnEvent[] = [];
   const input = { sessionKey: "claude", principal };
   let steering: Promise<boolean> | undefined;
-  const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
+  const first = await engine.runTurn({ ...input, prompt: "lookup", thinkingLevel: "max", onEvent(event) {
     events.push(event);
     if (event.type === "tool_start") steering = engine.steer(db.getSessionByKey(input.sessionKey)!.sessionId, "live adjustment");
   } });
@@ -419,6 +420,7 @@ for await (const line of createInterface({ input: process.stdin })) {
     case 'turn/start': {
       assert.equal(params.threadId, threadId);
       const input = params.input[0].text;
+      assert.equal(params.effort, input === 'lookup' ? 'xhigh' : 'high');
       reply(id, { turn: { id: turnId, status: 'inProgress' } });
       if (input === 'stop') {
         assert.ok(resumed);
@@ -516,7 +518,7 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   const runTurn = t.mock.method(runner, "runTurn");
   const events: TurnEvent[] = [];
   let steering: Promise<boolean> | undefined;
-  const first = await engine.runTurn({ ...input, prompt: "lookup", onEvent(event) {
+  const first = await engine.runTurn({ ...input, prompt: "lookup", thinkingLevel: "max", onEvent(event) {
     events.push(event);
     if (event.type === "delta" && !steering) steering = engine.steer(db.getSessionByKey(input.sessionKey)!.sessionId, "keep going");
   } });

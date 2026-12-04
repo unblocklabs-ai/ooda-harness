@@ -10,7 +10,7 @@
  */
 
 export const SDK_API_VERSION = 1 as const;
-export const SDK_MINOR_VERSION = 1 as const;
+export const SDK_MINOR_VERSION = 2 as const;
 
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
 
@@ -439,6 +439,8 @@ export interface OodaMedium {
   start(): Promise<void>;
   stop(): Promise<void>;
   deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }>;
+  /** Resolve delivery aliases without posting or creating outbound intents. */
+  previewDelivery?(target: MediumDeliveryTarget): Promise<MediumDeliveryTarget>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
 }
 

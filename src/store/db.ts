@@ -150,7 +150,7 @@ export class StateDb {
     const upgraded = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ingress_dispatches'").get();
     this.db.exec(schema);
     const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
-    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"]]) {
+    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
       if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
     }
     // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
@@ -490,8 +490,8 @@ export class StateDb {
           payload_kind, payload_text, session_target, delivery_mode,
           delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
           created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
-          trigger_script, trigger_state_json, timeout_sec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          trigger_script, trigger_state_json, timeout_sec, thinking
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -514,7 +514,8 @@ export class StateDb {
           last_error = excluded.last_error,
           trigger_script = excluded.trigger_script,
           trigger_state_json = excluded.trigger_state_json,
-          timeout_sec = excluded.timeout_sec`,
+          timeout_sec = excluded.timeout_sec,
+          thinking = excluded.thinking`,
       )
       .run(
         job.id,
@@ -543,6 +544,7 @@ export class StateDb {
         job.triggerScript ?? null,
         job.triggerState == null ? null : JSON.stringify(job.triggerState),
         job.timeoutSec ?? null,
+        job.thinking,
       );
   }
 
@@ -551,12 +553,13 @@ export class StateDb {
     return row ? this.mapCronJobRecord(row) : null;
   }
 
-  updateCronTriggerState(job: CronJobRecord, stateJson: string): void {
+  updateCronTriggerState(job: CronJobRecord, stateJson: string): boolean {
     // A trigger finishing after an edit must not restore old script state.
-    this.db.prepare(`UPDATE cron_jobs SET trigger_state_json = ?
+    const result = this.db.prepare(`UPDATE cron_jobs SET trigger_state_json = ?
       WHERE id = ? AND created_at = ? AND trigger_script IS ? AND trigger_state_json IS ?`)
       .run(stateJson, job.id, job.createdAt, job.triggerScript ?? null,
         job.triggerState == null ? null : JSON.stringify(job.triggerState));
+    return result.changes !== 0;
   }
 
   listCronJobs(includeDisabled = true): CronJobRecord[] {
@@ -661,6 +664,7 @@ export class StateDb {
       deliveryThreadTs: row.delivery_thread_ts ? String(row.delivery_thread_ts) : null,
       runner: textOrNull(row.runner),
       model: row.model ? String(row.model) : null,
+      thinking: textOrNull(row.thinking) as CronJobRecord["thinking"],
       createdBy: textOrNull(row.created_by),
       ownerPluginId: textOrNull(row.owner_plugin_id),
       createdAt: Number(row.created_at),

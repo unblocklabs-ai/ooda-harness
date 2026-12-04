@@ -1,15 +1,15 @@
 import { Type, type Static } from "typebox";
-import { canManageAllCrons, canManageCron, canRunCommandCron } from "../config.ts";
+import { canManageAllCrons, canManageCron, canRunCommandCron, thinkingLevelSchema } from "../config.ts";
 import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
-import type { CronScheduler } from "./scheduler.ts";
+import { serializeCronJob, type CronScheduler } from "./scheduler.ts";
 
 const text = Type.String({ minLength: 1 });
 const nullableText = Type.Union([text, Type.Null()]);
 const parameters = Type.Object({
   action: Type.Union([
     Type.Literal("list"), Type.Literal("get"), Type.Literal("add"), Type.Literal("update"),
-    Type.Literal("remove"), Type.Literal("run"), Type.Literal("runs"), Type.Literal("status"),
+    Type.Literal("remove"), Type.Literal("run"), Type.Literal("test"), Type.Literal("runs"), Type.Literal("status"),
   ]),
   id: Type.Optional(text),
   jobId: Type.Optional(text),
@@ -35,6 +35,9 @@ const parameters = Type.Object({
   deliveryMedium: Type.Optional(nullableText),
   runner: Type.Optional(nullableText),
   model: Type.Optional(nullableText),
+  thinking: Type.Optional(Type.Union([thinkingLevelSchema, Type.Null()], { description: "Per-job reasoning effort; null uses the runtime default." })),
+  persistState: Type.Optional(Type.Boolean({ description: "For test only: write changed trigger state (default false)." })),
+  sampleText: Type.Optional(Type.String({ description: "For test only: check delivery suppression for this exact text." })),
   limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   includeDisabled: Type.Optional(Type.Boolean()),
 });
@@ -51,13 +54,13 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
   const cron: HarnessTool = {
     name: "cron",
     label: "Cron",
-    description: "List, inspect, schedule, update, remove, or run automations and read their history.",
+    description: "Manage cron jobs, read run history, or test a gate and preview delivery without running the payload.",
     parameters: toolParameters(parameters),
     async execute(raw, ctx) {
       const principal = ctx.principal;
       if (!canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");
       const params = omitBlankOptionalStrings(raw, parameters.required) as Static<typeof parameters>;
-      const { action, jobId, id: paramId, limit, includeDisabled, ...rawFields } = params;
+      const { action, jobId, id: paramId, limit, includeDisabled, persistState, ...rawFields } = params;
       const id = jobId ?? paramId;
       const job = id ? scheduler.getJob(id) : null;
       const manageAll = canManageAllCrons(cfg, principal);
@@ -78,8 +81,8 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       }
       if (!canRunCommand && (rawFields.payloadKind === "command" || rawFields.triggerScript !== undefined)) return denied(commandDenied);
       switch (action) {
-        case "list": return result({ jobs: visibleJobs(includeDisabled) });
-        case "get": return job ? result({ job }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
+        case "list": return result({ jobs: visibleJobs(includeDisabled).map(serializeCronJob) });
+        case "get": return job ? result({ job: serializeCronJob(job) }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
         case "runs": {
           if (id && !job) return denied(`Cron job not found: ${id}`);
           const scope = id ?? visibleJobs().map(({ id }) => id);
@@ -96,6 +99,11 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       if (action === "remove" && job) return result({ removed: scheduler.removeJob(job.id) });
       const payloadKind = action === "run" ? job?.payloadKind : rawFields.payloadKind ?? job?.payloadKind;
       try {
+        if (action === "test" && job) {
+          // Blank text is a meaningful suppression sample, not an omitted optional field.
+          const sampleText = typeof raw.sampleText === "string" ? raw.sampleText : undefined;
+          return result(await scheduler.testJob(job.id, { persistState, sampleText }));
+        }
         if (action === "run" && job) {
           const target = job.sessionTarget === "main" ? `cron:${job.id}:main` : job.sessionTarget;
           if (payloadKind !== "command" && job.sessionTarget !== "isolated"
@@ -108,18 +116,18 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         // Pick writable fields explicitly. A tool caller cannot supply creator or runtime state.
         const { name, enabled, scheduleKind, scheduleExpr, timezone, payloadText, sessionTarget, deliveryMode,
           deliveryChannel, deliveryThreadId, deliveryThreadTs: legacyThreadTs, deliveryMedium, runner, model,
-          triggerScript, triggerState, timeoutSec } = rawFields;
-        const deliveryThreadTs = deliveryThreadId ?? legacyThreadTs;
+          triggerScript, triggerState, timeoutSec, thinking } = rawFields;
+        const deliveryThreadTs = deliveryThreadId === undefined ? legacyThreadTs : deliveryThreadId;
         const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText, triggerScript, triggerState, timeoutSec,
-          sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model };
+          sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model, thinking };
         if ((deliveryMode ?? job?.deliveryMode) === "announce") {
           if (deliveryChannel === undefined && !job?.deliveryChannel) fields.deliveryChannel = principal.channelId;
           if (deliveryMedium === undefined && !job?.deliveryMedium) fields.deliveryMedium = principal.medium;
           if (deliveryThreadTs === undefined && !job?.deliveryThreadTs) fields.deliveryThreadTs = principal.threadId;
         }
-        if (id) return result({ job: scheduler.upsertJob({ ...fields, id, createdBy: principal.userId }) });
+        if (id) return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, id, createdBy: principal.userId })) });
         if (!scheduleKind || !scheduleExpr || !payloadKind) return denied("scheduleKind, scheduleExpr and payloadKind are required");
-        return result({ job: scheduler.upsertJob({ ...fields, scheduleKind, scheduleExpr, payloadKind, createdBy: principal.userId }) });
+        return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, scheduleKind, scheduleExpr, payloadKind, createdBy: principal.userId })) });
       } catch (err) {
         return denied(err instanceof Error ? err.message : String(err));
       }

@@ -11,6 +11,7 @@ export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
   runCron?: CronScheduler["runNow"];
+  testCron?: CronScheduler["testJob"];
 }
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
@@ -239,6 +240,27 @@ export class LocalApiServer {
         const { jobId } = await this.readJsonBody(req);
         this.sendJson(res, 200, await this.statusProvider.runCron(String(jobId ?? "")));
         return;
+      }
+
+      if (unix && req.method === "POST" && this.statusProvider?.testCron) {
+        const match = /^\/v1\/cron\/([^/]+)\/test$/.exec(url.pathname);
+        if (match) {
+          const body = await this.readJsonBody(req);
+          if (!body || Array.isArray(body) || typeof body !== "object" ||
+              (body.persistState !== undefined && typeof body.persistState !== "boolean") ||
+              (body.sampleText !== undefined && typeof body.sampleText !== "string")) {
+            this.sendJson(res, 400, { error: "Expected optional boolean persistState and string sampleText" });
+            return;
+          }
+          const jobId = decodeURIComponent(match[1]);
+          if (!this.db.getCronJob(jobId)) {
+            this.sendJson(res, 404, { error: `Cron job not found: ${jobId}` });
+            return;
+          }
+          const { persistState, sampleText } = body;
+          this.sendJson(res, 200, await this.statusProvider.testCron(jobId, { persistState, sampleText }));
+          return;
+        }
       }
 
       if (req.method === "POST" && url.pathname === "/v1/steer") {

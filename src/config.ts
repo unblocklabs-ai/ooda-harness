@@ -4,10 +4,12 @@ import path from "node:path";
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
-import type { OodaConfig, Principal } from "./types.ts";
+import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
 
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
 type ConfigPreset = typeof configPresets[number];
+export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
+export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
 export function expandHome(input: string): string {
   if (!input) return input;
@@ -211,7 +213,7 @@ const reloadableSchemas = {
     }, { additionalProperties: false })),
     recentEventLimit: Type.Integer({ minimum: 0 }),
     provider: Type.String(), model: Type.String(),
-    thinkingLevel: Type.Union(["off", "minimal", "low", "medium", "high", "xhigh", "max"].map((level) => Type.Literal(level))),
+    thinkingLevel: thinkingLevelSchema,
     timeoutSec: Type.Number({ minimum: 0 }),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),

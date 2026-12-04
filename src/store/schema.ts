@@ -149,6 +149,7 @@ export const schema = `
     delivery_thread_ts TEXT,
     runner TEXT,
     model TEXT,
+    thinking TEXT,
     created_by TEXT,
     owner_plugin_id TEXT,
     created_at INTEGER NOT NULL,

@@ -36,6 +36,15 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
   scheduler settings, or listeners require a restart. Plugin options reload only
   when the plugin provides a reload handler.
 
+## Cron
+
+`ooda cron test <id> [--persist-state] [--sample-text <text>]` runs the trigger only
+and previews announcement routing and suppression. Trigger scripts still run as
+written, including their `exec` calls. The payload never runs, no announcement is
+sent, and trigger state is written only with `--persist-state`. Use a running
+daemon for plugin destination resolution. `--thinking <level|null>` on `cron add`
+or `cron update` overrides the runtime reasoning level for that job; `null` inherits it.
+
 ## Plugins
 
 Add entries to `plugins` in `ooda.json`:

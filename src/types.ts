@@ -153,6 +153,7 @@ export interface CronJobSpec {
   deliveryThreadTs?: string | null;
   runner?: string | null;
   model?: string | null;
+  thinking?: ThinkingLevel | null;
   createdBy?: string | null;
   ownerPluginId?: string | null;
 }
@@ -168,6 +169,7 @@ export interface CronJobRecord extends CronJobSpec {
   deliveryThreadTs: string | null;
   runner: string | null;
   model: string | null;
+  thinking: ThinkingLevel | null;
   createdBy: string | null;
   ownerPluginId: string | null;
   createdAt: number;

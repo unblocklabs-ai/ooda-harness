@@ -107,6 +107,7 @@ class ClaudeCliRunner implements OodaRunner {
       : configuredMode ?? (autoApprove ? "bypassPermissions" : "default");
     const workspace = this.host.workspace;
     const model = req.model ?? (typeof config.model === "string" ? config.model : "claude-opus-5-5");
+    const effort = req.thinkingLevel === "minimal" ? "low" : req.thinkingLevel;
     const situated = req.contextStrategy === "situated";
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
     const resuming = Boolean(nativeHandleId);
@@ -162,7 +163,11 @@ class ClaudeCliRunner implements OodaRunner {
       ], {
         cwd: workspace, stdio: "pipe", detached: process.platform !== "win32",
         // The harness owns workspace instructions and their visibility.
-        env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...(typeof config.configDir === "string" && { CLAUDE_CONFIG_DIR: config.configDir }) },
+        env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...(typeof config.configDir === "string" && { CLAUDE_CONFIG_DIR: config.configDir }),
+          // Claude's effort environment variable takes precedence over CLI/settings defaults.
+          ...(effort === "off" ? { CLAUDE_CODE_EFFORT_LEVEL: "auto", MAX_THINKING_TOKENS: "0" }
+            : effort ? { CLAUDE_CODE_EFFORT_LEVEL: effort } : {}),
+        },
       });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
       const closed = new Promise<void>((resolveClose) => child.once("close", () => resolveClose()));

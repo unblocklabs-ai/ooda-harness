@@ -72,11 +72,13 @@ export class OodaDaemon {
     this.tools.registerMany(l2.tools);
     this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
-    this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus);
+    this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
+      async (id, target) => this.cronMedium(id).previewDelivery?.(target));
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       runCron: (id) => this.cron.runNow(id),
+      testCron: (id, options) => this.cron.testJob(id, options),
       getExtraStatus: () => ({
         toolsRegistered: this.tools.list().length,
         mediums: [...this.mediums.keys()],
@@ -84,6 +86,12 @@ export class OodaDaemon {
       }),
     });
     this.wireChildObservations();
+  }
+
+  private cronMedium(id: string): OodaMedium {
+    const medium = this.mediums.get(id);
+    if (!medium) throw new Error(`No medium registered: ${id}`);
+    return medium;
   }
 
   private wireChildObservations(): void {
@@ -118,9 +126,7 @@ export class OodaDaemon {
     this.db.recordOutboundIntent({ ...receipt, status: "in_flight" });
     let message: { messageId?: string };
     try {
-      const medium = this.mediums.get(job.deliveryMedium);
-      if (!medium) throw new Error(`No medium registered: ${job.deliveryMedium}`);
-      message = await medium.deliver(target, text);
+      message = await this.cronMedium(job.deliveryMedium).deliver(target, text);
     } catch (err) {
       this.db.recordOutboundIntent({ ...receipt, status: "unknown" });
       throw err;

@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
 import { Cron } from "croner";
 import type { OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
@@ -11,6 +13,7 @@ import type { CronJob, CronRunRecord, OodaConfig, Principal } from "../types.ts"
 import { runTrigger } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
+type PreviewDelivery = (medium: string, target: MediumDeliveryTarget) => Promise<MediumDeliveryTarget | undefined>;
 type JobFields = Omit<CronJob, "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastStatus" | "lastError">;
 type JobInput = Partial<JobFields> & (
   Pick<JobFields, "id"> | Pick<JobFields, "scheduleKind" | "scheduleExpr" | "payloadKind">
@@ -21,7 +24,34 @@ interface CommandResult {
   exitCode: number | null;
   signal: NodeJS.Signals | null;
 }
-type RunResult = CronRunRecord & { command?: CommandResult };
+type TriggerState = NonNullable<CronJob["triggerState"]> | null;
+interface GateReceipt {
+  hasTrigger: boolean;
+  fire: boolean;
+  message: string | null;
+  stateBefore: TriggerState;
+  stateAfter: TriggerState;
+  stateChanged: boolean;
+  stateWritten: boolean;
+  error: string | null;
+  durationMs: number;
+}
+export interface CronTestOptions { persistState?: boolean; sampleText?: string }
+interface DeliveryPreview {
+  mode: CronJob["deliveryMode"];
+  medium: string | null;
+  target: MediumDeliveryTarget | null;
+  resolved: boolean;
+  error: string | null;
+  suppressesNoReply: true;
+  wouldDeliverSample: boolean;
+}
+type RunResult = CronRunRecord & {
+  command?: CommandResult;
+  triggerFired?: boolean | null;
+  triggerState?: TriggerState;
+  triggerStateUpdated?: boolean;
+};
 type ClaimedSlot = { run: RunResult; nextRunAt: number | null };
 
 const heartbeatId = "builtin:heartbeat";
@@ -67,9 +97,22 @@ function sameSchedule(a: CronJob, b: CronJob): boolean {
   return a.scheduleKind === b.scheduleKind && a.scheduleExpr === b.scheduleExpr && a.timezone === b.timezone;
 }
 
+export function serializeCronJob(job: CronJob) {
+  return { ...job, deliveryThreadId: job.deliveryThreadTs };
+}
+
+function allowsAnnouncement(job: CronJob, text: string): boolean {
+  return job.deliveryMode === "announce" && Boolean(job.deliveryChannel && text.trim()) &&
+    !isSilentSentinel(text, "NO_REPLY") && !isSilentSentinel(text, "HEARTBEAT_OK");
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export class CronScheduler {
   private readonly runningJobs = new Set<string>();
-  private readonly operations = new Set<Promise<RunResult>>();
+  private readonly operations = new Set<Promise<unknown>>();
   private readonly shutdown = new AbortController();
   private pollTimer?: ReturnType<typeof setInterval>;
   private heartbeatTimer?: ReturnType<typeof setTimeout>;
@@ -81,18 +124,21 @@ export class CronScheduler {
     engine: OodaEngine,
     deliverToChannel?: Deliver,
     bus?: HarnessEventBus,
+    previewDestination?: PreviewDelivery,
   ) {
     this.cfg = cfg;
     this.db = db;
     this.engine = engine;
     this.deliverToChannel = deliverToChannel;
     this.bus = bus;
+    this.previewDestination = previewDestination;
   }
 
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
   private readonly engine: OodaEngine;
   private readonly deliverToChannel?: Deliver;
+  private readonly previewDestination?: PreviewDelivery;
 
   start(): void {
     if (!this.cfg.cron.enabled || this.pollTimer) return;
@@ -156,6 +202,7 @@ export class CronScheduler {
       runner: input.runner === undefined ? previous?.runner ?? null : input.runner,
       ownerPluginId: previous?.ownerPluginId ?? input.ownerPluginId ?? null,
       model: input.model === undefined ? previous?.model ?? null : input.model,
+      thinking: input.thinking === undefined ? previous?.thinking ?? null : input.thinking,
       createdBy: previous ? previous.createdBy : input.createdBy ?? null,
       createdAt: previous?.createdAt ?? now, updatedAt: now, lastRunAt: previous?.lastRunAt ?? null,
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
@@ -180,6 +227,38 @@ export class CronScheduler {
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
     return this.track(job, principal);
+  }
+
+  async testJob(jobId: string, { persistState = false, sampleText = "Sample output" }: CronTestOptions = {}) {
+    const job = this.getJob(jobId);
+    if (!job) throw new Error(`Cron job not found: ${jobId}`);
+    return this.trackOperation((async () => ({
+      jobId,
+      gate: await this.evaluateCronTrigger(job, persistState),
+      delivery: await this.previewDelivery(job, sampleText),
+    }))());
+  }
+
+  private async previewDelivery(job: CronJob, sampleText: string): Promise<DeliveryPreview> {
+    const { deliveryMode: mode, deliveryMedium: medium, deliveryChannel: channelId, deliveryThreadTs: threadId } = job;
+    const preview: DeliveryPreview = { mode, medium, target: channelId ? { channelId, threadId } : null,
+      resolved: false, error: null, suppressesNoReply: true, wouldDeliverSample: false };
+    if (mode !== "announce") return preview;
+    if (!medium || !preview.target) {
+      preview.error = "Cron announcement requires a medium and channel";
+      return preview;
+    }
+    try {
+      const resolved = await this.previewDestination?.(medium, preview.target);
+      if (resolved) {
+        preview.target = resolved;
+        preview.resolved = true;
+      }
+      preview.wouldDeliverSample = allowsAnnouncement(job, sampleText);
+    } catch (err) {
+      preview.error = errorMessage(err);
+    }
+    return preview;
   }
 
   private poll(): void {
@@ -212,7 +291,7 @@ export class CronScheduler {
         scheduleKind: "every", scheduleExpr: String(everySec), payloadKind: "heartbeat", payloadText: "",
         sessionTarget: "main", deliveryMode: targetChannel ? "announce" : "none", deliveryChannel: targetChannel,
         deliveryThreadTs: null, deliveryMedium: this.cfg.cron.heartbeat.targetMedium,
-        runner: null, model: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now,
+        runner: null, model: null, thinking: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now,
         lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null,
       };
       void this.track(job, undefined, file).catch((err: unknown) => console.error("[heartbeat]", err));
@@ -220,7 +299,10 @@ export class CronScheduler {
   }
 
   private track(job: CronJob, principal?: Principal, heartbeatFile?: string, slot?: ClaimedSlot): Promise<RunResult> {
-    const promise = this.execute(job, principal, heartbeatFile, slot);
+    return this.trackOperation(this.execute(job, principal, heartbeatFile, slot));
+  }
+
+  private trackOperation<T>(promise: Promise<T>): Promise<T> {
     this.operations.add(promise);
     void promise.then(() => this.operations.delete(promise), () => this.operations.delete(promise));
     return promise;
@@ -237,7 +319,15 @@ export class CronScheduler {
         let output = "";
         let commandError: string | undefined;
         let noReply = false;
-        if (job.payloadKind === "command") {
+        const gate = await this.evaluateCronTrigger(job, true);
+        if (gate.hasTrigger) {
+          run.triggerFired = gate.error === null ? gate.fire : null;
+          run.triggerStateUpdated = gate.stateWritten;
+        }
+        if (!gate.fire) {
+          run.status = "skipped";
+          run.summary = "Trigger did not fire";
+        } else if (job.payloadKind === "command") {
           const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
           try {
             const { stdout, stderr, exitCode, signal } = await runShell(job.payloadText, this.cfg.agent.workspace, timer.signal);
@@ -253,11 +343,15 @@ export class CronScheduler {
             timer.clear();
           }
         } else {
-          const wake = await this.wakePrompt(job, heartbeatFile);
-          if ("skip" in wake) {
+          const payload = job.payloadKind === "heartbeat"
+            ? job.payloadText || await this.readHeartbeat(heartbeatFile) : job.payloadText;
+          if (!payload && !gate.hasTrigger) {
             run.status = "skipped";
-            run.summary = wake.skip;
+            run.summary = "No heartbeat instructions";
           } else {
+            const note = gate.error !== null ? `[Trigger error — fail-open]\n${gate.error}`
+              : gate.message ? `[Trigger wake reason]\n${gate.message}` : "";
+            const prompt = [payload, note].filter(Boolean).join("\n\n");
             const target = job.sessionTarget;
             const sessionKey = isolatedKey ??
               (target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.sessionKey ?? target);
@@ -268,7 +362,8 @@ export class CronScheduler {
             // A background task announcing to a room must not load private bootstrap files.
             const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
             const turn = await this.engine.runTurn({
-              sessionKey, prompt: wake.prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
+              sessionKey, prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
+              thinkingLevel: job.thinking ?? undefined,
               lane: job.payloadKind === "heartbeat" ? "heartbeat" : "cron", jobId: job.id,
               timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,
               principal: publicDelivery ? { ...source, chatType: "channel" } : source,
@@ -282,14 +377,14 @@ export class CronScheduler {
         }
         if (run.status !== "skipped") {
           run.error = commandError ?? null;
-          if (job.deliveryMode === "announce" && job.deliveryChannel && !noReply && output.trim() && !isSilentSentinel(output, "HEARTBEAT_OK")) {
+          if (!noReply && allowsAnnouncement(job, output)) {
             await this.deliverToChannel?.(job, run, output);
           }
           run.status = commandError ? "error" : "ok";
         }
       } catch (err) {
         run.status = "error";
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         run.error = run.error ? `${run.error}; delivery failed: ${message}` : message;
       }
       run.endedAt = Date.now();
@@ -298,6 +393,11 @@ export class CronScheduler {
       const skip = next != null && next <= run.endedAt
         ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
       this.db.finishCronRun(run, job, skip);
+      if (job.triggerScript != null) {
+        run.triggerFired ??= null;
+        run.triggerStateUpdated ??= false;
+        run.triggerState = this.getJob(job.id)?.triggerState ?? null;
+      }
       if (isolatedKey && run.sessionId) {
         this.bus?.emit("session.ephemeralEnded", { sessionId: run.sessionId, sessionKey: isolatedKey, lane: "cron" });
       }
@@ -307,25 +407,30 @@ export class CronScheduler {
     }
   }
 
-  private async wakePrompt(job: CronJob, heartbeatFile: string): Promise<{ prompt: string } | { skip: string }> {
-    let note = "";
-    if (job.triggerScript != null) {
-      try {
-        const result = await runTrigger(job.triggerScript, { state: job.triggerState ?? {}, jobId: job.id, now: Date.now() },
-          this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal);
-        if (result.stateJson !== undefined) this.db.updateCronTriggerState(job, result.stateJson);
-        if (!result.fire) return { skip: "Trigger did not fire" };
-        if (result.message) note = `[Trigger wake reason]\n${result.message}`;
-      } catch (err) {
-        this.shutdown.signal.throwIfAborted();
-        note = `[Trigger error — fail-open]\n${err instanceof Error ? err.message : String(err)}`;
+  private async evaluateCronTrigger(job: CronJob, persistState: boolean): Promise<GateReceipt> {
+    const started = performance.now();
+    const stateBefore = job.triggerState ?? null;
+    const gate: GateReceipt = { hasTrigger: job.triggerScript != null, fire: true, message: null,
+      stateBefore, stateAfter: stateBefore, stateChanged: false, stateWritten: false, error: null, durationMs: 0 };
+    if (job.triggerScript == null) return gate;
+    try {
+      const result = await runTrigger(job.triggerScript, { state: stateBefore ?? {}, jobId: job.id, now: Date.now() },
+        this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal);
+      this.shutdown.signal.throwIfAborted();
+      gate.fire = result.fire;
+      gate.message = result.message ?? null;
+      if (result.stateJson !== undefined) {
+        gate.stateAfter = JSON.parse(result.stateJson) as TriggerState;
+        gate.stateChanged = !isDeepStrictEqual(stateBefore, gate.stateAfter);
+        if (persistState === true && gate.stateChanged) gate.stateWritten = this.db.updateCronTriggerState(job, result.stateJson);
       }
+    } catch (err) {
+      this.shutdown.signal.throwIfAborted();
+      gate.fire = true;
+      gate.error = errorMessage(err);
     }
-    const payload = job.payloadKind === "heartbeat"
-      ? job.payloadText || await this.readHeartbeat(heartbeatFile)
-      : job.payloadText;
-    if (!payload && job.triggerScript == null) return { skip: "No heartbeat instructions" };
-    return { prompt: [payload, note].filter(Boolean).join("\n\n") };
+    gate.durationMs = performance.now() - started;
+    return gate;
   }
 
   private async readHeartbeat(file: string): Promise<string> {

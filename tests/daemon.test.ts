@@ -198,6 +198,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
           async execute() { return { content: [], details: { ...structuredClone(state), pluginConfig: host.pluginConfig } } }});
         registerMedium({id: 'fixture', async start() { state.pendingOnStart = host.listPendingIngress?.('fixture') }, async stop() {},
+          async previewDelivery(target) { return { ...target, channelId: 'resolved-' + target.channelId } },
           async onConfigReload(plugin) {
             await new Promise((resolve) => setTimeout(resolve, 20));
             if (plugin.copy === 'reject') throw Error('fixture rejects update');
@@ -490,6 +491,12 @@ test("compiled CLI uses resident Unix IPC and backs up its live database", { tim
   const run = JSON.parse((await cli("cron", "run", job.id)).stdout);
   assert.equal(run.status, "ok");
   assert.equal(daemon.cron.listRuns(job.id)[0]?.id, run.id);
+  const added = JSON.parse((await cli("cron", "add", "--payload", "Don't execute", "--thinking", "high")).stdout);
+  assert.equal(added.thinking, "high");
+  await cli("cron", "update", added.id, "--thinking", "xhigh");
+  assert.equal(daemon.cron.getJob(added.id)?.thinking, "xhigh");
+  await cli("cron", "update", added.id, "--thinking", "null");
+  assert.equal(daemon.cron.getJob(added.id)?.thinking, null);
   const disabledPath = join(cfg.agent.workspace, "disabled.json");
   await writeFile(disabledPath, JSON.stringify({ ...cfg, api: { ...cfg.api, enabled: false } }));
   const disabled = (...args: string[]) => exec(process.execPath, ["dist/cli.js", "--config", disabledPath, ...args]);
@@ -513,6 +520,35 @@ test("compiled CLI uses resident Unix IPC and backs up its live database", { tim
   assert.ok(typeof pid === "number");
   await daemon.stop();
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("compiled cron test uses Unix IPC to preview a destination without model, delivery or run writes", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiPort } = await daemon.start();
+  const job = daemon.cron.upsertJob({ id: "nightly/check", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Don't execute", deliveryMode: "announce", deliveryMedium: "fixture", deliveryChannel: "room", deliveryThreadTs: "12.5",
+    triggerScript: 'return { fire: false, state: { checked: true } }' });
+  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, ...args])).stdout);
+  const dry = await cli("cron", "test", job.id, "--sample-text", " NO_REPLY ");
+  assert.equal(dry.gate.fire, false);
+  assert.equal(dry.gate.stateWritten, false);
+  assert.equal(dry.delivery.resolved, true);
+  assert.deepEqual(dry.delivery.target, { channelId: "resolved-room", threadId: "12.5" });
+  assert.equal(dry.delivery.suppressesNoReply, true);
+  assert.equal(dry.delivery.wouldDeliverSample, false);
+  assert.equal(daemon.cron.getJob(job.id)?.triggerState, null);
+  const checked = await cli("cron", "test", job.id, "--persist-state", "--sample-text", "An update");
+  assert.equal(checked.gate.stateWritten, true);
+  assert.equal(checked.delivery.wouldDeliverSample, true);
+  assert.deepEqual(daemon.cron.getJob(job.id)?.triggerState, { checked: true });
+  const response = await fetch(`http://127.0.0.1:${apiPort}/v1/cron/${encodeURIComponent(job.id)}/test`, {
+    method: "POST", headers: { authorization: `Bearer ${cfg.api.token}`, "content-type": "application/json" }, body: "{}",
+  });
+  assert.equal(response.status, 404, "trigger scripts are executable only through the private Unix API");
+  assert.deepEqual(daemon.cron.listRuns(job.id), []);
+  assert.equal(daemon.db.countSessions(), 0);
 });
 
 test("compiled daemon handles fatal errors and a second signal even during startup", { timeout: 12_000 }, async (t) => {

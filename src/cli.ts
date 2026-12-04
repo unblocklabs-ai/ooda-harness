@@ -4,7 +4,9 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { applyConfigPreset, configPresets, loadConfig } from "./config.ts";
+import { parseArgs } from "node:util";
+import { applyConfigPreset, configPresets, loadConfig, thinkingLevels } from "./config.ts";
+import { serializeCronJob } from "./cron/scheduler.ts";
 import { OodaDaemon } from "./daemon.ts";
 import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind, TurnResult } from "./types.ts";
 
@@ -146,56 +148,61 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
 async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const sub = args[0] ?? "list";
   const { config, configPath } = loadConfig(configPathArg);
-  if (sub === "run") {
-    const jobId = args[1];
-    if (!jobId) throw new Error("Usage: ooda cron run <jobId>");
-    const remote = config.api.enabled ? await unixRequest(config.api.socketPath, "/v1/cron/run", { jobId }) : undefined;
+  const jobId = args[1];
+  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+  if ((sub === "run" || sub === "test" || sub === "update") && (!jobId || jobId.startsWith("--"))) {
+    throw new Error(`Usage: ooda cron ${sub} <jobId>`);
+  }
+  const testFlags = sub === "test" ? parseArgs({ args: args.slice(2), options: {
+    "persist-state": { type: "boolean" }, "sample-text": { type: "string" },
+  } }).values : undefined;
+  const testOptions = { persistState: testFlags?.["persist-state"], sampleText: testFlags?.["sample-text"] };
+  if (config.api.enabled && (sub === "run" || sub === "test")) {
+    const remote = sub === "run" ? await unixRequest(config.api.socketPath, "/v1/cron/run", { jobId })
+      : await unixRequest(config.api.socketPath, `/v1/cron/${encodeURIComponent(jobId)}/test`, testOptions);
     if (remote !== undefined) {
-      console.log(JSON.stringify(remote, null, 2));
-      return;
+      return print(remote);
     }
   }
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {
     if (sub === "list") {
-      console.log(JSON.stringify(daemon.cron.listJobs(true), null, 2));
-      return;
+      return print(daemon.cron.listJobs(true).map(serializeCronJob));
     }
-    if (sub === "add") {
-      const name = argValue(args, "--name") ?? `job-${Date.now().toString(36)}`;
-      const scheduleKind = (argValue(args, "--kind") ?? "cron") as CronScheduleKind;
-      const scheduleExpr = argValue(args, "--expr") ?? "0 * * * *";
-      const payloadKind = (argValue(args, "--payload-kind") ?? "agentTurn") as CronPayloadKind;
-      const payloadText = argValue(args, "--payload") ?? "";
-      const deliveryMode = (argValue(args, "--delivery") ?? "none") as CronDeliveryMode;
-      const deliveryMedium = argValue(args, "--medium") ?? null;
-      const deliveryChannel = argValue(args, "--channel") ?? null;
-      if (!payloadText) {
-        console.error("--payload is required");
-        process.exit(1);
+    if (sub === "add" || sub === "update") {
+      const adding = sub === "add";
+      const flags = args.slice(adding ? 1 : 2);
+      const thinkingArg = argValue(flags, "--thinking");
+      const thinking = thinkingArg === "null" ? null : thinkingLevels.find((level) => level === thinkingArg);
+      if (flags.includes("--thinking") && thinking === undefined) {
+        throw new Error(`--thinking must be one of ${thinkingLevels.join(", ")}, or null`);
       }
-      const job = daemon.cron.upsertJob({
-        name,
-        scheduleKind,
-        scheduleExpr,
-        payloadKind,
-        payloadText,
-        deliveryMode,
-        deliveryChannel,
-        deliveryMedium,
+      const fields = {
+        name: argValue(flags, "--name"),
+        scheduleKind: argValue(flags, "--kind") as CronScheduleKind | undefined,
+        scheduleExpr: argValue(flags, "--expr"),
+        payloadKind: argValue(flags, "--payload-kind") as CronPayloadKind | undefined,
+        payloadText: argValue(flags, "--payload"),
+        deliveryMode: argValue(flags, "--delivery") as CronDeliveryMode | undefined,
+        deliveryMedium: argValue(flags, "--medium"),
+        deliveryChannel: argValue(flags, "--channel"),
+        thinking,
+      };
+      if (!adding && !daemon.cron.getJob(jobId)) throw new Error(`Cron job not found: ${jobId}`);
+      const job = daemon.cron.upsertJob(adding ? {
+        ...fields, name: fields.name ?? `job-${Date.now().toString(36)}`, scheduleKind: fields.scheduleKind ?? "cron",
+        scheduleExpr: fields.scheduleExpr ?? "0 * * * *", payloadKind: fields.payloadKind ?? "agentTurn",
         createdBy: process.env.USER ?? "cli",
-      });
-      console.log(JSON.stringify(job, null, 2));
-      return;
+      } : { ...fields, id: jobId });
+      return print(serializeCronJob(job));
     }
     if (sub === "run") {
       await daemon.start();
-      const run = await daemon.cron.runNow(args[1]);
-      console.log(JSON.stringify(run, null, 2));
-      return;
+      return print(await daemon.cron.runNow(jobId));
     }
-    console.error(`Unknown cron subcommand: ${sub}`);
-    process.exit(1);
+    // Do not boot services, plugins, or the scheduler just to evaluate a gate offline.
+    if (sub === "test") return print(await daemon.cron.testJob(jobId, testOptions));
+    throw new Error(`Unknown cron subcommand: ${sub}`);
   } finally {
     await daemon.stop();
   }
@@ -282,7 +289,8 @@ Commands:
   ooda doctor [--permissions]          Check runtime configuration or show effective permissions
   ooda status [--config path]            Query running daemon /status
   ooda chat [--backend ...] <prompt>     Run a single turn locally (pi | claude-cli | codex-cli)
-  ooda cron list|add|run [...]           Inspect, create, or trigger cron jobs
+  ooda cron list|add|update|run [...]    Manage cron jobs (add/update: --thinking <level|null>)
+  ooda cron test <id> [--persist-state] [--sample-text <text>]  Test a gate and preview delivery
   ooda backup <destPath>                 Back up the live SQLite database
   ooda init-config [path] [--preset <name>]  Write a starter config
     Presets: ${configPresets.join(", ")}`);
