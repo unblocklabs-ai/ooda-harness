@@ -34,10 +34,11 @@ type TurnOverrides = {
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & TurnOverrides & {
   parentSessionId?: string;
+  expectedSessionId?: string;
   jobId?: string;
 };
 
-const mouthDirective = "Mouth role: Answer conversational or memory questions directly. Delegate work, research, coding, and file, shell, browser, or API tasks to spawn_orchestrator({ objective, context, label?, constraints? }); acknowledge immediately without waiting. Use orchestrator_status for progress, message_orchestrator for corrections or follow-ups, and terminate_orchestrator to cancel.";
+const mouthDirective = "Mouth role: Answer conversational or memory questions directly. Delegate work, research, coding, and file, shell, browser, or API tasks to spawn_orchestrator({ objective, context, label?, constraints? }); acknowledge immediately without waiting. Use orchestrator_status for progress, message_orchestrator for corrections or follow-ups, and terminate_orchestrator to cancel. Use resolve_orchestrator to clear failed or interrupted runs that no longer need to run.";
 
 type ActiveRun = {
   runner: OodaRunner;
@@ -137,6 +138,9 @@ export class OodaEngine {
     if (matchesPrincipalList(this.cfg.permissions.deny, input.principal)) return Promise.reject(new Error("Turn denied by permissions.deny"));
     return this.enqueue(input.sessionKey, () => {
       input.signal?.throwIfAborted();
+      if (input.expectedSessionId !== undefined && this.db.getSessionByKey(input.sessionKey)?.sessionId !== input.expectedSessionId) {
+        throw new Error("Target session is no longer active");
+      }
       const receipt = this.db.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
       const turn = { ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
@@ -212,7 +216,7 @@ export class OodaEngine {
       (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
       !input.deniedToolNames?.includes(name) &&
       (!mouthTools || mouthTools.has(name)) &&
-      (!childMouthTools?.has(name) || input.allowedToolNames?.includes(name)));
+      (!childMouthTools?.has(name) || (name !== "resolve_orchestrator" && input.allowedToolNames?.includes(name))));
     const codemodeOverride = mouth ? { ...input.codemodeOverride, mode: "off" as const } : input.codemodeOverride;
     if (!this.db.claimIngressDispatch(ingress.eventId, runId)) {
       return { runId, sessionId, text: "", runner: runner.id, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true };

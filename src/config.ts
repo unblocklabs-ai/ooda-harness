@@ -12,7 +12,7 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
-export const mouthLifecycleTools = ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator"] as const;
+export const mouthLifecycleTools = ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"] as const;
 export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress"] as const;
 
 export function expandHome(input: string): string {
@@ -183,6 +183,7 @@ export function defaultConfig(): OodaConfig {
       statusPreviewChars: 400,
       labelMaxWords: 8,
       labelMaxChars: 60,
+      ledger: { enabled: true, sweepIntervalSec: 3600, staleRunningSec: 1800, remindCooldownSec: 3600, maxRemindersPerRun: 3 },
       profiles: {},
     },
     api: {
@@ -297,6 +298,8 @@ const reloadableSchemas = {
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
     defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
+    ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
+      remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
     profiles: Type.Record(nonempty, subagentProfileSchema) }),
 } satisfies Partial<Record<keyof OodaConfig, object>>;
 
@@ -381,6 +384,16 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
     maxStatusHistory: numberEnv(process.env.OODA_SUBAGENTS_MAX_STATUS_HISTORY),
     wakePrompt: process.env.OODA_SUBAGENTS_WAKE_PROMPT,
   });
+  if (isPlainObject(cfg.subagents?.ledger)) {
+    const enabled = process.env.OODA_LEDGER_ENABLED;
+    cfg.subagents.ledger = deepMerge(cfg.subagents.ledger, {
+      enabled: enabled === undefined ? undefined : /^(true|1)$/i.test(enabled) ? true : /^(false|0)$/i.test(enabled) ? false : enabled,
+      sweepIntervalSec: numberEnv(process.env.OODA_LEDGER_SWEEP_SEC),
+      staleRunningSec: numberEnv(process.env.OODA_LEDGER_STALE_SEC),
+      remindCooldownSec: numberEnv(process.env.OODA_LEDGER_REMIND_COOLDOWN_SEC),
+      maxRemindersPerRun: numberEnv(process.env.OODA_LEDGER_MAX_REMINDERS),
+    });
+  }
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);

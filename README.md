@@ -41,7 +41,14 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 120 (0 disables the timer).
-  Set `subagents.notifyOnRestartInterrupt` to `false` to suppress restart notices for interrupted orchestrators.
+  Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
+- `subagents.ledger` tracks depth-one orchestrators. Restart notices and sweeps share the reminder cooldown.
+  An empty sweep never starts a model turn.
+  Set `enabled` (env `OODA_LEDGER_ENABLED`) to disable ledger reminders;
+  `sweepIntervalSec` (`OODA_LEDGER_SWEEP_SEC`) or `staleRunningSec` (`OODA_LEDGER_STALE_SEC`) to 0
+  to disable that check; `remindCooldownSec` (`OODA_LEDGER_REMIND_COOLDOWN_SEC`) to 0 for one reminder per run;
+  or `maxRemindersPerRun` (`OODA_LEDGER_MAX_REMINDERS`) to 0 for unlimited reminders.
+  Use `ooda ledger list --unresolved`, `ooda ledger clear <runId>`, or `ooda ledger sweep` (live daemon).
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.

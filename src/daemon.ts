@@ -80,6 +80,7 @@ export class OodaDaemon {
     this.api = new LocalApiServer(cfg, this.engine, this.db, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       cron: this.cron,
+      subagents: this.subagents,
       getExtraStatus: () => ({
         toolsRegistered: this.tools.list().length,
         mediums: [...this.mediums.keys()],
@@ -320,7 +321,8 @@ export class OodaDaemon {
       await medium.start();
     }
     const bound = await this.api.start();
-    void this.subagents.recoverInterrupted([...this.mediums.keys()])
+    this.subagents.startLedgerSweeper();
+    void this.subagents.recoverInterrupted()
       .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
     this.started = true;

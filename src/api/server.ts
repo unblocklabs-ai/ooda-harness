@@ -9,15 +9,22 @@ import type { OodaEngine } from "../core/engine.ts";
 import { isDuration } from "../core/timer.ts";
 import { serializeCronJob, type CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
+import type { SubagentManager } from "../subagents/manager.ts";
+import { orchestratorResolutionSchema } from "../subagents/tools.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type OodaConfig, type Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
+  subagents?: Pick<SubagentManager, "sweepLedger">;
 }
 
 const string = Type.Optional(Type.String());
+const ledgerResolutionInput = Type.Object({
+  runId: Type.String({ minLength: 1 }), resolution: orchestratorResolutionSchema,
+  note: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+}, { additionalProperties: false });
 const cliCronJob = Type.Object({
   id: string, name: string, scheduleExpr: string, payloadText: string, createdBy: string,
   deliveryMedium: string, deliveryChannel: string, deliveryThreadTs: string, triggerScript: string,
@@ -193,8 +200,39 @@ export class LocalApiServer {
           activeConversations: this.engine.queue.activeKeys(),
           sessionsCount: this.db.countSessions(),
           cronJobsCount: this.db.listCronJobs(true).length,
+          unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
           ...(this.statusProvider?.getExtraStatus() ?? {}),
         });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/v1/ledger") {
+        const entries = this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" });
+        this.sendJson(res, 200, { entries });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/ledger/resolve") {
+        const input = await this.readJsonBody(req);
+        if (!Check(ledgerResolutionInput, input) || !input.runId.trim()) {
+          this.sendJson(res, 400, { error: "invalid ledger resolution" });
+          return;
+        }
+        const { runId, resolution, note } = input;
+        const entry = this.db.resolveChildRun(runId, resolution, note);
+        if (!entry) this.sendJson(res, 404, { error: "run_not_found" });
+        else this.sendJson(res, 200, { resolved: true, runId, resolution, note: entry.resolutionNote });
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/ledger/sweep") {
+        const subagents = this.statusProvider?.subagents;
+        if (!subagents) this.sendJson(res, 503, { error: "ledger_sweep_unavailable" });
+        else {
+          // Drain the request before returning so Unix keep-alive can reuse the connection.
+          req.resume();
+          this.sendJson(res, 200, await subagents.sweepLedger());
+        }
         return;
       }
 

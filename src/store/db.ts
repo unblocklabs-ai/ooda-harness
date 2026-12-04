@@ -9,10 +9,10 @@ import type {
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
-import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, OodaConfig, RunnerTurnRequest } from "../types.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, textOrNull } from "./records.ts";
+import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
-import { schema, sessionColumns } from "./schema.ts";
+import { childLedgerColumns, schema, sessionColumns } from "./schema.ts";
 
 export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
 
@@ -55,6 +55,9 @@ export type TurnCommitRequest = RunnerTurnRequest & {
 };
 type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
 const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
+const ledgerScope = `CASE WHEN json_valid(telemetry_json)
+  THEN json_type(telemetry_json, '$.isOrchestrator') = 'true' AND json_extract(telemetry_json, '$.depth') = 1 END`;
+type LedgerOptions = { unresolvedOnly?: boolean; parentSessionId?: string; limit?: number };
 
 export class StateDb {
   readonly dbPath: string;
@@ -155,9 +158,17 @@ export class StateDb {
     for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
       if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
     }
-    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('child_runs') WHERE name = 'telemetry_json'").get()) {
-      this.db.exec("ALTER TABLE child_runs ADD COLUMN telemetry_json TEXT");
+    const childColumns = new Set(this.db.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
+    for (const [name, type] of Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns })) {
+      if (!childColumns.has(name)) this.db.exec(`ALTER TABLE child_runs ADD COLUMN ${name} ${type}`);
     }
+    if (!childColumns.has("remind_count")) {
+      // Legacy restart claims had no timestamp; use the known end time.
+      this.db.exec(`UPDATE child_runs SET remind_count = 1, last_reminded_at = COALESCE(ended_at, started_at)
+        WHERE ${ledgerScope} AND status = 'interrupted' AND json_type(telemetry_json, '$.wakeNotified') = 'true'`);
+    }
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_child_runs_unresolved ON child_runs(parent_session_id, started_at)
+      WHERE resolution IS NULL AND ${ledgerScope}`);
     // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
     if (!upgraded) this.db.exec("DELETE FROM backend_handles");
   }
@@ -702,15 +713,17 @@ export class StateDb {
         `INSERT INTO child_runs (
           run_id, child_session_id, parent_session_id, label, task, runner, model,
           status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
-          result_text, error, telemetry_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          result_text, error, telemetry_json, resolution, resolved_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET
           status = excluded.status,
           card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
           ended_at = excluded.ended_at,
           result_text = excluded.result_text,
           error = excluded.error,
-          telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json)`,
+          telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json),
+          resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
+          resolution = COALESCE(child_runs.resolution, excluded.resolution)`,
       )
       .run(
         run.runId,
@@ -730,34 +743,83 @@ export class StateDb {
         run.resultText,
         run.error,
         run.telemetry ? JSON.stringify(run.telemetry) : null,
+        run.resolution ?? null,
+        run.resolvedAt ?? null,
       );
   }
 
   getChildRun(runId: string): ChildRunRecord | null {
     const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
-    return row ? this.mapChildRun(row) : null;
+    return row ? StateDb.mapChildRun(row) : null;
   }
 
-  claimInterruptedOrchestrator(mediums: readonly string[]): ChildRunRecord | null {
-    // Commit the claim before running Mouth; replay could duplicate an already sent reply.
-    const [row] = this.db.prepare(`
-      UPDATE child_runs SET telemetry_json = json_set(telemetry_json, '$.wakeNotified', json('true'))
-      WHERE run_id = (
-        SELECT run_id FROM child_runs
-        WHERE status = 'interrupted' AND channel_id IS NOT NULL AND medium IN (SELECT value FROM json_each(?))
-          AND json_type(telemetry_json, '$.isOrchestrator') = 'true'
-          AND json_extract(telemetry_json, '$.depth') = 1
-          AND json_type(telemetry_json, '$.wakeOnComplete') IS NOT 'false'
-          AND json_type(telemetry_json, '$.wakeNotified') IS NOT 'true'
-        ORDER BY started_at, rowid LIMIT 1
-      ) RETURNING *
-    `).all(JSON.stringify(mediums));
-    return row ? this.mapChildRun(row) : null;
+  markChildWakeDelivered(runId: string): void {
+    this.db.prepare(`UPDATE child_runs SET wake_delivered = 1,
+      resolved_at = CASE WHEN status = 'completed' AND resolution IS NULL THEN ? ELSE resolved_at END,
+      resolution = CASE WHEN status = 'completed' AND resolution IS NULL THEN 'resolved' ELSE resolution END
+      WHERE run_id = ?`).run(Date.now(), runId);
+  }
+
+  resolveChildRun(runId: string, resolution: OrchestratorResolution, note?: string | null): LedgerEntry | null {
+    const row = this.db.prepare(`UPDATE child_runs SET resolution = ?, resolution_note = ?, resolved_at = ?
+      WHERE run_id = ? RETURNING *`).get(resolution, note ?? null, Date.now(), runId);
+    return row ? StateDb.mapLedgerEntry(row) : null;
+  }
+
+  listOrchestratorLedger(opts?: LedgerOptions): LedgerEntry[] {
+    return StateDb.readLedger(this.db, opts);
+  }
+
+  static readOrchestratorLedger(dbPath: string, opts?: LedgerOptions): LedgerEntry[] {
+    const db = openReadOnly(dbPath);
+    try {
+      const columns = new Set(db.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
+      if (!columns.has("telemetry_json")) return [];
+      return StateDb.readLedger(db, opts, columns.has("resolution"));
+    } finally { db.close(); }
+  }
+
+  private static readLedger(db: DatabaseSync, opts: LedgerOptions = {}, hasResolution = true): LedgerEntry[] {
+    const { unresolvedOnly, parentSessionId, limit = 0 } = opts;
+    return db.prepare(`SELECT * FROM child_runs WHERE ${ledgerScope}
+      ${unresolvedOnly && hasResolution ? "AND resolution IS NULL" : ""}
+      ${parentSessionId !== undefined ? "AND parent_session_id = ?" : ""}
+      ORDER BY started_at DESC, rowid DESC LIMIT ?`)
+      .all(...(parentSessionId !== undefined ? [parentSessionId] : []), limit || -1).map((row) => StateDb.mapLedgerEntry(row));
+  }
+
+  countUnresolvedOrchestrators(): number {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM child_runs WHERE resolution IS NULL AND ${ledgerScope}`).get()?.count);
+  }
+
+  claimOrchestratorReminders(opts: {
+    now: number; staleRunningSec: number; remindCooldownSec: number; maxRemindersPerRun: number;
+    runIds?: readonly string[]; excludedRunIds?: readonly string[]; liveActiveRunIds?: readonly string[];
+  }): LedgerEntry[] {
+    const { now, staleRunningSec, remindCooldownSec, maxRemindersPerRun, runIds, excludedRunIds = [], liveActiveRunIds = [] } = opts;
+    if (runIds?.length === 0) return [];
+    // All triggers commit their claim before dispatch and share the same cooldown.
+    return this.write(() => this.db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
+      WHERE resolution IS NULL AND ${ledgerScope}
+        AND (status IN ('failed', 'interrupted') OR (status = 'completed' AND wake_delivered = 0)
+          OR (status = 'running' AND :stale > 0
+            AND COALESCE(json_extract(telemetry_json, '$.lastActivityAt'), started_at) <= :now - :stale
+            AND run_id NOT IN (SELECT value FROM json_each(:active))))
+        AND (last_reminded_at IS NULL OR (:cooldown > 0 AND last_reminded_at <= :now - :cooldown))
+        AND (:max = 0 OR remind_count < :max)
+        AND run_id NOT IN (SELECT value FROM json_each(:excluded))
+        ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
+        AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
+      RETURNING *`).all({
+      now, stale: staleRunningSec * 1000, cooldown: remindCooldownSec * 1000, max: maxRemindersPerRun,
+      excluded: JSON.stringify(excludedRunIds), active: JSON.stringify(liveActiveRunIds),
+      ...(runIds !== undefined && { runIds: JSON.stringify(runIds) }),
+    }).map((row) => StateDb.mapLedgerEntry(row)));
   }
 
   getChildRunBySession(sessionId: string): ChildRunRecord | null {
     const row = this.db.prepare("SELECT * FROM child_runs WHERE child_session_id = ? ORDER BY started_at DESC LIMIT 1").get(sessionId);
-    return row ? this.mapChildRun(row) : null;
+    return row ? StateDb.mapChildRun(row) : null;
   }
 
   listChildStatus(parentSessionId: string, history: number, orchestratorsOnly = false): ChildRunRecord[] {
@@ -769,7 +831,7 @@ export class StateDb {
         ORDER BY ended_at DESC, started_at DESC, rowid DESC LIMIT ?)
       ORDER BY started_at DESC
     `).all(parentSessionId, parentSessionId, history || -1);
-    return rows.map((row) => this.mapChildRun(row));
+    return rows.map(StateDb.mapChildRun);
   }
 
   countChildStatuses(parentSessionId: string) {
@@ -787,10 +849,15 @@ export class StateDb {
       : (this.db
           .prepare("SELECT * FROM child_runs ORDER BY started_at DESC LIMIT ?")
           .all(limit));
-    return rows.map((r) => this.mapChildRun(r));
+    return rows.map(StateDb.mapChildRun);
   }
 
-  private mapChildRun(row: Row): ChildRunRecord {
+  private static mapChildRun(row: Row): ChildRunRecord {
+    const child = StateDb.mapChildRunBase(row);
+    return child.telemetry?.depth === 1 && child.telemetry.isOrchestrator ? StateDb.mapLedgerEntry(row, child) : child;
+  }
+
+  private static mapChildRunBase(row: Row): ChildRunRecord {
     return {
       runId: String(row.run_id),
       childSessionId: String(row.child_session_id),
@@ -809,6 +876,18 @@ export class StateDb {
       resultText: row.result_text ? String(row.result_text) : null,
       error: row.error ? String(row.error) : null,
       ...(typeof row.telemetry_json === "string" && { telemetry: JSON.parse(row.telemetry_json) as ChildRunTelemetry }),
+    };
+  }
+
+  private static mapLedgerEntry(row: Row, child = StateDb.mapChildRunBase(row)): LedgerEntry {
+    return {
+      ...child,
+      resolution: (row.resolution ?? null) as LedgerEntry["resolution"],
+      resolutionNote: textOrNull(row.resolution_note),
+      resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at),
+      wakeDelivered: row.wake_delivered === 1,
+      lastRemindedAt: row.last_reminded_at == null ? null : Number(row.last_reminded_at),
+      remindCount: Number(row.remind_count ?? 0),
     };
   }
 

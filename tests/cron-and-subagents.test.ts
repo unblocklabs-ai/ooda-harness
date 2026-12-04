@@ -18,7 +18,7 @@ import { ToolRegistry } from "../src/tools/registry.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import type { ChildLifecycleEvent, ChildRunInfo, EphemeralSessionEndedEvent, OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof SubagentManager>[4]) {
   const workspace = await mkdtemp(join(tmpdir(), "ooda-cron-child-test-"));
   const cfg = defaultConfig();
   cfg.agent.workspace = workspace;
@@ -31,7 +31,7 @@ async function fixture(t: TestContext) {
   const registry = new ToolRegistry(cfg);
   const bus = new HarnessEventBus();
   const engine = new OodaEngine(cfg, db, transcripts, registry);
-  const subagents = new SubagentManager(cfg, db, engine, bus);
+  const subagents = new SubagentManager(cfg, db, engine, bus, deliver);
   const requests: TurnRequest[] = [];
   const steering: Array<[string, string]> = [];
   let acceptsSteering = true;
@@ -103,6 +103,8 @@ test("delegation config validates partial profiles and preserves explicit zero a
   for (const [key, value] of Object.entries({
     OODA_MAIN_ROLE: "mouth+recall", OODA_MOUTH_TOOLS: "spawn_orchestrator, orchestrator_status",
     OODA_RECALL_TOOLS: "memory_search", OODA_CODEMODE_DIRECT_TOOLS: "",
+    OODA_LEDGER_ENABLED: "false", OODA_LEDGER_SWEEP_SEC: "0", OODA_LEDGER_STALE_SEC: "0",
+    OODA_LEDGER_REMIND_COOLDOWN_SEC: "0", OODA_LEDGER_MAX_REMINDERS: "0",
   })) {
     const previous = process.env[key];
     t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
@@ -113,7 +115,7 @@ test("delegation config validates partial profiles and preserves explicit zero a
     codemode: { mode: "only", inlineBudget: 0 }, timeoutSec: 0, toolsAllow: [], directTools: ["report_progress"],
   } };
   const write = (maxDepth: number) => writeFile(configPath, JSON.stringify({
-    runtime: { mainRole: "mouth", recallTools: [] }, subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles },
+    runtime: { mainRole: "mouth", recallTools: [] }, subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles, ledger: { sweepIntervalSec: 10 } },
   }));
   await write(0);
   const { runtime, subagents } = loadConfig(configPath).config;
@@ -124,6 +126,7 @@ test("delegation config validates partial profiles and preserves explicit zero a
   assert.deepEqual(subagents.profiles, profiles);
   assert.equal(subagents.maxDepth, 0);
   assert.equal(subagents.defaultWaitCheckInSec, 0);
+  assert.deepEqual(subagents.ledger, { enabled: false, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 0, maxRemindersPerRun: 0 });
   await write(-1);
   assert.throws(() => loadConfig(configPath), /Invalid ooda config section: subagents/);
 });
@@ -134,7 +137,7 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
     f.cfg.subagents.maxDepth = maxDepth;
     f.cfg.subagents.profiles.worker = {
       runner: "fixture", provider: "worker-provider", model: "worker-model", thinkingLevel: "low",
-      systemPrompt: "Own only your work slice.", toolsAllow: ["sessions_spawn", "subagents", "report_progress"],
+      systemPrompt: "Own only your work slice.", toolsAllow: ["sessions_spawn", "subagents", "report_progress", "resolve_orchestrator"],
       toolsDeny: ["subagents"], timeoutSec: 0, codemode: { mode: "only" }, directTools: ["report_progress"],
     };
     const bothStarted = gate();
@@ -188,7 +191,10 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
       assert.deepEqual(Reflect.get(req, "codemodeOverride"), { mode: "only", directTools: ["report_progress"] });
     }
     release.release();
-    assert.equal((await rootWait)?.resultText, "both verified");
+    const completed = await rootWait;
+    assert.equal(completed?.resultText, "both verified");
+    assert.equal(completed?.resolution, "resolved");
+    assert.equal(completed?.wakeDelivered, false);
     await nextTick();
     assert.equal(f.requests.filter((req) => req.prompt.includes("Internal child completion:")).length, 0);
     assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, runId)[0].childCounts,
@@ -301,12 +307,122 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
     { terminated: true, killedCount: 4 });
   const killed = await Promise.all([rootId, ...runIds].map((id) => f.subagents.wait(id)));
   assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(4).fill(["killed", "changed plans"]));
+  assert.equal(killed[0]?.resolution, "dismissed");
+  assert.equal(killed[0]?.resolutionNote, "changed plans");
+  assert.deepEqual(await f.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
   await nextTick();
   assert.equal(wakeReason, "aborted");
   assert.equal(f.requests.length, 3);
   assert.ok(f.requests.every(({ signal }) => signal?.aborted));
   assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, rootId)[0].childCounts,
     { running: 0, completed: 0, failed: 0, killed: 3 });
+});
+
+test("a delivered completion resolves; failed delivery and stale work get grouped, bounded reminders", { timeout: 5000 }, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  let completionDeliveryFails = false;
+  const delivered: string[] = [];
+  const f = await fixture(t, async (_medium, _target, text) => {
+    if (completionDeliveryFails && text === "Completion acknowledged") throw new Error("medium offline");
+    delivered.push(text);
+    return {};
+  });
+  Object.assign(f.cfg.subagents.ledger, { staleRunningSec: 5, remindCooldownSec: 10, maxRemindersPerRun: 2 });
+  f.cfg.runtime.mainRole = "mouth";
+  const empty = { notifiedRuns: 0, entries: [] };
+  assert.deepEqual(await f.subagents.sweepLedger(), empty);
+  assert.equal(f.requests.length, 0);
+
+  const ledgerTurns: TurnRequest[] = [];
+  const running = new Map<string, TurnRequest>();
+  let dismiss = false;
+  f.setResponse(async (req) => {
+    if (req.prompt.startsWith("Objective:")) {
+      if (req.prompt.includes("Hold work")) {
+        running.set(req.prompt.split("\n")[1], req);
+        return new Promise(() => {});
+      }
+      return { text: "Child finished" };
+    }
+    if (req.prompt === "Fail work") throw new Error("fixture failed");
+    if (req.prompt.startsWith("Internal orchestrator ledger reminder.")) {
+      ledgerTurns.push(req);
+      if (!dismiss) return { text: ledgerTurns.length === 1 ? "Work needs attention" : "NO_REPLY" };
+      const items: Array<{ runId: string }> = JSON.parse(req.prompt.split("\n")[1]);
+      for (const { runId } of items) {
+        const resolved = await f.engine.executeTool("resolve_orchestrator", { runId, note: "No follow-up needed" }, req);
+        assert.deepEqual(resolved.structuredContent, { resolved: true, runId, resolution: "dismissed", note: "No follow-up needed" });
+        assert.ok(Check(f.registry.list().find(({ name }) => name === "resolve_orchestrator")!.outputSchema!, resolved.structuredContent));
+      }
+      return { text: "NO_REPLY" };
+    }
+    return { text: "Completion acknowledged" };
+  });
+  const spawn = async (objective: string) => spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }));
+  const completed = await spawn("Deliver cleanly");
+  await f.subagents.settleSession(f.parent.sessionId);
+  assert.equal(f.db.getChildRun(completed)?.resolution, "resolved");
+  assert.equal(f.db.getChildRun(completed)?.wakeDelivered, true);
+  assert.ok(f.db.getChildRun(completed)?.resolvedAt);
+  assert.deepEqual(await f.subagents.sweepLedger(), empty);
+
+  completionDeliveryFails = true;
+  const undelivered = await spawn("Delivery goes offline");
+  await f.subagents.settleSession(f.parent.sessionId);
+  assert.equal(f.db.getChildRun(undelivered)?.wakeDelivered, false);
+  const failed = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
+    isOrchestrator: true, task: "Fail work", wakeOnComplete: false }).runId;
+  assert.equal((await f.subagents.wait(failed))?.status, "failed");
+  await f.subagents.settleSession(f.parent.sessionId);
+  const failedRow = f.db.getChildRun(failed);
+  assert.equal(failedRow?.resolution, null);
+  assert.equal(failedRow?.remindCount, 0);
+  assert.equal(ledgerTurns.length, 0);
+  const stale = await spawn("Hold work stale");
+  const active = await spawn("Hold work active");
+  await nextTick();
+  t.mock.timers.tick(6000);
+  running.get("Hold work active")!.onEvent!({ type: "tool_start", toolCallId: "live-tool", toolName: "read", args: {} });
+  assert.ok(Date.now() - f.db.getChildRun(active)!.telemetry!.lastActivityAt >= 5000);
+  const before = f.db.listOrchestratorLedger({ unresolvedOnly: true, parentSessionId: f.parent.sessionId, limit: 0 });
+  assert.deepEqual(new Set(before.map(({ runId }) => runId)), new Set([undelivered, failed, stale, active]));
+  const otherParent = f.db.ensureSession({ sessionKey: "another-parent", principal: f.ctx.principal });
+  const unauthorized = await f.registry.execute("resolve_orchestrator", { runId: failed }, { ...f.ctx, sessionId: otherParent.sessionId });
+  assert.equal(unauthorized.isError, true);
+
+  const first = await f.subagents.sweepLedger();
+  assert.equal(first.notifiedRuns, 3);
+  assert.deepEqual(new Set(first.entries.map(({ runId }) => runId)), new Set([undelivered, stale, failed]));
+  assert.equal(f.db.getChildRun(failed)?.lastRemindedAt, Date.now());
+  assert.equal(f.db.getChildRun(active)?.remindCount, 0);
+  assert.equal(ledgerTurns.length, 1);
+  assert.equal(ledgerTurns[0].systemPrompt, f.requests.find(({ lane }) => lane === "user")!.systemPrompt);
+  const summary = JSON.parse(ledgerTurns[0].prompt.split("\n")[1]);
+  assert.deepEqual(summary.find(({ runId }: { runId: string }) => runId === stale), {
+    runId: stale, status: "running", label: "Hold work stale", error: null, lastPhase: "observe",
+    progressNote: null, elapsedSec: 6, remindCount: 1,
+  });
+  assert.equal(summary.find(({ runId }: { runId: string }) => runId === failed)?.error, "fixture failed");
+  assert.deepEqual(delivered, ["Completion acknowledged", "Work needs attention"]);
+  assert.deepEqual(await f.subagents.sweepLedger(), empty);
+  assert.equal(ledgerTurns.length, 1);
+
+  await f.call("terminate_orchestrator", { runId: active });
+  assert.equal(f.db.getChildRun(active)?.resolutionNote, "Terminated by parent");
+  t.mock.timers.tick(10000);
+  assert.equal((await f.subagents.sweepLedger()).notifiedRuns, 3);
+  t.mock.timers.tick(10000);
+  assert.deepEqual(await f.subagents.sweepLedger(), empty);
+  assert.equal(f.db.getChildRun(failed)?.remindCount, 2);
+
+  f.cfg.subagents.ledger.maxRemindersPerRun = 0;
+  dismiss = true;
+  assert.equal((await f.subagents.sweepLedger()).notifiedRuns, 3);
+  t.mock.timers.tick(10000);
+  assert.deepEqual(await f.subagents.sweepLedger(), empty);
+  assert.equal(ledgerTurns.length, 3);
+  assert.deepEqual(f.db.listOrchestratorLedger({ unresolvedOnly: true }), []);
+  assert.equal(f.db.getChildRun(undelivered)?.resolutionNote, "No follow-up needed");
 });
 
 test("two parked orchestrators make room for both depth-two workers", { timeout: 5000 }, async (t) => {
@@ -692,6 +808,44 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger,
       upgraded.close();
     }
   }
+});
+
+test("a pre-ledger SQLite database opens read-only, then migrates in place without losing child data", async (t) => {
+  const f = await fixture(t);
+  const runId = spawnedId(await f.call("spawn_orchestrator", { objective: "Preserve this run", context: "Keep me" }));
+  await f.subagents.settleSession(f.parent.sessionId);
+  f.db.setChildCardMessageId(runId, "existing-card");
+  const filename = f.db.dbPath;
+  const columns = ["resolution", "resolution_note", "resolved_at", "wake_delivered", "last_reminded_at", "remind_count"];
+  const old = new DatabaseSync(filename);
+  const original = (() => {
+    try {
+      old.exec("DROP INDEX IF EXISTS idx_child_runs_unresolved");
+      const existing = new Set(old.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
+      for (const column of columns) if (existing.has(column)) old.exec(`ALTER TABLE child_runs DROP COLUMN ${column}`);
+      return old.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
+    } finally { old.close(); }
+  })();
+  assert.ok(original);
+  assert.equal(StateDb.readOrchestratorLedger(filename, { unresolvedOnly: true })[0]?.runId, runId);
+  const migrated = new StateDb(filename);
+  try {
+    const [entry] = migrated.listOrchestratorLedger({ unresolvedOnly: true });
+    assert.equal(entry.cardMessageId, "existing-card");
+    assert.equal(entry.resolution, null);
+    assert.equal(entry.wakeDelivered, false);
+    const raw = new DatabaseSync(filename, { readOnly: true });
+    try {
+      const stored = raw.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId)!;
+      assert.deepEqual({ ...stored }, { ...original, resolution: null, resolution_note: null, resolved_at: null,
+        wake_delivered: 0, last_reminded_at: null, remind_count: 0 });
+      assert.deepEqual(raw.prepare("PRAGMA foreign_key_check").all(), []);
+    } finally { raw.close(); }
+    migrated.resolveChildRun(runId, "dismissed", "Historical work");
+  } finally { migrated.close(); }
+  const reopened = new StateDb(filename);
+  try { assert.equal(reopened.getChildRun(runId)?.resolutionNote, "Historical work"); }
+  finally { reopened.close(); }
 });
 
 test("an interval cron skips missed ticks without shifting cadence and can target an existing session", { timeout: 5000 }, async (t) => {

@@ -12,6 +12,15 @@ export const sessionColumns = `(
     updated_at INTEGER NOT NULL
   )`;
 
+export const childLedgerColumns = {
+  resolution: "TEXT",
+  resolution_note: "TEXT",
+  resolved_at: "INTEGER",
+  wake_delivered: "INTEGER NOT NULL DEFAULT 0",
+  last_reminded_at: "INTEGER",
+  remind_count: "INTEGER NOT NULL DEFAULT 0",
+};
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,
@@ -189,7 +198,8 @@ export const schema = `
     ended_at INTEGER,
     result_text TEXT,
     error TEXT,
-    telemetry_json TEXT
+    telemetry_json TEXT,
+    ${Object.entries(childLedgerColumns).map(([name, type]) => `${name} ${type}`).join(",\n    ")}
   );
   CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
   CREATE INDEX IF NOT EXISTS idx_child_runs_child_session ON child_runs(child_session_id);

@@ -44,13 +44,27 @@ export interface ChildRunTelemetry {
   lastActivityAt: number;
   lastTool: string | null;
   parentUserId?: string;
+  parentAccountId?: string | null;
   wakeOnComplete?: boolean;
   interruptedByShutdown?: boolean;
-  wakeNotified?: boolean;
+  wakeNotified?: boolean; // Legacy restart claim, read for compatibility.
   unconsumedParentMessages?: string[];
 }
 
-export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry };
+export const orchestratorResolutions = ["resolved", "dismissed", "retried"] as const;
+export type OrchestratorResolution = typeof orchestratorResolutions[number];
+
+interface ChildRunLedgerFields {
+  resolution: OrchestratorResolution | null;
+  resolutionNote: string | null;
+  resolvedAt: number | null;
+  wakeDelivered: boolean;
+  lastRemindedAt: number | null;
+  remindCount: number;
+}
+
+export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry } & Partial<ChildRunLedgerFields>;
+export type LedgerEntry = ChildRunRecord & ChildRunLedgerFields;
 
 export interface CustomModelConfig {
   id: string;
@@ -128,6 +142,13 @@ export interface SubagentsConfig {
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited
   wakePrompt?: string;
+  ledger: {
+    enabled: boolean;
+    sweepIntervalSec: number; // 0 = no periodic timer
+    staleRunningSec: number; // 0 = no stale-running reminders
+    remindCooldownSec: number; // 0 = remind once only
+    maxRemindersPerRun: number; // 0 = unlimited
+  };
   profiles: Record<string, SubagentProfileConfig>;
 }
 

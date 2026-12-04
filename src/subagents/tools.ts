@@ -3,7 +3,7 @@ import { thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
-import type { HarnessTool, OodaConfig, SessionRecord, ToolCallContext, ToolExecutionResult } from "../types.ts";
+import { orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 
 function tool<T extends TObject>(
@@ -26,6 +26,8 @@ const text = Type.String({ minLength: 1 });
 const limit = Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
 const targetFields = { sessionId: Type.Optional(text), sessionKey: Type.Optional(text) };
 const nullableText = Type.Union([Type.String(), Type.Null()]);
+export const orchestratorResolutionSchema = Type.Enum(orchestratorResolutions, { default: "dismissed" });
+const nullableTime = Type.Union([Type.Number(), Type.Null()]);
 const count = Type.Integer({ minimum: 0 });
 const status = Type.String(); // The SDK's child status is open.
 const childRef = { runId: text, childSessionId: text, status };
@@ -33,6 +35,7 @@ const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
   parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()), interruptedByShutdown: Type.Optional(Type.Boolean()),
+  parentAccountId: Type.Optional(nullableText),
   wakeNotified: Type.Optional(Type.Boolean()),
   unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
@@ -41,6 +44,9 @@ const childRecord = Type.Object({
   medium: nullableText, channelId: nullableText, threadId: nullableText, cardMessageId: nullableText,
   startedAt: Type.Number(), endedAt: Type.Union([Type.Number(), Type.Null()]),
   resultText: nullableText, error: nullableText, telemetry: Type.Optional(childTelemetry),
+  resolution: Type.Optional(Type.Union([orchestratorResolutionSchema, Type.Null()])),
+  resolutionNote: Type.Optional(nullableText), resolvedAt: Type.Optional(nullableTime),
+  wakeDelivered: Type.Optional(Type.Boolean()), lastRemindedAt: Type.Optional(nullableTime), remindCount: Type.Optional(count),
 });
 const summaryFields = {
   ...childRef, label: Type.String(), runner: text, model: nullableText, resultText: nullableText, error: nullableText,
@@ -91,6 +97,10 @@ export function createSubagentAndSessionTools(
     }), ({ runId, reason }, ctx) => result({
       terminated: true, killedCount: subagents.terminate(ctx.sessionId, runId, reason),
     }), Type.Object({ terminated: Type.Literal(true), killedCount: count })),
+    tool("resolve_orchestrator", "Clear one of your orchestrators from the unresolved ledger without stopping or restarting it.", Type.Object({
+      runId: text, resolution: Type.Optional(orchestratorResolutionSchema), note: Type.Optional(Type.String()),
+    }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note)),
+    Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText })),
     tool("report_progress", "Update live progress without waking your parent.", Type.Object({
       phase: text, summary: text,
     }), ({ phase, summary }, ctx) => {

@@ -10,7 +10,8 @@ import { applyConfigPreset, configPresets, loadConfig, thinkingLevels } from "./
 import { isDuration } from "./core/timer.ts";
 import { serializeCronJob } from "./cron/scheduler.ts";
 import { OodaDaemon } from "./daemon.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJobSpec, type TurnResult } from "./types.ts";
+import { StateDb } from "./store/db.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, orchestratorResolutions, type CronJobSpec, type TurnResult } from "./types.ts";
 
 async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object): Promise<T | undefined> {
   if (!socketPath) return undefined;
@@ -167,6 +168,46 @@ function cliChoice<T extends string>(flag: string, value: string | undefined, ch
   return choice;
 }
 
+async function cmdLedger([sub = "list", ...args]: string[], configPathArg?: string): Promise<void> {
+  if (sub !== "list" && sub !== "clear" && sub !== "sweep") throw new Error(`Unknown ledger subcommand: ${sub}`);
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    ...(sub === "list" && { unresolved: { type: "boolean" } }),
+    ...(sub === "clear" && { resolution: { type: "string" }, note: { type: "string" } }),
+  } as const });
+  if (positionals.length !== Number(sub === "clear") || (sub === "clear" && !positionals[0]?.trim())) {
+    throw new Error(`Usage: ooda ledger ${sub}${sub === "clear" ? " <runId>" : ""}`);
+  }
+  const { config } = loadConfig(configPathArg);
+  const unresolvedOnly = values.unresolved === true;
+  const runId = positionals[0];
+  const resolution = cliChoice("resolution", typeof values.resolution === "string" ? values.resolution : undefined,
+    orchestratorResolutions) ?? "dismissed";
+  const note = typeof values.note === "string" ? values.note : undefined;
+  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+  const endpoint = sub === "clear" ? "/v1/ledger/resolve" : sub === "sweep" ? "/v1/ledger/sweep"
+    : `/v1/ledger${unresolvedOnly ? "?unresolved=1" : ""}`;
+  if (config.api.enabled) {
+    const remote = await unixRequest(config.api.socketPath, endpoint,
+      sub === "clear" ? { runId, resolution, note } : sub === "sweep" ? {} : undefined);
+    if (remote !== undefined) return print(remote);
+  }
+  if (sub === "sweep") throw new Error("Ledger sweep requires a running daemon with a Unix socket");
+  const dbPath = path.join(config.agent.stateDir, "ooda.db");
+  if (sub === "list") {
+    return print({ entries: fs.existsSync(dbPath) ? StateDb.readOrchestratorLedger(dbPath, { unresolvedOnly }) : [] });
+  }
+  if (!fs.existsSync(dbPath)) throw new Error(`Run not found: ${runId}`);
+  const db = new StateDb(dbPath);
+  try {
+    const release = db.acquireDaemonLock();
+    try {
+      const entry = db.resolveChildRun(runId, resolution, note);
+      if (!entry) throw new Error(`Run not found: ${runId}`);
+      print({ resolved: true, runId, resolution, note: entry.resolutionNote });
+    } finally { release(); }
+  } finally { db.close(); }
+}
+
 async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const sub = args[0] ?? "list";
   const editing = sub === "add" || sub === "update";
@@ -277,6 +318,7 @@ async function main(): Promise<void> {
   if (cmd === "status") return cmdStatus(configPathArg);
   if (cmd === "chat" || cmd === "ask" || cmd === "agent") return cmdChat(rest, configPathArg);
   if (cmd === "cron") return cmdCron(rest, configPathArg);
+  if (cmd === "ledger") return cmdLedger(rest, configPathArg);
   if (cmd === "backup") return cmdBackup(rest[0], configPathArg);
   if (cmd === "init-config") {
     const presetIndex = rest.indexOf("--preset");
@@ -314,6 +356,9 @@ Commands:
     --session <key> or --new, --runner <id>, --model <id>, --json, --timeout <sec> (0 = no turn timeout)
   ooda cron list|add|update|run [...]    Manage cron jobs (add/update: --thinking <level|null>)
   ooda cron test <id> [--persist-state] [--sample-text <text>]  Test a gate and preview delivery
+  ooda ledger list [--unresolved]       List orchestrator runs
+  ooda ledger clear <runId> [--resolution dismissed|resolved|retried] [--note <text>]
+  ooda ledger sweep                    Run the reminder sweep on the live daemon
   ooda backup <destPath>                 Back up the live SQLite database
   ooda init-config [path] [--preset <name>]  Write a starter config
     Presets: ${configPresets.join(", ")}`);

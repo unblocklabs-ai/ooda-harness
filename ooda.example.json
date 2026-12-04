@@ -6,7 +6,7 @@
   "runtime": {
     "backend": "pi",
     "mainRole": "full",
-    "mouthTools": ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator"],
+    "mouthTools": ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"],
     "recallTools": ["memory_search", "memory_get"],
     "responder": null,
     "contextStrategy": "append",
@@ -22,6 +22,13 @@
   "subagents": {
     "maxDepth": 2,
     "defaultWaitCheckInSec": 120,
+    "ledger": {
+      "enabled": true,
+      "sweepIntervalSec": 3600,
+      "staleRunningSec": 1800,
+      "remindCooldownSec": 3600,
+      "maxRemindersPerRun": 3
+    },
     "profiles": {
       "orchestrator": { "codemode": { "mode": "only" } },
       "worker": {}

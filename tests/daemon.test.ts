@@ -219,6 +219,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
               state.restartPrompts.push({ system: req.systemPrompt, prompt: req.prompt, sessionId: req.sessionId });
               return reply('The restart interrupted my check. Want me to retry?');
             }
+            if (req.prompt.startsWith('Internal orchestrator ledger reminder.')) return reply('Work needs follow-up.');
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
               ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
@@ -685,17 +686,20 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
     } else if (mode !== "hard crash") {
       assert.equal(before?.status, "interrupted");
       assert.equal(before?.telemetry?.interruptedByShutdown, true);
-      assert.equal(before?.telemetry?.wakeNotified, false);
+      assert.equal(before?.remindCount, 0);
     }
     await recovered.start();
     await recovered.subagents.settleSession(parent.sessionId);
     const after = recovered.db.getChildRun(runId);
     assert.equal(after?.status, mode === "cancelled" ? "killed" : "interrupted");
+    assert.equal(after?.resolution, mode === "cancelled" ? "dismissed" : null);
     assert.ok(after?.endedAt);
     if (mode !== "cancelled") assert.equal(after?.error, "Interrupted by daemon restart");
     const { details } = await capture(recovered);
     if (mode === "shutdown" || mode === "hard crash") {
-      assert.equal(after?.telemetry?.wakeNotified, true);
+      assert.equal(after?.remindCount, 1);
+      assert.ok(after?.lastRemindedAt);
+      assert.deepEqual(await recovered.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
       const prompts = details?.restartPrompts as Array<{ system: string; sessionId: string; prompt: string }>;
       assert.equal(prompts.length, 1);
       assert.equal(prompts[0].system, system);
@@ -706,9 +710,15 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
         text: "The restart interrupted my check. Want me to retry?",
       }]);
     } else {
-      assert.notEqual(after?.telemetry?.wakeNotified, true);
+      assert.equal(after?.remindCount, 0);
       assert.deepEqual(details?.restartPrompts, []);
       assert.deepEqual(details?.deliveries, []);
+    }
+    if (mode === "opt-out") {
+      const sweep = await recovered.subagents.sweepLedger();
+      assert.equal(sweep.notifiedRuns, 1);
+      assert.equal(sweep.entries[0]?.runId, runId);
+      assert.equal(recovered.db.getChildRun(runId)?.resolution, null);
     }
     await recovered.stop();
 
@@ -719,6 +729,79 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
     assert.deepEqual(repeated?.restartPrompts, []);
     assert.deepEqual(repeated?.deliveries, []);
   });
+});
+
+test("compiled ledger commands use Unix IPC and the ledger API also serves authenticated HTTP", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.cron.enabled = false;
+  Object.assign(cfg.subagents.ledger, { sweepIntervalSec: 0, remindCooldownSec: 0, maxRemindersPerRun: 0 });
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiPort } = await daemon.start();
+  // An offline fallback cannot find these rows at the CLI's configured alternate state dir.
+  const cliConfig = { ...cfg, agent: { ...cfg.agent, stateDir: join(cfg.agent.workspace, "absent-state") } };
+  await writeFile(configPath, JSON.stringify(cliConfig));
+  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, ...args])).stdout);
+  const origin = { ...principal, accountId: "fixture-account", threadId: "original-thread" };
+  const parent = await daemon.engine.runTurn({ sessionKey: "fixture:ledger", principal: origin, prompt: "User request" });
+  const { runId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
+    task: "Complete without an immediate wake", isOrchestrator: true });
+  await daemon.subagents.settleSession(parent.sessionId);
+  assert.equal(daemon.db.getChildRun(runId)?.status, "completed");
+  const statusUrl = `http://127.0.0.1:${apiPort}`;
+  const authorization = { authorization: `Bearer ${cfg.api.token}` };
+  assert.equal((await fetch(`${statusUrl}/v1/ledger`)).status, 401);
+  const httpList = await fetch(`${statusUrl}/v1/ledger?unresolved=1`, { headers: authorization });
+  assert.equal(httpList.status, 200);
+  assert.equal((await httpList.json()).entries[0].runId, runId);
+  const invalid = await fetch(`${statusUrl}/v1/ledger/resolve`, { method: "POST", headers: { ...authorization, "content-type": "application/json" },
+    body: JSON.stringify({ runId, resolution: "invalid" }) });
+  assert.equal(invalid.status, 400);
+  assert.equal((await cli("status")).unresolvedOrchestrators, 1);
+  assert.deepEqual((await cli("ledger", "list", "--unresolved")).entries.map(({ runId }: { runId: string }) => runId), [runId]);
+  const sweep = await cli("ledger", "sweep");
+  assert.equal(sweep.notifiedRuns, 1);
+  assert.equal(sweep.entries[0]?.runId, runId);
+  assert.deepEqual(await cli("ledger", "sweep"), { notifiedRuns: 0, entries: [] });
+  assert.deepEqual(await cli("ledger", "clear", runId), { resolved: true, runId, resolution: "dismissed", note: null });
+  const capture = await daemon.tools.execute("fixture_capture", {}, {
+    ...daemon.transcripts.getSession(parent.sessionId)!, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal: origin, runId: parent.runId,
+  });
+  assert.deepEqual(capture.details?.deliveries, [{ target: { accountId: origin.accountId, channelId: origin.channelId, threadId: origin.threadId },
+    text: "Work needs follow-up." }]);
+  assert.equal(daemon.db.getChildRun(runId)?.remindCount, 1);
+  await daemon.stop();
+  await writeFile(configPath, JSON.stringify(cfg));
+  assert.equal((await cli("ledger", "list")).entries[0]?.resolution, "dismissed");
+  await assert.rejects(cli("ledger", "sweep"), /requires a running daemon/);
+});
+
+test("daemon starts the periodic ledger sweeper and skips archived parents", { timeout: 5000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.cron.enabled = false;
+  Object.assign(cfg.subagents.ledger, { sweepIntervalSec: 0.02, staleRunningSec: 0 });
+  cfg.api.enabled = false;
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const parent = daemon.db.ensureSession({ sessionKey: "fixture:periodic", principal });
+  const archived = daemon.db.ensureSession({ sessionKey: "fixture:archived", principal });
+  const spawn = (parentSessionId: string) => daemon.subagents.spawn({
+    parentSessionId, principal, task: "Complete without an immediate wake", isOrchestrator: true,
+  });
+  const raw = new DatabaseSync(daemon.db.dbPath);
+  try { raw.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(archived.sessionId); }
+  finally { raw.close(); }
+  await daemon.start();
+  const inactive = spawn(archived.sessionId);
+  const seen = new Promise<void>((resolve) => {
+    daemon.bus.on("transcript.committed", (event) => {
+      if (event.sessionId === parent.sessionId && event.kind === "assistant") resolve();
+    });
+  });
+  const active = spawn(parent.sessionId);
+  await seen;
+  assert.equal(daemon.db.getChildRun(active.runId)?.remindCount, 1);
+  assert.equal(daemon.db.getChildRun(inactive.runId)?.remindCount, 0);
 });
 
 test("Unix API creates a private socket directory and closes on socket chmod failure", {
