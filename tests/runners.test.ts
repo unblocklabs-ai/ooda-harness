@@ -338,6 +338,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         approve('approval-command', 'item/commandExecution/requestApproval', { kind: 'command', command: 'printf fixture', availableDecisions: ['accept', 'decline'] });
         approve('approval-file', 'item/fileChange/requestApproval');
         approve('approval-form', 'mcpServer/elicitation/request', form);
+        approve('approval-node-repl', 'mcpServer/elicitation/request', { ...form, serverName: 'node_repl', mode: 'openai/form', turnId: null });
         approve('approval-stale', 'item/commandExecution/requestApproval', { turnId: 'foreign-turn' });
         approve('approval-expansion', 'item/commandExecution/requestApproval', { additionalPermissions: { network: { enabled: true } } });
         approve('approval-untrusted', 'mcpServer/elicitation/request', { ...form, serverName: 'untrusted' });
@@ -364,7 +365,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       break;
     default:
       if (id.startsWith('approval-')) {
-        if (id === 'approval-form') assert.deepEqual(result, { action: 'accept', content: { confirm: true }, _meta: null });
+        if (id === 'approval-form' || id === 'approval-node-repl') assert.deepEqual(result, { action: 'accept', content: { confirm: true }, _meta: null });
         else if (id === 'approval-url' || id === 'approval-untrusted') assert.deepEqual(result, { action: 'decline', content: null, _meta: null });
         else assert.deepEqual(result, { decision: id === 'approval-command' || id === 'approval-file' ? 'accept' : 'decline' });
         if (id === 'approval-disabled') complete('completed', [{ type: 'agentMessage', id: 'm', text: 'approval disabled' }]);
@@ -380,7 +381,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(steering);
       assert.deepEqual(result, { success: true, contentItems: [{ type: 'inputText', text: 'test-user:codex' }] });
       if (++responses === 2) {
-        assert.equal(approvals, 7);
+        assert.equal(approvals, 8);
+        notify('thread/tokenUsage/updated', { tokenUsage: { last: { inputTokens: 1200, outputTokens: 45, cachedInputTokens: 900 } } });
         notify('item/agentMessage/delta', { itemId: 'm', delta: result.contentItems[0].text });
         complete('completed', [{ type: 'agentMessage', id: 'm', text: 'checking test-user:codex' }]);
       }

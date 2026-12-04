@@ -26,7 +26,8 @@ function settings(config: Record<string, unknown>) {
     configOverrides: object(config.configOverrides),
     allowAdditionalPermissions: config.allowAdditionalPermissions === true,
     computerUseServers: Array.isArray(config.computerUseServers)
-      ? config.computerUseServers.filter((server): server is string => typeof server === "string") : ["computer-use"],
+      ? config.computerUseServers.filter((server): server is string => typeof server === "string")
+      : ["computer-use", "node_repl", "cua_repl"],
   };
 }
 
@@ -38,7 +39,7 @@ const inputText = (text: string) => ({ type: "text", text, text_elements: [] });
 type RpcId = string | number;
 const turnNotifications = new Set([
   "turn/started", "turn/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
-  "item/reasoning/summaryTextDelta", "item/started", "item/completed", "error",
+  "item/reasoning/summaryTextDelta", "item/started", "item/completed", "thread/tokenUsage/updated", "error",
 ]);
 
 class AppServer {
@@ -182,9 +183,11 @@ class CodexCliRunner implements OodaRunner {
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
     const messages = new Map<string, string>();
     const toolCalls: RunnerRecordedToolCall[] = [];
+    let usage: TurnResult["usage"];
     const result = (aborted: boolean): TurnResult => ({
       runId: req.runId, sessionId: req.sessionId, runner: this.id, model, nativeHandleId: situated ? undefined : nativeHandleId, toolCalls,
       text: [...messages.values()].filter(Boolean).join("\n\n"), durationMs: Date.now() - started,
+      ...(usage && { usage }),
       ...(aborted && { aborted: true }),
     });
     if (signal.aborted) return result(true);
@@ -296,8 +299,9 @@ class CodexCliRunner implements OodaRunner {
     };
     const handleRequest = (id: RpcId, method: string, params: Record<string, unknown>) => {
       const reqTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
-      const inTurn = !finished && !signal.aborted && turnRequested && params.threadId === threadId &&
-        reqTurnId !== undefined && (!turnId || reqTurnId === turnId);
+      const inThread = !finished && !signal.aborted && turnRequested && params.threadId === threadId;
+      const inTurn = inThread && reqTurnId !== undefined && (!turnId || reqTurnId === turnId);
+      const inTurnOrNullTurn = inThread && (reqTurnId === undefined ? params.turnId === null : (!turnId || reqTurnId === turnId));
       const canApprove = inTurn && autoApprove;
       if (method !== "item/tool/call") {
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
@@ -309,7 +313,14 @@ class CodexCliRunner implements OodaRunner {
             : params.grantRoot == null);
           if (allowed) turnId ??= reqTurnId;
           peer.write({ id, result: { decision: allowed ? "accept" : "decline" } });
+        } else if (method === "item/permissions/requestApproval") {
+          const allowed = canApprove && cfg.allowAdditionalPermissions;
+          if (allowed) turnId ??= reqTurnId;
+          peer.write({ id, result: { permissions: allowed ? object(params.permissions) : {}, scope: "turn" } });
         } else if (method === "mcpServer/elicitation/request") {
+          const serverName = typeof params.serverName === "string" ? params.serverName : "";
+          const serverAllowed = cfg.computerUseServers.includes("*") || cfg.computerUseServers.includes(serverName);
+          const modeAllowed = params.mode === "form" || params.mode === "openai/form" || params.mode === "openaiForm";
           const schema = object(params.requestedSchema);
           const properties = object(schema.properties);
           const names = Object.keys(properties);
@@ -318,9 +329,8 @@ class CodexCliRunner implements OodaRunner {
             !Array.isArray(schema.properties) && (names.length === 0 || (names.length === 1 &&
               ["accept", "allow", "approve", "approved", "confirm", "confirmed"].includes(field) && object(properties[field]).type === "boolean")) &&
             (!Array.isArray(schema.required) || schema.required.every((key) => names.includes(key)));
-          const allowed = canApprove && typeof params.serverName === "string" && cfg.computerUseServers.includes(params.serverName) &&
-            params.mode === "form" && validForm;
-          if (allowed) turnId ??= reqTurnId;
+          const allowed = inTurnOrNullTurn && autoApprove && serverAllowed && modeAllowed && validForm;
+          if (allowed && reqTurnId) turnId ??= reqTurnId;
           const content = allowed ? (field ? { [field]: true } : {}) : null;
           peer.write({ id, result: { action: allowed ? "accept" : "decline", content, _meta: null } });
         } else peer.write({ id, error: { code: -32601, message: "Unsupported request" } });
@@ -362,6 +372,16 @@ class CodexCliRunner implements OodaRunner {
         case "turn/completed":
           completeTurn(turn);
           break;
+        case "thread/tokenUsage/updated": {
+          const last = object(object(params.tokenUsage).last);
+          const inputTokens = typeof last.inputTokens === "number" ? last.inputTokens : undefined;
+          const outputTokens = typeof last.outputTokens === "number" ? last.outputTokens : undefined;
+          const cacheReadTokens = typeof last.cachedInputTokens === "number" ? last.cachedInputTokens : undefined;
+          if (inputTokens !== undefined || outputTokens !== undefined || cacheReadTokens !== undefined) {
+            usage = { inputTokens, outputTokens, cacheReadTokens };
+          }
+          break;
+        }
         case "error":
           if (params.willRetry !== true) settle(new Error(String(object(params.error).message ?? "Codex turn failed")));
           break;

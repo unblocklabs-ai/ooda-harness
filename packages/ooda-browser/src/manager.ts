@@ -209,6 +209,7 @@ interface BrowserTab {
 interface Connection {
   browser: Browser;
   context: BrowserContext;
+  epoch: number;
   tabs: Map<string, BrowserTab>;
   active: Map<string, string>;
 }
@@ -231,6 +232,7 @@ export class BrowserManager {
   private readonly queue = new ProfileQueue();
   private readonly connections = new Map<string, Connection>();
   private readonly launches = new Map<string, Launch>();
+  private nextEpoch = 1;
   private disposed = false;
 
   constructor(input: Record<string, unknown>, dbPath: string) {
@@ -306,7 +308,7 @@ export class BrowserManager {
       await browser.close();
       throw new Error(`Browser profile ${profile.name} has no persistent context`);
     }
-    const connection: Connection = { browser, context, tabs: new Map(), active: new Map() };
+    const connection: Connection = { browser, context, epoch: this.nextEpoch++, tabs: new Map(), active: new Map() };
     try {
       const stored = this.db.prepare("SELECT cdp_url, user_data_dir, owned_tabs_json FROM browser_state WHERE profile = ?").get(profile.name);
       if (stored?.cdp_url === profile.cdpUrl && stored.user_data_dir === profile.userDataDir && typeof stored.owned_tabs_json === "string") {
@@ -407,21 +409,23 @@ export class BrowserManager {
     };
     page.on("console", (message) => recordMessage(message.type(), message.text()));
     page.on("pageerror", (error) => recordMessage("error", error.message));
-    page.once("close", () => {
-      connection.tabs.delete(id);
+    const retireTab = () => {
+      if (!connection.tabs.delete(id)) return;
       if (connection.active.get(owner) === id) {
         const next = [...connection.tabs.values()].find((candidate) => candidate.owner === owner);
         if (next) connection.active.set(owner, next.id);
         else connection.active.delete(owner);
       }
-      // Playwright emits page close events on disconnect too; only persist a real target close.
+      // Playwright emits page close events on disconnect too; only persist a real target close/crash.
       setImmediate(() => {
         if (this.connections.get(profile.name) === connection && connection.browser.isConnected()) {
           try { this.saveTabs(profile, connection); }
           catch (error) { console.warn("[browser] could not save tab close:", error); }
         }
       });
-    });
+    };
+    page.once("close", retireTab);
+    page.once("crash", retireTab);
     return tab;
   }
 
@@ -440,9 +444,17 @@ export class BrowserManager {
       const connection = this.connections.get(profile.name);
       if (connection) this.connections.delete(profile.name);
       try {
+        if (owned && connection?.browser.isConnected()) {
+          // Ask Chrome to exit cleanly via CDP first so Cookies/LocalStorage flush to disk before SIGTERM.
+          try {
+            const cdp = await connection.browser.newBrowserCDPSession();
+            await Promise.race([cdp.send("Browser.close"), delay(1500, undefined, { ref: false })]);
+            await Promise.race([owned.exited, delay(2000, undefined, { ref: false })]);
+          } catch { /* fall through to stopChrome */ }
+        }
         if (owned) await stopChrome(owned);
       } finally {
-        await connection?.browser.close();
+        await connection?.browser.close().catch(() => undefined);
         if (owned) this.persist(profile, []);
       }
     });
@@ -544,11 +556,14 @@ export class BrowserManager {
   }
 
   snapshot(owner: string, id?: string, name?: string) {
+    const profileName = this.profile(name).name;
     return this.withTab(owner, name, id, async (tab) => {
       const { page, revision } = tab;
       const url = page.url();
       const snapshot = await page.locator("body").ariaSnapshot();
       if (revision !== tab.revision || url !== page.url()) throw new Error("Page navigated while taking a snapshot; retry");
+      const connEpoch = this.connections.get(profileName)?.epoch ?? 1;
+      const refPrefix = connEpoch === 1 ? "e" : `c${connEpoch}e`;
       const identity = (ref: BrowserRef) => JSON.stringify([ref.role, ref.name, ref.nth]);
       const previous = new Map([...tab.refs].map(([id, ref]) => [identity(ref), id]));
       const seen = new Map<string, number>();
@@ -566,7 +581,7 @@ export class BrowserManager {
         const nth = seen.get(group) ?? 0;
         seen.set(group, nth + 1);
         const ref = { role, name, nth, url };
-        const id = previous.get(identity(ref)) ?? `e${tab.nextRef++}`;
+        const id = previous.get(identity(ref)) ?? `${refPrefix}${tab.nextRef++}`;
         tab.refs.set(id, ref);
         return `${line} [ref=${id}]`;
       }).join("\n");
