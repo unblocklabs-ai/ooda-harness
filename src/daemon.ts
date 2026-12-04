@@ -20,11 +20,12 @@ import { createSubagentAndSessionTools } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
 import { ToolRegistry } from "./tools/registry.ts";
-import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig } from "./types.ts";
+import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 
 export interface OodaDaemonOptions {
   configPath?: string;
   localOnly?: boolean;
+  onCliWake?: (reply: TurnResult) => void;
 }
 
 type Reload = NonNullable<OodaService["onConfigReload"]>;
@@ -71,15 +72,14 @@ export class OodaDaemon {
     this.closeEventTools = l2.close;
     this.tools.registerMany(l2.tools);
     this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus, async (medium, target, text) =>
-      this.mediums.get(medium)?.deliver(target, text));
+      this.mediums.get(medium)?.deliver(target, text), options.localOnly ? options.onCliWake : undefined);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
       async (id, target) => this.cronMedium(id).previewDelivery?.(target));
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
-      runCron: (id) => this.cron.runNow(id),
-      testCron: (id, options) => this.cron.testJob(id, options),
+      cron: this.cron,
       getExtraStatus: () => ({
         toolsRegistered: this.tools.list().length,
         mediums: [...this.mediums.keys()],

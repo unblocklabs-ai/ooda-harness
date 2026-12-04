@@ -1,5 +1,7 @@
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
+import { expandHome } from "../config.ts";
+import { isDuration } from "../core/timer.ts";
 import { deadline, runShell } from "../tools/shell.ts";
 
 type TriggerResult = { fire: boolean; message?: string; stateJson?: string };
@@ -8,9 +10,20 @@ type TriggerMessage =
   | { result: TriggerResult }
   | { error: string };
 
+function compileTrigger(script: string) {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  return new AsyncFunction("trigger", "exec", script);
+}
+
+export function validateTriggerScript(script: string): void {
+  try { compileTrigger(script); }
+  catch (err) { throw new Error(`Invalid triggerScript: ${err instanceof Error ? err.message : String(err)}`); }
+}
+
 // A timer on the scheduler thread can stop even a script that never yields.
 // This is an execution boundary, not a sandbox for untrusted code.
 const workerSource = `
+  ${compileTrigger.toString()}
   const { parentPort, workerData: { script, trigger } } = require("node:worker_threads");
   const pending = new Map();
   let seq = 0;
@@ -26,8 +39,7 @@ const workerSource = `
     else call.reject(new Error(error));
   });
   (async () => {
-    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
-    const res = await new AsyncFunction("trigger", "exec", script)(trigger, exec);
+    const res = await compileTrigger(script)(trigger, exec);
     if (!res || typeof res !== "object" || typeof res.fire !== "boolean" ||
         (res.message != null && typeof res.message !== "string")) {
       throw new Error("Expected a trigger result with boolean fire and optional string message");
@@ -41,17 +53,16 @@ const workerSource = `
   })().catch((err) => parentPort.postMessage({ error: err instanceof Error ? err.message : String(err) }));
 `;
 
-async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"], workspace: string, signal: AbortSignal) {
+async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"], workspace: string, signal: AbortSignal, killGraceMs: number) {
   const { command, cwd, timeoutSeconds = 0 } = args ?? {};
   if (typeof command !== "string" || !command.trim()) throw new Error("exec command is required");
   if (cwd !== undefined && typeof cwd !== "string") throw new Error("exec cwd must be a string");
-  if (typeof timeoutSeconds !== "number" || !Number.isFinite(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > 2_147_483.647) {
+  if (!isDuration(timeoutSeconds, 1000)) {
     throw new Error("Invalid exec timeoutSeconds");
   }
   const timer = deadline(timeoutSeconds, "Trigger command", signal);
   try {
-    // Like process.run, exec always waits for the result; yieldMs does not detach the command.
-    const { stdout, stderr, output, exitCode } = await runShell(command, resolve(workspace, cwd ?? "."), timer.signal);
+    const { stdout, stderr, output, exitCode } = await runShell(command, resolve(workspace, expandHome(cwd ?? ".")), timer.signal, { killGraceMs });
     return { stdout, stderr, aggregated: output, exitCode };
   } finally {
     timer.clear();
@@ -60,7 +71,7 @@ async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"]
 
 export async function runTrigger(
   script: string, trigger: { state: Record<string, unknown>; jobId: string; now: number },
-  workspace: string, timeoutSec: number, shutdown: AbortSignal,
+  workspace: string, timeoutSec: number, shutdown: AbortSignal, killGraceMs: number,
 ): Promise<TriggerResult> {
   shutdown.throwIfAborted();
   const scope = new AbortController();
@@ -80,7 +91,7 @@ export async function runTrigger(
         else if ("error" in message) reject(new Error(message.error));
         else {
           const { id, args } = message;
-          const task = triggerExec(args, workspace, timer.signal).then(
+          const task = triggerExec(args, workspace, timer.signal, killGraceMs).then(
             (result) => { if (!timer.signal.aborted) running.postMessage({ id, result }); },
             (err: unknown) => { if (!timer.signal.aborted) running.postMessage({ id, error: err instanceof Error ? err.message : String(err) }); },
           );

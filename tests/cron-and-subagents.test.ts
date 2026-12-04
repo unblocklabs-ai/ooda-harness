@@ -74,10 +74,7 @@ async function fixture(t: TestContext) {
     registry.execute(name, params, { ...ctx, principal: { ...principal, userId } });
   t.after(async () => {
     scheduler.stop();
-    const live = subagents.list().filter((child) => child.status === "running");
-    await Promise.all(live.map((child) => subagents.kill(child.runId)));
-    await Promise.all(live.map((child) => subagents.wait(child.runId, 1000)));
-    await engine.dispose();
+    await Promise.all([subagents.dispose(), engine.dispose()]);
     await scheduler.drain();
     transcripts.close();
     db.close();
@@ -193,7 +190,7 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
     release.release();
     assert.equal((await rootWait)?.resultText, "both verified");
     await nextTick();
-    assert.equal(f.requests.filter((req) => req.prompt.startsWith("Internal child completion:")).length, 0);
+    assert.equal(f.requests.filter((req) => req.prompt.includes("Internal child completion:")).length, 0);
     assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, runId)[0].childCounts,
       { running: 0, completed: 2, failed: 0, killed: 0 });
   });
@@ -254,22 +251,24 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
   assert.ok(checkIn.elapsedSec >= 0.02 && checkIn.lastActivitySec >= 0.02);
   const outsider = await f.registry.execute("message_orchestrator", { runId, message: "ignored" }, { ...f.ctx, sessionId: "outsider" });
   assert.equal(outsider.isError, true);
-  const start = performance.now();
-  assert.deepEqual((await f.call("message_orchestrator", { runId, message: "Use metric units." })).structuredContent,
-    { delivered: true, mode: "woke_wait" });
+  assert.deepEqual((await f.call("subagents", { action: "steer", runId, text: "Use metric units." })).structuredContent,
+    { steered: true, delivered: true, mode: "woke_wait" });
   await afterMessage.done;
-  assert.ok(performance.now() - start < 500);
   assert.equal(waitResults[1].wakeReason, "parent_message");
   assert.deepEqual(waitResults[1].parentMessages, ["Use metric units."]);
   assert.equal(waitResults[1].interruptedByParent, true);
-  assert.deepEqual(f.steering, []);
+  assert.equal(f.steering.length, 0);
   assert.equal((await f.call("message_orchestrator", { runId, message: "Steer once" })).structuredContent?.mode, "steered");
   f.setSteering(false);
-  assert.equal((await f.call("message_orchestrator", { runId, message: "Queue this" })).structuredContent?.mode, "queued");
+  for (const message of ["Queue this", "Queue that"]) {
+    assert.deepEqual((await f.call("message_orchestrator", { runId, message })).structuredContent, { delivered: false, mode: "queued" });
+  }
+  assert.deepEqual(f.steering.map(([, text]) => text), ["Steer once", "Queue this", "Queue this\n\nQueue that"]);
   finish.release();
+  await nextTick();
   workerRelease.release();
   assert.equal((await rootWait)?.resultText, "verified");
-  assert.deepEqual(waitResults[2].parentMessages, ["Queue this"]);
+  assert.deepEqual(waitResults[2].parentMessages, ["Queue this", "Queue that"]);
   assert.equal(waitResults[3].wakeReason, "any");
 });
 
@@ -278,15 +277,16 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
   f.cfg.subagents.maxConcurrent = 2;
   const parked = gate();
   const workerStarted = gate();
+  let workersStarted = 0;
   const runIds: string[] = [];
   let wakeReason: unknown;
   f.setResponse(async (req) => {
-    if (req.prompt === "active worker") {
-      workerStarted.release();
+    if (req.prompt.startsWith("active worker")) {
+      if (++workersStarted === 2) workerStarted.release();
       return new Promise(() => {});
     }
     assert.match(req.prompt, /^Objective:/);
-    for (const task of ["active worker", "queued worker"]) {
+    for (const task of ["active worker 1", "active worker 2", "queued worker"]) {
       runIds.push(spawnedId(await f.engine.executeTool("sessions_spawn", { task, profile: "worker" }, req)));
     }
     const wait = f.engine.executeTool("subagents", { action: "wait", checkInSec: 0 }, req);
@@ -298,15 +298,114 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
   await parked.done;
   await workerStarted.done;
   assert.deepEqual((await f.call("terminate_orchestrator", { runId: rootId, reason: "changed plans" })).structuredContent,
-    { terminated: true, killedCount: 3 });
+    { terminated: true, killedCount: 4 });
   const killed = await Promise.all([rootId, ...runIds].map((id) => f.subagents.wait(id)));
-  assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(3).fill(["killed", "changed plans"]));
+  assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(4).fill(["killed", "changed plans"]));
   await nextTick();
   assert.equal(wakeReason, "aborted");
-  assert.equal(f.requests.length, 2);
+  assert.equal(f.requests.length, 3);
   assert.ok(f.requests.every(({ signal }) => signal?.aborted));
   assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, rootId)[0].childCounts,
-    { running: 0, completed: 0, failed: 0, killed: 2 });
+    { running: 0, completed: 0, failed: 0, killed: 3 });
+});
+
+test("two parked orchestrators make room for both depth-two workers", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 2;
+  const rootsReady = gate();
+  const workersReady = gate();
+  let roots = 0;
+  let workers = 0;
+  f.setResponse(async (req) => {
+    if (req.prompt === "worker") {
+      if (++workers === 2) workersReady.release();
+      await workersReady.done;
+      return { text: "verified" };
+    }
+    if (++roots === 2) rootsReady.release();
+    await rootsReady.done; // Both orchestrators own a slot before either spawns.
+    const id = spawnedId(await f.engine.executeTool("sessions_spawn", { task: "worker" }, req));
+    const waited = await f.engine.executeTool("subagents", { action: "wait", runId: id, checkInSec: 0 }, req);
+    return { text: JSON.stringify(waited.structuredContent) };
+  });
+  const rootIds = await Promise.all(["Check left", "Check right"].map(async (objective) =>
+    spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }))));
+  for (const root of await Promise.all(rootIds.map((id) => f.subagents.wait(id)))) {
+    const result = JSON.parse(root?.resultText ?? "null");
+    assert.equal(result.wakeReason, "completed");
+    assert.equal(result.completed[0].depth, 2);
+    assert.equal(result.completed[0].resultText, "verified");
+  }
+});
+
+test("finished orchestrators retain depth and ownership of their live descendants", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const live = gate();
+  f.setResponse(async (req) => {
+    if (req.prompt === "hold worker") {
+      live.release();
+      return new Promise(() => {});
+    }
+    await f.engine.executeTool("sessions_spawn", { task: "hold worker" }, req);
+    await live.done;
+    return { text: "worker still active", aborted: req.prompt.includes("Fail the parent") };
+  });
+  const root = spawnedId(await f.call("spawn_orchestrator", { objective: "Return early", context: "" }));
+  const finished = await f.subagents.wait(root);
+  assert.ok(finished);
+  const [worker] = f.subagents.list(finished.childSessionId);
+  assert.equal(worker.status, "running");
+  f.cfg.subagents.maxDepth = 1;
+  // A fresh manager shares the same durable records, but has no in-memory parent.
+  const reopened = new StateDb(f.db.dbPath);
+  try {
+    const fresh = new SubagentManager(f.cfg, reopened, f.engine, f.bus);
+    assert.throws(() => fresh.spawn({ parentSessionId: finished.childSessionId, principal: f.ctx.principal, task: "too deep" }),
+      /depth 2 exceeds maxDepth 1/);
+  } finally { reopened.close(); }
+  assert.deepEqual((await f.call("terminate_orchestrator", { runId: root })).structuredContent, { terminated: true, killedCount: 1 });
+  assert.equal((await f.subagents.wait(worker.runId))?.status, "killed");
+
+  f.cfg.subagents.maxDepth = 2;
+  const failing = spawnedId(await f.call("spawn_orchestrator", { objective: "Fail the parent", context: "" }));
+  const failed = await f.subagents.wait(failing);
+  assert.equal(failed?.status, "failed");
+  const [orphan] = f.subagents.list(failed!.childSessionId);
+  assert.equal((await f.subagents.wait(orphan.runId))?.status, "killed");
+});
+
+test("wait modes ignore old terminal runs and implicit status bounds history", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxStatusHistory = 1;
+  f.cfg.subagents.statusPreviewChars = 12;
+  const held = gate();
+  const longReply = "A verified result too long for a status list";
+  f.setResponse(async (req) => {
+    if (req.prompt.includes("Old failure")) throw new Error("old failure");
+    if (req.prompt.includes("Still working")) await held.done;
+    return { text: longReply };
+  });
+  const spawn = async (objective: string) => spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }));
+  const old = await spawn("Old failure");
+  assert.equal((await f.subagents.wait(old))?.status, "failed");
+  const recent = await spawn("Recent success");
+  await f.subagents.wait(recent);
+  const active = await spawn("Still working");
+  const activeResult = f.subagents.wait(active);
+  for (const wakeOn of ["any", "first_error"]) {
+    const result = await f.call("subagents", { action: "wait", runIds: [old, recent, active], wakeOn, timeoutMs: 15 });
+    assert.equal(result.structuredContent?.wakeReason, "check_in");
+  }
+  const summarized = (await f.call("orchestrator_status", {})).structuredContent?.orchestrators as ReturnType<SubagentManager["getStatus"]>;
+  assert.deepEqual(new Set(summarized.map(({ runId }) => runId)), new Set([recent, active]));
+  assert.equal(summarized.find(({ runId }) => runId === recent)?.resultText, "A verified …");
+  assert.equal(f.subagents.getStatus(f.parent.sessionId, recent)[0].resultText, longReply);
+  const waited = await f.call("subagents", { action: "wait", timeoutMs: 0 });
+  assert.deepEqual((waited.structuredContent?.children as ChildRunInfo[]).map(({ runId }) => runId).sort(), [recent, active].sort());
+  f.cfg.subagents.maxStatusHistory = 0;
+  assert.equal(f.subagents.getStatus(f.parent.sessionId).length, 3);
+  held.release();
+  await activeResult;
 });
 
 test("cron resolves wall time and durations; an overlapping poll never repeats a one-shot turn", { timeout: 5000 }, async (t) => {
@@ -383,6 +482,31 @@ test("command cron executes in the workspace without a model and records failure
   assert.equal(run.sessionId, null);
 });
 
+test("command cron gate failures are closed and durable unless explicitly opened", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const id = "command-with-gate";
+  const command = { id, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command", payloadText: "printf ran > payload-ran" } as const;
+  assert.throws(() => f.scheduler.upsertJob({ ...command, triggerScript: "return {" }), /Invalid triggerScript/);
+  assert.equal(f.scheduler.getJob(id), null);
+  f.scheduler.upsertJob({ ...command, triggerScript: 'throw Error("sensor unavailable")' });
+  for (const [triggerScript, error] of [[undefined, /sensor unavailable/], ["while (true) {}", /timed out/]] as const) {
+    if (triggerScript) {
+      f.cfg.cron.triggerTimeoutSec = 0.15;
+      f.scheduler.upsertJob({ id, triggerScript });
+    }
+    const run = await f.scheduler.runNow(id);
+    assert.equal(run.status, "error");
+    assert.equal(run.command, undefined);
+    const stored = f.scheduler.listRuns(id).find((row) => row.id === run.id);
+    assert.equal(stored?.status, "error");
+    assert.match(stored?.error ?? "", error);
+    await assert.rejects(access(join(f.ctx.workspace, "payload-ran")), { code: "ENOENT" });
+  }
+  f.scheduler.upsertJob({ id, triggerOnError: "fail_open", triggerScript: 'throw Error("sensor unavailable")' });
+  assert.equal((await f.scheduler.runNow(id)).status, "ok");
+  await access(join(f.ctx.workspace, "payload-ran"));
+});
+
 test("cron trigger skips without waking, persists state, and wakes with its reason or error", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const id = "sensor";
@@ -432,6 +556,11 @@ test("cron trigger skips without waking, persists state, and wakes with its reas
   assert.equal(f.requests[0]?.thinkingLevel, "low");
   assert.deepEqual(f.scheduler.getJob(id)?.triggerState, { count: 2 });
   assert.deepEqual(f.deliveries, [["C1", "Agent output", "preferred"]]);
+  const retargeted = await f.call("cron", {
+    action: "add", name: "Another channel", scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "agentTurn", payloadText, deliveryMode: "announce", deliveryChannel: "C2",
+  });
+  assert.equal((retargeted.structuredContent?.job as { deliveryThreadTs: string | null }).deliveryThreadTs, null);
 
   for (const triggerScript of ['throw Error("sensor offline")', 'return { fire: "yes" }']) {
     assert.equal((await f.call("cron", { action: "update", id, triggerScript })).isError, false);
@@ -758,11 +887,8 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const active = await f.call("session_status", { sessionId: childSessionId });
   assert.equal(active.details?.running, true);
   assert.equal(active.details?.model, "child-model");
-  const nestedCtx = { ...f.ctx, sessionId: String(childSessionId), lane: "subagent" as const };
-  const nested = await f.registry.execute("sessions_spawn", { task: "nested child" }, nestedCtx);
-  const nestedWait = await f.registry.execute("subagents", { action: "wait", runId: nested.details?.runId }, nestedCtx);
-  assert.match(JSON.stringify(nestedWait.content), /holding the only subagent slot/);
-  await f.registry.execute("subagents", { action: "kill", runId: nested.details?.runId }, nestedCtx);
+  assert.deepEqual((await f.call("subagents", { action: "steer", runId: queuedId, text: "Keep this correction" })).structuredContent,
+    { steered: false, delivered: false, mode: "queued" });
   assert.equal((await f.call("subagents", { action: "steer", runId, text: "Focus" })).details?.steered, true);
   assert.equal((await f.call("sessions_send", { sessionId: childSessionId, text: "Narrow it", mode: "steer" })).details?.status, "steered");
   assert.deepEqual(f.steering, [[childSessionId, "Focus"], [childSessionId, "Narrow it"]]);
@@ -773,8 +899,9 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   assert.equal(all.details.children.length, 3);
   assert.equal(f.requests[0].signal?.aborted, true);
   assert.deepEqual(f.requests.map((req) => req.prompt), ["hold", "next"]);
-  assert.deepEqual(ended.map((child) => child.status), ["killed", "killed", "killed", "completed"]);
-  assert.equal(f.subagents.get(ended[3].runId)?.resultText, "queued work completed");
+  assert.deepEqual(ended.map((child) => child.status), ["killed", "killed", "completed"]);
+  assert.deepEqual(f.subagents.get(String(queuedId))?.telemetry?.unconsumedParentMessages, ["Keep this correction"]);
+  assert.equal(f.subagents.get(ended[2].runId)?.resultText, "queued work completed");
   assert.deepEqual(ephemeral, ended.map((child) => ({
     sessionId: child.childSessionId, sessionKey: `subagent:${child.runId}`, lane: "subagent",
   })));

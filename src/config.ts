@@ -5,6 +5,7 @@ import { Type } from "typebox";
 import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
+import { MAX_NODE_TIMER_MS } from "./core/timer.ts";
 
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
 type ConfigPreset = typeof configPresets[number];
@@ -109,6 +110,7 @@ export function defaultConfig(): OodaConfig {
       recentEventLimit: 40,
       timeoutSec: 0,
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
+        defaultTimeoutMs: 0, maxTimeoutMs: 0,
         directTools: [...codemodeDirectTools] },
       providers: {
         "codex-lb": {
@@ -143,7 +145,8 @@ export function defaultConfig(): OodaConfig {
         sandboxMode: "danger-full-access",
       },
     },
-    tools: { processRetentionChars: 512_000, webSearchDefaultCount: 8, webSearchMaxCount: 20 },
+    tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
+      webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20 },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -175,6 +178,10 @@ export function defaultConfig(): OodaConfig {
       defaultModel: null,
       maxDepth: 2,
       defaultWaitCheckInSec: 120,
+      maxStatusHistory: 10,
+      statusPreviewChars: 400,
+      labelMaxWords: 8,
+      labelMaxChars: 60,
       profiles: {},
     },
     api: {
@@ -202,22 +209,24 @@ export const defaultBootstrapLanes: readonly TurnLane[] = ["user", "heartbeat", 
 const turnLane = Type.Union([...defaultBootstrapLanes, "subagent"].map((lane) => Type.Literal(lane)));
 const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
+const seconds = Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
 const codemodeSchema = Type.Object({
   mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
+  defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
   models: Type.Boolean(), directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 const subagentProfileSchema = Type.Object({
   runner: Type.Optional(nonempty), provider: Type.Optional(nonempty), model: Type.Optional(nonempty),
   thinkingLevel: Type.Optional(thinkingLevelSchema), codemode: Type.Optional(Type.Partial(codemodeSchema)),
   toolsAllow: Type.Optional(strings), toolsDeny: Type.Optional(strings),
-  timeoutSec: Type.Optional(Type.Number({ minimum: 0 })), systemPrompt: Type.Optional(Type.String()),
+  timeoutSec: Type.Optional(seconds), systemPrompt: Type.Optional(Type.String()),
   directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 const reloadableSchemas = {
   config: Type.Object({
     hotReload: Type.Boolean(),
-    reloadDebounceMs: Type.Integer({ minimum: 0, maximum: 2_147_483_647 }),
+    reloadDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_NODE_TIMER_MS }),
   }),
   agent: Type.Object({
     id: nonempty, name: nonempty, workspace: nonempty, stateDir: nonempty, timezone: nonempty,
@@ -238,13 +247,14 @@ const reloadableSchemas = {
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
     mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
-    mouthTools: strings, recallTools: strings,
-    timeoutSec: Type.Number({ minimum: 0 }),
+    mouthTools: strings, recallTools: strings, mouthPrompt: Type.Optional(Type.String()),
+    timeoutSec: seconds,
     codemode: codemodeSchema,
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: Type.Union(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"].map((api) => Type.Literal(api))),
       apiKey: Type.Optional(Type.String()), authHeader: Type.Optional(Type.Boolean()),
+      sessionHeader: Type.Optional(Type.Union([Type.String({ pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" }), Type.Literal(false)])),
       headers: Type.Optional(Type.Record(Type.String(), Type.String())),
       models: Type.Array(Type.Object({
         id: Type.String(), name: Type.Optional(Type.String()), reasoning: Type.Optional(Type.Boolean()),
@@ -264,6 +274,8 @@ const reloadableSchemas = {
   }),
   tools: Type.Object({
     processRetentionChars: nonnegativeInt, webSearchDefaultCount: nonnegativeInt, webSearchMaxCount: nonnegativeInt,
+    processRunTimeoutSec: seconds, processLogTailChars: nonnegativeInt, webFetchMaxChars: nonnegativeInt,
+    webFetchTimeoutSec: seconds, killGraceMs: nonnegativeInt,
   }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
@@ -276,13 +288,15 @@ const reloadableSchemas = {
   }),
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
-  cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: 2_147_483_647 }),
-    triggerTimeoutSec: Type.Optional(Type.Number({ minimum: 0, maximum: 2_147_483.647 })),
+  cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_NODE_TIMER_MS }),
+    triggerTimeoutSec: Type.Optional(seconds),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
-    defaultWaitCheckInSec: nonnegativeInt, profiles: Type.Record(nonempty, subagentProfileSchema) }),
+    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, statusPreviewChars: nonnegativeInt,
+    labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
+    profiles: Type.Record(nonempty, subagentProfileSchema) }),
 } satisfies Partial<Record<keyof OodaConfig, object>>;
 
 // Pi reads its worker pool size from process.env. Don't treat our own write as
@@ -304,15 +318,20 @@ function toolListEnv(value: string | undefined): string[] | undefined {
   return value?.split(",").map((name) => name.trim()).filter(Boolean);
 }
 
+function numberEnv(value: string | undefined) {
+  return value === undefined ? undefined : value.trim() ? Number(value) : NaN;
+}
+
 function codemodeEnv() {
   const { OODA_CODEMODE_MODE, OODA_CODEMODE_INLINE_BUDGET, OODA_CODEMODE_MAX_WORKERS,
     OODA_CODEMODE_MAX_OUTPUT_TOKENS, OODA_CODEMODE_MODELS } = process.env;
-  const integer = (value: string | undefined) => value === undefined ? undefined : value.trim() ? Number(value) : NaN;
   return {
     mode: OODA_CODEMODE_MODE,
-    inlineBudget: integer(OODA_CODEMODE_INLINE_BUDGET),
-    maxWorkers: integer(piWorkersOverride() ?? OODA_CODEMODE_MAX_WORKERS),
-    maxOutputTokens: integer(OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+    inlineBudget: numberEnv(OODA_CODEMODE_INLINE_BUDGET),
+    maxWorkers: numberEnv(piWorkersOverride() ?? OODA_CODEMODE_MAX_WORKERS),
+    maxOutputTokens: numberEnv(OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+    defaultTimeoutMs: numberEnv(process.env.OODA_CODEMODE_DEFAULT_TIMEOUT_MS),
+    maxTimeoutMs: numberEnv(process.env.OODA_CODEMODE_MAX_TIMEOUT_MS),
     directTools: toolListEnv(process.env.OODA_CODEMODE_DIRECT_TOOLS),
     models: OODA_CODEMODE_MODELS === undefined ? undefined
       : /^(true|1)$/i.test(OODA_CODEMODE_MODELS) ? true
@@ -344,11 +363,23 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   if (isPlainObject(cfg.runtime)) cfg.runtime = deepMerge(cfg.runtime, {
     mainRole: process.env.OODA_MAIN_ROLE,
     mouthTools: toolListEnv(process.env.OODA_MOUTH_TOOLS),
+    mouthPrompt: process.env.OODA_MOUTH_PROMPT,
     recallTools: toolListEnv(process.env.OODA_RECALL_TOOLS),
   });
   if (isPlainObject(cfg.runtime?.codemode)) {
     cfg.runtime.codemode = deepMerge(cfg.runtime.codemode, codemodeEnv());
   }
+  if (isPlainObject(cfg.tools)) cfg.tools = deepMerge(cfg.tools, {
+    processRunTimeoutSec: numberEnv(process.env.OODA_PROCESS_RUN_TIMEOUT_SEC),
+    processLogTailChars: numberEnv(process.env.OODA_PROCESS_LOG_TAIL_CHARS),
+    webFetchMaxChars: numberEnv(process.env.OODA_WEB_FETCH_MAX_CHARS),
+    webFetchTimeoutSec: numberEnv(process.env.OODA_WEB_FETCH_TIMEOUT_SEC),
+    killGraceMs: numberEnv(process.env.OODA_KILL_GRACE_MS),
+  });
+  if (isPlainObject(cfg.subagents)) cfg.subagents = deepMerge(cfg.subagents, {
+    maxStatusHistory: numberEnv(process.env.OODA_SUBAGENTS_MAX_STATUS_HISTORY),
+    wakePrompt: process.env.OODA_SUBAGENTS_WAKE_PROMPT,
+  });
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);

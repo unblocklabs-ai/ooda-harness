@@ -165,8 +165,9 @@ class ClaudeCliRunner implements OodaRunner {
         // The harness owns workspace instructions and their visibility.
         env: { ...process.env, CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1", ...(typeof config.configDir === "string" && { CLAUDE_CONFIG_DIR: config.configDir }),
           // Claude's effort environment variable takes precedence over CLI/settings defaults.
-          ...(effort === "off" ? { CLAUDE_CODE_EFFORT_LEVEL: "auto", MAX_THINKING_TOKENS: "0" }
-            : effort ? { CLAUDE_CODE_EFFORT_LEVEL: effort } : {}),
+          ...(req.thinkingLevel === undefined ? {} : effort === "off"
+            ? { CLAUDE_CODE_EFFORT_LEVEL: "auto", MAX_THINKING_TOKENS: "0" }
+            : { CLAUDE_CODE_EFFORT_LEVEL: effort }),
         },
       });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });

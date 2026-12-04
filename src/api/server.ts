@@ -2,18 +2,31 @@ import fs from "node:fs";
 import http from "node:http";
 import { createConnection, type ListenOptions } from "node:net";
 import { dirname } from "node:path";
-import { thinkingLevels } from "../config.ts";
+import { Type } from "typebox";
+import { Check } from "typebox/value";
+import { thinkingLevelSchema, thinkingLevels } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
-import type { CronScheduler } from "../cron/scheduler.ts";
+import { isDuration } from "../core/timer.ts";
+import { serializeCronJob, type CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
-import type { OodaConfig, Principal } from "../types.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type OodaConfig, type Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
-  runCron?: CronScheduler["runNow"];
-  testCron?: CronScheduler["testJob"];
+  cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
 }
+
+const string = Type.Optional(Type.String());
+const cliCronJob = Type.Object({
+  id: string, name: string, scheduleExpr: string, payloadText: string, createdBy: string,
+  deliveryMedium: string, deliveryChannel: string, deliveryThreadTs: string, triggerScript: string,
+  scheduleKind: Type.Optional(Type.Union(cronScheduleKinds.map((value) => Type.Literal(value)))),
+  payloadKind: Type.Optional(Type.Union(cronPayloadKinds.map((value) => Type.Literal(value)))),
+  deliveryMode: Type.Optional(Type.Union(cronDeliveryModes.map((value) => Type.Literal(value)))),
+  triggerOnError: Type.Optional(Type.Union(cronTriggerErrorModes.map((value) => Type.Literal(value)))),
+  thinking: Type.Optional(Type.Union([thinkingLevelSchema, Type.Null()])),
+}, { additionalProperties: false });
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -136,6 +149,7 @@ export class LocalApiServer {
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
+    if (res.destroyed) return;
     const payload = JSON.stringify(body);
     res.writeHead(status, {
       "content-type": "application/json; charset=utf-8",
@@ -204,7 +218,14 @@ export class LocalApiServer {
       }
 
       if (req.method === "POST" && url.pathname === "/v1/turns") {
+        const abort = new AbortController();
+        const onDisconnect = () => { if (!res.writableEnded) abort.abort(new Error("HTTP client disconnected")); };
+        // IncomingMessage also closes on a fully read request. Only a premature
+        // request close or an unfinished response close is a disconnect.
+        req.once("close", () => { if (!req.complete) onDisconnect(); });
+        res.once("close", onDisconnect);
         const body = await this.readJsonBody(req);
+        if (abort.signal.aborted || res.destroyed) return;
         const cli = unix && body.lane === "cli";
         const prompt = String(body.prompt ?? "");
         if (!prompt.trim()) {
@@ -215,6 +236,11 @@ export class LocalApiServer {
         const thinkingLevel = thinkingLevels.find((level) => level === thinking);
         if (thinking != null && !thinkingLevel) {
           this.sendJson(res, 400, { error: `thinking must be one of: ${thinkingLevels.join(", ")}` });
+          return;
+        }
+        const timeoutSec = body.timeoutSec;
+        if (timeoutSec !== undefined && !isDuration(timeoutSec, 1000)) {
+          this.sendJson(res, 400, { error: "timeoutSec must be non-negative and finite (0 = unlimited)" });
           return;
         }
         const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
@@ -236,18 +262,35 @@ export class LocalApiServer {
           runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
           model: body.model ? String(body.model) : undefined,
           thinkingLevel,
+          timeoutSec,
+          signal: abort.signal,
         });
         this.sendJson(res, 200, result);
         return;
       }
 
-      if (unix && req.method === "POST" && url.pathname === "/v1/cron/run" && this.statusProvider?.runCron) {
+      const cron = unix ? this.statusProvider?.cron : undefined;
+      if (cron && req.method === "GET" && url.pathname === "/v1/cron") {
+        this.sendJson(res, 200, cron.listJobs(true).map(serializeCronJob));
+        return;
+      }
+      if (cron && req.method === "POST" && url.pathname === "/v1/cron/upsert") {
+        try {
+          const job = await this.readJsonBody(req);
+          if (!Check(cliCronJob, job)) throw new Error("Invalid cron job fields");
+          this.sendJson(res, 200, serializeCronJob(cron.saveCliJob(job)));
+        } catch (err) {
+          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+      if (cron && req.method === "POST" && url.pathname === "/v1/cron/run") {
         const { jobId } = await this.readJsonBody(req);
-        this.sendJson(res, 200, await this.statusProvider.runCron(String(jobId ?? "")));
+        this.sendJson(res, 200, await cron.runNow(String(jobId ?? "")));
         return;
       }
 
-      if (unix && req.method === "POST" && this.statusProvider?.testCron) {
+      if (cron && req.method === "POST") {
         const match = /^\/v1\/cron\/([^/]+)\/test$/.exec(url.pathname);
         if (match) {
           const body = await this.readJsonBody(req);
@@ -257,13 +300,18 @@ export class LocalApiServer {
             this.sendJson(res, 400, { error: "Expected optional boolean persistState and string sampleText" });
             return;
           }
-          const jobId = decodeURIComponent(match[1]);
+          let jobId: string;
+          try { jobId = decodeURIComponent(match[1]); }
+          catch {
+            this.sendJson(res, 400, { error: "Malformed cron job ID" });
+            return;
+          }
           if (!this.db.getCronJob(jobId)) {
             this.sendJson(res, 404, { error: `Cron job not found: ${jobId}` });
             return;
           }
           const { persistState, sampleText } = body;
-          this.sendJson(res, 200, await this.statusProvider.testCron(jobId, { persistState, sampleText }));
+          this.sendJson(res, 200, await cron.testJob(jobId, { persistState, sampleText }));
           return;
         }
       }

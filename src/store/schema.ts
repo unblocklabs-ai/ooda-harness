@@ -140,6 +140,7 @@ export const schema = `
     payload_kind TEXT NOT NULL,
     payload_text TEXT NOT NULL,
     trigger_script TEXT,
+    trigger_on_error TEXT,
     trigger_state_json TEXT,
     timeout_sec INTEGER,
     session_target TEXT NOT NULL DEFAULT 'isolated',
@@ -191,5 +192,6 @@ export const schema = `
     telemetry_json TEXT
   );
   CREATE INDEX IF NOT EXISTS idx_child_runs_parent ON child_runs(parent_session_id, started_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_child_runs_child_session ON child_runs(child_session_id);
 
 `;

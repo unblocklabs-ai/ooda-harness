@@ -1,23 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, open, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { z } from "zod";
-
-export interface OutputShieldConfig {
-  enabled: boolean;
-  thresholdChars: number;
-  targetChars: number;
-  spillDir?: string;
-  bypassInsideCodemode: boolean;
-  bypassTools: string[];
-  eligibleTools: string[];
-  minD1Score: number;
-  maxChunks: number;
-  maxSelectedChunks: number;
-  deterministicFirst: boolean;
-  maxConcurrency?: number;
-}
 
 export interface ShieldInput {
   text: string;
@@ -44,11 +29,21 @@ export interface ShieldScoring {
 }
 
 const count = z.number().int().nonnegative();
+const ratio = z.number().min(0).max(1);
+const defaultTargetChars = 6_000;
+const defaultBoxDrawingLineRatio = 0.3;
+const defaultStructuredLineRatio = 0.5;
 const shieldOptions = z.object({
   enabled: z.boolean().default(true),
+  remoteScoring: z.boolean().default(false),
   thresholdChars: count.default(12_000),
-  targetChars: count.default(6_000),
+  targetChars: count.default(defaultTargetChars),
+  maxPassthroughChars: count.default(200_000),
+  boxDrawingLineRatio: ratio.default(defaultBoxDrawingLineRatio),
+  structuredLineRatio: ratio.default(defaultStructuredLineRatio),
+  envelopeKeys: z.array(z.string().min(1)).default(["output", "text"]),
   spillDir: z.string().min(1).optional(),
+  spillRetentionSec: count.default(86_400),
   bypassInsideCodemode: z.boolean().default(true),
   bypassTools: z.array(z.string()).default(["read", "edit", "write", "decide", "extract", "memory_search", "memory_get", "cron"]),
   eligibleTools: z.array(z.string()).default(["process", "web_fetch", "browser_snapshot", "browser"]),
@@ -58,14 +53,16 @@ const shieldOptions = z.object({
   deterministicFirst: z.boolean().default(true),
   maxConcurrency: count.default(6),
 });
+export type OutputShieldConfig = z.infer<typeof shieldOptions>;
 
 export function resolveOutputShieldConfig(config: unknown = {}): OutputShieldConfig {
   return shieldOptions.parse(config);
 }
 
 /** Conservative format guard: false positives cost context; false negatives can break exact layouts. */
-export function isDenseStructuredOrArt(text: string): boolean {
-  if (/[\u2500-\u259F]/u.test(text)) return true;
+export function isDenseStructuredOrArt(text: string, {
+  boxDrawingLineRatio = defaultBoxDrawingLineRatio, structuredLineRatio = defaultStructuredLineRatio,
+}: Partial<Pick<OutputShieldConfig, "boxDrawingLineRatio" | "structuredLineRatio">> = {}): boolean {
   const trimmed = text.trim();
   if (/^(?:```|~~~|#!)/u.test(trimmed)) return true;
   if (/^(?:\{|\[)/u.test(trimmed) && /[}\]]$/u.test(trimmed)) {
@@ -73,10 +70,16 @@ export function isDenseStructuredOrArt(text: string): boolean {
   }
   const lines = trimmed.split(/\r\n|\r|\n/u).filter(line => line.trim());
   if (!lines.length) return false;
+  const boxDrawing = /[\u2500-\u259F]/u;
+  const boxDensity = lines.length === 1
+    ? lines[0]!.replace(/[^\u2500-\u259F]/gu, "").length / lines[0]!.length
+    : lines.filter(line => boxDrawing.test(line)).length / lines.length;
+  if (boxDrawingLineRatio > 0 && boxDensity >= boxDrawingLineRatio) return true;
   const jsonLine = /^\s*(?:\{\s*"[^"\r\n]+"\s*:|\[\s*(?:\{|"))/u;
   const codeLine = /^\s*(?:(?:(?:export|async|public|private|static)\s+)*(?:import|const|let|var|def|class|function|interface|struct|fn|package|return|func|type)\s+\S|[{}[\]]\s*[,;]?$|\/\/)|[;{}]\s*$/u;
   const artLine = /^\s*(?:(?:[+|/\\_=*#-]\s*){3,}|\+[-=]{2,}\+.*|\|.+\|)\s*$/u;
-  if ([jsonLine, codeLine, artLine].some(pattern => lines.filter(line => pattern.test(line)).length / lines.length >= 0.5)) return true;
+  if (structuredLineRatio > 0 &&
+      [jsonLine, codeLine, artLine].some(pattern => lines.filter(line => pattern.test(line)).length / lines.length >= structuredLineRatio)) return true;
   if (lines.length < 2) return false;
   // Count separators outside quoted cells. Checking a consistent column count avoids treating prose commas as a table.
   return [",", "\t", ";", "|"].some(separator => {
@@ -166,9 +169,8 @@ function failureRanges(text: string, starts: number[]): Range[] {
   return ranges;
 }
 
-function splitChunks(text: string, starts: number[], target: number, maxChunks: number): Range[] {
+function splitChunks(text: string, starts: number[], preferred: number, maxWidth: number, maxChunks: number): Range[] {
   const chunks: Range[] = [];
-  const preferred = Math.max(1, Math.floor((target || 6_000) / 2));
   for (let start = 0; start < text.length;) {
     const remaining = maxChunks === 0 ? Infinity : maxChunks - chunks.length;
     const width = Math.max(preferred, Math.ceil((text.length - start) / remaining));
@@ -185,7 +187,9 @@ function splitChunks(text: string, starts: number[], target: number, maxChunks: 
     }
     let end = boundary === text.length ? boundary : structural > near ? structural : safeBreak(text, boundary);
     if (end <= start) end = start + 2; // a surrogate pair or CRLF when the nominal width is one
-    chunks.push({ start, end });
+    // Keep samples distributed across the output even when entire partitions cannot fit.
+    const core = end - start > maxWidth ? safeBreak(text, start + Math.floor((end - start - maxWidth) / 2)) : start;
+    chunks.push({ start: core, end: safeBreak(text, Math.min(end, core + maxWidth)) });
     start = end;
   }
   return chunks;
@@ -226,16 +230,18 @@ async function scoreChunks(text: string, chunks: Range[], focus: string, concurr
   }
 }
 
-function spillDirectory(input: ShieldInput, override?: string): string {
+function spillRoot(stateDir: string, override?: string): string {
   if (override?.startsWith("~/")) return join(homedir(), override.slice(2));
-  if (override) return resolve(input.stateDir, override);
-  const session = encodeURIComponent(input.sessionId);
-  const safeSession = !session || session === "." || session === ".." ? `session-${session}` : session;
-  return resolve(input.stateDir, "spills", safeSession);
+  return resolve(stateDir, override ?? "spills");
+}
+
+function sessionSpillDir(root: string, sessionId: string): string {
+  const session = encodeURIComponent(sessionId);
+  return join(root, !session ? "%" : session === "." || session === ".." ? session.replaceAll(".", "%2E") : session);
 }
 
 async function spill(input: ShieldInput, override?: string): Promise<string> {
-  const dir = spillDirectory(input, override);
+  const dir = sessionSpillDir(spillRoot(input.stateDir, override), input.sessionId);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = input.toolName.replace(/[^\p{L}\p{N}_.-]/gu, "_");
   const path = join(dir, `${name}-${Date.now()}-${randomUUID()}.txt`);
@@ -254,40 +260,107 @@ async function spill(input: ShieldInput, override?: string): Promise<string> {
   return path;
 }
 
+// Leave unrelated files and symlinks alone, even when an operator overrides the spill root.
+const spillName = /^[\p{L}\p{N}_.-]+-\d+-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.txt$/u;
+function ignoreMissing(error: NodeJS.ErrnoException): undefined {
+  if (error.code !== "ENOENT") throw error;
+}
+
+async function cleanSessionDirectory(dir: string, expiresBefore: number): Promise<void> {
+  if (!(await lstat(dir).catch(ignoreMissing))?.isDirectory()) return;
+  const entries = await readdir(dir, { withFileTypes: true }).catch(ignoreMissing);
+  let removed = false;
+  for (const entry of entries ?? []) {
+    if (!entry.isFile() || !spillName.test(entry.name)) continue;
+    const path = join(dir, entry.name);
+    const file = await lstat(path).catch(ignoreMissing);
+    if (!file?.isFile() || file.mtimeMs > expiresBefore) continue;
+    await unlink(path).catch(ignoreMissing);
+    removed = true;
+  }
+  if (removed) await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") ignoreMissing(error);
+  });
+}
+
+export function removeSessionSpills(stateDir: string, sessionId: string, override?: string): Promise<void> {
+  return cleanSessionDirectory(sessionSpillDir(spillRoot(stateDir, override), sessionId), Infinity);
+}
+
+export async function pruneExpiredSpills(stateDir: string, retentionSec: number, override?: string): Promise<void> {
+  if (!retentionSec) return;
+  const root = spillRoot(stateDir, override);
+  const entries = await readdir(root, { withFileTypes: true }).catch(ignoreMissing);
+  const expiresBefore = Date.now() - retentionSec * 1_000;
+  for (const entry of entries ?? []) {
+    if (entry.isDirectory()) await cleanSessionDirectory(join(root, entry.name), expiresBefore);
+  }
+}
+
 /** No registry/global state. Bypasses do no IO; previews are verbatim and require a successful spill. */
 export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<OutputShieldConfig>, scoring?: ShieldScoring): Promise<ShieldResult> {
-  const config = shieldOptions.parse(overrides ?? {});
+  return shieldResolvedOutput(input, resolveOutputShieldConfig(overrides), scoring);
+}
+
+/** Internal configured path: the plugin resolves policy once, at setup. */
+export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, scoring?: ShieldScoring): Promise<ShieldResult> {
   const { text, toolName, isCodemodeNested } = input;
   const passthrough = { text, strategy: "passthrough" } as const;
-  if (!config.enabled || config.thresholdChars <= 0 || text.length <= config.thresholdChars ||
+  const overCeiling = config.maxPassthroughChars > 0 && text.length > config.maxPassthroughChars;
+  if (!config.enabled || config.thresholdChars === 0 || (!overCeiling && text.length <= config.thresholdChars) ||
       (isCodemodeNested && config.bypassInsideCodemode) || config.bypassTools.includes(toolName) ||
       !(config.eligibleTools.includes("*") || config.eligibleTools.includes(toolName)) ||
-      /[\uD800-\uDFFF]/u.test(text) || isDenseStructuredOrArt(text)) return passthrough;
+      /[\uD800-\uDFFF]/u.test(text)) return passthrough;
+  const structured = isDenseStructuredOrArt(text, config);
+  if (structured && !overCeiling) return passthrough;
 
   let spillPath: string;
   try { spillPath = await spill(input, config.spillDir); } catch { return passthrough; }
-  const pointer = `[Full raw output saved to ${spillPath} (${text.length} chars) — use read or codemode to inspect exact lines]`;
+  const pointer = `[Full raw output saved to ${spillPath} (${text.length} chars) — inspect via file/shell or codemode if available]`;
   const finish = (preview: string, strategy: ShieldResult["strategy"]): ShieldResult =>
     ({ text: preview ? `${preview}\n\n${pointer}` : pointer, strategy, spillPath });
   const starts = lineStarts(text);
-  const anchors = headAndTail(text, starts, config.targetChars);
   const fits = (preview: string) => config.targetChars === 0 || preview.length <= config.targetChars;
-  const headTail = render(text, starts, anchors);
-  const fallback = () => finish(fits(headTail) ? headTail : "", "deterministic");
-  const focus = input.focus?.trim() || input.hint?.trim();
-  if (config.deterministicFirst && toolName === "process") {
+  let anchors = headAndTail(text, starts, config.targetChars);
+  let headTail = render(text, starts, anchors);
+  if (!fits(headTail)) { anchors = []; headTail = ""; }
+  if (structured) return finish(headTail, "deterministic");
+
+  let deterministic = headTail;
+  if (toolName === "process") {
     const failures = failureRanges(text, starts);
-    const preview = render(text, starts, [...anchors, ...failures]);
-    if (fits(preview) && (failures.length || !focus)) return finish(preview, "deterministic");
+    const chosen = [...anchors];
+    if (config.targetChars === 0) {
+      deterministic = render(text, starts, [...chosen, ...failures]);
+    } else {
+      for (const range of failures) {
+        const next = render(text, starts, [...chosen, range]);
+        if (!fits(next)) continue;
+        chosen.push(range);
+        deterministic = next;
+      }
+    }
+    if (config.deterministicFirst && failures.length && (chosen.length > anchors.length || config.targetChars === 0)) {
+      return finish(deterministic, "deterministic");
+    }
   }
 
-  if (!scoring || input.signal?.aborted) return fallback();
+  const fallback = () => finish(deterministic, "deterministic");
+  if (!config.remoteScoring || !scoring || input.signal?.aborted) return fallback();
+  // Reserve space for the separator and the longest possible line label.
+  const labelWidth = "\n…\n[lines -, excerpt]\n".length + 2 * String(starts.length).length;
+  const maxWidth = config.targetChars === 0 ? Infinity : config.targetChars - headTail.length - labelWidth;
+  if (maxWidth <= 0) return fallback();
   try {
-    const chunks = splitChunks(text, starts, config.targetChars, config.maxChunks);
-    const scores = await scoreChunks(text, chunks, focus ?? `Find the important information in the ${toolName} output.`, config.maxConcurrency, scoring, input.signal);
+    const preferred = Math.max(1, Math.min(maxWidth, Math.floor((config.targetChars || defaultTargetChars) / 2)));
+    const chunks = splitChunks(text, starts, preferred, maxWidth, config.maxChunks)
+      .filter(range => range.start < range.end &&
+        !anchors.some(anchor => range.start >= anchor.start && range.end <= anchor.end));
+    if (!chunks.length) return fallback();
+    const focus = input.focus?.trim() || input.hint?.trim() || `Find the important information in the ${toolName} output.`;
+    const scores = await scoreChunks(text, chunks, focus, config.maxConcurrency, scoring, input.signal);
     const ranked = chunks.map((range, i) => ({ range, score: scores[i]! }))
-      .filter(({ range, score }) => score >= config.minD1Score &&
-        !anchors.some(anchor => range.start >= anchor.start && range.end <= anchor.end))
+      .filter(({ score }) => score >= config.minD1Score)
       .sort((a, b) => b.score - a.score);
     if (ranked.length && config.targetChars === 0) {
       const selected = ranked.slice(0, config.maxSelectedChunks || ranked.length).map(({ range }) => range);

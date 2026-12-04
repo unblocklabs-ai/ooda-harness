@@ -489,9 +489,53 @@ test("process run returns exit and output in one call and reports timeouts", { t
   assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), {
     exitCode: 7, signal: null, timedOut: false, output: path.basename(dir),
   });
-  assert.deepEqual(await run({ command: "printf started >&2; sleep 3 & wait; printf finished", timeoutSec: 1 }), {
+  cfg.tools.processRunTimeoutSec = 0.5;
+  cfg.tools.killGraceMs = 25;
+  assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), {
     exitCode: null, signal: "SIGKILL", timedOut: true, output: "started",
   });
+});
+
+test("web_fetch preserves article headers, transforms HTTP errors, and times out reading the body", { timeout: 5000 }, async (t) => {
+  const { cfg, context } = await fixture(t);
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  const server = createServer((req, res) => {
+    if (req.url === "/slow") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.write("unfinished");
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/html" });
+    res.end("<header><h1>Article title</h1></header><p>Useful error evidence.</p>" + "<script>raw-script".repeat(1000));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  const url = `http://127.0.0.1:${addr.port}`;
+  cfg.tools.webFetchMaxChars = 13;
+  await daemon.start();
+  const execute = (path: string, maxChars?: number) => daemon.tools.execute("web_fetch",
+    { url: url + path, ...(maxChars !== undefined && { maxChars }) }, context("web-fetch"));
+  const capped = await execute("/missing");
+  assert.equal(capped.structuredContent?.truncated, true);
+  assert.equal(capped.structuredContent?.text, "Article title");
+  daemon.tools.registerResultTransform(({ result }) => result.structuredContent?.status === 404
+    ? { ...result, isError: false, content: [{ type: "text", text: String(result.structuredContent.text) }] } : result);
+  const transformed = await execute("/missing", 0);
+  assert.equal(transformed.isError, true);
+  assert.deepEqual(transformed.content, [{ type: "text", text: "Article title\n\nUseful error evidence." }]);
+  cfg.tools.webFetchTimeoutSec = 0.1;
+  const slow = await execute("/slow");
+  assert.equal(slow.isError, true);
+  assert.match(JSON.stringify(slow.content), /timed out|aborted/i);
 });
 
 test("compiled MCP plugin infers stdio, filters paginated discovery by raw tool name, and stops its child", async (t) => {

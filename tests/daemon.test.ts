@@ -164,7 +164,30 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             }
             req.onEvent?.({ type: 'tool_end', toolCallId: 'tool-call', toolName: 'example', isError: false,
               durationMs: 1, summary: 'private-tool-output' });
-            if (req.prompt === 'slow CLI request') await new Promise(resolve => setTimeout(resolve, 300));
+            if (req.prompt === 'slow CLI request' || req.prompt === 'disconnect probe') {
+              await new Promise(resolve => {
+                const done = () => { clearTimeout(timer); req.signal.removeEventListener('abort', done); resolve(); };
+                const timer = setTimeout(done, 1000);
+                if (req.signal.aborted) done();
+                else req.signal.addEventListener('abort', done, {once: true});
+              });
+              if (req.prompt === 'disconnect probe') state.disconnectAborted = req.signal.aborted;
+            }
+            if (req.prompt === 'Delegate this standalone check') {
+              const spawned = await host.executeTool('spawn_orchestrator', {
+                objective: 'Verify the standalone receipt', context: '',
+              }, {runId: req.runId});
+              if (spawned.isError) throw Error(JSON.stringify(spawned.content));
+              return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text: 'Checking.'};
+            }
+            if (req.lane === 'subagent' && req.prompt.includes('Verify the standalone receipt')) {
+              await new Promise(resolve => setTimeout(resolve, 100));
+              req.signal.throwIfAborted();
+              return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 100, text: 'receipt verified'};
+            }
+            if (req.prompt.includes('Internal child completion:') && req.prompt.includes('receipt verified')) {
+              return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text: 'Verified the receipt.'};
+            }
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
               ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
@@ -247,7 +270,7 @@ test("compiled chat aliases preserve flags across Unix, HTTP, and local turns", 
     "--new", "--session", first.request.sessionKey)).stdout);
   assert.equal(fixed.turn.sessionId, first.turn.sessionId);
   assert.equal(fixed.request.thinkingLevel, "off");
-  await assert.rejects(cli("chat", "slow CLI request", "--timeout", "0.03"), /HTTP socket timed out/);
+  await assert.rejects(cli("chat", "slow CLI request", "--timeout", "0.03"), /Agent turn timed out after 0.03s/);
 
   const post = (thinking: object) => fetch(`http://127.0.0.1:${apiPort}/v1/turns`, {
     method: "POST", headers: { authorization: "Bearer fixture-token", "content-type": "application/json" },
@@ -263,16 +286,49 @@ test("compiled chat aliases preserve flags across Unix, HTTP, and local turns", 
     assert.equal(request.principal.medium, "api");
   }
   assert.equal((await post({ thinking: "unrecognized" })).status, 400);
+  assert.equal((await post({ timeoutSec: -1 })).status, 400);
+
+  const disconnected = new AbortController();
+  const request = fetch(`http://127.0.0.1:${apiPort}/v1/turns`, {
+    method: "POST", headers: { authorization: "Bearer fixture-token", "content-type": "application/json" },
+    body: JSON.stringify({ prompt: "disconnect probe", sessionKey: "api:disconnect" }), signal: disconnected.signal,
+  });
+  const watchdog = AbortSignal.timeout(5000);
+  let session = daemon.db.getSessionByKey("api:disconnect");
+  while (!session || !daemon.engine.isRunning(session.sessionId)) {
+    await delay(5, undefined, { signal: watchdog });
+    session = daemon.db.getSessionByKey("api:disconnect");
+  }
+  disconnected.abort();
+  await assert.rejects(request, { name: "AbortError" });
+  while (daemon.engine.isRunning(session.sessionId)) await delay(5, undefined, { signal: watchdog });
+  const captured = await daemon.tools.execute("fixture_capture", {}, {
+    sessionId: session.sessionId, sessionKey: session.sessionKey, conversationId: session.conversationId,
+    agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, lane: "api", runId: "capture-disconnect",
+  });
+  assert.equal(captured.details?.disconnectAborted, true);
 
   await daemon.stop();
+  await assert.rejects(cli("chat", "slow CLI request", "--timeout", "0.03"), /Agent turn timed out after 0.03s/);
   const local = read((await cli("agent", prompt, "--thinking", "minimal", "--user", userId, "--json")).stdout);
   assert.equal(local.request.thinkingLevel, "minimal");
   assert.equal(local.request.principal.userId, userId);
   assert.equal(local.request.sessionKey, "cli:default");
 });
 
+test("standalone ask keeps Mouth alive through its child completion reply", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.runtime.mainRole = "mouth";
+  await writeFile(configPath, JSON.stringify(cfg));
+  const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
+  assert.equal((await exec(process.execPath, input)).stdout, "Checking.\nVerified the receipt.\n");
+  const json: RunnerTurnResult = JSON.parse((await exec(process.execPath, [...input, "--json"])).stdout);
+  assert.equal(json.text, "Verified the receipt.");
+});
+
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
   for (const name of ["OODA_CODEMODE_MODE", "OODA_CODEMODE_INLINE_BUDGET", "OODA_CODEMODE_MAX_WORKERS",
+    "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS",
     "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "PI_CODEMODE_MAX_WORKERS"]) {
     const saved = process.env[name];
     t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
@@ -283,14 +339,18 @@ test("codemode config merges partial JSON and environment overrides without drop
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
   const directTools = ["sessions_spawn", "subagents", "report_progress"];
-  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false, directTools });
-  await writeFile(configPath, JSON.stringify({ runtime: { codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0 } } }));
-  assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, models: false, directTools });
+  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
+    defaultTimeoutMs: 0, maxTimeoutMs: 0, models: false, directTools });
+  await writeFile(configPath, JSON.stringify({ runtime: { codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, defaultTimeoutMs: 250, maxTimeoutMs: 500 } } }));
+  assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000,
+    defaultTimeoutMs: 250, maxTimeoutMs: 500, models: false, directTools });
   Object.assign(process.env, {
     OODA_CODEMODE_MODE: "only", OODA_CODEMODE_INLINE_BUDGET: "160", OODA_CODEMODE_MAX_WORKERS: "8",
     OODA_CODEMODE_MAX_OUTPUT_TOKENS: "0", OODA_CODEMODE_MODELS: "true",
+    OODA_CODEMODE_DEFAULT_TIMEOUT_MS: "0",
   });
-  assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0, models: true, directTools });
+  assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0,
+    defaultTimeoutMs: 0, maxTimeoutMs: 500, models: true, directTools });
   process.env.PI_CODEMODE_MAX_WORKERS = "0";
   assert.equal(read().maxWorkers, 0);
   process.env.OODA_CODEMODE_MODELS = "maybe";
@@ -576,12 +636,22 @@ test("compiled CLI uses resident Unix IPC and backs up its live database", { tim
   const run = JSON.parse((await cli("cron", "run", job.id)).stdout);
   assert.equal(run.status, "ok");
   assert.equal(daemon.cron.listRuns(job.id)[0]?.id, run.id);
-  const added = JSON.parse((await cli("cron", "add", "--payload", "Don't execute", "--thinking", "high")).stdout);
+  // These calls must enter the resident scheduler instead of opening a second writer.
+  const writes = t.mock.method(daemon.cron, "upsertJob");
+  const added = JSON.parse((await cli("cron", "add", "--payload", "Don't execute", "--thinking", "high",
+    "--delivery", "announce", "--medium", "fixture", "--channel", "room", "--thread-id", "old-thread")).stdout);
   assert.equal(added.thinking, "high");
-  await cli("cron", "update", added.id, "--thinking", "xhigh");
+  await cli("cron", "update", added.id, "--thinking", "xhigh", "--channel", "different-room");
   assert.equal(daemon.cron.getJob(added.id)?.thinking, "xhigh");
-  await cli("cron", "update", added.id, "--thinking", "null");
+  assert.equal(daemon.cron.getJob(added.id)?.deliveryThreadTs, null);
+  await cli("cron", "update", added.id, "--thinking", "null", "--channel", "room", "--thread-id", "new-thread");
   assert.equal(daemon.cron.getJob(added.id)?.thinking, null);
+  assert.equal(daemon.cron.getJob(added.id)?.deliveryThreadTs, "new-thread");
+  assert.equal(writes.mock.callCount(), 3);
+  const listed = JSON.parse((await cli("cron", "list")).stdout);
+  assert.ok(listed.some(({ id }: { id: string }) => id === added.id));
+  await assert.rejects(cli("cron", "update", added.id, "--chanel", "typo"), /Unknown option '--chanel'/);
+  await assert.rejects(cli("cron", "add", "--kind", "hourly", "--payload", "test"), /--kind must be one of/);
   const disabledPath = join(cfg.agent.workspace, "disabled.json");
   await writeFile(disabledPath, JSON.stringify({ ...cfg, api: { ...cfg.api, enabled: false } }));
   const disabled = (...args: string[]) => exec(process.execPath, ["dist/cli.js", "--config", disabledPath, ...args]);
@@ -632,6 +702,7 @@ test("compiled cron test uses Unix IPC to preview a destination without model, d
     method: "POST", headers: { authorization: `Bearer ${cfg.api.token}`, "content-type": "application/json" }, body: "{}",
   });
   assert.equal(response.status, 404, "trigger scripts are executable only through the private Unix API");
+  await assert.rejects(cli("cron", "test", "missing"), /HTTP 404/);
   assert.deepEqual(daemon.cron.listRuns(job.id), []);
   assert.equal(daemon.db.countSessions(), 0);
 });

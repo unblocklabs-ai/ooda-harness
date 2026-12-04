@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import type { OodaPluginApi, OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { EphemeralSessionEndedEvent, OodaPluginApi, OodaService, OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
 import { shieldToolOutput, type ShieldResult } from "../dist/shield.js";
 
@@ -84,7 +84,7 @@ async function testDir(t: TestContext) {
 
 async function checkSpill(result: ShieldResult, raw: string) {
   assert(result.spillPath);
-  assert(result.text.includes(`[Full raw output saved to ${result.spillPath} (${raw.length} chars) — use read or codemode to inspect exact lines]`));
+  assert(result.text.includes(`[Full raw output saved to ${result.spillPath} (${raw.length} chars) — `));
   assert.equal(await readFile(result.spillPath, "utf8"), raw);
   assert.equal((await stat(result.spillPath)).mode & 0o777, 0o600);
 }
@@ -185,6 +185,24 @@ test("extract only dispatches images with estimate-only fields and rejects a cro
   assert.equal((await register({ ...server.config, exposeTools: false })).size, 0);
 });
 
+test("extract rejects invalid decimals before dispatch and retries confirmed pre-dispatch 503s", async t => {
+  const answers = { quantity: { type: "number", value: 2 } };
+  const server = await mockHttp(t, (_, i) => i < 2
+    ? { status: 503, retryAfter: "0" } : { body: { model, answers } });
+  const extract = (await register({ ...server.config, preDispatchRetryAfterOrigins: [server.origin] })).get("extract")!;
+  const params = (decimals: number) => ({ state: "2 units", fields: { quantity: { type: "number", decimals } } });
+  for (const decimals of [-1, 1.5]) await assert.rejects(extract.execute(params(decimals), runContext), /decimals/);
+  assert.equal(server.requests.length, 0);
+  const untrusted = (await register(server.config)).get("extract")!;
+  await assert.rejects(untrusted.execute(params(0), runContext), { status: 503, retryAfter: false });
+  assert.equal(server.requests.length, 1);
+  assert.deepEqual(structured(await extract.execute(params(0), runContext)).fields, answers);
+  assert.equal(server.requests.length, 3);
+  assert.equal(server.requests[1]?.path, "/v1/extractions");
+  assert.deepEqual(server.requests[1], server.requests[2]);
+  assert.match(JSON.stringify(server.requests[2]?.body.fields), /"decimals":0/);
+});
+
 const filler = (count: number, start = 0) => Array.from({ length: count }, (_, i) =>
   `Item ${start + i}: standard service notes with no matching information for this inquiry.\r\n`).join("");
 
@@ -250,8 +268,8 @@ test("shield scores a 40 KB web page within concurrency and chunk limits, then r
     await delay(20);
     return { body: answer(state[1].includes("Exactly 27 days") ? 3 : 0) };
   });
-  const result = await createOutputShield({ ...server.config, shield: { maxChunks: 12, maxConcurrency: 2 } })(
-    { stateDir, sessionId: "web", toolName: "web_fetch", text: raw, hint: focus },
+  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, maxChunks: 12, maxConcurrency: 2 } })(
+    { stateDir, sessionId: "web", toolName: "web_fetch", text: raw, focus, hint: "Catalog query" },
   );
   assert.equal(result.strategy, "d1");
   assert(result.text.includes(relevant));
@@ -274,7 +292,7 @@ test("shield fails open on HTTP error, low scores, and a collective scoring time
         if (mode === "timeout") await delay(350);
         return mode === "500" ? { status: 500 } : { body: answer(mode === "low" ? 0 : 3) };
       });
-      const result = await createOutputShield({ ...server.config, timeoutMs: mode === "timeout" ? 150 : 5000 })(input);
+      const result = await createOutputShield({ ...server.config, timeoutMs: mode === "timeout" ? 150 : 5000, shield: { remoteScoring: true } })(input);
       assert.equal(result.strategy, "deterministic");
       assert(server.requests.length > 0);
       assert(!result.text.includes(relevant));
@@ -285,7 +303,7 @@ test("shield fails open on HTTP error, low scores, and a collective scoring time
   const blocked = join(stateDir, "not-a-directory");
   await writeFile(blocked, "sentinel");
   let calls = 0;
-  assert.deepEqual(await shieldToolOutput(input, { spillDir: blocked }, {
+  assert.deepEqual(await shieldToolOutput(input, { spillDir: blocked, remoteScoring: true }, {
     async scoreChunk() { calls++; return 3; },
   }), { text: raw, strategy: "passthrough" });
   assert.equal(calls, 0);
@@ -299,7 +317,7 @@ test("shield treats zero selection, concurrency, chunk, and preview limits as un
   let peak = 0;
   let scored = 0;
   const result = await shieldToolOutput({ stateDir, sessionId: "unlimited", toolName: "custom", text },
-    { eligibleTools: ["*"], targetChars: 0, maxChunks: 0, maxSelectedChunks: 0, maxConcurrency: 0 }, {
+    { remoteScoring: true, eligibleTools: ["*"], targetChars: 0, maxChunks: 0, maxSelectedChunks: 0, maxConcurrency: 0 }, {
       async scoreChunk() {
         scored++;
         peak = Math.max(peak, ++active);
@@ -315,42 +333,196 @@ test("shield treats zero selection, concurrency, chunk, and preview limits as un
   await checkSpill(result, text);
 });
 
-test("plugin tool-result transform unwraps process JSON envelopes and strips raw details.output bloat", async t => {
+async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig) {
+  let transform: ToolResultTransform | undefined;
+  let ended: ((event: EphemeralSessionEndedEvent) => void | Promise<void>) | undefined;
+  const services: OodaService[] = [];
+  await plugin.register({
+    host: {
+      pluginConfig: { ...config }, stateDir,
+      logger: { warn(message: string) { assert.fail(message); } },
+      onEphemeralSessionEnded(listener) { ended = listener; return () => { ended = undefined; }; },
+    } as OodaPluginApi["host"],
+    registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
+    registerService(service) { services.push(service); },
+    registerToolResultTransform(fn) { transform = fn; return () => {}; },
+  });
+  t.after(async () => { for (const service of services) await service.stop(); });
+  for (const service of services) await service.start();
+  assert(transform);
+  return { transform, endSession: (event: EphemeralSessionEndedEvent) => {
+    assert(ended, "ephemeral session cleanup is registered");
+    return ended(event);
+  } };
+}
+
+const textOf = (item: ToolExecutionResult["content"][number] | undefined) => {
+  assert(item?.type === "text");
+  return item.text;
+};
+
+test("plugin rewrites process JSON in place and mirrors output through all result channels", async t => {
   const stateDir = await testDir(t);
   const server = await mockHttp(t, () => ({ status: 500 }));
-  let transform: ((input: {
-    toolName: string;
-    params: Record<string, unknown>;
-    result: { content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown>; details?: Record<string, unknown> };
-    ctx: { sessionId: string; isCodemodeNested?: boolean };
-  }) => Promise<{ content: { type: "text"; text: string }[]; structuredContent?: Record<string, unknown>; details?: Record<string, unknown> }>) | undefined;
-  await plugin.register({
-    host: { pluginConfig: server.config, stateDir },
-    registerTool() {},
-    registerToolResultTransform(fn: typeof transform) { transform = fn; return () => {}; },
-  } as never);
-  assert(transform, "expected registerToolResultTransform to be registered");
+  const { transform } = await registerShield(t, stateDir, { ...server.config, shield: { remoteScoring: true } });
 
   const failure = "FAIL tests/billing/tax.test.ts\nAssertionError: expected 825 to equal 850\n    at src/billing/tax.ts:142:11\n";
   const rawLog = `Build start\n${filler(340)}${failure}${filler(340)}Build end\n`;
   assert(rawLog.length > 50_000);
   const envelope = { exitCode: 1, signal: null, timedOut: false, output: rawLog };
-  const transformed = await transform!({
+  const image = { type: "image", ...png } as const;
+  const caption = { type: "text", text: "See screenshot above." } as const;
+  const transformed = await transform({
     toolName: "process",
     params: { action: "run", command: "npm test" },
     result: {
-      content: [{ type: "text", text: JSON.stringify(envelope) }],
+      content: [image, { type: "text", text: JSON.stringify(envelope) }, image, caption],
       structuredContent: { action: "run", ...envelope },
       details: { ...envelope },
     },
-    ctx: { sessionId: "proc-env" },
+    ctx: runContext,
   });
-  const parsed = JSON.parse(transformed.content[0]!.text);
+  assert.deepEqual(transformed.content.map(item => item.type), ["image", "text", "image", "text"]);
+  assert.deepEqual([transformed.content[0], transformed.content[2], transformed.content[3]], [image, image, caption]);
+  const parsed = JSON.parse(textOf(transformed.content[1]));
   assert.equal(parsed.exitCode, 1);
   assert.equal(parsed.shieldStrategy, "deterministic");
   assert(parsed.output.length < rawLog.length * 0.2);
   assert(parsed.output.includes("AssertionError: expected 825 to equal 850"));
-  assert(typeof transformed.details?.output === "string" && (transformed.details.output as string).length < rawLog.length * 0.2);
+  assert.equal(transformed.structuredContent?.output, parsed.output);
+  assert.equal(transformed.details?.output, parsed.output);
   assert(typeof transformed.details?.spillPath === "string");
   assert.equal(server.requests.length, 0);
+});
+
+test("default plugin shields a 76 KB web_fetch 404 locally and preserves the HTTP error", async t => {
+  const stateDir = await testDir(t);
+  const server = await mockHttp(t, () => ({ body: answer(3) }));
+  const { transform } = await registerShield(t, stateDir, server.config);
+  const raw = filler(900);
+  const url = "https://example.com/not-found";
+  const header = "HTTP 404 (text/plain)\n\n";
+  const envelope = { url, status: 404, contentType: "text/plain", text: raw, truncated: true };
+  const result = await transform({
+    toolName: "web_fetch", params: { url },
+    result: {
+      content: [{ type: "text", text: header + raw + "\n...[truncated]" }],
+      structuredContent: envelope, details: { text: raw }, isError: true,
+    },
+    ctx: runContext,
+  });
+  assert.equal(server.requests.length, 0);
+  const preview = result.structuredContent?.text;
+  assert(typeof preview === "string" && preview.length < 6_300);
+  assert.equal(textOf(result.content[0]), header + preview + "\n...[truncated]");
+  assert.equal(result.details?.text, preview);
+  assert.equal(result.structuredContent?.status, 404);
+  assert.equal(result.isError, true);
+  assert.equal(await readFile(String(result.details?.spillPath), "utf8"), raw);
+});
+
+test("remote scoring of a 250 KB log with sparse box drawing uses preview-sized chunks", async t => {
+  const stateDir = await testDir(t);
+  const server = await mockHttp(t, ({ body }) => {
+    const [hint, chunk] = body.state as string[];
+    assert.equal(hint, "npm test");
+    assert(chunk && raw.includes(chunk) && chunk.length < 6_000);
+    return { body: answer(3) };
+  });
+  const raw = `Build start\n${filler(1_600)}── FAIL ──\n${filler(1_600, 1_600)}Build end\n`;
+  assert(raw.length > 250_000);
+  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, deterministicFirst: false } })({
+    stateDir, sessionId: "wide", toolName: "process", text: raw, hint: "npm test",
+  });
+  assert.equal(result.strategy, "d1");
+  assert(server.requests.length > 0 && server.requests.length <= 16);
+  assert(result.text.split("\n\n[Full raw output")[0]!.length <= 6_000);
+  await checkSpill(result, raw);
+});
+
+test("remote scoring issues no calls when the preview cannot fit a labeled chunk", async t => {
+  const stateDir = await testDir(t);
+  const server = await mockHttp(t, () => ({ body: answer(3) }));
+  const raw = filler(180);
+  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, targetChars: 1 } })({
+    stateDir, sessionId: "no-room", toolName: "web_fetch", text: raw,
+  });
+  assert.equal(result.strategy, "deterministic");
+  assert(result.text.startsWith("[Full raw output saved"));
+  assert.equal(server.requests.length, 0);
+  await checkSpill(result, raw);
+});
+
+test("local shield retains the first failure blocks when the full set exceeds the preview budget", async t => {
+  const stateDir = await testDir(t);
+  const failures = Array.from({ length: 30 }, (_, i) =>
+    `${filler(25, i * 25)}FAIL case-${String(i).padStart(2, "0")}\n    at test.ts:${i + 1}\n`).join("");
+  const raw = `Build start\n${failures}${filler(25)}Build end\n`;
+  const result = await shieldToolOutput({ stateDir, toolName: "process", sessionId: "failures", text: raw }, { targetChars: 900 });
+  assert.equal(result.strategy, "deterministic");
+  assert.match(result.text, /case-00[\s\S]*case-01/);
+  assert.doesNotMatch(result.text, /case-29/);
+  assert(result.text.split("\n\n[Full raw output")[0]!.length <= 900);
+  await checkSpill(result, raw);
+});
+
+test("structured passthrough ceiling spills multi-megabyte JSON, and zero preserves it", async t => {
+  const stateDir = await testDir(t);
+  const raw = JSON.stringify({ start: "hello", rows: "x".repeat(2_100_000), end: "goodbye" });
+  const input = { stateDir, sessionId: "json", toolName: "web_fetch", text: raw };
+  const result = await shieldToolOutput(input);
+  assert.equal(result.strategy, "deterministic");
+  assert.match(result.text, /hello[\s\S]*goodbye/);
+  assert(result.text.length < 6_300);
+  await checkSpill(result, raw);
+  assert.deepEqual(await shieldToolOutput(input, { maxPassthroughChars: 0 }), { text: raw, strategy: "passthrough" });
+});
+
+test("custom envelope keys and spill root support targeted ephemeral cleanup even with retention disabled", async t => {
+  const stateDir = await testDir(t);
+  const { transform, endSession } = await registerShield(t, stateDir, {
+    shield: { spillDir: "custom", spillRetentionSec: 0, envelopeKeys: ["body"] },
+  });
+  const raw = filler(180);
+  const spillFor = async (sessionId: string) => {
+    const result = await transform({
+      toolName: "web_fetch", params: {},
+      result: {
+        content: [{ type: "text", text: JSON.stringify({ body: raw }) }],
+        structuredContent: { body: raw }, details: { body: raw },
+      },
+      ctx: { ...runContext, sessionId },
+    });
+    const body = result.structuredContent?.body;
+    assert(typeof body === "string" && body.length < raw.length);
+    assert.equal(JSON.parse(textOf(result.content[0])).body, body);
+    assert.equal(result.details?.body, body);
+    const path = result.details?.spillPath;
+    assert(typeof path === "string");
+    assert.equal(dirname(path), join(stateDir, "custom", encodeURIComponent(sessionId)));
+    assert.equal(await readFile(path, "utf8"), raw);
+    return path;
+  };
+  const ephemeral = await spillFor("ephemeral/child");
+  const normal = await spillFor("normal");
+  await endSession({ sessionId: "ephemeral/child", sessionKey: "child", lane: "subagent" });
+  await assert.rejects(stat(dirname(ephemeral)), { code: "ENOENT" });
+  assert.equal(await readFile(normal, "utf8"), raw);
+});
+
+test("startup prunes expired spills and leaves fresh spills and unrelated files alone", async t => {
+  const stateDir = await testDir(t);
+  const raw = filler(180);
+  const makeSpill = (sessionId: string) => shieldToolOutput({ stateDir, sessionId, toolName: "process", text: raw });
+  const old = (await makeSpill("expired")).spillPath!;
+  const fresh = (await makeSpill("fresh")).spillPath!;
+  const unrelated = join(dirname(fresh), "keep.txt");
+  await writeFile(unrelated, "unrelated");
+  await utimes(old, new Date(0), new Date(0));
+  await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } });
+  assert.equal(await readFile(old, "utf8"), raw);
+  await registerShield(t, stateDir, { shield: { spillRetentionSec: 60 } });
+  await assert.rejects(stat(dirname(old)), { code: "ENOENT" });
+  assert.equal(await readFile(fresh, "utf8"), raw);
+  assert.equal(await readFile(unrelated, "utf8"), "unrelated");
 });

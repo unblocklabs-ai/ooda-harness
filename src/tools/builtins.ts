@@ -1,8 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { deadline, runShell, signalProcessGroup } from "./shell.ts";
-import type { HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
+import { expandHome } from "../config.ts";
+import { jsonResult, toolFailure as failure } from "./params.ts";
+import { deadline, runShell, terminateProcessGroup } from "./shell.ts";
+import type { HarnessTool, OodaConfig } from "../types.ts";
 
 interface ManagedProcess {
   id: string;
@@ -14,14 +16,12 @@ interface ManagedProcess {
   output: string;
   child: ChildProcess;
   closed: Promise<void>;
+  killGraceMs: number;
+  termination?: Promise<void>;
 }
 
-function signalProcess(rec: ManagedProcess, signal: NodeJS.Signals): void {
-  if (rec.exitedAt === null) signalProcessGroup(rec.child, signal);
-}
-
-function failure(text: string): ToolExecutionResult {
-  return { content: [{ type: "text", text }], isError: true };
+function stopProcess(rec: ManagedProcess, graceMs: number, completed = false): Promise<void> {
+  return rec.termination ??= terminateProcessGroup(rec.child, graceMs, completed);
 }
 
 function walkSkillFiles(dirs: string[]): Array<{ name: string; file: string; description: string }> {
@@ -57,7 +57,7 @@ export class ProcessManager {
     this.shutdown.abort(new Error("Process manager is stopping"));
     await Promise.allSettled(this.foreground);
     await Promise.all([...this.processes.values()].map(async (rec) => {
-      signalProcess(rec, "SIGKILL");
+      if (rec.exitedAt === null) await stopProcess(rec, rec.killGraceMs);
       await rec.closed;
     }));
     this.processes.clear();
@@ -75,7 +75,7 @@ export class ProcessManager {
           action: { type: "string", enum: ["run", "start", "list", "log", "write", "kill"] },
           id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string" }, tailChars: { type: "number" },
-          timeoutSec: { type: "number", minimum: 0, maximum: 2_147_483.647, description: "Run timeout in seconds (default 30; 0 = unlimited)." },
+          timeoutSec: { type: "number", minimum: 0, description: "Run timeout in seconds (0 = unlimited)." },
         },
       },
       outputSchema: {
@@ -94,25 +94,26 @@ export class ProcessManager {
           const command = String(params.command ?? "").trim();
           if (!command) return failure("command is required");
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
-          const cwd = givenCwd ? path.resolve(ctx.workspace, givenCwd) : ctx.workspace;
+          const cwd = givenCwd ? path.resolve(ctx.workspace, expandHome(givenCwd)) : ctx.workspace;
           if (action === "run") {
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
-            const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : 30, "Process", ...parents);
+            const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
-              const running = runShell(command, cwd, timer.signal, cfg.tools.processRetentionChars);
+              const running = runShell(command, cwd, timer.signal,
+                { retentionChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs });
               this.foreground.add(running);
               void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
               const { exitCode, signal, output } = await running;
               const details = { exitCode, signal, timedOut: timer.timedOut(), output };
-              return { content: [{ type: "text", text: JSON.stringify(details) }], details,
-                structuredContent: { action, ...details } };
+              return jsonResult(details, { structuredContent: { action, ...details } });
             } finally {
               timer.clear();
             }
           }
           const id = `proc_${++this.seq}_${Date.now().toString(36)}`;
           const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
-          const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+          let close!: () => void;
+          const closed = new Promise<void>((resolve) => { close = resolve; });
           const rec: ManagedProcess = {
             id,
             command,
@@ -123,6 +124,7 @@ export class ProcessManager {
             output: "",
             child,
             closed,
+            killGraceMs: cfg.tools.killGraceMs,
           };
           const appendOutput = (text: string) => {
             rec.output += text;
@@ -142,10 +144,10 @@ export class ProcessManager {
           child.stdin?.on("error", (err) => appendOutput(`\n[stdin] ${err.message}\n`));
           child.on("close", (code) => {
             // A shell can exit while a redirected background descendant still owns its group.
-            try { signalProcess(rec, "SIGKILL"); }
-            catch (err) { appendOutput(`\n[process] ${String(err)}\n`); }
             rec.exitedAt = Date.now();
             rec.exitCode = code ?? -1;
+            void stopProcess(rec, rec.killGraceMs, true)
+              .catch((err: unknown) => appendOutput(`\n[process] ${String(err)}\n`)).finally(close);
           });
           processes.set(id, rec);
           const error = await spawnError;
@@ -168,8 +170,7 @@ export class ProcessManager {
             exitCode: p.exitCode,
             startedAt: p.startedAt,
           }));
-          return { content: [{ type: "text", text: JSON.stringify(list, null, 2) }],
-            structuredContent: { action, processes: list } };
+          return jsonResult(list, { structuredContent: { action, processes: list }, pretty: true });
         }
         const id = String(params.id ?? "").trim();
         const rec = processes.get(id);
@@ -178,13 +179,10 @@ export class ProcessManager {
         }
         if (action === "log") {
           const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
-            ? params.tailChars : 16_000;
+            ? params.tailChars : cfg.tools.processLogTailChars;
           const snippet = tail ? rec.output.slice(-tail) : rec.output;
           const details = { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet };
-          return {
-            content: [{ type: "text", text: JSON.stringify(details, null, 2) }],
-            structuredContent: { action, ...details, status: details.running ? "running" : "exited" },
-          };
+          return jsonResult(details, { structuredContent: { action, ...details, status: details.running ? "running" : "exited" }, pretty: true });
         }
         if (action === "write") {
           const stdin = rec.child.stdin;
@@ -194,14 +192,44 @@ export class ProcessManager {
             structuredContent: { action, id, status: "sent" } };
         }
         if (action === "kill") {
-          signalProcess(rec, "SIGTERM");
-          return { content: [{ type: "text", text: `Sent SIGTERM to ${id}` }],
-            structuredContent: { action, id, status: "signaled", signal: "SIGTERM" } };
+          if (rec.exitedAt === null) void stopProcess(rec, rec.killGraceMs).catch((err: unknown) => console.warn("[process kill]", err));
+          const signal = rec.killGraceMs > 0 ? "SIGTERM" : "SIGKILL";
+          return { content: [{ type: "text", text: `Sent ${signal} to ${id}` }],
+            structuredContent: { action, id, status: "signaled", signal } };
         }
         return failure(`Unknown action: ${action}`);
       },
     };
   }
+}
+
+function readableHtml(html: string): string {
+  const tags = /<!--|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
+  const skipped = /<\/(script|style|noscript|svg|nav|footer)\s*>/gi;
+  const omit = new Set(["script", "style", "noscript", "svg", "nav", "footer"]);
+  const block = /^(?:p|div|li|tr|section|article|main|aside|blockquote|pre|h[1-6]|br|hr)$/;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let tag = tags.exec(html); tag; tag = tags.exec(html)) {
+    parts.push(html.slice(cursor, tag.index));
+    cursor = tags.lastIndex;
+    if (tag[0] === "<!--") {
+      const end = html.indexOf("-->", cursor);
+      cursor = end < 0 ? html.length : end + 3;
+    } else {
+      const name = tag[2].toLowerCase();
+      if (!tag[1] && omit.has(name) && !tag[0].endsWith("/>")) {
+        skipped.lastIndex = cursor;
+        let end = skipped.exec(html);
+        while (end && end[1].toLowerCase() !== name) end = skipped.exec(html);
+        cursor = end ? skipped.lastIndex : html.length;
+      }
+      parts.push(omit.has(name) || block.test(name) ? "\n" : " ");
+    }
+    tags.lastIndex = cursor;
+  }
+  return parts.join("").concat(html.slice(cursor)).replace(/[ \t\f\v]+/g, " ")
+    .replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): HarnessTool[] {
@@ -220,30 +248,23 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
     },
     async execute(params, ctx) {
       const url = String(params.url);
-      const res = await fetch(url, {
-        headers: { "user-agent": "ooda-harness/0.1" },
-        signal: ctx.signal,
-      });
-      const contentType = res.headers.get("content-type") ?? "";
-      let body = await res.text();
-      if (contentType.includes("text/html")) {
-        body = body
-          .replace(/<(script|style|noscript|svg|nav|header|footer)\b[\s\S]*?<\/\1>/gi, "\n")
-          .replace(/<\/?(?:p|div|li|tr|section|article|main|aside|blockquote|pre|h[1-6]|br|hr)\b[^>]*>/gi, "\n")
-          .replace(/<[^>]+>/g, " ")
-          .replace(/[ \t\f\v]+/g, " ")
-          .replace(/ *\n */g, "\n")
-          .replace(/\n{3,}/g, "\n\n")
-          .trim();
+      const timer = deadline(cfg.tools.webFetchTimeoutSec, "Web fetch", ...(ctx.signal ? [ctx.signal] : []));
+      try {
+        const res = await fetch(url, { headers: { "user-agent": "ooda-harness/0.1" }, signal: timer.signal });
+        const contentType = res.headers.get("content-type") ?? "";
+        const raw = await res.text();
+        const body = contentType.includes("text/html") ? readableHtml(raw) : raw;
+        const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : cfg.tools.webFetchMaxChars;
+        const truncated = maxChars > 0 && body.length > maxChars;
+        const text = truncated ? body.slice(0, maxChars) : body;
+        return {
+          content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated ? "\n...[truncated]" : ""}` }],
+          structuredContent: { url, status: res.status, contentType, text, truncated },
+          isError: !res.ok,
+        };
+      } finally {
+        timer.clear();
       }
-      const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : 40_000;
-      const truncated = maxChars > 0 && body.length > maxChars;
-      const text = truncated ? body.slice(0, maxChars) : body;
-      return {
-        content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated ? "\n...[truncated]" : ""}` }],
-        structuredContent: { url, status: res.status, contentType, text, truncated },
-        isError: !res.ok,
-      };
     },
   };
 

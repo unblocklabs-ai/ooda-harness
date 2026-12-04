@@ -2,17 +2,9 @@ import { Type, type Static, type TObject } from "typebox";
 import { thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
-import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
+import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
 import type { HarnessTool, OodaConfig, SessionRecord, ToolCallContext, ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
-
-function result(details: Record<string, unknown>): ToolExecutionResult {
-  return { content: [{ type: "text", text: JSON.stringify(details) }], details };
-}
-
-function fail(text: string): ToolExecutionResult {
-  return { content: [{ type: "text", text }], isError: true };
-}
 
 function tool<T extends TObject>(
   name: string, description: string, parameters: T,
@@ -40,6 +32,7 @@ const childRef = { runId: text, childSessionId: text, status };
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
+  unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
 const childRecord = Type.Object({
   ...childRef, parentSessionId: text, label: Type.String(), task: Type.String(), runner: text, model: nullableText,
@@ -51,8 +44,10 @@ const summaryFields = {
   ...childRef, label: Type.String(), runner: text, model: nullableText, resultText: nullableText, error: nullableText,
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
+  unconsumedParentMessageCount: count,
 };
 const childSummary = Type.Object(summaryFields);
+const delivery = { delivered: Type.Boolean(), mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]) };
 const wakeOn = Type.Union([Type.Literal("all"), Type.Literal("any"), Type.Literal("first_error")]);
 const wakeReason = Type.Union(["completed", "any", "first_error", "parent_message", "check_in", "aborted"].map((value) => Type.Literal(value)));
 
@@ -67,7 +62,9 @@ export function createSubagentAndSessionTools(
 
   return [
     tool("spawn_orchestrator", "Delegate an objective and return immediately; completion is reported separately.", Type.Object({
-      objective: text, context: Type.String(), label: Type.Optional(text), constraints: Type.Optional(text),
+      objective: text, context: Type.String(),
+      label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
+      constraints: Type.Optional(text),
       profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
     }), ({ objective, context, profile = "orchestrator", ...params }, ctx) => {
       const { runId, childSessionId, status } = subagents.spawn({
@@ -86,11 +83,7 @@ export function createSubagentAndSessionTools(
     })),
     tool("message_orchestrator", "Send a correction or follow-up to a running orchestrator.", Type.Object({
       runId: text, message: text,
-    }), async ({ runId, message }, ctx) => result({
-      delivered: true, mode: await subagents.message(runId, message, ctx.sessionId),
-    }), Type.Object({
-      delivered: Type.Literal(true), mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]),
-    })),
+    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId)), Type.Object(delivery)),
     tool("terminate_orchestrator", "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
       runId: text, reason: Type.Optional(text),
     }), ({ runId, reason }, ctx) => result({
@@ -128,7 +121,7 @@ export function createSubagentAndSessionTools(
         });
         return result({
           ...waited,
-          ...(runId ? { child: subagents.get(runId) } : !runIds?.length ? { children: subagents.list(ctx.sessionId) } : {}),
+          ...(runId ? { child: subagents.get(runId) } : !runIds?.length ? { children: subagents.listStatus(ctx.sessionId) } : {}),
         });
       }
       if (!runId) return fail("runId is required");
@@ -136,13 +129,17 @@ export function createSubagentAndSessionTools(
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
       switch (action) {
         case "status": return result({ child });
-        case "steer": return text?.trim() && await subagents.steer(runId, text)
-          ? result({ steered: true }) : fail("Steering requires a running child and nonempty text");
-        case "kill": return await subagents.kill(runId) ? result({ killed: true }) : fail("Child is not running");
+        case "steer": {
+          if (!text?.trim()) return fail("Steering requires nonempty text");
+          const receipt = await subagents.message(runId, text);
+          return result({ steered: receipt.delivered, ...receipt });
+        }
+        case "kill": return subagents.kill(runId) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({
       child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childRecord)),
-      steered: Type.Optional(Type.Literal(true)), killed: Type.Optional(Type.Literal(true)),
+      steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
+      delivered: Type.Optional(delivery.delivered), mode: Type.Optional(delivery.mode),
       wakeReason: Type.Optional(wakeReason), interruptedByParent: Type.Optional(Type.Boolean()),
       parentMessages: Type.Optional(Type.Array(text)),
       completed: Type.Optional(Type.Array(childSummary)), stillRunning: Type.Optional(Type.Array(childSummary)),

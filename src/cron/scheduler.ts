@@ -7,10 +7,12 @@ import { Cron } from "croner";
 import type { OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
+import { isDuration, MAX_NODE_TIMER_MS } from "../core/timer.ts";
 import type { StateDb } from "../store/db.ts";
 import { deadline, runShell } from "../tools/shell.ts";
-import type { CronJob, CronRunRecord, OodaConfig, Principal } from "../types.ts";
-import { runTrigger } from "./trigger.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
+  type CronJob, type CronJobSpec, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
+import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
 type PreviewDelivery = (medium: string, target: MediumDeliveryTarget) => Promise<MediumDeliveryTarget | undefined>;
@@ -184,6 +186,13 @@ export class CronScheduler {
     if (!scheduleKind || !scheduleExpr || !payloadKind) {
       throw new Error("scheduleKind, scheduleExpr and payloadKind are required");
     }
+    if (!cronScheduleKinds.includes(scheduleKind) || !cronPayloadKinds.includes(payloadKind)) {
+      throw new Error("Invalid cron scheduleKind or payloadKind");
+    }
+    const deliveryChannel = input.deliveryChannel === undefined ? previous?.deliveryChannel ?? null : input.deliveryChannel;
+    const deliveryMedium = input.deliveryMedium === undefined ? previous?.deliveryMedium ?? null : input.deliveryMedium;
+    const sameTarget = deliveryChannel === previous?.deliveryChannel && deliveryMedium === previous?.deliveryMedium;
+    const triggerOnError = input.triggerOnError ?? previous?.triggerOnError;
     const now = Date.now();
     const job: CronJob = {
       id, scheduleKind, scheduleExpr, payloadKind,
@@ -192,13 +201,13 @@ export class CronScheduler {
       timezone: input.timezone ?? previous?.timezone ?? this.cfg.agent.timezone,
       payloadText: input.payloadText ?? previous?.payloadText ?? "",
       triggerScript: input.triggerScript === undefined ? previous?.triggerScript ?? null : input.triggerScript,
+      ...(triggerOnError !== undefined && { triggerOnError }),
       triggerState: input.triggerState === undefined ? previous?.triggerState ?? null : input.triggerState,
       timeoutSec: input.timeoutSec === undefined ? previous?.timeoutSec ?? null : input.timeoutSec,
       sessionTarget: input.sessionTarget ?? previous?.sessionTarget ?? "isolated",
       deliveryMode: input.deliveryMode ?? previous?.deliveryMode ?? "none",
-      deliveryChannel: input.deliveryChannel === undefined ? previous?.deliveryChannel ?? null : input.deliveryChannel,
-      deliveryThreadTs: input.deliveryThreadTs === undefined ? previous?.deliveryThreadTs ?? null : input.deliveryThreadTs,
-      deliveryMedium: input.deliveryMedium === undefined ? previous?.deliveryMedium ?? null : input.deliveryMedium,
+      deliveryChannel, deliveryMedium,
+      deliveryThreadTs: input.deliveryThreadTs === undefined ? sameTarget ? previous?.deliveryThreadTs ?? null : null : input.deliveryThreadTs,
       runner: input.runner === undefined ? previous?.runner ?? null : input.runner,
       ownerPluginId: previous?.ownerPluginId ?? input.ownerPluginId ?? null,
       model: input.model === undefined ? previous?.model ?? null : input.model,
@@ -207,16 +216,32 @@ export class CronScheduler {
       createdAt: previous?.createdAt ?? now, updatedAt: now, lastRunAt: previous?.lastRunAt ?? null,
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
+    if (!cronDeliveryModes.includes(job.deliveryMode)) throw new Error("Invalid cron deliveryMode");
+    if (job.triggerOnError !== undefined && !cronTriggerErrorModes.includes(job.triggerOnError)) {
+      throw new Error("Invalid cron triggerOnError");
+    }
     if (job.payloadKind !== "heartbeat" && !job.payloadText.trim()) throw new Error("payloadText is required");
-    if (job.timeoutSec != null && (!Number.isFinite(job.timeoutSec) || job.timeoutSec < 0 || job.timeoutSec > 2_147_483.647)) {
+    if (job.timeoutSec != null && !isDuration(job.timeoutSec, 1000)) {
       throw new Error("Invalid cron timeoutSec");
     }
+    if (input.triggerScript != null) validateTriggerScript(input.triggerScript);
     const next = nextRun(job, now);
     if (job.enabled) {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
     }
     this.db.upsertCronJob(job);
     return job;
+  }
+
+  saveCliJob(input: Partial<CronJobSpec>): CronJob {
+    if (input.id !== undefined) {
+      if (!this.getJob(input.id)) throw new Error(`Cron job not found: ${input.id}`);
+      return this.upsertJob({ ...input, id: input.id });
+    }
+    return this.upsertJob({
+      ...input, name: input.name ?? `job-${Date.now().toString(36)}`, scheduleKind: input.scheduleKind ?? "cron",
+      scheduleExpr: input.scheduleExpr ?? "0 * * * *", payloadKind: input.payloadKind ?? "agentTurn",
+    });
   }
 
   removeJob(id: string): boolean {
@@ -295,7 +320,7 @@ export class CronScheduler {
         lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null,
       };
       void this.track(job, undefined, file).catch((err: unknown) => console.error("[heartbeat]", err));
-    }, Math.min(Math.max(1, due - Date.now()), 2_147_483_647)); // Node timer range
+    }, Math.min(Math.max(1, due - Date.now()), MAX_NODE_TIMER_MS));
   }
 
   private track(job: CronJob, principal?: Principal, heartbeatFile?: string, slot?: ClaimedSlot): Promise<RunResult> {
@@ -324,13 +349,15 @@ export class CronScheduler {
           run.triggerFired = gate.error === null ? gate.fire : null;
           run.triggerStateUpdated = gate.stateWritten;
         }
+        if (gate.error !== null) run.error = `Trigger error (${gate.fire ? "fail-open" : "fail-closed"}): ${gate.error}`;
         if (!gate.fire) {
-          run.status = "skipped";
-          run.summary = "Trigger did not fire";
+          run.status = gate.error === null ? "skipped" : "error";
+          run.summary = gate.error === null ? "Trigger did not fire" : "Trigger failed; payload was not run";
         } else if (job.payloadKind === "command") {
           const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
           try {
-            const { stdout, stderr, exitCode, signal } = await runShell(job.payloadText, this.cfg.agent.workspace, timer.signal);
+            const { stdout, stderr, exitCode, signal } = await runShell(job.payloadText, this.cfg.agent.workspace, timer.signal,
+              { killGraceMs: this.cfg.tools.killGraceMs });
             this.shutdown.signal.throwIfAborted();
             run.command = { stdout, stderr, exitCode, signal };
             output = [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
@@ -375,8 +402,8 @@ export class CronScheduler {
             if (turn.aborted) throw new Error("Agent turn aborted");
           }
         }
-        if (run.status !== "skipped") {
-          run.error = commandError ?? null;
+        if (run.status === "running") {
+          if (commandError) run.error = [run.error, commandError].filter(Boolean).join("; ");
           if (!noReply && allowsAnnouncement(job, output)) {
             await this.deliverToChannel?.(job, run, output);
           }
@@ -385,7 +412,7 @@ export class CronScheduler {
       } catch (err) {
         run.status = "error";
         const message = errorMessage(err);
-        run.error = run.error ? `${run.error}; delivery failed: ${message}` : message;
+        run.error = run.error ? `${run.error}; ${message}` : message;
       }
       run.endedAt = Date.now();
       if (isolatedKey) run.sessionId ??= this.db.getSessionByKey(isolatedKey)?.sessionId ?? null;
@@ -415,7 +442,7 @@ export class CronScheduler {
     if (job.triggerScript == null) return gate;
     try {
       const result = await runTrigger(job.triggerScript, { state: stateBefore ?? {}, jobId: job.id, now: Date.now() },
-        this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal);
+        this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal, this.cfg.tools.killGraceMs);
       this.shutdown.signal.throwIfAborted();
       gate.fire = result.fire;
       gate.message = result.message ?? null;
@@ -426,7 +453,7 @@ export class CronScheduler {
       }
     } catch (err) {
       this.shutdown.signal.throwIfAborted();
-      gate.fire = true;
+      gate.fire = (job.triggerOnError ?? (job.payloadKind === "command" ? "fail_closed" : "fail_open")) === "fail_open";
       gate.error = errorMessage(err);
     }
     gate.durationMs = performance.now() - started;

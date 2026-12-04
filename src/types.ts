@@ -9,6 +9,8 @@ export interface CodemodeConfig {
   inlineBudget: number; // 0 = unlimited
   maxWorkers: number; // 0 = Pi default
   maxOutputTokens: number; // 0 = unlimited
+  defaultTimeoutMs?: number; // 0 = no script deadline
+  maxTimeoutMs?: number; // 0 = unlimited
   models: boolean;
   directTools?: string[];
 }
@@ -41,6 +43,7 @@ export interface ChildRunTelemetry {
   progressNote: string | null;
   lastActivityAt: number;
   lastTool: string | null;
+  unconsumedParentMessages?: string[];
 }
 
 export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry };
@@ -61,6 +64,7 @@ export interface CustomProviderConfig {
   apiKey?: string;
   authHeader?: boolean;
   headers?: Record<string, string>;
+  sessionHeader?: string | false;
   models: CustomModelConfig[];
 }
 
@@ -114,6 +118,11 @@ export interface SubagentsConfig {
   defaultModel: string | null;
   maxDepth: number; // 0 = unlimited
   defaultWaitCheckInSec: number; // 0 = no timer
+  maxStatusHistory: number; // 0 = all
+  statusPreviewChars: number; // 0 = full
+  labelMaxWords: number; // 0 = unlimited
+  labelMaxChars: number; // 0 = unlimited
+  wakePrompt?: string;
   profiles: Record<string, SubagentProfileConfig>;
 }
 
@@ -155,6 +164,7 @@ export interface OodaConfig {
     thinkingLevel: ThinkingLevel;
     mainRole: MainRole;
     mouthTools: string[];
+    mouthPrompt?: string;
     recallTools: string[];
     responder: null;
     contextStrategy: ContextStrategy;
@@ -168,6 +178,11 @@ export interface OodaConfig {
   };
   tools: {
     processRetentionChars: number;
+    processRunTimeoutSec: number;
+    processLogTailChars: number;
+    webFetchMaxChars: number;
+    webFetchTimeoutSec: number;
+    killGraceMs: number;
     webSearchDefaultCount: number;
     webSearchMaxCount: number;
   };
@@ -178,24 +193,30 @@ export interface OodaConfig {
   api: ApiConfig;
 }
 
-export type CronScheduleKind = "cron" | "every" | "at";
-export type CronPayloadKind = "agentTurn" | "command" | "heartbeat";
-export type CronDeliveryMode = "none" | "announce";
+export const cronScheduleKinds = ["cron", "every", "at"] as const;
+export const cronPayloadKinds = ["agentTurn", "command", "heartbeat"] as const;
+export const cronDeliveryModes = ["none", "announce"] as const;
+export const cronTriggerErrorModes = ["fail_open", "fail_closed"] as const;
+export type CronScheduleKind = typeof cronScheduleKinds[number];
+export type CronPayloadKind = typeof cronPayloadKinds[number];
+export type CronDeliveryMode = typeof cronDeliveryModes[number];
+export type CronTriggerErrorMode = typeof cronTriggerErrorModes[number];
 
 export interface CronJobSpec {
   id?: string;
   name: string;
   enabled?: boolean;
-  scheduleKind: "cron" | "every" | "at";
+  scheduleKind: CronScheduleKind;
   scheduleExpr: string;
   timezone?: string;
-  payloadKind: "agentTurn" | "command" | "heartbeat";
+  payloadKind: CronPayloadKind;
   payloadText: string;
   triggerScript?: string | null;
+  triggerOnError?: CronTriggerErrorMode;
   triggerState?: Record<string, unknown> | null;
   timeoutSec?: number | null; // 0 = unlimited.
   sessionTarget?: string;
-  deliveryMode?: "none" | "announce";
+  deliveryMode?: CronDeliveryMode;
   deliveryMedium?: string | null;
   deliveryChannel?: string | null;
   deliveryThreadTs?: string | null;

@@ -8,11 +8,15 @@ import {
   type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
 } from "@unblocklabs/decisions";
 import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
-import type { JsonSchemaObject, OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
-import { resolveOutputShieldConfig, shieldToolOutput, type OutputShieldConfig, type ShieldInput } from "./shield.js";
+import {
+  pruneExpiredSpills, removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
+  type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldScoring,
+} from "./shield.js";
 
-export * from "./shield.js";
+export { isDenseStructuredOrArt, resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
+export type { OutputShieldConfig, ShieldInput, ShieldResult, ShieldScoring } from "./shield.js";
 
 export interface OodaDecisionsConfig {
   endpoint?: string;
@@ -67,7 +71,7 @@ const extractParams = z.object({
     type: z.enum(["text", "number", "date", "list", "estimate"]),
     instructions: string.optional(),
     null_threshold: z.number().optional(),
-    decimals: z.number().optional(),
+    decimals: z.number().int().nonnegative().optional(),
     items: z.enum(["text", "number", "date"]).optional(),
     unit: string.optional(),
   })),
@@ -120,15 +124,15 @@ function setup(config: unknown) {
   }
   const apiKey = options.apiKey?.trim() || undefined;
   const keyFile = apiKey ? undefined : options.apiKeyFile?.trim();
-  const decisionConfig: DecisionModelConfig = {
+  const decisionConfig = {
     endpoint, extractionsEndpoint,
     model: options.model ?? DEFAULT_DECISIONS_MODEL,
     apiKey, apiKeyFile: keyFile?.startsWith("~/") ? join(homedir(), keyFile.slice(2)) : keyFile,
     timeoutMs: options.timeoutMs === 0 ? maxTimeoutMs : options.timeoutMs ?? 15_000,
     preDispatchRetryAfterOrigins: options.preDispatchRetryAfterOrigins?.map(origin =>
       new URL(validateDecisionEndpoint(origin, "preDispatchRetryAfterOrigins")).origin),
-  };
-  return { options, decisionConfig, client: createDecisionClient(decisionConfig) };
+  } satisfies DecisionModelConfig;
+  return { options, decisionConfig, shieldConfig: resolveOutputShieldConfig(options.shield) };
 }
 
 function normalizeQuestions(input: z.infer<typeof decideParams>["questions"]): QuestionMap {
@@ -167,10 +171,10 @@ function retryDelay(header: string | null): number {
   return Number.isNaN(date) ? 1_000 : Math.max(0, date - Date.now());
 }
 
-async function decideWithRetry(
-  config: DecisionModelConfig, maxRetries: number, state: unknown, questions: QuestionMap,
-  timeoutMs: number, parent?: AbortSignal,
-) {
+async function withPreDispatchRetry<T>(
+  config: DecisionModelConfig, maxRetries: number, timeoutMs: number, parent: AbortSignal | undefined,
+  request: (client: ReturnType<typeof createDecisionClient>, signal: AbortSignal) => Promise<T>,
+): Promise<T> {
   // The header belongs to this logical call, never a shared client or concurrent request.
   let retryAfter: string | null = null;
   const client = createDecisionClient(config, { fetch: async (input, init) => {
@@ -183,7 +187,7 @@ async function decideWithRetry(
   const signal = parent ? AbortSignal.any([parent, deadline]) : deadline;
   for (let attempt = 0; ; attempt++) {
     try {
-      return await client.decide(state, questions, { timeoutMs, signal });
+      return await request(client, signal);
     } catch (error) {
       if (attempt >= maxRetries || signal.aborted || !(error instanceof DecisionError) ||
           error.status !== 503 || !error.retryAfter || classifyDecisionFailure(error).status !== "failed") throw error;
@@ -202,11 +206,9 @@ function result(structuredContent: Record<string, unknown>): ToolExecutionResult
   return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
 }
 
-/** For core's direct-output hook. Creating it performs no IO; scoring uses the configured decisions endpoint. */
-export function createOutputShield(config: OodaDecisionsConfig = {}) {
-  const { options, client } = setup(config);
-  const shield = resolveOutputShieldConfig(options.shield);
-  return (input: ShieldInput) => shieldToolOutput(input, shield, {
+function createScorer(decisionConfig: DecisionModelConfig): ShieldScoring {
+  const client = createDecisionClient(decisionConfig);
+  return {
     scoreTimeoutMs: client.config.timeoutMs,
     async scoreChunk(chunk, { focus, signal }) {
       const { answers } = await client.decide([focus, chunk], {
@@ -216,75 +218,136 @@ export function createOutputShield(config: OodaDecisionsConfig = {}) {
       }, { signal });
       return answers.relevance.score;
     },
+  };
+}
+
+function configuredShield(shieldConfig: OutputShieldConfig, decisionConfig: DecisionModelConfig) {
+  const scorer = shieldConfig.enabled && shieldConfig.remoteScoring ? createScorer(decisionConfig) : undefined;
+  return (input: ShieldInput) => shieldResolvedOutput(input, shieldConfig, scorer);
+}
+
+/** For hosts with their own direct-output hook. Creating it performs no IO. */
+export function createOutputShield(config: OodaDecisionsConfig = {}) {
+  const { decisionConfig, shieldConfig } = setup(config);
+  return configuredShield(shieldConfig, decisionConfig);
+}
+
+function shieldMetadata(result: ShieldResult) {
+  return { shieldStrategy: result.strategy, spillPath: result.spillPath };
+}
+
+function parseEnvelope(text: string): Record<string, unknown> | undefined {
+  if (!/^\s*\{/u.test(text)) return;
+  try { return JSON.parse(text); } catch { /* Plain text, not an envelope. */ }
+}
+
+function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>): ToolResultTransform {
+  return async ({ toolName, params, result, ctx }) => {
+    const focus = typeof params.focus === "string" ? params.focus : undefined;
+    const hint = [params.query, params.command, params.url].find(value => typeof value === "string");
+    const payloads = new Map<string, ShieldResult>();
+    let firstShielded: ShieldResult | undefined;
+    const preview = async (text: string) => {
+      const existing = payloads.get(text);
+      if (existing) return existing;
+      const shielded = await applyShield({
+        text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
+        focus, hint: typeof hint === "string" ? hint : undefined, signal: ctx.signal,
+      });
+      payloads.set(text, shielded);
+      if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
+      return shielded;
+    };
+
+    const rewrite = async (envelope: Record<string, unknown> | undefined) => {
+      if (!envelope) return;
+      let updated: Record<string, unknown> | undefined;
+      let metadata: ReturnType<typeof shieldMetadata> | undefined;
+      for (const key of config.envelopeKeys) {
+        if (!Object.hasOwn(envelope, key)) continue;
+        const raw = envelope[key];
+        if (typeof raw !== "string") continue;
+        const shielded = await preview(raw);
+        if (shielded.strategy === "passthrough") continue;
+        (updated ??= { ...envelope })[key] = shielded.text;
+        metadata ??= shieldMetadata(shielded);
+      }
+      if (updated) return { ...updated, ...metadata };
+    };
+
+    const structuredContent = await rewrite(result.structuredContent);
+    const details = await rewrite(result.details);
+    // Only unwrap JSON when a mirrored field identifies it as a tool envelope.
+    // Otherwise a standalone JSON payload remains eligible for the format guard.
+    const mirrored = [...payloads].sort(([a], [b]) => b.length - a.length);
+    const content: ToolExecutionResult["content"] = [];
+    for (const item of result.content) {
+      if (item.type !== "text") { content.push(item); continue; }
+      const envelope = mirrored.length ? parseEnvelope(item.text) : undefined;
+      let text = item.text;
+      if (envelope && config.envelopeKeys.some(key => typeof envelope[key] === "string" && payloads.has(envelope[key]))) {
+        const updated = await rewrite(envelope);
+        if (updated) text = JSON.stringify(updated, null, 2);
+      } else {
+        // A web_fetch body is embedded in text with its HTTP status and truncation notice.
+        let matched = false;
+        for (const [raw, shielded] of mirrored) {
+          if (!raw || (raw !== item.text && raw.length <= config.thresholdChars && shielded.strategy === "passthrough") ||
+              !item.text.includes(raw)) continue;
+          matched = true;
+          if (shielded.strategy !== "passthrough") text = text.replaceAll(raw, () => shielded.text);
+        }
+        if (!matched) text = (await preview(item.text)).text;
+      }
+      content.push(text === item.text ? item : { ...item, text });
+    }
+    if (!firstShielded) return result;
+    return {
+      ...result, content,
+      ...(structuredContent && { structuredContent }),
+      details: details ?? { ...result.details, ...shieldMetadata(firstShielded) },
+    };
+  };
+}
+
+function registerSpillCleanup(api: OodaPluginApi, { spillDir, spillRetentionSec }: OutputShieldConfig): void {
+  const { stateDir, logger } = api.host;
+  const warn = (error: unknown) => { logger.warn("ooda-decisions spill cleanup failed", { error: String(error) }); };
+  const unsubscribe = api.host.onEphemeralSessionEnded?.(({ sessionId }) =>
+    removeSessionSpills(stateDir, sessionId, spillDir).catch(warn));
+  if (!unsubscribe && !spillRetentionSec) return;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let pending: Promise<void> | undefined;
+  const prune = () => pending ??= pruneExpiredSpills(stateDir, spillRetentionSec, spillDir).catch(warn)
+    .finally(() => { pending = undefined; });
+  api.registerService({
+    id: "ooda-decisions-spills",
+    async start() {
+      if (!spillRetentionSec || timer) return;
+      // A long retention may exceed the platform's maximum timer delay.
+      const interval = Math.min(spillRetentionSec * 1_000, 2_147_483_647);
+      timer = setInterval(() => { void prune(); }, interval).unref();
+      await prune();
+    },
+    async stop() {
+      unsubscribe?.();
+      clearInterval(timer);
+      timer = undefined;
+      await pending;
+    },
   });
 }
 
 export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
-    const { options, decisionConfig, client } = setup(api.host.pluginConfig);
-    const shieldConfig = resolveOutputShieldConfig(options.shield);
+    const { options, decisionConfig, shieldConfig } = setup(api.host.pluginConfig);
     if (shieldConfig.enabled && api.registerToolResultTransform) {
-      const shield = createOutputShield(api.host.pluginConfig as OodaDecisionsConfig);
-      api.registerToolResultTransform(async ({ toolName, params, result: toolResult, ctx }) => {
-        const textItems = toolResult.content.filter((item): item is { type: "text"; text: string } => item.type === "text");
-        if (!textItems.length) return toolResult;
-        const combined = textItems.map(item => item.text).join("\n");
-        const focus = typeof params.focus === "string" ? params.focus : undefined;
-        const hint = typeof params.query === "string" ? params.query
-          : typeof params.command === "string" ? params.command
-          : typeof params.url === "string" ? params.url : undefined;
-
-        // Unwrap JSON envelopes (e.g. `process` returning { exitCode, output }) so huge shell logs aren't mistaken for structured JSON.
-        let envelope: Record<string, unknown> | undefined;
-        let targetText = combined;
-        const sc = toolResult.structuredContent;
-        if (sc && typeof sc.output === "string" && sc.output.length > 0) {
-          try {
-            const parsed = JSON.parse(combined);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && typeof (parsed as Record<string, unknown>).output === "string") {
-              envelope = parsed as Record<string, unknown>;
-              targetText = String(envelope.output);
-            }
-          } catch {
-            // Non-JSON content text; shield combined text directly.
-          }
-        }
-
-        const shielded = await shield({
-          text: targetText,
-          toolName,
-          stateDir: api.host.stateDir,
-          sessionId: ctx.sessionId,
-          isCodemodeNested: ctx.isCodemodeNested,
-          focus,
-          hint,
-          signal: ctx.signal,
-        });
-        if (shielded.strategy === "passthrough") return toolResult;
-        const nonText = toolResult.content.filter(item => item.type !== "text");
-        const nextText = envelope
-          ? JSON.stringify({ ...envelope, output: shielded.text, shieldStrategy: shielded.strategy, ...(shielded.spillPath ? { spillPath: shielded.spillPath } : {}) }, null, 2)
-          : shielded.text;
-        const nextStructured = sc && envelope
-          ? { ...sc, output: shielded.text, shieldStrategy: shielded.strategy, ...(shielded.spillPath ? { spillPath: shielded.spillPath } : {}) }
-          : sc;
-        const nextDetails = {
-          ...(toolResult.details ?? {}),
-          ...(envelope && typeof toolResult.details?.output === "string" ? { output: shielded.text } : {}),
-          shieldStrategy: shielded.strategy,
-          ...(shielded.spillPath ? { spillPath: shielded.spillPath } : {}),
-        };
-        return {
-          ...toolResult,
-          content: [{ type: "text", text: nextText }, ...nonText],
-          ...(nextStructured ? { structuredContent: nextStructured } : {}),
-          details: nextDetails,
-        };
-      });
+      api.registerToolResultTransform(shieldTransform(api.host.stateDir, shieldConfig, configuredShield(shieldConfig, decisionConfig)));
+      registerSpillCleanup(api, shieldConfig);
     }
     if (!options.exposeTools) return;
-    const perCallTimeout = (ms?: number) => ms === 0 ? maxTimeoutMs : ms ?? client.config.timeoutMs;
+    const perCallTimeout = (ms?: number) => ms === 0 ? maxTimeoutMs : ms ?? decisionConfig.timeoutMs;
 
     const decide: DecisionsTool = {
       name: "decide", label: "Decide",
@@ -297,8 +360,10 @@ export default defineOodaPlugin({
         const wireState = images?.length
           ? [...stateItems, ...images.map(image => ({ type: "image", ...image }))]
           : stateItems;
-        const { model, answers } = await decideWithRetry(decisionConfig, options.maxRetries, wireState,
-          normalizeQuestions(questions), perCallTimeout(timeoutMs), signal);
+        const questionsMap = normalizeQuestions(questions);
+        const timeout = perCallTimeout(timeoutMs);
+        const { model, answers } = await withPreDispatchRetry(decisionConfig, options.maxRetries, timeout, signal,
+          (client, signal) => client.decide(wireState, questionsMap, { timeoutMs: timeout, signal }));
         return result({ model, answers, latencyMs: Math.round(performance.now() - start) });
       },
     };
@@ -313,9 +378,10 @@ export default defineOodaPlugin({
           throw new DecisionError("Image assets require estimate-only fields; send text fields in a separate extract call", "invalid_config");
         }
         const images = assets?.map((asset): ExtractionAsset => ({ ...asset, type: "image" }));
-        const { model, answers } = await client.extract(state,
-          Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, normalizeField(field)])),
-          { assets: images, timeoutMs: perCallTimeout(timeoutMs), signal });
+        const fieldsMap = Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, normalizeField(field)]));
+        const timeout = perCallTimeout(timeoutMs);
+        const { model, answers } = await withPreDispatchRetry(decisionConfig, options.maxRetries, timeout, signal,
+          (client, signal) => client.extract(state, fieldsMap, { assets: images, timeoutMs: timeout, signal }));
         const spans: Record<string, [number, number] | [number, number][]> = {};
         const confidences: Record<string, number[]> = {};
         for (const [key, field] of Object.entries(answers)) {

@@ -150,7 +150,7 @@ export class StateDb {
     const upgraded = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ingress_dispatches'").get();
     this.db.exec(schema);
     const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
-    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
+    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
       if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
     }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('child_runs') WHERE name = 'telemetry_json'").get()) {
@@ -493,8 +493,8 @@ export class StateDb {
           payload_kind, payload_text, session_target, delivery_mode,
           delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
           created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
-          trigger_script, trigger_state_json, timeout_sec, thinking
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -516,6 +516,7 @@ export class StateDb {
           last_status = excluded.last_status,
           last_error = excluded.last_error,
           trigger_script = excluded.trigger_script,
+          trigger_on_error = excluded.trigger_on_error,
           trigger_state_json = excluded.trigger_state_json,
           timeout_sec = excluded.timeout_sec,
           thinking = excluded.thinking`,
@@ -545,6 +546,7 @@ export class StateDb {
         job.lastStatus,
         job.lastError,
         job.triggerScript ?? null,
+        job.triggerOnError ?? null,
         job.triggerState == null ? null : JSON.stringify(job.triggerState),
         job.timeoutSec ?? null,
         job.thinking,
@@ -658,6 +660,7 @@ export class StateDb {
       payloadKind: String(row.payload_kind) as CronJobRecord["payloadKind"],
       payloadText: String(row.payload_text),
       triggerScript: textOrNull(row.trigger_script),
+      ...(row.trigger_on_error === "fail_open" || row.trigger_on_error === "fail_closed" ? { triggerOnError: row.trigger_on_error } : {}),
       triggerState: row.trigger_state_json == null ? null : JSON.parse(String(row.trigger_state_json)),
       timeoutSec: row.timeout_sec == null ? null : Number(row.timeout_sec),
       sessionTarget: String(row.session_target),
@@ -730,6 +733,28 @@ export class StateDb {
   getChildRun(runId: string): ChildRunRecord | null {
     const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
     return row ? this.mapChildRun(row) : null;
+  }
+
+  getChildRunBySession(sessionId: string): ChildRunRecord | null {
+    const row = this.db.prepare("SELECT * FROM child_runs WHERE child_session_id = ? ORDER BY started_at DESC LIMIT 1").get(sessionId);
+    return row ? this.mapChildRun(row) : null;
+  }
+
+  listChildStatus(parentSessionId: string, history: number, orchestratorsOnly = false): ChildRunRecord[] {
+    const scope = orchestratorsOnly ? "parent_session_id = ? AND json_extract(telemetry_json, '$.isOrchestrator') = 1" : "parent_session_id = ?";
+    const rows = this.db.prepare(`
+      SELECT * FROM child_runs WHERE ${scope} AND status = 'running'
+      UNION ALL
+      SELECT * FROM (SELECT * FROM child_runs WHERE ${scope} AND status <> 'running'
+        ORDER BY ended_at DESC, started_at DESC, rowid DESC LIMIT ?)
+      ORDER BY started_at DESC
+    `).all(parentSessionId, parentSessionId, history || -1);
+    return rows.map((row) => this.mapChildRun(row));
+  }
+
+  countChildStatuses(parentSessionId: string) {
+    return this.db.prepare("SELECT status, COUNT(*) AS count FROM child_runs WHERE parent_session_id = ? GROUP BY status")
+      .all(parentSessionId).map(({ status, count }) => ({ status: String(status), count: Number(count) }));
   }
 
   listChildRuns(parentSessionId?: string, limit = 50): ChildRunRecord[] {

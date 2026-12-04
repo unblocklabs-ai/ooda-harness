@@ -1,7 +1,7 @@
 import { Type, type Static } from "typebox";
 import { canManageAllCrons, canManageCron, canRunCommandCron, thinkingLevelSchema } from "../config.ts";
-import { omitBlankOptionalStrings, toolParameters } from "../tools/params.ts";
-import type { CronJob, HarnessTool, OodaConfig, ToolExecutionResult } from "../types.ts";
+import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type HarnessTool, type OodaConfig } from "../types.ts";
 import { serializeCronJob, type CronScheduler } from "./scheduler.ts";
 
 const text = Type.String({ minLength: 1 });
@@ -15,20 +15,22 @@ const parameters = Type.Object({
   jobId: Type.Optional(text),
   name: Type.Optional(text),
   enabled: Type.Optional(Type.Boolean()),
-  scheduleKind: Type.Optional(Type.Union([Type.Literal("cron"), Type.Literal("every"), Type.Literal("at")])),
+  scheduleKind: Type.Optional(Type.Union(cronScheduleKinds.map((value) => Type.Literal(value)))),
   scheduleExpr: Type.Optional(text),
   timezone: Type.Optional(text),
-  payloadKind: Type.Optional(Type.Union([Type.Literal("agentTurn"), Type.Literal("command"), Type.Literal("heartbeat")])),
+  payloadKind: Type.Optional(Type.Union(cronPayloadKinds.map((value) => Type.Literal(value)))),
   payloadText: Type.Optional(Type.String()),
   triggerScript: Type.Optional(Type.Union([Type.String({
-    description: "Async JavaScript body with trigger ({ state, jobId, now }) and exec({ command, cwd?, timeoutSeconds?, yieldMs? }). Return { fire, state?, message? }. Null removes the trigger.",
+    description: "Async JavaScript body with trigger ({ state, jobId, now }) and exec({ command, cwd?, timeoutSeconds? }). Return { fire, state?, message? }. Null removes the trigger.",
   }), Type.Null()])),
   triggerState: Type.Optional(Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()])),
+  triggerOnError: Type.Optional(Type.Union(cronTriggerErrorModes.map((value) => Type.Literal(value)),
+    { description: "Defaults to fail_closed for commands and fail_open for agent turns." })),
   timeoutSec: Type.Optional(Type.Union([Type.Number({
-    minimum: 0, maximum: 2_147_483.647, description: "Command or agent turn timeout in seconds; 0 = unlimited, null = default.",
+    minimum: 0, description: "Command or agent turn timeout in seconds; 0 = unlimited, null = default.",
   }), Type.Null()])),
   sessionTarget: Type.Optional(text),
-  deliveryMode: Type.Optional(Type.Union([Type.Literal("none"), Type.Literal("announce")])),
+  deliveryMode: Type.Optional(Type.Union(cronDeliveryModes.map((value) => Type.Literal(value)))),
   deliveryChannel: Type.Optional(nullableText),
   deliveryThreadTs: Type.Optional(nullableText),
   deliveryThreadId: Type.Optional(nullableText),
@@ -42,12 +44,8 @@ const parameters = Type.Object({
   includeDisabled: Type.Optional(Type.Boolean()),
 });
 
-function result(details: Record<string, unknown>, isError = false): ToolExecutionResult {
-  return { content: [{ type: "text", text: JSON.stringify(details) }], details, structuredContent: details, isError };
-}
-
-function denied(error: string): ToolExecutionResult {
-  return { content: [{ type: "text", text: error }], isError: true };
+function result(details: Record<string, unknown>, isError = false) {
+  return jsonResult(details, { structuredContent: details, isError });
 }
 
 export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): HarnessTool[] {
@@ -125,14 +123,15 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         // Pick writable fields explicitly. A tool caller cannot supply creator or runtime state.
         const { name, enabled, scheduleKind, scheduleExpr, timezone, payloadText, sessionTarget, deliveryMode,
           deliveryChannel, deliveryThreadId, deliveryThreadTs: legacyThreadTs, deliveryMedium, runner, model,
-          triggerScript, triggerState, timeoutSec, thinking } = rawFields;
+          triggerScript, triggerState, triggerOnError, timeoutSec, thinking } = rawFields;
         const deliveryThreadTs = deliveryThreadId === undefined ? legacyThreadTs : deliveryThreadId;
-        const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText, triggerScript, triggerState, timeoutSec,
+        const fields = { name, enabled, scheduleKind, scheduleExpr, timezone, payloadKind, payloadText, triggerScript, triggerState, triggerOnError, timeoutSec,
           sessionTarget, deliveryMode, deliveryChannel, deliveryThreadTs, deliveryMedium, runner, model, thinking };
         if ((deliveryMode ?? job?.deliveryMode) === "announce") {
           if (deliveryChannel === undefined && !job?.deliveryChannel) fields.deliveryChannel = principal.channelId;
           if (deliveryMedium === undefined && !job?.deliveryMedium) fields.deliveryMedium = principal.medium;
-          if (deliveryThreadTs === undefined && !job?.deliveryThreadTs) fields.deliveryThreadTs = principal.threadId;
+          if (action === "add" && deliveryThreadTs === undefined && fields.deliveryChannel === principal.channelId &&
+              fields.deliveryMedium === principal.medium) fields.deliveryThreadTs = principal.threadId;
         }
         if (id) return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, id, createdBy: principal.userId })) });
         if (!scheduleKind || !scheduleExpr || !payloadKind) return denied("scheduleKind, scheduleExpr and payloadKind are required");

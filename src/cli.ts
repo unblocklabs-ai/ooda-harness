@@ -7,11 +7,12 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
 import { applyConfigPreset, configPresets, loadConfig, thinkingLevels } from "./config.ts";
+import { isDuration } from "./core/timer.ts";
 import { serializeCronJob } from "./cron/scheduler.ts";
 import { OodaDaemon } from "./daemon.ts";
-import type { CronDeliveryMode, CronPayloadKind, CronScheduleKind, TurnResult } from "./types.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJobSpec, type TurnResult } from "./types.ts";
 
-async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object, timeoutMs = 0): Promise<T | undefined> {
+async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object): Promise<T | undefined> {
   if (!socketPath) return undefined;
   const payload = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -33,7 +34,6 @@ async function unixRequest<T>(socketPath: string | null, endpoint: string, body?
       if (err.syscall === "connect" && (err.code === "ENOENT" || err.code === "ECONNREFUSED")) resolve(undefined);
       else reject(err);
     });
-    if (timeoutMs > 0) req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP socket timed out after ${timeoutMs / 1000}s`)));
     req.end(payload);
   });
 }
@@ -119,10 +119,9 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
   if (!prompt.trim()) throw new Error("Usage: ooda chat [options] <prompt> (or --message <prompt>)");
   const thinkingLevel = thinkingLevels.find((level) => level === values.thinking);
   if (values.thinking !== undefined && !thinkingLevel) throw new Error(`Invalid --thinking: use ${thinkingLevels.join(", ")}`);
-  const timeoutMs = Number(values.timeout ?? 0) * 1000;
-  // Node socket timers only support signed 32-bit millisecond delays.
-  if (values.timeout?.trim() === "" || !Number.isFinite(timeoutMs) || timeoutMs < 0 || timeoutMs > 2_147_483_647) {
-    throw new Error("--timeout must be a number of seconds from 0 to 2147483.647 (0 = no timeout)");
+  const timeoutSec = values.timeout === undefined ? undefined : Number(values.timeout);
+  if (values.timeout?.trim() === "" || (timeoutSec !== undefined && !isDuration(timeoutSec, 1000))) {
+    throw new Error("--timeout must be a non-negative number of seconds (0 = no timeout)");
   }
   const { config, configPath } = loadConfig(configPathArg);
   const runner = values.runner ?? values.backend;
@@ -130,18 +129,19 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
   const sessionKey = values.session ?? (values.new ? `cli:${Date.now()}-${randomUUID()}` : "cli:default");
   const userId = values.user ?? process.env.USER ?? "cli";
   const remote = config.api.enabled ? await unixRequest<TurnResult>(config.api.socketPath, "/v1/turns", {
-    sessionKey, lane: "cli", prompt, userId, runner, model, thinkingLevel,
-  }, timeoutMs) : undefined;
+    sessionKey, lane: "cli", prompt, userId, runner, model, thinkingLevel, timeoutSec,
+  }) : undefined;
   const print = (result: TurnResult) => {
     if (values.json) console.log(JSON.stringify(result));
     else if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
   };
   if (remote) return print(remote);
 
-  const daemon = new OodaDaemon(config, { configPath, localOnly: true });
+  const replies: TurnResult[] = [];
+  const daemon = new OodaDaemon(config, { configPath, localOnly: true, onCliWake: (reply) => { replies.push(reply); } });
   await daemon.start();
   try {
-    print(await daemon.engine.runTurn({
+    const first = await daemon.engine.runTurn({
       sessionKey,
       lane: "cli",
       prompt,
@@ -149,62 +149,73 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
       runner,
       model,
       thinkingLevel,
-    }));
+      timeoutSec,
+    });
+    if (!values.json) print(first);
+    await daemon.subagents.settleSession(first.sessionId);
+    if (values.json) print(replies.at(-1) ?? first);
+    else for (const reply of replies) print(reply);
   } finally {
     await daemon.stop();
   }
 }
 
+function cliChoice<T extends string>(flag: string, value: string | undefined, choices: readonly T[]): T | undefined {
+  if (value === undefined) return undefined;
+  const choice = choices.find((candidate) => candidate === value);
+  if (choice === undefined) throw new Error(`--${flag} must be one of: ${choices.join(", ")}`);
+  return choice;
+}
+
 async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const sub = args[0] ?? "list";
-  const { config, configPath } = loadConfig(configPathArg);
-  const jobId = args[1];
-  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
-  if ((sub === "run" || sub === "test" || sub === "update") && (!jobId || jobId.startsWith("--"))) {
-    throw new Error(`Usage: ooda cron ${sub} <jobId>`);
+  const editing = sub === "add" || sub === "update";
+  const needsId = sub === "run" || sub === "test" || sub === "update";
+  if (!editing && !needsId && sub !== "list") throw new Error(`Unknown cron subcommand: ${sub}`);
+  const string = { type: "string" } as const;
+  const parser = { args: args.slice(1), allowPositionals: true };
+  const edit = editing ? parseArgs({ ...parser, options: {
+    name: string, kind: string, expr: string, "payload-kind": string, payload: string,
+      delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
+      "trigger-script": string, "trigger-on-error": string,
+  } }) : undefined;
+  const test = sub === "test" ? parseArgs({ ...parser, options: {
+    "persist-state": { type: "boolean" }, "sample-text": string,
+  } }) : undefined;
+  const { positionals } = edit ?? test ?? parseArgs(parser);
+  if (positionals.length !== Number(needsId)) {
+    throw new Error(`Usage: ooda cron ${sub}${needsId ? " <jobId>" : ""}`);
   }
-  const testFlags = sub === "test" ? parseArgs({ args: args.slice(2), options: {
-    "persist-state": { type: "boolean" }, "sample-text": { type: "string" },
-  } }).values : undefined;
-  const testOptions = { persistState: testFlags?.["persist-state"], sampleText: testFlags?.["sample-text"] };
-  if (config.api.enabled && (sub === "run" || sub === "test")) {
-    const remote = sub === "run" ? await unixRequest(config.api.socketPath, "/v1/cron/run", { jobId })
-      : await unixRequest(config.api.socketPath, `/v1/cron/${encodeURIComponent(jobId)}/test`, testOptions);
-    if (remote !== undefined) {
-      return print(remote);
-    }
+  const [jobId] = positionals;
+  const testOptions = { persistState: test?.values["persist-state"], sampleText: test?.values["sample-text"] };
+  const values = edit?.values;
+  const job: Partial<CronJobSpec> | undefined = values ? {
+    id: jobId, name: values.name, scheduleKind: cliChoice("kind", values.kind, cronScheduleKinds), scheduleExpr: values.expr,
+    payloadKind: cliChoice("payload-kind", values["payload-kind"], cronPayloadKinds), payloadText: values.payload,
+    deliveryMode: cliChoice("delivery", values.delivery, cronDeliveryModes), deliveryMedium: values.medium,
+    deliveryChannel: values.channel, deliveryThreadTs: values["thread-id"] ?? values["thread-ts"],
+    triggerScript: values["trigger-script"], triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
+    thinking: values.thinking === "null" ? null : cliChoice("thinking", values.thinking, thinkingLevels),
+    createdBy: sub === "add" ? process.env.USER ?? "cli" : undefined,
+  } : undefined;
+  const { config, configPath } = loadConfig(configPathArg);
+  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
+  if (config.api.enabled) {
+    const path = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run"
+      : sub === "test" ? `/v1/cron/${encodeURIComponent(jobId)}/test` : "/v1/cron";
+    const remote = await unixRequest(config.api.socketPath, path,
+      job ?? (sub === "run" ? { jobId } : sub === "test" ? testOptions : undefined));
+    if (remote !== undefined) return print(remote);
   }
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {
     if (sub === "list") {
       return print(daemon.cron.listJobs(true).map(serializeCronJob));
     }
-    if (sub === "add" || sub === "update") {
-      const adding = sub === "add";
-      const flags = args.slice(adding ? 1 : 2);
-      const thinkingArg = argValue(flags, "--thinking");
-      const thinking = thinkingArg === "null" ? null : thinkingLevels.find((level) => level === thinkingArg);
-      if (flags.includes("--thinking") && thinking === undefined) {
-        throw new Error(`--thinking must be one of ${thinkingLevels.join(", ")}, or null`);
-      }
-      const fields = {
-        name: argValue(flags, "--name"),
-        scheduleKind: argValue(flags, "--kind") as CronScheduleKind | undefined,
-        scheduleExpr: argValue(flags, "--expr"),
-        payloadKind: argValue(flags, "--payload-kind") as CronPayloadKind | undefined,
-        payloadText: argValue(flags, "--payload"),
-        deliveryMode: argValue(flags, "--delivery") as CronDeliveryMode | undefined,
-        deliveryMedium: argValue(flags, "--medium"),
-        deliveryChannel: argValue(flags, "--channel"),
-        thinking,
-      };
-      if (!adding && !daemon.cron.getJob(jobId)) throw new Error(`Cron job not found: ${jobId}`);
-      const job = daemon.cron.upsertJob(adding ? {
-        ...fields, name: fields.name ?? `job-${Date.now().toString(36)}`, scheduleKind: fields.scheduleKind ?? "cron",
-        scheduleExpr: fields.scheduleExpr ?? "0 * * * *", payloadKind: fields.payloadKind ?? "agentTurn",
-        createdBy: process.env.USER ?? "cli",
-      } : { ...fields, id: jobId });
-      return print(serializeCronJob(job));
+    if (job) {
+      const release = daemon.db.acquireDaemonLock();
+      try { return print(serializeCronJob(daemon.cron.saveCliJob(job))); }
+      finally { release(); }
     }
     if (sub === "run") {
       await daemon.start();
@@ -300,7 +311,7 @@ Commands:
   ooda status [--config path]            Query running daemon /status
   ooda chat|ask|agent [options] <prompt>  Send a message to OODA
     --message <prompt> (alias --prompt), --thinking <level>, --user <id>
-    --session <key> or --new, --runner <id>, --model <id>, --json, --timeout <sec> (0 = no socket timeout)
+    --session <key> or --new, --runner <id>, --model <id>, --json, --timeout <sec> (0 = no turn timeout)
   ooda cron list|add|update|run [...]    Manage cron jobs (add/update: --thinking <level|null>)
   ooda cron test <id> [--persist-state] [--sample-text <text>]  Test a gate and preview delivery
   ooda backup <destPath>                 Back up the live SQLite database

@@ -12,7 +12,14 @@ import type { OodaConfig, RunnerTurnRequest } from "../types.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { KeyedQueue } from "./queue.ts";
 import { isSilentSentinel } from "./sentinels.ts";
-import { startTimer } from "./timer.ts";
+import { isDuration, startTimer } from "./timer.ts";
+
+export type MailboxSteer = {
+  peek(): readonly { text: string }[];
+  acknowledge(messages: readonly { text: string }[]): void;
+  legacy(steer: (text: string) => Promise<boolean>): Promise<boolean>;
+};
+type MailboxRunner = OodaRunner & { steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean };
 
 type TurnOverrides = {
   provider?: string;
@@ -44,14 +51,14 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
   const deadlineMs = contributor.deadlineMs ?? 1_500;
   const controller = new AbortController();
   const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
-  let timeout: ReturnType<typeof setTimeout> | undefined;
+  let stopTimeout: (() => void) | undefined;
   let cancel: (() => void) | undefined;
   try {
     const cancelled = new Promise<null>((resolve) => {
       cancel = () => resolve(null);
       if (signal.aborted) cancel();
       else signal.addEventListener("abort", cancel, { once: true });
-      if (deadlineMs > 0) timeout = setTimeout(() => controller.abort(), deadlineMs);
+      if (deadlineMs > 0) stopTimeout = startTimer(deadlineMs, () => controller.abort());
     });
     return await Promise.race([
       cancelled,
@@ -61,7 +68,7 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
     console.warn(`[wake:${contributor.id}]`, err);
     return null;
   } finally {
-    clearTimeout(timeout);
+    stopTimeout?.();
     if (cancel) signal.removeEventListener("abort", cancel);
   }
 }
@@ -95,7 +102,7 @@ export class OodaEngine {
   registerWakeContributor(contributor: WakeContributor): void {
     if (this.contributors.has(contributor.id)) throw new Error(`Wake contributor already registered: ${contributor.id}`);
     if (contributor.deadlineMs !== undefined &&
-      (!Number.isInteger(contributor.deadlineMs) || contributor.deadlineMs < 0 || contributor.deadlineMs > 2_147_483_647)) {
+      (!Number.isSafeInteger(contributor.deadlineMs) || !isDuration(contributor.deadlineMs))) {
       throw new Error(`Invalid wake deadline: ${contributor.id}`);
     }
     this.contributors.set(contributor.id, contributor);
@@ -200,7 +207,7 @@ export class OodaEngine {
     }
     const mouthTools = mouth ? new Set([...cfg.runtime.mouthTools,
       ...(cfg.runtime.mainRole === "mouth+recall" ? cfg.runtime.recallTools : [])]) : undefined;
-    const childMouthTools = lane === "subagent" ? new Set([...mouthLifecycleTools, ...cfg.runtime.mouthTools]) : undefined;
+    const childMouthTools = lane === "subagent" ? new Set<string>(mouthLifecycleTools) : undefined;
     const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
       (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
       !input.deniedToolNames?.includes(name) &&
@@ -280,7 +287,7 @@ export class OodaEngine {
         ] : []),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
-        mouth ? mouthDirective : undefined,
+        mouth ? cfg.runtime.mouthPrompt ?? mouthDirective : undefined,
       ].filter(Boolean).join("\n\n");
       signal.throwIfAborted();
       const req: RunnerTurnRequest = {
@@ -380,8 +387,13 @@ export class OodaEngine {
     return this.active.has(sessionId);
   }
 
-  async steer(sessionId: string, text: string): Promise<boolean> {
-    return await this.active.get(sessionId)?.runner.steer(sessionId, text) ?? false;
+  async steer(sessionId: string, text: string, mailbox?: MailboxSteer): Promise<boolean> {
+    const runner = this.active.get(sessionId)?.runner;
+    if (!runner) return false;
+    if (mailbox && runner.id === "pi" && "steerMailbox" in runner) {
+      return (runner as MailboxRunner).steerMailbox(sessionId, mailbox);
+    }
+    return mailbox ? mailbox.legacy((batch) => runner.steer(sessionId, batch)) : runner.steer(sessionId, text);
   }
 
   async abort(sessionId: string): Promise<boolean> {

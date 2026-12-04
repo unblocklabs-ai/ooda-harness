@@ -9,7 +9,9 @@ import { Type } from "typebox";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers } from "../config.ts";
+import type { MailboxSteer } from "../core/engine.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
+import { startTimer } from "../core/timer.ts";
 import { omitImageBlocks, type CanonicalEventInput, type StateDb, type TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
@@ -37,17 +39,26 @@ function codemodeExtension(mode: "on" | "only", config: CodemodeConfig, admit?: 
           return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) };
         },
         async execute(id, params, signal, update, ctx) {
-          const release = await admit?.(signal);
+          const { code, options } = parseCodemodeSource(String(params.code ?? ""));
+          // Pi treats an omitted timeout as unlimited and 0 output tokens as no output.
+          const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
+          const budget = Math.min(options.maxOutputTokens ?? max, max);
+          const cap = config.maxTimeoutMs || Infinity;
+          const timeoutMs = Math.min((options.timeoutMs ?? config.defaultTimeoutMs) || Infinity, cap);
+          const deadline = new AbortController();
+          const stopTimer = Number.isFinite(timeoutMs) ? startTimer(timeoutMs, () =>
+            deadline.abort(new Error(`Codemode script timed out after ${timeoutMs} ms`))) : undefined;
+          const scriptSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+          let release: (() => void) | undefined;
           try {
-            // Pi takes its output budget from the first-line directive, not settings.
-            // A native 0 truncates all text; use the largest representable budget instead.
-            const { code, options } = parseCodemodeSource(String(params.code ?? ""));
-            const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
-            const budget = Math.min(options.maxOutputTokens || max, max);
-            const directive = JSON.stringify({ max_output_tokens: budget, timeout_ms: options.timeoutMs });
+            release = await admit?.(scriptSignal);
+            scriptSignal.throwIfAborted();
+            // The same deadline covers both profile admission and Pi's worker pool.
+            const directive = JSON.stringify({ max_output_tokens: budget });
             const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
-            return await tool.execute(id, { ...params, code: source }, signal, update, ctx);
+            return await tool.execute(id, { ...params, code: source }, scriptSignal, update, ctx);
           } finally {
+            stopTimer?.();
             release?.();
           }
         },
@@ -133,6 +144,7 @@ interface ActiveTurn {
   controller: AbortController;
   signal: AbortSignal;
   session?: AgentSession;
+  mailbox?: MailboxSteer;
   closing: boolean;
   done: Promise<RunnerTurnResult>;
 }
@@ -252,6 +264,7 @@ export class PiRunner implements OodaRunner {
     };
     try {
       const provider = req.provider ?? settings.provider;
+      const sessionHeader = settings.providers[provider]?.sessionHeader ?? (provider === "codex-lb" ? "session_id" : false);
       const model = new ModelRegistry(runtime).find(provider, modelId);
       if (!model) throw new Error(`Unknown Pi model: ${provider}/${modelId}`);
       const workspace = agent.workspace;
@@ -307,8 +320,8 @@ export class PiRunner implements OodaRunner {
         pi.on("before_agent_start", (event) => {
           event.systemPromptOptions.customPrompt = req.systemPrompt;
         });
-        if (provider === "codex-lb") pi.on("before_provider_headers", ({ headers }) => {
-          if (!Object.keys(headers).some((key) => key.toLowerCase() === "session_id")) headers.session_id = req.sessionId;
+        if (sessionHeader) pi.on("before_provider_headers", ({ headers }) => {
+          if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = req.sessionId;
         });
         if (context) pi.on("context", ({ messages }) => {
           // This projection is used for the model call, not appended to the session.
@@ -371,8 +384,29 @@ export class PiRunner implements OodaRunner {
       const messages: string[] = [];
       let terminalText = "";
       let providerError: string | undefined;
+      const modelSession = session;
+      let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
       unsubscribe = session.subscribe((event) => {
         switch (event.type) {
+          case "turn_end": {
+            // Pi polls steering after the whole tool batch. A wait in that batch
+            // gets first claim; otherwise project the remaining inbox in order.
+            const mailbox = turn.mailbox;
+            const pending = mailboxDelivery ? undefined : mailbox?.peek();
+            if (mailbox && pending?.length && !signal.aborted) {
+              const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
+                timestamp: Date.now() };
+              mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
+              modelSession.agent.steer(message);
+            }
+            break;
+          }
+          case "message_start":
+            if (mailboxDelivery?.message === event.message) {
+              mailboxDelivery.acknowledge();
+              mailboxDelivery = undefined;
+            }
+            break;
           case "message_update": {
             const delta = event.assistantMessageEvent;
             if (delta.type === "text_delta") req.onEvent?.({ type: "delta", text: delta.delta });
@@ -466,6 +500,13 @@ export class PiRunner implements OodaRunner {
     if (!session || session.isIdle || turn.closing || turn.signal.aborted) return false;
     // Queue plain harness input synchronously. AgentSession.steer awaits input hooks before enqueueing.
     session.agent.steer({ role: "user", content: [{ type: "text", text }], timestamp: Date.now() });
+    return true;
+  }
+
+  steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean {
+    const turn = this.active.get(sessionId);
+    if (!turn?.session || turn.session.isIdle || turn.closing || turn.signal.aborted) return false;
+    turn.mailbox = mailbox;
     return true;
   }
 

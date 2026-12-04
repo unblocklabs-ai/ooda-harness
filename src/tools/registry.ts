@@ -2,12 +2,9 @@ import type { OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransfor
 import { Check } from "typebox/value";
 import { matchesPrincipalList } from "../config.ts";
 import type { OodaConfig } from "../types.ts";
+import { toolFailure as failure } from "./params.ts";
 
 type RegisteredTool = OodaTool & { scopedJobId?: string };
-
-function failure(text: string): ToolExecutionResult {
-  return { content: [{ type: "text", text }], isError: true };
-}
 
 function matchesJobScope(tool: RegisteredTool, jobId?: string): boolean {
   return !tool.scopedJobId || tool.scopedJobId === jobId;
@@ -63,13 +60,13 @@ export class ToolRegistry {
     try {
       if (!Check(tool.parameters, params)) return failure(`Invalid arguments for ${name}`);
       let result = await tool.execute(params, ctx);
-      if (!result.isError && this.resultTransforms.size > 0) {
-        for (const transform of this.resultTransforms) {
-          try {
-            result = await transform({ toolName: name, params, result, ctx });
-          } catch {
-            // Fail-open: never break a successful tool call if an output transform fails.
-          }
+      for (const transform of this.resultTransforms) {
+        try {
+          const isError = result.isError;
+          result = await transform({ toolName: name, params, result, ctx });
+          if (isError && !result.isError) result = { ...result, isError: true };
+        } catch (err) {
+          console.warn(`[tool result transform] ${name}:`, err);
         }
       }
       return result;

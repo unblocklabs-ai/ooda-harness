@@ -1,5 +1,20 @@
-import type { JsonSchemaObject } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { TObject } from "typebox";
+
+export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
+  structuredContent?: Record<string, unknown>;
+  isError?: boolean;
+  pretty?: boolean;
+}): ToolExecutionResult {
+  return { content: [{ type: "text", text: JSON.stringify(value, null, opts?.pretty ? 2 : undefined) }],
+    ...(!Array.isArray(value) && { details: value }),
+    ...(opts?.structuredContent && { structuredContent: opts.structuredContent }),
+    ...(opts?.isError !== undefined && { isError: opts.isError }) };
+}
+
+export function toolFailure(text: string): ToolExecutionResult {
+  return { content: [{ type: "text", text }], isError: true };
+}
 
 /** Omit blank optional arguments, without trimming meaningful text. */
 export function omitBlankOptionalStrings(

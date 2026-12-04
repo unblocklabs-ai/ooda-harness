@@ -41,13 +41,13 @@ function parseToolFilter(value: unknown): ToolFilter {
 }
 
 function transportFor(server: Record<string, unknown>) {
-  const { transport, command, args } = server;
-  if (transport === "stdio" || (transport === undefined && typeof command === "string" && command.trim())) {
+  const { command, args, url, transport = typeof command === "string" && command.trim() ? "stdio" : "http" } = server;
+  if (transport === "stdio") {
     if (typeof command !== "string" || !command) throw new Error("stdio transport requires a command");
     return new StdioClientTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
   }
-  if (transport !== "http" || typeof server.url !== "string") throw new Error("http transport requires a URL");
-  return new StreamableHTTPClientTransport(new URL(server.url), { requestInit: { headers: stringMap(server.headers) } });
+  if (transport !== "http" || typeof url !== "string") throw new Error("http transport requires a URL");
+  return new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: stringMap(server.headers) } });
 }
 
 type RemoteTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
@@ -66,8 +66,11 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
       default: return { type: "text", text: `Unsupported MCP content: ${item.type}` };
     }
   });
-  if (!content.length && response.structuredContent !== undefined) {
-    content.push({ type: "text", text: JSON.stringify(response.structuredContent) });
+  const structuredContent = response.structuredContent;
+  // The SDK's return type also allows a legacy result with unknown extension fields.
+  if (structuredContent && typeof structuredContent === "object" && !Array.isArray(structuredContent)) {
+    if (!content.length) content.push({ type: "text", text: JSON.stringify(structuredContent) });
+    return { content, isError: response.isError === true, structuredContent: structuredContent as Record<string, unknown> };
   }
   return { content, isError: response.isError === true };
 }
@@ -88,6 +91,7 @@ function wrapTool(getClient: () => Promise<Client>, namespace: string, remote: R
     // The MCP SDK already parsed this JSON object; its properties are typed as
     // opaque objects. Keep the wire schema intact instead of reconstructing it.
     parameters: remote.inputSchema as JsonSchemaObject,
+    ...(remote.outputSchema && { outputSchema: remote.outputSchema as JsonSchemaObject }),
     async execute(params, ctx) {
       ctx.signal?.throwIfAborted();
       const client = await getClient();
