@@ -227,11 +227,16 @@ const codemodeSchema = Type.Object({
   defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
   models: Type.Boolean(), directTools: Type.Optional(strings),
 }, { additionalProperties: false });
+const profileBootstrapFileSchema = Type.Union([
+  nonempty,
+  Type.Object({ path: nonempty, privateOnly: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
+]);
 const subagentProfileSchema = Type.Object({
   runner: Type.Optional(nonempty), provider: Type.Optional(nonempty), model: Type.Optional(nonempty),
   thinkingLevel: Type.Optional(thinkingLevelSchema), codemode: Type.Optional(Type.Partial(codemodeSchema)),
   toolsAllow: Type.Optional(strings), toolsDeny: Type.Optional(strings),
   timeoutSec: Type.Optional(seconds), systemPrompt: Type.Optional(Type.String()),
+  bootstrapFiles: Type.Optional(Type.Array(profileBootstrapFileSchema)),
   directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 const reloadableSchemas = {
@@ -443,6 +448,14 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   for (const { path: file } of cfg.agent.bootstrapFiles) {
     if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
       throw new Error("agent.bootstrapFiles paths must be relative to the workspace");
+    }
+  }
+  for (const [profileName, profile] of Object.entries(cfg.subagents.profiles)) {
+    for (const entry of profile.bootstrapFiles ?? []) {
+      const file = typeof entry === "string" ? entry : entry.path;
+      if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
+        throw new Error(`subagents.profiles.${profileName}.bootstrapFiles paths must be relative to the workspace`);
+      }
     }
   }
 

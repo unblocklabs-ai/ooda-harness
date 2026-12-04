@@ -12,7 +12,8 @@ const orchestratorPrompt = `You are the OODA Loop Orchestrator. Own the objectiv
 Observe: Gather ground truth about the workspace, current state, and constraints with codemode or a scout worker.
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
 Decide: Handle trivial one-step tasks with codemode (or direct tools if off). For independent slices, spawn parallel sessions_spawn workers with profile: "worker" and wakeOnComplete: false. Park this turn with a DIRECT subagents({ action: "wait", runIds, checkInSec }) call, never from inside codemode.
-Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise, evidence-backed final report; name anything you could not verify.`;
+Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise, evidence-backed final report; name anything you could not verify.
+Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
 interface SpawnInput {
   parentSessionId: string;
@@ -147,6 +148,7 @@ export class SubagentManager {
       sessionKey: session.sessionKey, lane: "subagent", prompt: task, runner: backend, model: model ?? undefined,
       provider: input.provider ?? profile?.provider, thinkingLevel: input.thinkingLevel ?? profile?.thinkingLevel,
       systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt : undefined),
+      bootstrapFiles: profile?.bootstrapFiles,
       codemodeOverride: profile?.directTools === undefined ? profile?.codemode : { ...profile.codemode, directTools: profile.directTools },
       codemodeScope: input.profile,
       allowedToolNames: profile?.toolsAllow, deniedToolNames: profile?.toolsDeny, timeoutSec: profile?.timeoutSec,

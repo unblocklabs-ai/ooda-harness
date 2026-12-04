@@ -39,8 +39,8 @@
       "maxRemindersPerRun": 3
     },
     "profiles": {
-      "orchestrator": { "codemode": { "mode": "only" } },
-      "worker": {}
+      "orchestrator": { "codemode": { "mode": "only" }, "bootstrapFiles": ["ORCHESTRATOR.md"] },
+      "worker": { "bootstrapFiles": ["SUBAGENTS.md"] }
     }
   },
   "permissions": {

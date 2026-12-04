@@ -2,7 +2,7 @@ import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes } from "../config.ts";
-import type { OodaConfig, Principal } from "../types.ts";
+import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
 import { startTimer } from "./timer.ts";
 
 async function existing<T>(read: Promise<T>): Promise<T | undefined> {
@@ -56,11 +56,17 @@ function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> | s
 
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
+  extraBootstrapFiles?: readonly ProfileBootstrapFile[],
 ): Promise<string> {
   const { workspace, bootstrapFiles, systemPrompt } = cfg.agent;
   const base = override ?? systemPrompt;
   const shared = principal.chatType === "channel" || principal.chatType === "group";
-  const files = bootstrapFiles.filter((file) => (file.lanes ?? defaultBootstrapLanes).includes(lane) && (!shared || !file.privateOnly));
+  const selected = bootstrapFiles.filter((file) => (file.lanes ?? defaultBootstrapLanes).includes(lane) && (!shared || !file.privateOnly));
+  const seen = new Set(selected.map(({ path: file }) => file));
+  const extras = (extraBootstrapFiles ?? [])
+    .map((entry) => typeof entry === "string" ? { path: entry } : entry)
+    .filter((file) => (!shared || !file.privateOnly) && !seen.has(file.path) && (seen.add(file.path), true));
+  const files = [...selected, ...extras];
   const fleet = fleetPrompt(cfg, signal);
   const root = files.length ? await existing(realpath(workspace)) : undefined;
 

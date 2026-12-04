@@ -22,6 +22,8 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
 
 export type MainRole = "full" | "mouth" | "mouth+recall";
 
+export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
+
 export interface SubagentProfileConfig {
   runner?: BackendKind;
   provider?: string;
@@ -32,6 +34,7 @@ export interface SubagentProfileConfig {
   toolsDeny?: string[];
   timeoutSec?: number; // 0 = unlimited
   systemPrompt?: string;
+  bootstrapFiles?: ProfileBootstrapFile[];
   directTools?: string[];
 }
 

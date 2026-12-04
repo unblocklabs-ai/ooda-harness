@@ -1323,6 +1323,67 @@ test("subagents get only bootstrap files that opt into their lane", async (t) =>
   assert.doesNotMatch(f.requests[1].systemPrompt, /regular persona/);
 });
 
+test("subagent profiles load their own workspace bootstrapFiles and reject path traversal", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.profiles = {
+    orchestrator: { bootstrapFiles: ["ORCHESTRATOR.md", { path: "PRIVATE.md", privateOnly: true }] },
+    worker: { bootstrapFiles: ["SUBAGENTS.md"] },
+  };
+  await writeFile(join(f.cfg.agent.workspace, "ORCHESTRATOR.md"), "orchestrator base v1");
+  await writeFile(join(f.cfg.agent.workspace, "SUBAGENTS.md"), "subagent worker rules");
+  await writeFile(join(f.cfg.agent.workspace, "PRIVATE.md"), "private dm notes");
+
+  const orchDm = f.subagents.spawn({
+    parentSessionId: f.parent.sessionId,
+    principal: { ...f.ctx.principal, chatType: "direct" },
+    task: "Run dm plan",
+    profile: "orchestrator",
+    isOrchestrator: true,
+    wakeOnComplete: false,
+  });
+  await f.subagents.wait(orchDm.runId);
+  const orchChannel = f.subagents.spawn({
+    parentSessionId: f.parent.sessionId,
+    principal: { ...f.ctx.principal, chatType: "channel" },
+    task: "Run channel plan",
+    profile: "orchestrator",
+    isOrchestrator: true,
+    wakeOnComplete: false,
+  });
+  await f.subagents.wait(orchChannel.runId);
+  await writeFile(join(f.cfg.agent.workspace, "ORCHESTRATOR.md"), "orchestrator base v2");
+  const worker = f.subagents.spawn({
+    parentSessionId: f.parent.sessionId,
+    principal: f.ctx.principal,
+    task: "Run worker slice",
+    profile: "worker",
+    wakeOnComplete: false,
+  });
+  await f.subagents.wait(worker.runId);
+  const orchReloaded = f.subagents.spawn({
+    parentSessionId: f.parent.sessionId,
+    principal: { ...f.ctx.principal, chatType: "direct" },
+    task: "Run reloaded plan",
+    profile: "orchestrator",
+    isOrchestrator: true,
+    wakeOnComplete: false,
+  });
+  await f.subagents.wait(orchReloaded.runId);
+
+  assert.match(f.requests[0].systemPrompt, /orchestrator base v1/);
+  assert.match(f.requests[0].systemPrompt, /private dm notes/);
+  assert.doesNotMatch(f.requests[0].systemPrompt, /subagent worker rules/);
+  assert.match(f.requests[1].systemPrompt, /orchestrator base v1/);
+  assert.doesNotMatch(f.requests[1].systemPrompt, /private dm notes/);
+  assert.match(f.requests[2].systemPrompt, /subagent worker rules/);
+  assert.doesNotMatch(f.requests[2].systemPrompt, /orchestrator base/);
+  assert.match(f.requests[3].systemPrompt, /orchestrator base v2/);
+
+  const badCfg = join(f.cfg.agent.workspace, "bad-profile-bootstrap.json");
+  await writeFile(badCfg, JSON.stringify({ subagents: { profiles: { orchestrator: { bootstrapFiles: ["../secret.md"] } } } }));
+  assert.throws(() => loadConfig(badCfg), /subagents\.profiles\.orchestrator\.bootstrapFiles paths must be relative/);
+});
+
 test("zero child concurrency limit admits multiple active turns", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const pending = gate();

@@ -8,7 +8,7 @@ import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { isAdminPrincipal, matchesPrincipalList, mouthLifecycleTools } from "../config.ts";
-import type { OodaConfig, RunnerTurnRequest } from "../types.ts";
+import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import { KeyedQueue } from "./queue.ts";
@@ -25,6 +25,7 @@ type TurnOverrides = {
   signal?: AbortSignal;
   timeoutSec?: number;
   parentMailbox?: TurnCommitRequest["parentMailbox"];
+  bootstrapFiles?: ProfileBootstrapFile[];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & TurnOverrides & {
@@ -290,7 +291,7 @@ export class OodaEngine {
         .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
       const systemPrompt = [
-        await buildSystemPrompt(cfg, principal, undefined, lane, signal),
+        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
         mouth ? cfg.runtime.mouthPrompt ?? mouthDirective : undefined,
