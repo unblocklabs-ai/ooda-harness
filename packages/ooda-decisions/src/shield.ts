@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 
 export interface ShieldInput {
@@ -33,6 +34,8 @@ const ratio = z.number().min(0).max(1);
 const defaultTargetChars = 6_000;
 const defaultBoxDrawingLineRatio = 0.3;
 const defaultStructuredLineRatio = 0.5;
+export const relevanceCriteria = ["Unrelated", "Tangential", "Useful evidence", "Direct answer or decisive evidence"] as const;
+const maxRelevanceScore = relevanceCriteria.length - 1;
 const shieldOptions = z.object({
   enabled: z.boolean().default(true),
   remoteScoring: z.boolean().default(false),
@@ -47,7 +50,7 @@ const shieldOptions = z.object({
   bypassInsideCodemode: z.boolean().default(true),
   bypassTools: z.array(z.string()).default(["read", "edit", "write", "decide", "extract", "memory_search", "memory_get", "cron"]),
   eligibleTools: z.array(z.string()).default(["process", "web_fetch", "browser_snapshot", "browser"]),
-  minD1Score: z.number().min(0).max(3).default(0.25),
+  minD1Score: z.number().min(0).max(maxRelevanceScore).default(0.25),
   maxChunks: count.default(16),
   maxSelectedChunks: count.default(8),
   deterministicFirst: z.boolean().default(true),
@@ -198,34 +201,28 @@ function splitChunks(text: string, starts: number[], preferred: number, maxWidth
 async function scoreChunks(text: string, chunks: Range[], focus: string, concurrency: number,
   scoring: ShieldScoring, parent?: AbortSignal): Promise<number[]> {
   const controller = new AbortController();
-  const signals = [controller.signal];
-  if (parent) signals.push(parent);
-  if (scoring.scoreTimeoutMs) signals.push(AbortSignal.timeout(scoring.scoreTimeoutMs));
-  const signal = AbortSignal.any(signals);
+  const signal = parent ? AbortSignal.any([controller.signal, parent]) : controller.signal;
   signal.throwIfAborted();
+  const cancel = scoring.scoreTimeoutMs ? startTimer(scoring.scoreTimeoutMs, () =>
+    controller.abort(new DOMException("Shield scoring timed out", "TimeoutError"))) : undefined;
   let next = 0;
   const scores: number[] = [];
   const workers = concurrency === 0 ? chunks.length : Math.min(concurrency, chunks.length);
-  let onAbort: () => void = () => {};
   try {
-    const aborted = new Promise<never>((_, reject) => {
-      onAbort = () => reject(signal.reason);
-      signal.addEventListener("abort", onAbort, { once: true });
-    });
     const work = Promise.all(Array.from({ length: workers }, async () => {
       while (next < chunks.length) {
         signal.throwIfAborted();
         const i = next++;
         const chunk = chunks[i]!;
         const score = await scoring.scoreChunk(text.slice(chunk.start, chunk.end), { focus, signal });
-        if (!Number.isFinite(score) || score < 0 || score > 3) throw new Error("Invalid shield relevance score");
+        if (!Number.isFinite(score) || score < 0 || score > maxRelevanceScore) throw new Error("Invalid shield relevance score");
         scores[i] = score;
       }
     }));
-    await Promise.race([work, aborted]);
+    await raceAbort(work, signal, () => signal.reason);
     return scores;
   } finally {
-    signal.removeEventListener("abort", onAbort);
+    cancel?.();
     controller.abort();
   }
 }
@@ -302,14 +299,18 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
   return shieldResolvedOutput(input, resolveOutputShieldConfig(overrides), scoring);
 }
 
+export function isShieldEligible(config: OutputShieldConfig, toolName: string, isCodemodeNested?: boolean): boolean {
+  return config.enabled && config.thresholdChars !== 0 &&
+    !(isCodemodeNested && config.bypassInsideCodemode) && !config.bypassTools.includes(toolName) &&
+    (config.eligibleTools.includes("*") || config.eligibleTools.includes(toolName));
+}
+
 /** Internal configured path: the plugin resolves policy once, at setup. */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, scoring?: ShieldScoring): Promise<ShieldResult> {
   const { text, toolName, isCodemodeNested } = input;
   const passthrough = { text, strategy: "passthrough" } as const;
   const overCeiling = config.maxPassthroughChars > 0 && text.length > config.maxPassthroughChars;
-  if (!config.enabled || config.thresholdChars === 0 || (!overCeiling && text.length <= config.thresholdChars) ||
-      (isCodemodeNested && config.bypassInsideCodemode) || config.bypassTools.includes(toolName) ||
-      !(config.eligibleTools.includes("*") || config.eligibleTools.includes(toolName)) ||
+  if (!isShieldEligible(config, toolName, isCodemodeNested) || (!overCeiling && text.length <= config.thresholdChars) ||
       /[\uD800-\uDFFF]/u.test(text)) return passthrough;
   const structured = isDenseStructuredOrArt(text, config);
   if (structured && !overCeiling) return passthrough;

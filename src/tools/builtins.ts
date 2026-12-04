@@ -100,7 +100,7 @@ export class ProcessManager {
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
               const running = runShell(command, cwd, timer.signal,
-                { retentionChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs });
+                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs });
               this.foreground.add(running);
               void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
               const { exitCode, signal, output } = await running;

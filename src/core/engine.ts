@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
-  ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnResult,
+  MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnResult,
   ToolCallContext, TurnEvent, TurnLane, WakeContext, WakeContribution, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
@@ -10,16 +10,10 @@ import type { ToolRegistry } from "../tools/registry.ts";
 import { isAdminPrincipal, matchesPrincipalList, mouthLifecycleTools } from "../config.ts";
 import type { OodaConfig, RunnerTurnRequest } from "../types.ts";
 import { buildSystemPrompt } from "./prompt.ts";
+import { errorMessage } from "./errors.ts";
 import { KeyedQueue } from "./queue.ts";
-import { isSilentSentinel } from "./sentinels.ts";
+import { isSilentReply } from "./sentinels.ts";
 import { isDuration, startTimer } from "./timer.ts";
-
-export type MailboxSteer = {
-  peek(): readonly { text: string }[];
-  acknowledge(messages: readonly { text: string }[]): void;
-  legacy(steer: (text: string) => Promise<boolean>): Promise<boolean>;
-};
-type MailboxRunner = OodaRunner & { steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean };
 
 type TurnOverrides = {
   provider?: string;
@@ -30,6 +24,7 @@ type TurnOverrides = {
   codemodeScope?: string;
   signal?: AbortSignal;
   timeoutSec?: number;
+  parentMailbox?: TurnCommitRequest["parentMailbox"];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & TurnOverrides & {
@@ -141,8 +136,9 @@ export class OodaEngine {
       if (input.expectedSessionId !== undefined && this.db.getSessionByKey(input.sessionKey)?.sessionId !== input.expectedSessionId) {
         throw new Error("Target session is no longer active");
       }
-      const receipt = this.db.commitIngress({ ...input, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
-      const turn = { ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
+      const prompt = input.parentMailbox?.appendToPrompt(input.prompt) ?? input.prompt;
+      const receipt = this.db.commitIngress({ ...input, prompt, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
+      const turn = { ...input, prompt, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
       if (!ingress) throw new Error("Committed ingress event not found on active branch");
       return this.execute(turn, ingress, input.jobId);
@@ -194,21 +190,32 @@ export class OodaEngine {
     };
     principal.trustTier = isAdminPrincipal(cfg, principal) ? "trusted_operator"
       : principal.trustTier === "internal" ? "internal" : "external_untrusted";
-    if (matchesPrincipalList(cfg.permissions.deny, principal)) throw new Error("Turn denied by permissions.deny");
     const lane = (ingress.payload.lane as TurnLane | undefined) ?? session.lane;
     const committedText = ingress.payload.prompt ?? ingress.payload.text;
     const prompt = input.ingressEventId !== undefined && typeof committedText === "string" ? committedText : input.prompt;
     const contextStrategy = input.contextStrategy ?? cfg.runtime.contextStrategyByLane?.[lane] ?? cfg.runtime.contextStrategy;
-    const runner = this.getRunner(input.runner);
-    if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
-      throw new Error(`Runner ${runner.id} does not support situated context`);
-    }
     const agentId = cfg.agent.id;
     const runId = randomUUID();
     const mouth = (lane === "user" || lane === "cli") && cfg.runtime.mainRole !== "full";
+    const runnerId = input.runner ?? cfg.runtime.backend;
+    const duplicate = (): RunnerTurnResult => ({
+      runId, sessionId, text: "", runner: runnerId, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true,
+    });
+    const claim = () => this.db.claimIngressDispatch(ingress.eventId, runId);
+    if (matchesPrincipalList(cfg.permissions.deny, principal)) {
+      if (!claim()) return duplicate();
+      this.db.settleIngressDispatch(ingress.eventId, "settled");
+      throw new Error("Turn denied by permissions.deny");
+    }
+    // Runner configuration can be repaired; leave ingress queued until it can run.
+    const runner = this.getRunner(runnerId);
+    if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
+      throw new Error(`Runner ${runner.id} does not support situated context`);
+    }
     if (mouth && !runner.capabilities.enforcesHarnessToolList) {
       throw new Error(`Mouth requires a runner that enforces the harness tool list; ${runner.id} does not`);
     }
+    if (!claim()) return duplicate();
     const mouthTools = mouth ? new Set([...cfg.runtime.mouthTools,
       ...(cfg.runtime.mainRole === "mouth+recall" ? cfg.runtime.recallTools : [])]) : undefined;
     const childMouthTools = lane === "subagent" ? new Set<string>(mouthLifecycleTools) : undefined;
@@ -218,9 +225,7 @@ export class OodaEngine {
       (!mouthTools || mouthTools.has(name)) &&
       (!childMouthTools?.has(name) || (name !== "resolve_orchestrator" && input.allowedToolNames?.includes(name))));
     const codemodeOverride = mouth ? { ...input.codemodeOverride, mode: "off" as const } : input.codemodeOverride;
-    if (!this.db.claimIngressDispatch(ingress.eventId, runId)) {
-      return { runId, sessionId, text: "", runner: runner.id, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true };
-    }
+    const { commitsOwnTranscript, detectsSilentReply } = runner.capabilities;
     const started = Date.now();
     const abort = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
@@ -285,18 +290,16 @@ export class OodaEngine {
         .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
       const systemPrompt = [
-        await buildSystemPrompt(cfg, principal, undefined, lane),
-        ...(runner.id === "pi" && (codemodeOverride?.mode ?? cfg.runtime.codemode.mode) !== "off" ? [
-          "Prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.",
-        ] : []),
+        await buildSystemPrompt(cfg, principal, undefined, lane, signal),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
         mouth ? cfg.runtime.mouthPrompt ?? mouthDirective : undefined,
       ].filter(Boolean).join("\n\n");
       signal.throwIfAborted();
-      const req: RunnerTurnRequest = {
+      const req: TurnCommitRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt, images: input.images, principal: { ...principal },
+        prompt: input.parentMailbox?.appendToPrompt(prompt) ?? prompt,
+        parentMailbox: input.parentMailbox, images: input.images, principal: { ...principal },
         provider: input.provider ?? cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
@@ -314,24 +317,22 @@ export class OodaEngine {
       });
       let commitRequest = commit(req);
       try {
-        result = await runner.runTurn(runner.id === "pi" ? commitRequest : req);
+        result = await runner.runTurn(commitsOwnTranscript ? commitRequest : req);
       } catch (err) {
         const missing = (err as { code?: unknown } | null)?.code === "MISSING_NATIVE_HANDLE";
         if (!req.nativeHandleId || !missing || active.toolCalled || outputStarted || signal.aborted) throw err;
         this.db.clearBackendHandle(sessionId, runner.id);
         const fresh = { ...req, nativeHandleId: undefined, coveredThroughSeq: undefined };
         commitRequest = commit(fresh);
-        result = await runner.runTurn(runner.id === "pi" ? commitRequest : fresh);
+        result = await runner.runTurn(commitsOwnTranscript ? commitRequest : fresh);
       }
       if (result.runner !== runner.id) throw new Error(`Runner returned a different id: ${result.runner}`);
       if (signal.aborted && !result.aborted) result = { ...result, aborted: true };
       const terminal = terminalText.trim() && result.text.trimEnd().endsWith(terminalText.trim()) ? terminalText : result.text;
-      if (runner.id !== "pi" && (isSilentSentinel(terminal, "NO_REPLY") ||
-        ((lane === "cron" || lane === "heartbeat") && isSilentSentinel(terminal, "HEARTBEAT_OK")))) {
+      if (!detectsSilentReply && isSilentReply(terminal, lane)) {
         result = { ...result, noReply: true };
       }
-      // The built-in Pi runner commits entry deltas and canonical events in one transaction.
-      if (runner.id !== "pi") {
+      if (!commitsOwnTranscript) {
         // An interrupted runner may return the old handle without ever sending this prompt.
         this.db.finishTurn(commitRequest, result.aborted && !outputStarted && !active.toolCalled
           ? { ...result, nativeHandleId: null } : result);
@@ -346,13 +347,14 @@ export class OodaEngine {
         kind: "model", agentId, runId, sessionId, runner: runner.id, model: result.model,
         inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens,
         cacheReadTokens: result.usage?.cacheReadTokens, cacheWriteTokens: result.usage?.cacheWriteTokens,
+        cacheReadIncludedInInput: result.usage?.cacheReadIncludedInInput,
         durationMs: result.durationMs, timestampMs: Date.now(),
       });
       if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) throw timeoutError;
       return result;
     } catch (err) {
       if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) err = timeoutError;
-      error = err instanceof Error ? err.message : String(err);
+      error = errorMessage(err);
       console.error("[turn failed]", { sessionId, runId, runner: runner.id, error });
       throw err;
     } finally {
@@ -394,8 +396,8 @@ export class OodaEngine {
   async steer(sessionId: string, text: string, mailbox?: MailboxSteer): Promise<boolean> {
     const runner = this.active.get(sessionId)?.runner;
     if (!runner) return false;
-    if (mailbox && runner.id === "pi" && "steerMailbox" in runner) {
-      return (runner as MailboxRunner).steerMailbox(sessionId, mailbox);
+    if (mailbox && runner.steerMailbox) {
+      return runner.steerMailbox(sessionId, mailbox);
     }
     return mailbox ? mailbox.legacy((batch) => runner.steer(sessionId, batch)) : runner.steer(sessionId, text);
   }

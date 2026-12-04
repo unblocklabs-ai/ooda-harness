@@ -1,15 +1,30 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, open, rm, rmdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { chromium, type Browser, type BrowserContext, type Dialog, type Download, type Page, type Request } from "playwright-core";
+import { MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
+import { chromium, type Browser, type BrowserContext, type ConnectOverCDPTransport, type Dialog, type Download, type Page, type Request } from "playwright-core";
+import WebSocket from "ws";
 import { lineDiff, scopeRefs } from "./snapshot.ts";
 
-interface BrowserConfig {
+const budgetDefaults = {
+  startupTimeoutMs: 15_000,
+  actionTimeoutMs: 10_000,
+  settleTimeoutMs: 1_500,
+  maxConsoleMessages: 100,
+  maxDownloads: 25,
+  maxBaselines: 16,
+  maxDiffCells: 100_000,
+  maxDiagnosticTextChars: 4096,
+  maxDiagnosticPreviewChars: 512,
+};
+
+interface BrowserConfig extends Record<keyof typeof budgetDefaults, number> {
   mode: "managed-main" | "attach";
   defaultProfile: string;
   executablePath?: string;
@@ -38,22 +53,22 @@ function parseConfig(input: Record<string, unknown>): BrowserConfig {
     if (cdpPort != null && typeof cdpPort !== "number") throw new Error(`Invalid CDP port for browser profile ${name}`);
     return [name, { cdpPort: cdpPort ?? undefined, cdpUrl: optionalString(cdpUrl, "cdpUrl"), userDataDir: optionalString(userDataDir, "userDataDir") }];
   }));
-  return { mode, headless, defaultProfile: optionalString(input.defaultProfile, "defaultProfile") ?? "main", executablePath: optionalString(input.executablePath, "executablePath"), profiles };
+  const budgets = { ...budgetDefaults };
+  for (const key of Object.keys(budgets) as Array<keyof typeof budgets>) {
+    const value = input[key];
+    if (value === undefined) continue;
+    const max = key.endsWith("TimeoutMs") ? MAX_TIMER_MS : Number.MAX_SAFE_INTEGER;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0 || value > max) {
+      throw new Error(`Invalid browser ${key}`);
+    }
+    budgets[key] = value;
+  }
+  return { ...budgets, mode, headless, defaultProfile: optionalString(input.defaultProfile, "defaultProfile") ?? "main", executablePath: optionalString(input.executablePath, "executablePath"), profiles };
 }
 
 function expandHome(input: string): string {
   if (input === "~") return os.homedir();
   return input.startsWith("~/") ? path.join(os.homedir(), input.slice(2)) : input;
-}
-
-function abortable<T>(operation: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return operation;
-  return new Promise<T>((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    operation.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
-    if (signal.aborted) abort();
-    else signal.addEventListener("abort", abort, { once: true });
-  });
 }
 
 class Queue {
@@ -65,9 +80,9 @@ class Queue {
       return run();
     });
     this.tails.set(key, result);
-    return abortable(result.finally(() => {
+    return raceAbort(result.finally(() => {
       if (this.tails.get(key) === result) this.tails.delete(key);
-    }), signal);
+    }), signal, () => signal?.reason);
   }
 }
 
@@ -80,7 +95,6 @@ interface BrowserProfile {
 }
 
 const mainPort = 18800;
-const startupTimeoutMs = 15_000;
 
 function resolveProfiles(cfg: BrowserConfig): Map<string, BrowserProfile> {
   const names = [...new Set(["main", cfg.defaultProfile, ...Object.keys(cfg.profiles).sort()])];
@@ -158,7 +172,7 @@ export async function installLinuxDesktopLauncher(input: Record<string, unknown>
   return file;
 }
 
-async function endpointReady(url: string): Promise<boolean> {
+async function endpointReady(url: string, signal?: AbortSignal): Promise<boolean> {
   try {
     const endpoint = new URL(url);
     if (endpoint.protocol === "ws:" || endpoint.protocol === "wss:") {
@@ -167,12 +181,73 @@ async function endpointReady(url: string): Promise<boolean> {
     }
     endpoint.pathname = endpoint.pathname.replace(/\/$/, "") + "/json/version";
     // A listening devtools endpoint is sufficient; never launch in response to an attach failure.
-    const res = await fetch(endpoint, { signal: AbortSignal.timeout(800) });
+    const timeout = AbortSignal.timeout(800);
+    const res = await fetch(endpoint, { signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
     if (!res.ok) return false;
     const version: { webSocketDebuggerUrl?: unknown } | null = await res.json();
     return typeof version?.webSocketDebuggerUrl === "string";
   } catch {
+    signal?.throwIfAborted();
     return false;
+  }
+}
+
+async function attachWithoutDeadline(url: string, artifactsDir: string | undefined, signal: AbortSignal): Promise<Browser> {
+  const endpoint = new URL(url);
+  let websocketUrl = endpoint.href;
+  if (endpoint.protocol === "http:" || endpoint.protocol === "https:") {
+    endpoint.pathname = endpoint.pathname.replace(/\/$/, "") + "/json/version/";
+    const response = await fetch(endpoint, { signal });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`DevTools endpoint returned HTTP ${response.status}: ${endpoint}`);
+    }
+    const version = await response.json() as { webSocketDebuggerUrl?: unknown } | null;
+    if (typeof version?.webSocketDebuggerUrl !== "string") throw new Error(`Missing DevTools WebSocket URL: ${endpoint}`);
+    websocketUrl = version.webSocketDebuggerUrl;
+  }
+  signal.throwIfAborted();
+  // Playwright's URL overload has no abort signal; own the socket so we can
+  // interrupt the upgrade or unanswered CDP commands with no deadline.
+  const socket = new WebSocket(websocketUrl, { followRedirects: true });
+  let closed = false;
+  let onclose: ConnectOverCDPTransport["onclose"];
+  const notifyClose = () => {
+    if (closed) return;
+    closed = true;
+    onclose?.();
+  };
+  const close = () => { socket.terminate(); notifyClose(); };
+  const transport: ConnectOverCDPTransport = {
+    send: (message) => socket.send(JSON.stringify(message)),
+    close,
+    get onclose() { return onclose; },
+    set onclose(fn) {
+      onclose = fn;
+      if (closed && fn) queueMicrotask(() => onclose?.());
+    },
+  };
+  socket.on("message", (data, isBinary) => {
+    if (isBinary) return;
+    let message: object;
+    try { message = JSON.parse(data.toString()); }
+    catch { close(); return; }
+    transport.onmessage?.(message);
+  });
+  socket.once("close", notifyClose);
+  socket.on("error", notifyClose);
+  signal.addEventListener("abort", close, { once: true });
+  try {
+    await once(socket, "open", { signal });
+    return await chromium.connectOverCDP(transport, {
+      timeout: 0, ...(artifactsDir ? { artifactsDir } : { noDefaults: true }),
+    });
+  } catch (error) {
+    close();
+    signal.throwIfAborted();
+    throw error;
+  } finally {
+    signal.removeEventListener("abort", close);
   }
 }
 
@@ -245,7 +320,11 @@ interface Connection {
 
 function boundedPush<T>(entries: T[], entry: T, limit: number): void {
   entries.push(entry);
-  if (entries.length > limit) entries.shift();
+  if (limit && entries.length > limit) entries.shift();
+}
+
+function cappedText(text: string, limit: number): string {
+  return limit ? text.slice(0, limit) : text;
 }
 
 function diagnosticUrl(value: string): string {
@@ -310,6 +389,22 @@ export class BrowserManager {
     this.configured = resolveProfiles(this.cfg);
   }
 
+  get actionTimeoutMs(): number { return this.cfg.actionTimeoutMs; }
+
+  private async settle<T>(work: Promise<T>): Promise<T | undefined> {
+    const { settleTimeoutMs } = this.cfg;
+    if (!settleTimeoutMs) return work;
+    const controller = new AbortController();
+    const cancel = startTimer(settleTimeoutMs, () => controller.abort());
+    try {
+      return await raceAbort(work, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      cancel();
+    }
+  }
+
   private get db(): DatabaseSync {
     if (!this.stateDb) {
       const db = new DatabaseSync(this.dbPath);
@@ -367,8 +462,9 @@ export class BrowserManager {
       profile.userDataDir, JSON.stringify(tabs), Date.now());
   }
 
-  private async connect(profile: BrowserProfile): Promise<Connection> {
-    if (this.disposed) throw new Error("Browser manager is not available");
+  private async connect(profile: BrowserProfile, caller?: AbortSignal): Promise<Connection> {
+    const signal = caller ? AbortSignal.any([this.lifetime.signal, caller]) : this.lifetime.signal;
+    signal.throwIfAborted();
     const current = this.connections.get(profile.name);
     if (current?.browser.isConnected()) return current;
     let artifactsDir: string | undefined;
@@ -379,7 +475,8 @@ export class BrowserManager {
         await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
         artifactsDir = await mkdtemp(path.join(downloadsDir, ".staging-"));
       }
-      browser = await this.connectBrowser(profile, artifactsDir);
+      browser = await this.connectBrowser(profile, signal, artifactsDir);
+      signal.throwIfAborted();
       const context = browser.contexts()[0];
       if (!context) throw new Error(`Browser profile ${profile.name} has no persistent context`);
       const connection: Connection = {
@@ -422,7 +519,7 @@ export class BrowserManager {
             }
           }
         }
-        await this.restoreTabs(profile, connection);
+        await raceAbort(this.restoreTabs(profile, connection), signal, () => signal.reason);
       }
       if (!browser.isConnected()) throw new Error(`Lost CDP connection for profile ${profile.name}`);
       this.saveTabs(profile, connection);
@@ -435,7 +532,7 @@ export class BrowserManager {
       });
       return connection;
     } catch (error) {
-      if (artifactsDir && browser?.isConnected()) await this.restoreDownloadBehavior(browser).catch(() => undefined);
+      if (!signal.aborted && artifactsDir && browser?.isConnected()) await this.restoreDownloadBehavior(browser).catch(() => undefined);
       await browser?.close().catch(() => undefined);
       if (artifactsDir) await this.removeEmptyArtifacts(artifactsDir);
       throw error;
@@ -463,18 +560,23 @@ export class BrowserManager {
     if (!incomplete && connection.browser.isConnected()) connection.unresolved.clear();
   }
 
-  private async connectBrowser(profile: BrowserProfile, artifactsDir?: string): Promise<Browser> {
-    if (!profile.launchLocal || await endpointReady(profile.cdpUrl)) {
-      return this.attach(profile, artifactsDir);
+  private async connectBrowser(profile: BrowserProfile, signal: AbortSignal, artifactsDir?: string): Promise<Browser> {
+    const attach = () => this.cfg.startupTimeoutMs === 0
+      ? attachWithoutDeadline(profile.cdpUrl, artifactsDir, signal)
+      : this.attach(profile, artifactsDir);
+    signal.throwIfAborted();
+    if (!profile.launchLocal || await endpointReady(profile.cdpUrl, signal)) {
+      return attach();
     }
     const existing = this.launches.get(profile.name);
     let launch = existing?.done ? undefined : existing;
     if (!launch) {
       const executable = await chromeExecutable(this.cfg);
       await mkdir(profile.userDataDir, { recursive: true });
-      if (await endpointReady(profile.cdpUrl)) {
-        return this.attach(profile, artifactsDir);
+      if (await endpointReady(profile.cdpUrl, signal)) {
+        return attach();
       }
+      signal.throwIfAborted();
       launch = launchChrome(executable, [...chromeArgs(profile), ...(this.cfg.headless ? ["--headless=new"] : [])]);
       this.launches.set(profile.name, launch);
       const owned = launch;
@@ -483,16 +585,17 @@ export class BrowserManager {
       });
     }
     try {
-      const deadline = Date.now() + startupTimeoutMs;
-      while (Date.now() < deadline) {
-        if (await endpointReady(profile.cdpUrl)) {
-          return await this.attach(profile, artifactsDir);
+      const { startupTimeoutMs } = this.cfg;
+      const deadline = startupTimeoutMs ? performance.now() + startupTimeoutMs : Infinity;
+      while (performance.now() < deadline) {
+        if (await endpointReady(profile.cdpUrl, signal)) {
+          return await attach();
         }
         if (launch.done) {
           const reason = launch.child.signalCode ?? `exit ${launch.child.exitCode}`;
           throw launch.error ?? new Error(`Chrome exited before CDP was ready for ${profile.name} (${reason})`);
         }
-        await delay(100);
+        await delay(100, undefined, { signal });
       }
       throw new Error(`Chrome CDP did not become ready at ${profile.cdpUrl}`);
     } catch (error) {
@@ -504,7 +607,7 @@ export class BrowserManager {
   private attach(profile: BrowserProfile, artifactsDir?: string): Promise<Browser> {
     // Download behavior is browser-wide. Leave it untouched on external profiles.
     return chromium.connectOverCDP(profile.cdpUrl, {
-      timeout: startupTimeoutMs, ...(artifactsDir ? { artifactsDir } : { noDefaults: true }),
+      timeout: this.cfg.startupTimeoutMs, ...(artifactsDir ? { artifactsDir } : { noDefaults: true }),
     });
   }
 
@@ -533,7 +636,8 @@ export class BrowserManager {
     connection.tabs.set(id, tab);
     // Keep ownership available to already-captured popups even after the parent is retired.
     connection.tabsByPage.set(page, tab);
-    page.setDefaultTimeout(10_000);
+    const { actionTimeoutMs, maxConsoleMessages, maxDiagnosticTextChars, maxDiagnosticPreviewChars } = this.cfg;
+    page.setDefaultTimeout(actionTimeoutMs);
     const invalidateRefs = () => {
       tab.revision++;
       tab.latestRefs.clear();
@@ -543,15 +647,16 @@ export class BrowserManager {
     page.on("framedetached", invalidateRefs);
     const timestamp = () => Math.max(Date.now(), (tab.messages.at(-1)?.timestamp ?? 0) + 1);
     const recordMessage = (type: string, text: string) => {
-      boundedPush(tab.messages, { type, text: text.slice(0, 4096), timestamp: timestamp() }, 100);
+      boundedPush(tab.messages, { type, text: cappedText(text, maxDiagnosticTextChars), timestamp: timestamp() }, maxConsoleMessages);
     };
     page.on("console", (message) => recordMessage(message.type(), message.text()));
     page.on("pageerror", (error) => recordMessage("error", error.message));
     const recordRequest = (type: "requestfailed" | "http-error", request: Request, status: number | null) => {
+      const failure = request.failure()?.errorText;
       boundedPush(tab.messages, {
         type, url: diagnosticUrl(request.url()), method: request.method(), status,
-        failure: request.failure()?.errorText.slice(0, 512) ?? null, timestamp: timestamp(),
-      }, 100);
+        failure: failure === undefined ? null : cappedText(failure, maxDiagnosticPreviewChars), timestamp: timestamp(),
+      }, maxConsoleMessages);
     };
     page.on("requestfailed", (request) => recordRequest("requestfailed", request, null));
     page.on("response", (response) => {
@@ -604,10 +709,10 @@ export class BrowserManager {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       destination = await reserveDownloadPath(dir, filename);
       await download.saveAs(destination);
-      boundedPush(tab.downloads, { ...entry, filename: path.basename(destination), path: destination }, 25);
+      boundedPush(tab.downloads, { ...entry, filename: path.basename(destination), path: destination }, this.cfg.maxDownloads);
     } catch (error) {
       if (destination) await rm(destination, { force: true }).catch(() => undefined);
-      boundedPush(tab.downloads, { ...entry, failure: error instanceof Error ? error.message : String(error) }, 25);
+      boundedPush(tab.downloads, { ...entry, failure: error instanceof Error ? error.message : String(error) }, this.cfg.maxDownloads);
     } finally {
       await download.delete().catch(() => undefined);
     }
@@ -619,7 +724,7 @@ export class BrowserManager {
 
   private async cleanArtifacts(connection: Connection): Promise<void> {
     if (!connection.artifactsDir) return;
-    await abortable(Promise.allSettled(connection.downloads), AbortSignal.timeout(1500)).catch(() => undefined);
+    await this.settle(Promise.allSettled(connection.downloads));
     await this.removeEmptyArtifacts(connection.artifactsDir);
   }
 
@@ -633,7 +738,7 @@ export class BrowserManager {
   start(name?: string, signal?: AbortSignal) {
     const profile = this.profile(name);
     return this.profilesQueue.enqueue(profile.name, async () => {
-      await this.connect(profile);
+      await this.connect(profile, signal);
       return this.status(profile.name);
     }, signal);
   }
@@ -653,7 +758,7 @@ export class BrowserManager {
           // Ask Chrome to exit cleanly via CDP first so Cookies/LocalStorage flush to disk before SIGTERM.
           try {
             const cdp = await connection.browser.newBrowserCDPSession();
-            await Promise.race([cdp.send("Browser.close"), delay(1500, undefined, { ref: false })]);
+            await this.settle(cdp.send("Browser.close"));
             await Promise.race([owned.exited, delay(2000, undefined, { ref: false })]);
           } catch { /* fall through to stopChrome */ }
         }
@@ -672,7 +777,7 @@ export class BrowserManager {
   async tabs(owner: string, name?: string, signal?: AbortSignal) {
     const profile = this.profile(name);
     const state = await this.profilesQueue.enqueue(profile.name, async () => {
-      const connection = await this.connect(profile);
+      const connection = await this.connect(profile, signal);
       if (connection.unresolved.size) {
         await this.restoreTabs(profile, connection);
         this.saveTabs(profile, connection);
@@ -682,7 +787,7 @@ export class BrowserManager {
     return Promise.all(state.tabs.map(async ({ id, page, dialog }) => ({
       targetId: id, url: page.url(), active: id === state.active,
       ...(dialog && { dialog: describeDialog(dialog) }),
-      title: dialog ? "" : await abortable(page.title(), AbortSignal.any([
+      title: dialog ? "" : await raceAbort(page.title(), AbortSignal.any([
         AbortSignal.timeout(500), this.lifetime.signal, ...(signal ? [signal] : []),
       ])).catch(() => { signal?.throwIfAborted(); return ""; }),
     })));
@@ -691,7 +796,7 @@ export class BrowserManager {
   async open(owner: string, url = "about:blank", name?: string, signal?: AbortSignal) {
     const profile = this.profile(name);
     const tab = await this.profilesQueue.enqueue(profile.name, async () => {
-      const connection = await this.connect(profile);
+      const connection = await this.connect(profile, signal);
       signal?.throwIfAborted();
       return this.openTab(profile, connection, owner, signal);
     }, signal);
@@ -718,7 +823,7 @@ export class BrowserManager {
     const connection = await this.connectionFor(profile, signal);
     if (id || connection.active.has(owner)) return this.navigateTab(this.select(connection, owner, id), url, signal);
     const tab = await this.profilesQueue.enqueue(profile.name, async () => {
-      const current = await this.connect(profile);
+      const current = await this.connect(profile, signal);
       signal?.throwIfAborted();
       return current.active.has(owner) ? this.select(current, owner, undefined) : this.openTab(profile, current, owner, signal);
     }, signal);
@@ -744,7 +849,7 @@ export class BrowserManager {
     this.lifetime.signal.throwIfAborted();
     const connection = this.connections.get(profile.name);
     return connection?.browser.isConnected() ? Promise.resolve(connection)
-      : this.profilesQueue.enqueue(profile.name, () => this.connect(profile), signal);
+      : this.profilesQueue.enqueue(profile.name, () => this.connect(profile, signal), signal);
   }
 
   private runTab<T>(tab: BrowserTab, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -797,7 +902,7 @@ export class BrowserManager {
 
   private async dismiss(tab: BrowserTab): Promise<void> {
     if (!tab.dialog) return;
-    await abortable(tab.dialog.dismiss(), AbortSignal.timeout(1500)).catch(() => undefined);
+    await this.settle(tab.dialog.dismiss()).catch(() => undefined);
   }
 
   async dialog(owner: string, id: string | undefined, name: string | undefined, accept: boolean | undefined,
@@ -820,7 +925,7 @@ export class BrowserManager {
   close(owner: string, id?: string, name?: string, signal?: AbortSignal) {
     const profile = this.profile(name);
     return this.profilesQueue.enqueue(profile.name, async () => {
-      const connection = await this.connect(profile);
+      const connection = await this.connect(profile, signal);
       signal?.throwIfAborted();
       const tab = this.select(connection, owner, id);
       await this.closeTab(tab);
@@ -839,7 +944,7 @@ export class BrowserManager {
     const profile = this.profile(name);
     return this.profilesQueue.enqueue(profile.name, async () => {
       if (!this.connections.has(profile.name) && !await endpointReady(profile.cdpUrl)) return;
-      const connection = await this.connect(profile);
+      const connection = await this.connect(profile, signal);
       await this.restoreTabs(profile, connection);
       signal?.throwIfAborted();
       const tabs = [...connection.tabs.values()].filter((tab) => tab.owner === owner);
@@ -869,10 +974,11 @@ export class BrowserManager {
       if (revision !== tab.revision) throw new Error("Page navigated while taking a snapshot; retry");
       const current = scopeRefs(snapshot, `${tab.refKey}g${revision}`);
       const baseline = diff ? tab.snapshotBaselines.get(selector) : undefined;
-      const text = baseline === undefined ? current.text : lineDiff(baseline, current.text);
+      const text = baseline === undefined ? current.text : lineDiff(baseline, current.text, this.cfg.maxDiffCells);
       tab.snapshotBaselines.delete(selector);
       tab.snapshotBaselines.set(selector, current.text);
-      if (tab.snapshotBaselines.size > 16) tab.snapshotBaselines.delete(tab.snapshotBaselines.keys().next().value);
+      const { maxBaselines } = this.cfg;
+      if (maxBaselines && tab.snapshotBaselines.size > maxBaselines) tab.snapshotBaselines.delete(tab.snapshotBaselines.keys().next().value);
       tab.latestRefs = current.refs;
       return text;
     });

@@ -4,7 +4,7 @@ import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Check } from "typebox/value";
-import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isSilentReply, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type TurnRequest = RunnerTurnRequest;
@@ -16,7 +16,11 @@ function textSetting(value: unknown, fallback: string): string {
 
 const manifest: OodaPluginManifest = JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8"));
 
-function settings(config: Record<string, unknown>) {
+function nonnegativeInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
+}
+
+function settings({ pluginConfig: config }: OodaHostContext) {
   return {
     command: textSetting(config.command, "codex"),
     model: textSetting(config.model, "gpt-6.2-sol"),
@@ -25,6 +29,9 @@ function settings(config: Record<string, unknown>) {
     sandboxMode: textSetting(config.sandboxMode, "danger-full-access"),
     configOverrides: object(config.configOverrides),
     allowAdditionalPermissions: config.allowAdditionalPermissions === true,
+    killGraceMs: nonnegativeInteger(config.killGraceMs, MAX_TIMER_MS) ?? 1_250,
+    rpcTimeoutMs: nonnegativeInteger(config.rpcTimeoutMs, MAX_TIMER_MS) ?? 30_000,
+    stderrMaxChars: nonnegativeInteger(config.stderrMaxChars) ?? 4096,
     computerUseServers: Array.isArray(config.computerUseServers)
       ? config.computerUseServers.filter((server): server is string => typeof server === "string")
       : ["computer-use", "node_repl", "cua_repl"],
@@ -61,19 +68,28 @@ class AppServer {
   private readonly lines: ReturnType<typeof createInterface>;
   private readonly closed: Promise<void>;
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
+  private readonly config: ReturnType<typeof settings>;
+  private childClosed = false;
   private nextId = 0;
   private failure?: Error;
 
   constructor(config: ReturnType<typeof settings>, cwd: string,
     receive: (message: Record<string, unknown>) => void, onFailure: (error: Error) => void) {
+    this.config = config;
     this.child = spawn(config.command, ["app-server", "--listen", "stdio://"], {
       cwd, stdio: "pipe", detached: process.platform !== "win32",
       env: { ...process.env, ...(config.codexHome && { CODEX_HOME: config.codexHome }) },
     });
-    this.closed = new Promise((resolve) => this.child.once("close", () => resolve()));
+    this.closed = new Promise((resolve) => this.child.once("close", () => {
+      this.childClosed = true;
+      resolve();
+    }));
     let stderr = "";
     this.child.stderr.setEncoding("utf8");
-    this.child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
+    this.child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+      if (config.stderrMaxChars) stderr = stderr.slice(-config.stderrMaxChars);
+    });
     const fail = (error: Error) => {
       if (this.failure) return;
       this.failure = error;
@@ -112,16 +128,17 @@ class AppServer {
 
   async request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
     const id = ++this.nextId;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    const { rpcTimeoutMs } = this.config;
+    let cancel: (() => void) | undefined;
     try {
       const value = await new Promise<unknown>((resolve, reject) => {
         this.pending.set(id, { resolve, reject });
-        timer = setTimeout(() => reject(new Error(`Codex RPC timed out: ${method}`)), 30_000);
+        if (rpcTimeoutMs) cancel = startTimer(rpcTimeoutMs, () => reject(new Error(`Codex RPC timed out: ${method}`)));
         this.write({ id, method, params });
       });
       return object(value);
     } finally {
-      clearTimeout(timer);
+      cancel?.();
       this.pending.delete(id);
     }
   }
@@ -129,9 +146,16 @@ class AppServer {
   async close(): Promise<void> {
     this.lines.close();
     this.child.stdin.end();
-    const term = setTimeout(() => killProcessGroup(this.child, "SIGTERM"), 250);
-    const force = setTimeout(() => killProcessGroup(this.child, "SIGKILL"), 1_250);
-    try { await this.closed; } finally { clearTimeout(term); clearTimeout(force); }
+    if (this.childClosed) return;
+    const { killGraceMs } = this.config;
+    if (killGraceMs === 0) {
+      killProcessGroup(this.child, "SIGKILL");
+      await this.closed;
+      return;
+    }
+    const term = startTimer(Math.min(250, Math.floor(killGraceMs / 2)), () => killProcessGroup(this.child, "SIGTERM"));
+    const force = startTimer(killGraceMs, () => killProcessGroup(this.child, "SIGKILL"));
+    try { await this.closed; } finally { term(); force(); }
   }
 }
 
@@ -194,19 +218,18 @@ class TurnTracker {
         // Metadata-only resume does not replay totals. The first live total minus
         // its last model request gives the cumulative baseline before this turn.
         const baseline = this.baseline[key] ??= this.resumed && typeof step === "number" ? Math.max(0, count - step) : 0;
-        (this.usage ??= {})[key] = Math.max(0, count - baseline);
+        (this.usage ??= { cacheReadIncludedInInput: true })[key] = Math.max(0, count - baseline);
       } else if (typeof step === "number" && this.baseline[key] === undefined) {
-        (this.usage ??= {})[key] = step;
+        (this.usage ??= { cacheReadIncludedInInput: true })[key] = step;
       }
     }
   }
 
-  result(): Pick<TurnResult, "text" | "noReply" | "usage" | "toolCalls"> {
+  result(lane: TurnRequest["lane"]): Pick<TurnResult, "text" | "noReply" | "usage" | "toolCalls"> {
     const messages = [...this.messages.values()];
-    const terminal = messages.at(-1)?.trim();
     return {
       text: messages.filter(Boolean).join("\n\n"),
-      ...(terminal === "NO_REPLY" || terminal === "`NO_REPLY`" ? { noReply: true } : {}),
+      ...(isSilentReply(messages.at(-1), lane) ? { noReply: true } : {}),
       ...(this.usage && { usage: this.usage }),
       toolCalls: this.toolCalls,
     };
@@ -260,7 +283,7 @@ class CodexCliRunner implements OodaRunner {
 
   private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
-    const cfg = settings(this.host.pluginConfig);
+    const cfg = settings(this.host);
     const workspace = this.host.workspace;
     const model = req.model ?? cfg.model;
     const autoApprove = req.autoApproveRunnerPrompts ?? this.host.defaults.autoApproveRunnerPrompts;
@@ -269,7 +292,7 @@ class CodexCliRunner implements OodaRunner {
     const tracker = new TurnTracker(Boolean(nativeHandleId), req.onEvent);
     const result = (aborted: boolean): TurnResult => ({
       runId: req.runId, sessionId: req.sessionId, runner: this.id, model, nativeHandleId: situated ? undefined : nativeHandleId,
-      ...tracker.result(), durationMs: Date.now() - started,
+      ...tracker.result(req.lane), durationMs: Date.now() - started,
       ...(aborted && { aborted: true }),
     });
     if (signal.aborted) return result(true);
@@ -284,7 +307,7 @@ class CodexCliRunner implements OodaRunner {
     let turnRequested = false;
     let interruptSent = false;
     let finished = false;
-    let interruptTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelInterrupt: (() => void) | undefined;
     let settle!: (error?: Error, interrupted?: boolean) => void;
     const completion = new Promise<TurnResult>((resolve, reject) => {
       settle = (error, interrupted) => {
@@ -363,8 +386,8 @@ class CodexCliRunner implements OodaRunner {
 
     const interrupt = () => {
       if (finished) return;
-      if (!turnRequested) return settle();
-      interruptTimer ??= setTimeout(() => settle(), 1_500);
+      if (!turnRequested || cfg.killGraceMs === 0) return settle();
+      cancelInterrupt ??= startTimer(1_500, () => settle());
       if (!threadId || !turnId || interruptSent) return;
       interruptSent = true;
       void peer.request("turn/interrupt", { threadId, turnId }).catch(fail);
@@ -529,7 +552,7 @@ class CodexCliRunner implements OodaRunner {
       finished = true;
       toolAbort.abort();
       signal.removeEventListener("abort", interrupt);
-      clearTimeout(interruptTimer);
+      cancelInterrupt?.();
       try { await peer.close(); } finally {
         if (lockedThreadId) this.activeThreads.delete(lockedThreadId);
       }

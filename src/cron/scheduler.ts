@@ -5,13 +5,15 @@ import { isDeepStrictEqual } from "node:util";
 import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
 import { Cron } from "croner";
 import type { OodaEngine } from "../core/engine.ts";
+import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
-import { isSilentSentinel } from "../core/sentinels.ts";
-import { isDuration, MAX_NODE_TIMER_MS } from "../core/timer.ts";
+import { isSilentReply } from "../core/sentinels.ts";
+import { isDuration, startTimer } from "../core/timer.ts";
 import type { StateDb } from "../store/db.ts";
 import { deadline, runShell } from "../tools/shell.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
-  type CronJob, type CronJobSpec, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
+  type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
+import { cronSessionKey, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
@@ -38,7 +40,6 @@ interface GateReceipt {
   error: string | null;
   durationMs: number;
 }
-export interface CronTestOptions { persistState?: boolean; sampleText?: string }
 interface DeliveryPreview {
   mode: CronJob["deliveryMode"];
   medium: string | null;
@@ -99,17 +100,8 @@ function sameSchedule(a: CronJob, b: CronJob): boolean {
   return a.scheduleKind === b.scheduleKind && a.scheduleExpr === b.scheduleExpr && a.timezone === b.timezone;
 }
 
-export function serializeCronJob(job: CronJob) {
-  return { ...job, deliveryThreadId: job.deliveryThreadTs };
-}
-
 function allowsAnnouncement(job: CronJob, text: string): boolean {
-  return job.deliveryMode === "announce" && Boolean(job.deliveryChannel && text.trim()) &&
-    !isSilentSentinel(text, "NO_REPLY") && !isSilentSentinel(text, "HEARTBEAT_OK");
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return job.deliveryMode === "announce" && Boolean(job.deliveryChannel && text.trim()) && !isSilentReply(text, "cron");
 }
 
 export class CronScheduler {
@@ -117,7 +109,7 @@ export class CronScheduler {
   private readonly operations = new Set<Promise<unknown>>();
   private readonly shutdown = new AbortController();
   private pollTimer?: ReturnType<typeof setInterval>;
-  private heartbeatTimer?: ReturnType<typeof setTimeout>;
+  private cancelHeartbeat?: () => void;
   private readonly bus?: HarnessEventBus;
 
   constructor(
@@ -144,19 +136,17 @@ export class CronScheduler {
 
   start(): void {
     if (!this.cfg.cron.enabled || this.pollTimer) return;
-    this.pollTimer = setInterval(() => this.poll(), this.cfg.cron.pollIntervalMs ?? 5000);
+    this.pollTimer = setInterval(() => this.poll(), this.cfg.cron.pollIntervalMs);
     this.poll();
     const heartbeat = this.cfg.cron.heartbeat;
-    if (heartbeat.enabled && Number.isFinite(heartbeat.everySec) && heartbeat.everySec > 0) {
-      this.scheduleHeartbeat(Date.now() + heartbeat.everySec * 1000);
-    }
+    if (heartbeat.enabled && heartbeat.everySec > 0) this.scheduleHeartbeat(heartbeat.everySec * 1000);
   }
 
   stop(): void {
     clearInterval(this.pollTimer);
-    clearTimeout(this.heartbeatTimer);
+    this.cancelHeartbeat?.();
     this.pollTimer = undefined;
-    this.heartbeatTimer = undefined;
+    this.cancelHeartbeat = undefined;
   }
 
   async drain(): Promise<void> {
@@ -233,7 +223,8 @@ export class CronScheduler {
     return job;
   }
 
-  saveCliJob(input: Partial<CronJobSpec>): CronJob {
+  saveCliJob(patch: CronJobPatch): CronJob {
+    const input = normalizeCronJobPatch(patch);
     if (input.id !== undefined) {
       if (!this.getJob(input.id)) throw new Error(`Cron job not found: ${input.id}`);
       return this.upsertJob({ ...input, id: input.id });
@@ -294,7 +285,7 @@ export class CronScheduler {
           const run = newRun(job.id, now);
           const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
           if (this.db.claimCronSlot(job, run, nextRunAt)) {
-            void this.track(job, undefined, undefined, { run, nextRunAt })
+            void this.track(job, undefined, { run, nextRunAt })
               .catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
           }
         } catch (err) {
@@ -304,11 +295,11 @@ export class CronScheduler {
     }
   }
 
-  private scheduleHeartbeat(due: number): void {
-    this.heartbeatTimer = setTimeout(() => {
-      if (Date.now() < due) return this.scheduleHeartbeat(due);
-      const { file, everySec, targetChannel } = this.cfg.cron.heartbeat;
-      this.scheduleHeartbeat(Date.now() + everySec * 1000);
+  private scheduleHeartbeat(delayMs: number): void {
+    this.cancelHeartbeat = startTimer(delayMs, () => {
+      const { enabled, everySec, targetChannel } = this.cfg.cron.heartbeat;
+      if (!enabled || everySec <= 0) return;
+      this.scheduleHeartbeat(everySec * 1000);
       if (this.runningJobs.has(heartbeatId)) return;
       const now = Date.now();
       const job: CronJob = {
@@ -319,12 +310,12 @@ export class CronScheduler {
         runner: null, model: null, thinking: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now,
         lastRunAt: null, nextRunAt: null, lastStatus: null, lastError: null,
       };
-      void this.track(job, undefined, file).catch((err: unknown) => console.error("[heartbeat]", err));
-    }, Math.min(Math.max(1, due - Date.now()), MAX_NODE_TIMER_MS));
+      void this.track(job).catch((err: unknown) => console.error("[heartbeat]", err));
+    });
   }
 
-  private track(job: CronJob, principal?: Principal, heartbeatFile?: string, slot?: ClaimedSlot): Promise<RunResult> {
-    return this.trackOperation(this.execute(job, principal, heartbeatFile, slot));
+  private track(job: CronJob, principal?: Principal, slot?: ClaimedSlot): Promise<RunResult> {
+    return this.trackOperation(this.execute(job, principal, slot));
   }
 
   private trackOperation<T>(promise: Promise<T>): Promise<T> {
@@ -333,11 +324,16 @@ export class CronScheduler {
     return promise;
   }
 
-  private async execute(job: CronJob, principal?: Principal, heartbeatFile = "HEARTBEAT.md", slot?: ClaimedSlot): Promise<RunResult> {
+  private async execute(job: CronJob, principal?: Principal, slot?: ClaimedSlot): Promise<RunResult> {
     if (this.runningJobs.has(job.id)) throw new Error(`Cron job is already running: ${job.id}`);
     this.runningJobs.add(job.id);
     try {
       const run = slot?.run ?? newRun(job.id);
+      if (job.triggerScript != null) {
+        run.triggerFired = null;
+        run.triggerStateUpdated = false;
+        run.triggerState = job.triggerState ?? null;
+      }
       if (!slot) this.db.recordCronRun(run); // Manual runs and heartbeat do not consume a persisted slot.
       const isolatedKey = job.sessionTarget === "isolated" ? `cron:${job.id}:${run.id}` : undefined;
       try {
@@ -348,6 +344,7 @@ export class CronScheduler {
         if (gate.hasTrigger) {
           run.triggerFired = gate.error === null ? gate.fire : null;
           run.triggerStateUpdated = gate.stateWritten;
+          run.triggerState = gate.stateWritten ? gate.stateAfter : gate.stateBefore;
         }
         if (gate.error !== null) run.error = `Trigger error (${gate.fire ? "fail-open" : "fail-closed"}): ${gate.error}`;
         if (!gate.fire) {
@@ -356,11 +353,12 @@ export class CronScheduler {
         } else if (job.payloadKind === "command") {
           const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
           try {
-            const { stdout, stderr, exitCode, signal } = await runShell(job.payloadText, this.cfg.agent.workspace, timer.signal,
-              { killGraceMs: this.cfg.tools.killGraceMs });
+            const maxOutputChars = this.cfg.cron.commandMaxOutputChars;
+            const { stdout, stderr, output: combined, exitCode, signal } = await runShell(job.payloadText,
+              this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs });
             this.shutdown.signal.throwIfAborted();
             run.command = { stdout, stderr, exitCode, signal };
-            output = [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
+            output = maxOutputChars ? combined.trimEnd() : [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
             run.summary = output || null;
             if (timer.timedOut()) commandError = (timer.signal.reason as Error).message;
             else if (exitCode !== 0) {
@@ -371,7 +369,7 @@ export class CronScheduler {
           }
         } else {
           const payload = job.payloadKind === "heartbeat"
-            ? job.payloadText || await this.readHeartbeat(heartbeatFile) : job.payloadText;
+            ? job.payloadText || await this.readHeartbeat() : job.payloadText;
           if (!payload && !gate.hasTrigger) {
             run.status = "skipped";
             run.summary = "No heartbeat instructions";
@@ -379,9 +377,8 @@ export class CronScheduler {
             const note = gate.error !== null ? `[Trigger error — fail-open]\n${gate.error}`
               : gate.message ? `[Trigger wake reason]\n${gate.message}` : "";
             const prompt = [payload, note].filter(Boolean).join("\n\n");
-            const target = job.sessionTarget;
-            const sessionKey = isolatedKey ??
-              (target === "main" ? `cron:${job.id}:main` : this.db.getSessionById(target)?.sessionKey ?? target);
+            const sessionKey = isolatedKey ?? (job.sessionTarget === "main" ? cronSessionKey(job)
+              : this.db.getSessionById(job.sessionTarget)?.sessionKey ?? cronSessionKey(job));
             const source: Principal = principal ?? {
               medium: job.payloadKind === "heartbeat" ? "heartbeat" : "cron",
               userId: job.createdBy ?? undefined, chatType: "internal",
@@ -420,11 +417,6 @@ export class CronScheduler {
       const skip = next != null && next <= run.endedAt
         ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
       this.db.finishCronRun(run, job, skip);
-      if (job.triggerScript != null) {
-        run.triggerFired ??= null;
-        run.triggerStateUpdated ??= false;
-        run.triggerState = this.getJob(job.id)?.triggerState ?? null;
-      }
       if (isolatedKey && run.sessionId) {
         this.bus?.emit("session.ephemeralEnded", { sessionId: run.sessionId, sessionKey: isolatedKey, lane: "cron" });
       }
@@ -442,7 +434,7 @@ export class CronScheduler {
     if (job.triggerScript == null) return gate;
     try {
       const result = await runTrigger(job.triggerScript, { state: stateBefore ?? {}, jobId: job.id, now: Date.now() },
-        this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec ?? 60, this.shutdown.signal, this.cfg.tools.killGraceMs);
+        this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec, this.shutdown.signal, this.cfg.tools.killGraceMs);
       this.shutdown.signal.throwIfAborted();
       gate.fire = result.fire;
       gate.message = result.message ?? null;
@@ -460,10 +452,10 @@ export class CronScheduler {
     return gate;
   }
 
-  private async readHeartbeat(file: string): Promise<string> {
+  private async readHeartbeat(): Promise<string> {
     let text: string;
     try {
-      text = await readFile(resolve(this.cfg.agent.workspace, file), "utf8");
+      text = await readFile(resolve(this.cfg.agent.workspace, this.cfg.cron.heartbeat.file), "utf8");
     } catch (err) {
       if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") return "";
       throw err;

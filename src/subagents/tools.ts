@@ -23,7 +23,7 @@ function tool<T extends TObject>(
 }
 
 const text = Type.String({ minLength: 1 });
-const limit = Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }));
+const limit = Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
 const targetFields = { sessionId: Type.Optional(text), sessionKey: Type.Optional(text) };
 const nullableText = Type.Union([Type.String(), Type.Null()]);
 export const orchestratorResolutionSchema = Type.Enum(orchestratorResolutions, { default: "dismissed" });
@@ -34,14 +34,13 @@ const childRef = { runId: text, childSessionId: text, status };
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
-  parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()), interruptedByShutdown: Type.Optional(Type.Boolean()),
+  parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()),
   parentAccountId: Type.Optional(nullableText),
-  wakeNotified: Type.Optional(Type.Boolean()),
   unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
 const childRecord = Type.Object({
   ...childRef, parentSessionId: text, label: Type.String(), task: Type.String(), runner: text, model: nullableText,
-  medium: nullableText, channelId: nullableText, threadId: nullableText, cardMessageId: nullableText,
+  medium: nullableText, accountId: Type.Optional(nullableText), channelId: nullableText, threadId: nullableText, cardMessageId: nullableText,
   startedAt: Type.Number(), endedAt: Type.Union([Type.Number(), Type.Null()]),
   resultText: nullableText, error: nullableText, telemetry: Type.Optional(childTelemetry),
   resolution: Type.Optional(Type.Union([orchestratorResolutionSchema, Type.Null()])),
@@ -113,8 +112,6 @@ export function createSubagentAndSessionTools(
       backend: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
-      if (!cfg.subagents.enabled) return fail("Subagents are disabled");
-      if (!params.task.trim()) return fail("task is required");
       const { runId, childSessionId, status } = subagents.spawn({ ...params, parentSessionId: ctx.sessionId, principal: ctx.principal });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
@@ -166,7 +163,7 @@ export function createSubagentAndSessionTools(
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
-      const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? 50 })?.events ?? [];
+      const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? cfg.subagents.historyDefaultLimit ?? 50 })?.events ?? [];
       return result({ sessionId: session.sessionId, entries: events });
     }),
     tool("sessions_send", "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
@@ -199,11 +196,10 @@ export function createSubagentAndSessionTools(
       async (params, ctx) => {
         const session = target(params, ctx);
         if (!session) return fail("Session not found");
-        const child = session.parentSessionId ? subagents.list(session.parentSessionId)
-          .find((run) => run.childSessionId === session.sessionId) : undefined;
+        const child = session.parentSessionId ? db.getChildRunBySession(session.sessionId) : null;
         const backend = child?.runner ?? cfg.runtime.backend;
         return result({ session, backend, model: child?.model ?? cfg.runtime.model,
-          running: engine.isRunning(session.sessionId), childCount: subagents.list(session.sessionId).length });
+          running: engine.isRunning(session.sessionId), childCount: db.countChildStatuses(session.sessionId).reduce((n, { count }) => n + count, 0) });
       }),
   ];
 }

@@ -6,12 +6,18 @@ import http from "node:http";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { parseArgs } from "node:util";
-import { applyConfigPreset, configPresets, loadConfig, thinkingLevels } from "./config.ts";
+import { applyConfigPreset, configPresets, loadConfig, stateDbPath, thinkingLevels } from "./config.ts";
+import { errorMessage } from "./core/errors.ts";
 import { isDuration } from "./core/timer.ts";
-import { serializeCronJob } from "./cron/scheduler.ts";
+import { readCronJobs } from "./cron/read.ts";
+import { parseCronJobPatch, serializeCronJob, type CronJobPatch } from "./cron/schema.ts";
 import { OodaDaemon } from "./daemon.ts";
 import { StateDb } from "./store/db.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, orchestratorResolutions, type CronJobSpec, type TurnResult } from "./types.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, orchestratorResolutions, type TurnResult } from "./types.ts";
+
+function printJson(value: unknown, pretty = true): void {
+  console.log(JSON.stringify(value, null, pretty ? 2 : undefined));
+}
 
 async function unixRequest<T>(socketPath: string | null, endpoint: string, body?: object): Promise<T | undefined> {
   if (!socketPath) return undefined;
@@ -53,7 +59,7 @@ function checkBin(cmd: string): string | null {
 async function cmdDoctor(configPathArg?: string, permissions = false): Promise<void> {
   const { config, configPath } = loadConfig(configPathArg);
   if (permissions) {
-    console.log(JSON.stringify(config.permissions, null, 2));
+    printJson(config.permissions);
     return;
   }
   const report = {
@@ -81,7 +87,7 @@ async function cmdDoctor(configPathArg?: string, permissions = false): Promise<v
     anthropicKeySet: Boolean(process.env.ANTHROPIC_API_KEY),
     geminiKeySet: Boolean(process.env.GEMINI_API_KEY),
   };
-  console.log(JSON.stringify(report, null, 2));
+  printJson(report);
 }
 
 async function cmdStatus(configPathArg?: string): Promise<void> {
@@ -92,7 +98,7 @@ async function cmdStatus(configPathArg?: string): Promise<void> {
   }
   const local = await unixRequest(config.api.socketPath, "/status");
   if (local !== undefined) {
-    console.log(JSON.stringify(local, null, 2));
+    printJson(local);
     return;
   }
   const url = `http://${config.api.host}:${config.api.port}/status`;
@@ -104,7 +110,7 @@ async function cmdStatus(configPathArg?: string): Promise<void> {
     console.error(`HTTP ${res.status}: ${text}`);
     process.exit(1);
   }
-  console.log(JSON.stringify(JSON.parse(text), null, 2));
+  printJson(JSON.parse(text));
 }
 
 async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
@@ -133,7 +139,7 @@ async function cmdChat(args: string[], configPathArg?: string): Promise<void> {
     sessionKey, lane: "cli", prompt, userId, runner, model, thinkingLevel, timeoutSec,
   }) : undefined;
   const print = (result: TurnResult) => {
-    if (values.json) console.log(JSON.stringify(result));
+    if (values.json) printJson(result, false);
     else if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
   };
   if (remote) return print(remote);
@@ -183,27 +189,27 @@ async function cmdLedger([sub = "list", ...args]: string[], configPathArg?: stri
   const resolution = cliChoice("resolution", typeof values.resolution === "string" ? values.resolution : undefined,
     orchestratorResolutions) ?? "dismissed";
   const note = typeof values.note === "string" ? values.note : undefined;
-  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
   const endpoint = sub === "clear" ? "/v1/ledger/resolve" : sub === "sweep" ? "/v1/ledger/sweep"
     : `/v1/ledger${unresolvedOnly ? "?unresolved=1" : ""}`;
   if (config.api.enabled) {
     const remote = await unixRequest(config.api.socketPath, endpoint,
       sub === "clear" ? { runId, resolution, note } : sub === "sweep" ? {} : undefined);
-    if (remote !== undefined) return print(remote);
+    if (remote !== undefined) return printJson(remote);
   }
   if (sub === "sweep") throw new Error("Ledger sweep requires a running daemon with a Unix socket");
-  const dbPath = path.join(config.agent.stateDir, "ooda.db");
+  const dbPath = stateDbPath(config);
   if (sub === "list") {
-    return print({ entries: fs.existsSync(dbPath) ? StateDb.readOrchestratorLedger(dbPath, { unresolvedOnly }) : [] });
+    return printJson({ entries: fs.existsSync(dbPath) ? StateDb.readOrchestratorLedger(dbPath, { unresolvedOnly }) : [] });
   }
   if (!fs.existsSync(dbPath)) throw new Error(`Run not found: ${runId}`);
-  const db = new StateDb(dbPath);
+  const db = new StateDb(dbPath, undefined, { deferMigrate: true });
   try {
     const release = db.acquireDaemonLock();
     try {
-      const entry = db.resolveChildRun(runId, resolution, note);
-      if (!entry) throw new Error(`Run not found: ${runId}`);
-      print({ resolved: true, runId, resolution, note: entry.resolutionNote });
+      db.migrate();
+      const receipt = db.resolveLedgerEntry(runId, resolution, note);
+      if (!receipt) throw new Error(`Run not found: ${runId}`);
+      printJson(receipt);
     } finally { release(); }
   } finally { db.close(); }
 }
@@ -218,7 +224,9 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const edit = editing ? parseArgs({ ...parser, options: {
     name: string, kind: string, expr: string, "payload-kind": string, payload: string,
       delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
-      "trigger-script": string, "trigger-on-error": string,
+    trigger: string, "trigger-script": string, "trigger-on-error": string, "timeout-sec": string,
+    timezone: string, "session-target": string, runner: string, model: string,
+    enabled: { type: "boolean" }, disabled: { type: "boolean" },
   } }) : undefined;
   const test = sub === "test" ? parseArgs({ ...parser, options: {
     "persist-state": { type: "boolean" }, "sample-text": string,
@@ -230,41 +238,43 @@ async function cmdCron(args: string[], configPathArg?: string): Promise<void> {
   const [jobId] = positionals;
   const testOptions = { persistState: test?.values["persist-state"], sampleText: test?.values["sample-text"] };
   const values = edit?.values;
-  const job: Partial<CronJobSpec> | undefined = values ? {
+  if (values?.enabled && values.disabled) throw new Error("Use only one of --enabled and --disabled");
+  const timeout = values?.["timeout-sec"];
+  const nullable = (value: string | undefined) => value === "null" ? null : value;
+  const job: CronJobPatch | undefined = values ? parseCronJobPatch({
     id: jobId, name: values.name, scheduleKind: cliChoice("kind", values.kind, cronScheduleKinds), scheduleExpr: values.expr,
     payloadKind: cliChoice("payload-kind", values["payload-kind"], cronPayloadKinds), payloadText: values.payload,
-    deliveryMode: cliChoice("delivery", values.delivery, cronDeliveryModes), deliveryMedium: values.medium,
-    deliveryChannel: values.channel, deliveryThreadTs: values["thread-id"] ?? values["thread-ts"],
-    triggerScript: values["trigger-script"], triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
+    deliveryMode: cliChoice("delivery", values.delivery, cronDeliveryModes), deliveryMedium: nullable(values.medium),
+    deliveryChannel: nullable(values.channel), deliveryThreadId: nullable(values["thread-id"]), deliveryThreadTs: nullable(values["thread-ts"]),
+    trigger: nullable(values.trigger), triggerScript: nullable(values["trigger-script"]),
+    triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
+    timeoutSec: timeout === "null" ? null : timeout === undefined ? undefined : timeout.trim() ? Number(timeout) : NaN,
+    enabled: values.disabled ? false : values.enabled, timezone: values.timezone, sessionTarget: values["session-target"],
+    runner: nullable(values.runner), model: nullable(values.model),
     thinking: values.thinking === "null" ? null : cliChoice("thinking", values.thinking, thinkingLevels),
     createdBy: sub === "add" ? process.env.USER ?? "cli" : undefined,
-  } : undefined;
+  }) : undefined;
   const { config, configPath } = loadConfig(configPathArg);
-  const print = (value: unknown) => console.log(JSON.stringify(value, null, 2));
   if (config.api.enabled) {
     const path = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run"
       : sub === "test" ? `/v1/cron/${encodeURIComponent(jobId)}/test` : "/v1/cron";
     const remote = await unixRequest(config.api.socketPath, path,
       job ?? (sub === "run" ? { jobId } : sub === "test" ? testOptions : undefined));
-    if (remote !== undefined) return print(remote);
+    if (remote !== undefined) return printJson(remote);
   }
+  if (sub === "list") return printJson(readCronJobs(stateDbPath(config)).map(serializeCronJob));
+  if (sub === "test" && !fs.existsSync(stateDbPath(config))) throw new Error(`Cron job not found: ${jobId}`);
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {
-    if (sub === "list") {
-      return print(daemon.cron.listJobs(true).map(serializeCronJob));
-    }
-    if (job) {
-      const release = daemon.db.acquireDaemonLock();
-      try { return print(serializeCronJob(daemon.cron.saveCliJob(job))); }
-      finally { release(); }
-    }
     if (sub === "run") {
       await daemon.start();
-      return print(await daemon.cron.runNow(jobId));
+      return printJson(await daemon.cron.runNow(jobId));
     }
-    // Do not boot services, plugins, or the scheduler just to evaluate a gate offline.
-    if (sub === "test") return print(await daemon.cron.testJob(jobId, testOptions));
-    throw new Error(`Unknown cron subcommand: ${sub}`);
+    const release = job || testOptions.persistState ? daemon.db.acquireDaemonLock() : undefined;
+    try {
+      if (release) daemon.db.migrate();
+      return printJson(job ? serializeCronJob(daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
+    } finally { release?.(); }
   } finally {
     await daemon.stop();
   }
@@ -280,7 +290,7 @@ function cmdBackup(destPath: string | undefined, configPathArg?: string): void {
   const temp = fs.mkdtempSync(path.join(path.dirname(dest), ".ooda-backup-"));
   try {
     const snapshot = path.join(temp, "snapshot.db");
-    const db = new DatabaseSync(path.join(config.agent.stateDir, "ooda.db"), { readOnly: true });
+    const db = new DatabaseSync(stateDbPath(config), { readOnly: true });
     try {
       db.exec("PRAGMA busy_timeout = 5000");
       db.prepare("VACUUM INTO ?").run(snapshot);
@@ -354,7 +364,8 @@ Commands:
   ooda chat|ask|agent [options] <prompt>  Send a message to OODA
     --message <prompt> (alias --prompt), --thinking <level>, --user <id>
     --session <key> or --new, --runner <id>, --model <id>, --json, --timeout <sec> (0 = no turn timeout)
-  ooda cron list|add|update|run [...]    Manage cron jobs (add/update: --thinking <level|null>)
+  ooda cron list|add|update|run [...]    Manage cron jobs
+    --timeout-sec <seconds|null>, --trigger <script|null>, --thread-id <id>, --thinking <level|null>
   ooda cron test <id> [--persist-state] [--sample-text <text>]  Test a gate and preview delivery
   ooda ledger list [--unresolved]       List orchestrator runs
   ooda ledger clear <runId> [--resolution dismissed|resolved|retried] [--note <text>]
@@ -365,6 +376,6 @@ Commands:
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : String(err));
+  console.error(errorMessage(err));
   process.exit(1);
 });

@@ -4,6 +4,8 @@ import type { CanonicalEvent, ConversationRecord, SessionRecord, TurnLane } from
 
 export type Row = Record<string, SQLOutputValue>;
 
+export const sqlLimit = (n = 0): number => n > 0 ? n : -1;
+
 // Sequence is an append cursor; parent links define the selected history.
 export const ACTIVE_BRANCH = `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth) AS (
   SELECT event_id, parent_event_id, seq, 0 FROM events WHERE session_id = ? AND event_id = ?
@@ -102,5 +104,5 @@ export function listSessions(db: DatabaseSync, opts: { limit?: number; lane?: Tu
   return db.prepare(`SELECT s.* FROM sessions s JOIN conversations c USING (conversation_id)
     WHERE (?1 IS NULL OR s.lane = ?1) AND (?2 IS NULL OR c.medium = ?2)
     ORDER BY s.updated_at DESC, s.session_id LIMIT ?3`)
-    .all({ "?1": opts.lane ?? null, "?2": opts.medium ?? null, "?3": opts.limit ?? -1 }).map(mapSession);
+    .all({ "?1": opts.lane ?? null, "?2": opts.medium ?? null, "?3": sqlLimit(opts.limit) }).map(mapSession);
 }

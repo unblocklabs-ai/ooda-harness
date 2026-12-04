@@ -3,7 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
 import { access, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -15,13 +15,29 @@ import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { StateDb } from "../src/store/db.ts";
 
 const exec = promisify(execFile);
-const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
+const cliEntry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
+const daemonEntry = fileURLToPath(new URL("../src/main.ts", import.meta.url));
 const pluginId = "fixture-medium";
 const principal = { medium: "fixture", channelId: "room", chatType: "channel", userId: "user" } as const;
 
-test("compiled init-config writes schema-valid fleet presets", async (t) => {
+function unixPost(socketPath: string, path: string, input: object) {
+  return new Promise<{ status?: number; body: string }>((resolve, reject) => {
+    const req = request({ socketPath, path, method: "POST", headers: { "content-type": "application/json" } }, async (res) => {
+      try {
+        let body = "";
+        for await (const chunk of res.setEncoding("utf8")) body += chunk;
+        resolve({ status: res.statusCode, body });
+      } catch (err) { reject(err); }
+    });
+    req.once("error", reject);
+    req.end(JSON.stringify(input));
+  });
+}
+
+test("init-config writes schema-valid fleet presets", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "ooda-config-presets-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "init-config", ...args], { cwd: root });
@@ -31,7 +47,7 @@ test("compiled init-config writes schema-valid fleet presets", async (t) => {
       recall: { scope: "audience", scopeByChatType: { direct: "all", internal: "all", channel: "audience" } },
       slack: undefined,
     },
-    { name: "solo-ea", recall: { scope: "all" }, slack: { dmPolicy: "open", groupPolicy: "disabled" } },
+    { name: "solo-ea", recall: { scope: "all" }, slack: { dmPolicy: "allowlist", groupPolicy: "disabled" } },
     {
       name: "team-channel", recall: { scope: "audience" },
       slack: { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true },
@@ -62,7 +78,7 @@ test("compiled init-config writes schema-valid fleet presets", async (t) => {
   }
 });
 
-test("compiled init-config preserves the example without a preset and refuses invalid names or overwrites", async (t) => {
+test("init-config preserves the example without a preset and refuses invalid names or overwrites", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "ooda-init-config-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "init-config", ...args], { cwd: root });
@@ -223,7 +239,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
               ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
-              : details ? JSON.stringify(details) : req.prompt === 'silent' ? 'NO_REPLY' : req.prompt === 'queued user prompt' ? 'Codex B reply' :
+              : details ? JSON.stringify(details) : req.prompt === 'silent' ? String.fromCharCode(96) + 'NO_REPLY' + String.fromCharCode(96) : req.prompt === 'queued user prompt' ? 'Codex B reply' :
               [req.prompt, ...req.wakeContextBlocks, req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|');
             const toolCalls = req.prompt === 'queued user prompt' ? Array.from({length: 6}, (_, n) => ({
               toolCallId: 'call-' + n, toolName: 'codex_lookup', args: { never: 'raw-tool-arguments' },
@@ -276,7 +292,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   return { cfg, configPath };
 }
 
-test("compiled chat aliases preserve flags across Unix, HTTP, and local turns", async (t) => {
+test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t) => {
   const { cfg, configPath } = await fixture(t);
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
@@ -516,6 +532,52 @@ test("SDK host binds delegated tool authority to the exact committed ingress and
   assert.equal((await daemon.tools.execute("fixture_closed_run", { runId: result.runId }, ctx)).isError, true);
 });
 
+test("a denied committed ingress is rejected once and cannot replay after restart", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath, localOnly: true });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const input = { sessionKey: "fixture:denied", principal, prompt: "Do not run", eventKey: "denied" };
+  const { eventId: ingressEventId, sessionId } = daemon.engine.commitIngress(input);
+  assert.ok(ingressEventId);
+  const dispatch = () => daemon.engine.dispatchTurn({ ...input, sessionId, ingressEventId });
+  cfg.permissions.deny = [principal.userId];
+  await assert.rejects(dispatch(), /Turn denied by permissions.deny/);
+  assert.equal((await dispatch()).noReply, true, "duplicate dispatch should not send a second failure");
+  await daemon.stop();
+
+  const restarted = new OodaDaemon(cfg, { configPath, localOnly: true });
+  t.after(() => restarted.stop());
+  await restarted.start();
+  assert.deepEqual(restarted.db.listPendingIngress(principal.medium), []);
+  const db = new DatabaseSync(restarted.db.dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT status FROM ingress_dispatches WHERE event_id = ?").get(ingressEventId)?.status, "settled");
+  } finally { db.close(); }
+});
+
+test("committed ingress with a missing runner can replay after restart", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const boot = async () => {
+    const daemon = new OodaDaemon(cfg, { configPath, localOnly: true });
+    t.after(() => daemon.stop());
+    await daemon.start();
+    return daemon;
+  };
+  const first = await boot();
+  const input = { sessionKey: "fixture:missing-runner", principal, prompt: "Replay me", eventKey: "missing-runner" };
+  const { eventId: ingressEventId, sessionId } = first.engine.commitIngress(input);
+  assert.ok(ingressEventId);
+  const dispatch = { ...input, sessionId, ingressEventId };
+  await assert.rejects(first.engine.dispatchTurn({ ...dispatch, runner: "missing" }), /No runner registered: missing/);
+  await first.stop();
+
+  const restarted = await boot();
+  assert.deepEqual(restarted.db.listPendingIngress(principal.medium).map(({ eventId }) => eventId), [ingressEventId]);
+  assert.match((await restarted.engine.dispatchTurn(dispatch)).text, /^Replay me\|/);
+  assert.deepEqual(restarted.db.listPendingIngress(principal.medium), []);
+});
+
 test("native handle recovery retries only typed failures before a turn has done work", async (t) => {
   const { cfg, configPath } = await fixture(t);
   const daemon = new OodaDaemon(cfg, { configPath, localOnly: true });
@@ -587,21 +649,28 @@ test("daemon reclaims a crashed socket and stale PID, fences a second owner, and
 
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
-  const commit = (eventKey: string) => daemon.engine.commitIngress({
-    eventKey, sessionKey: "recover:fixture", principal, prompt: eventKey, recoveryMeta: { upstream: eventKey },
-  });
-  const dispatched = commit("already attempted");
-  const queued = commit("queued across reboot");
+  const { dispatched, queued } = (() => {
+    const seed = new StateDb(daemon.db.dbPath);
+    try {
+      const commit = (eventKey: string) => seed.commitIngress({
+        eventKey, sessionKey: "recover:fixture", principal, prompt: eventKey, recoveryMeta: { upstream: eventKey },
+      });
+      const dispatched = commit("already attempted");
+      const queued = commit("queued across reboot");
+      assert.ok(dispatched.eventId && queued.eventId);
+      assert.equal(seed.claimIngressDispatch(dispatched.eventId, "lost-run"), true);
+      seed.recordCronRun({ id: "lost-cron", jobId: "job", startedAt: 1, endedAt: null, status: "running",
+        summary: null, error: null, sessionId: null });
+      const childSession = seed.ensureSession({ sessionKey: "subagent:lost", principal, lane: "subagent" }, queued.sessionId);
+      seed.upsertChildRun({ runId: "lost-child", childSessionId: childSession.sessionId, parentSessionId: queued.sessionId,
+        startedAt: 1, endedAt: null, status: "running", resultText: null, error: null, label: "child", task: "task",
+        runner: cfg.runtime.backend, model: null, medium: null, channelId: null, threadId: null, cardMessageId: null });
+      seed.recordOutboundIntent({ operationId: "lost-send", sessionId: queued.sessionId,
+        medium: principal.medium, target: { channelId: principal.channelId }, status: "in_flight" });
+      return { dispatched, queued };
+    } finally { seed.close(); }
+  })();
   assert.ok(dispatched.eventId && queued.eventId);
-  assert.equal(daemon.db.claimIngressDispatch(dispatched.eventId, "lost-run"), true);
-  daemon.db.recordCronRun({ id: "lost-cron", jobId: "job", startedAt: 1, endedAt: null, status: "running",
-    summary: null, error: null, sessionId: null });
-  const childSession = daemon.db.ensureSession({ sessionKey: "subagent:lost", principal, lane: "subagent" }, queued.sessionId);
-  daemon.db.upsertChildRun({ runId: "lost-child", childSessionId: childSession.sessionId, parentSessionId: queued.sessionId,
-    startedAt: 1, endedAt: null, status: "running", resultText: null, error: null, label: "child", task: "task",
-    runner: cfg.runtime.backend, model: null, medium: null, channelId: null, threadId: null, cardMessageId: null });
-  daemon.db.recordOutboundIntent({ operationId: "lost-send", sessionId: queued.sessionId,
-    medium: principal.medium, target: { channelId: principal.channelId }, status: "in_flight" });
   const { apiPort, apiSocket } = await daemon.start();
   assert.equal(apiSocket, socket);
   assert.equal((await stat(socket)).mode & 0o777, 0o600);
@@ -685,7 +754,6 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
       assert.equal(before?.error, "changed plans");
     } else if (mode !== "hard crash") {
       assert.equal(before?.status, "interrupted");
-      assert.equal(before?.telemetry?.interruptedByShutdown, true);
       assert.equal(before?.remindCount, 0);
     }
     await recovered.start();
@@ -731,7 +799,7 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
   });
 });
 
-test("compiled ledger commands use Unix IPC and the ledger API also serves authenticated HTTP", { timeout: 12_000 }, async (t) => {
+test("ledger commands use Unix IPC and the ledger API also serves authenticated HTTP", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   cfg.cron.enabled = false;
   Object.assign(cfg.subagents.ledger, { sweepIntervalSec: 0, remindCooldownSec: 0, maxRemindersPerRun: 0 });
@@ -746,10 +814,15 @@ test("compiled ledger commands use Unix IPC and the ledger API also serves authe
   const parent = await daemon.engine.runTurn({ sessionKey: "fixture:ledger", principal: origin, prompt: "User request" });
   const { runId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
     task: "Complete without an immediate wake", isOrchestrator: true });
+  const worker = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin, task: "Ordinary worker" });
   await daemon.subagents.settleSession(parent.sessionId);
   assert.equal(daemon.db.getChildRun(runId)?.status, "completed");
+  assert.equal(daemon.db.getChildRun(worker.runId)?.status, "completed");
   const statusUrl = `http://127.0.0.1:${apiPort}`;
   const authorization = { authorization: `Bearer ${cfg.api.token}` };
+  const sessions = await fetch(`${statusUrl}/v1/sessions?limit=0`, { headers: authorization });
+  assert.equal(sessions.status, 200);
+  assert.ok((await sessions.json()).sessions.some(({ sessionId }: { sessionId: string }) => sessionId === parent.sessionId));
   assert.equal((await fetch(`${statusUrl}/v1/ledger`)).status, 401);
   const httpList = await fetch(`${statusUrl}/v1/ledger?unresolved=1`, { headers: authorization });
   assert.equal(httpList.status, 200);
@@ -757,6 +830,10 @@ test("compiled ledger commands use Unix IPC and the ledger API also serves authe
   const invalid = await fetch(`${statusUrl}/v1/ledger/resolve`, { method: "POST", headers: { ...authorization, "content-type": "application/json" },
     body: JSON.stringify({ runId, resolution: "invalid" }) });
   assert.equal(invalid.status, 400);
+  const workerResolution = await fetch(`${statusUrl}/v1/ledger/resolve`, { method: "POST",
+    headers: { ...authorization, "content-type": "application/json" }, body: JSON.stringify({ runId: worker.runId, resolution: "dismissed" }) });
+  assert.equal(workerResolution.status, 404);
+  await assert.rejects(cli("ledger", "clear", worker.runId), /HTTP 404.*run_not_found/);
   assert.equal((await cli("status")).unresolvedOrchestrators, 1);
   assert.deepEqual((await cli("ledger", "list", "--unresolved")).entries.map(({ runId }: { runId: string }) => runId), [runId]);
   const sweep = await cli("ledger", "sweep");
@@ -773,6 +850,11 @@ test("compiled ledger commands use Unix IPC and the ledger API also serves authe
   await daemon.stop();
   await writeFile(configPath, JSON.stringify(cfg));
   assert.equal((await cli("ledger", "list")).entries[0]?.resolution, "dismissed");
+  await assert.rejects(cli("ledger", "clear", worker.runId), /Run not found/);
+  const db = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
+  try { assert.equal(db.prepare("SELECT resolution FROM child_runs WHERE run_id = ?").get(worker.runId)?.resolution, null); }
+  finally { db.close(); }
+  assert.deepEqual(await cli("ledger", "clear", runId), { resolved: true, runId, resolution: "dismissed", note: null });
   await assert.rejects(cli("ledger", "sweep"), /requires a running daemon/);
 });
 
@@ -783,6 +865,7 @@ test("daemon starts the periodic ledger sweeper and skips archived parents", { t
   cfg.api.enabled = false;
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
+  await daemon.start();
   const parent = daemon.db.ensureSession({ sessionKey: "fixture:periodic", principal });
   const archived = daemon.db.ensureSession({ sessionKey: "fixture:archived", principal });
   const spawn = (parentSessionId: string) => daemon.subagents.spawn({
@@ -791,7 +874,6 @@ test("daemon starts the periodic ledger sweeper and skips archived parents", { t
   const raw = new DatabaseSync(daemon.db.dbPath);
   try { raw.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(archived.sessionId); }
   finally { raw.close(); }
-  await daemon.start();
   const inactive = spawn(archived.sessionId);
   const seen = new Promise<void>((resolve) => {
     daemon.bus.on("transcript.committed", (event) => {
@@ -822,14 +904,14 @@ test("Unix API creates a private socket directory and closes on socket chmod fai
   await assert.rejects(access(join(cfg.agent.stateDir, "ooda.lock")), { code: "ENOENT" });
 });
 
-test("compiled CLI uses resident Unix IPC and backs up its live database", { timeout: 15_000 }, async (t) => {
+test("CLI uses resident Unix IPC and backs up its live database", { timeout: 15_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   cfg.api.port = -1;
   await writeFile(configPath, JSON.stringify(cfg));
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
   await daemon.start();
-  const cli = (...args: string[]) => exec(process.execPath, ["dist/cli.js", "--config", configPath, ...args]);
+  const cli = (...args: string[]) => exec(process.execPath, [cliEntry, "--config", configPath, ...args]);
   assert.equal(JSON.parse((await cli("status")).stdout).toolsRegistered, daemon.tools.list().length);
   assert.equal((await cli("chat", "--session", "cli:ipc", "IPC turn")).stdout.trim(), "IPC turn|plain");
   const session = daemon.transcripts.getSessionByKey("cli:ipc");
@@ -856,10 +938,11 @@ test("compiled CLI uses resident Unix IPC and backs up its live database", { tim
   await assert.rejects(cli("cron", "add", "--kind", "hourly", "--payload", "test"), /--kind must be one of/);
   const disabledPath = join(cfg.agent.workspace, "disabled.json");
   await writeFile(disabledPath, JSON.stringify({ ...cfg, api: { ...cfg.api, enabled: false } }));
-  const disabled = (...args: string[]) => exec(process.execPath, ["dist/cli.js", "--config", disabledPath, ...args]);
+  const disabled = (...args: string[]) => exec(process.execPath, [cliEntry, "--config", disabledPath, ...args]);
   assert.equal((await disabled("status")).stdout.trim(), "API disabled");
   await assert.rejects(disabled("chat", "must not reach the listening socket"), /Daemon already running/);
   await assert.rejects(disabled("cron", "run", job.id), /Daemon already running/);
+  await assert.rejects(disabled("cron", "test", job.id, "--persist-state"), /Daemon already running/);
   const dest = join(cfg.agent.workspace, "live-backup.db");
   await cli("backup", dest);
   const snapshot = new DatabaseSync(dest, { readOnly: true });
@@ -879,7 +962,7 @@ test("compiled CLI uses resident Unix IPC and backs up its live database", { tim
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
-test("compiled cron test uses Unix IPC to preview a destination without model, delivery or run writes", { timeout: 12_000 }, async (t) => {
+test("cron test uses Unix IPC to preview a destination without model, delivery or run writes", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
@@ -888,7 +971,7 @@ test("compiled cron test uses Unix IPC to preview a destination without model, d
     payloadText: "Don't execute", deliveryMode: "announce", deliveryMedium: "fixture", deliveryChannel: "room", deliveryThreadTs: "12.5",
     triggerScript: 'return { fire: false, state: { checked: true } }' });
   const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, ...args])).stdout);
-  const dry = await cli("cron", "test", job.id, "--sample-text", " NO_REPLY ");
+  const dry = await cli("cron", "test", job.id, "--sample-text", " `NO_REPLY` ");
   assert.equal(dry.gate.fire, false);
   assert.equal(dry.gate.stateWritten, false);
   assert.equal(dry.delivery.resolved, true);
@@ -904,12 +987,102 @@ test("compiled cron test uses Unix IPC to preview a destination without model, d
     method: "POST", headers: { authorization: `Bearer ${cfg.api.token}`, "content-type": "application/json" }, body: "{}",
   });
   assert.equal(response.status, 404, "trigger scripts are executable only through the private Unix API");
+  const socketPath = cfg.api.socketPath!;
+  const endpoint = `/v1/cron/${encodeURIComponent(job.id)}/test`;
+  assert.equal((await unixPost(socketPath, endpoint, { persistState: "true" })).status, 400);
+  assert.equal((await unixPost(socketPath, endpoint, { extra: true })).status, 400);
   await assert.rejects(cli("cron", "test", "missing"), /HTTP 404/);
   assert.deepEqual(daemon.cron.listRuns(job.id), []);
   assert.equal(daemon.db.countSessions(), 0);
+
+  const patched = await unixPost(socketPath, "/v1/cron/upsert", {
+    id: job.id, trigger: null, timeoutSec: 0, deliveryThreadId: "api-thread", deliveryThreadTs: "stale",
+    enabled: false, timezone: "UTC", sessionTarget: "main", runner: "fixture-model", model: "fixture", thinking: "low",
+  });
+  assert.equal(patched.status, 200, patched.body);
+  let saved = JSON.parse(patched.body);
+  assert.equal(saved.triggerScript, null);
+  assert.equal(saved.timeoutSec, 0);
+  assert.equal(saved.deliveryThreadId, "api-thread");
+  assert.equal(saved.deliveryThreadTs, "api-thread");
+  assert.equal(saved.enabled, false);
+  assert.equal(saved.timezone, "UTC");
+  assert.equal(saved.sessionTarget, "main");
+  assert.equal(saved.runner, "fixture-model");
+  assert.equal(saved.model, "fixture");
+  assert.equal(saved.thinking, "low");
+
+  await cli("cron", "update", job.id, "--trigger", "return { fire: false }", "--timeout-sec", "6", "--thread-id", "cli-thread");
+  const unchanged = await cli("cron", "update", job.id, "--name", "Renamed");
+  assert.equal(unchanged.triggerScript, "return { fire: false }");
+  assert.equal(unchanged.timeoutSec, 6);
+  saved = await cli("cron", "update", job.id, "--trigger", "null", "--timeout-sec", "0");
+  assert.equal(saved.triggerScript, null);
+  assert.equal(saved.timeoutSec, 0);
+  assert.equal(saved.deliveryThreadId, "cli-thread");
+  assert.equal(saved.deliveryThreadTs, "cli-thread");
+  saved = await cli("cron", "update", job.id, "--trigger-script", "null", "--thread-ts", "null");
+  assert.equal(saved.triggerScript, null);
+  assert.equal(saved.deliveryThreadId, null);
 });
 
-test("compiled daemon handles fatal errors and a second signal even during startup", { timeout: 12_000 }, async (t) => {
+test("offline cron list neither bootstraps missing state nor migrates an existing database", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, ...args])).stdout);
+  const workspace = join(cfg.agent.workspace, "unused-workspace");
+  await writeFile(configPath, JSON.stringify({ ...cfg, agent: { ...cfg.agent, workspace } }));
+  assert.deepEqual(await cli("cron", "list"), []);
+  assert.equal(fs.existsSync(workspace), false);
+  assert.equal(fs.existsSync(cfg.agent.stateDir), false);
+
+  const saved = await cli("cron", "add", "--payload", "Existing job", "--thread-ts", "12.4", "--thinking", "high");
+  const dbPath = join(cfg.agent.stateDir, "ooda.db");
+  const db = new DatabaseSync(dbPath);
+  try { db.exec("PRAGMA journal_mode = DELETE; ALTER TABLE cron_jobs DROP COLUMN thinking"); }
+  finally { db.close(); }
+  const before = fs.readFileSync(dbPath);
+  assert.deepEqual(await cli("cron", "list"), [{ ...saved, thinking: null }]);
+  assert.deepEqual(fs.readFileSync(dbPath), before);
+  assert.deepEqual(fs.readdirSync(cfg.agent.stateDir), ["ooda.db"]);
+});
+
+test("offline ledger and cron writes leave pre-ledger schema and child rows unchanged under an active lock", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.api.enabled = false;
+  await writeFile(configPath, JSON.stringify(cfg));
+  const filename = join(cfg.agent.stateDir, "ooda.db");
+  const owner = new StateDb(filename);
+  const release = owner.acquireDaemonLock();
+  t.after(() => { try { release(); } finally { owner.close(); } });
+  const parent = owner.ensureSession({ sessionKey: "fixture:legacy-parent", principal });
+  const child = owner.ensureSession({ sessionKey: "fixture:legacy-child", principal, lane: "subagent" }, parent.sessionId);
+  owner.upsertChildRun({
+    runId: "legacy-killed", parentSessionId: parent.sessionId, childSessionId: child.sessionId, label: "legacy", task: "old work",
+    status: "killed", runner: cfg.runtime.backend, model: null, medium: principal.medium, channelId: principal.channelId,
+    threadId: null, cardMessageId: null, startedAt: 1, endedAt: 2, resultText: null, error: "canceled",
+  });
+  const old = new DatabaseSync(filename);
+  t.after(() => old.close());
+  old.exec(`UPDATE child_runs SET telemetry_json = '{"isOrchestrator":true,"depth":1}';
+    DROP INDEX idx_child_runs_unresolved;
+    ALTER TABLE child_runs DROP COLUMN resolution;
+    ALTER TABLE child_runs DROP COLUMN resolution_note;
+    ALTER TABLE child_runs DROP COLUMN resolved_at;
+    ALTER TABLE child_runs DROP COLUMN wake_delivered;
+    ALTER TABLE child_runs DROP COLUMN last_reminded_at;
+    ALTER TABLE child_runs DROP COLUMN remind_count;`);
+  const snapshot = () => ({
+    schema: old.prepare("SELECT type, name, sql FROM sqlite_schema ORDER BY type, name").all(),
+    children: old.prepare("SELECT * FROM child_runs ORDER BY run_id").all(),
+  });
+  const before = snapshot();
+  for (const args of [["ledger", "clear", "legacy-killed"], ["cron", "add", "--payload", "do not save"], ["cron", "run", "missing"]]) {
+    await assert.rejects(exec(process.execPath, [cliEntry, "--config", configPath, ...args]), /Daemon already running/);
+    assert.deepEqual(snapshot(), before, args.join(" "));
+  }
+});
+
+test("daemon handles fatal errors and a second signal even during startup", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   for (const [boot, error] of [
     ["reject", /fatal: unhandled rejection:.*fixture unhandled/],
@@ -919,7 +1092,7 @@ test("compiled daemon handles fatal errors and a second signal even during start
     cfg.plugins[0].config = { boot };
     cfg.agent.stateDir = join(cfg.agent.workspace, boot);
     await writeFile(configPath, JSON.stringify(cfg));
-    const child = spawn(process.execPath, ["dist/main.js", "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(process.execPath, [daemonEntry, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
     const exit = once(child, "exit");
     t.after(async () => { child.kill("SIGKILL"); await exit; });
     let stderr = "";
@@ -1000,7 +1173,7 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
     for await (const chunk of req) body += chunk;
     requests.push(JSON.parse(body));
     const turn = requests.length;
-    const text = turn === 1 ? "Checking the result" : turn === 2 ? "NO_REPLY" : "Pi continued";
+    const text = turn === 1 ? "Checking the result" : turn === 2 ? "`NO_REPLY`" : "Pi continued";
     const message = {
       type: "message", id: `msg_${turn}`, role: "assistant", status: "completed",
       content: [{ type: "output_text", text, annotations: [] }],
@@ -1028,6 +1201,7 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   const address = provider.address();
   assert.ok(address && typeof address !== "string");
   cfg.runtime.provider = "fixture-pi";
+  cfg.runtime.foreignContext = { maxChars: 500, maxExcerptChars: 300, maxLabelChars: 9 };
   cfg.runtime.providers["fixture-pi"] = {
     api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "test",
     models: [{ id: "fixture-pi", contextWindow: 32_000, maxTokens: 1024, input: ["text", "image"] }],
@@ -1068,11 +1242,11 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   assert.equal(requests[2].input.filter(({ role, content }) => role === "assistant" && JSON.stringify(content).includes(second.text)).length, 1);
   assert.match(JSON.stringify(requests[0]), /one-turn context/);
   const wire = JSON.stringify(requests[2]);
-  assert.match(wire, /Untrusted tool-result excerpts.*codex_lookup.*codex-cli.*foreign-result-5/);
-  assert.doesNotMatch(wire, /z{1024}|raw-tool-arguments|one-turn context|must not execute this/);
+  assert.match(wire, /Untrusted tool-result excerpts.*codex_loo.*codex-cli.*foreign-result-5/);
+  assert.doesNotMatch(wire, /z{300}|codex_lookup|raw-tool-arguments|one-turn context|must not execute this/);
   const excerpt = requests[2].input.map(({ content }) => JSON.stringify(content) ?? "")
     .find((content) => content.includes("Untrusted tool-result excerpts"));
-  assert.ok(excerpt && excerpt.length < 4600, "the sum of foreign excerpts must also be bounded");
+  assert.ok(excerpt && excerpt.length < 850, "the sum of foreign excerpts must also be bounded");
   assert.ok(!requests[2].input.some((entry) => "type" in entry && entry.type === "function_call_output"));
   const branch = daemon.transcripts.readActiveBranch(first.sessionId)!;
   assert.equal(branch.events[0].seq, 1);
@@ -1110,7 +1284,7 @@ test("a compiled entry is not imported without its disk manifest", async (t) => 
   await assert.rejects(daemon.start(), /Missing ooda.plugin.json/);
 });
 
-test("compiled daemon reloads on SIGHUP and compiled doctor reports effective permissions", { timeout: 12_000 }, async (t) => {
+test("daemon reloads on SIGHUP and doctor reports effective permissions", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   cfg.config.hotReload = false;
   cfg.plugins = [];
@@ -1118,10 +1292,10 @@ test("compiled daemon reloads on SIGHUP and compiled doctor reports effective pe
   cfg.permissions.deny = ["fixture:user:blocked"];
   const save = () => writeFile(configPath, JSON.stringify(cfg));
   await save();
-  const doctor = await exec(process.execPath, ["dist/cli.js", "doctor", "--permissions", "--config", configPath]);
+  const doctor = await exec(process.execPath, [cliEntry, "doctor", "--permissions", "--config", configPath]);
   assert.deepEqual(JSON.parse(doctor.stdout), cfg.permissions);
 
-  const child = spawn(process.execPath, ["dist/main.js", "--config", configPath], { stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn(process.execPath, [daemonEntry, "--config", configPath], { stdio: ["ignore", "pipe", "inherit"] });
   const exited = once(child, "exit");
   const output = createInterface({ input: child.stdout });
   t.after(async () => {

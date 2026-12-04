@@ -3,18 +3,19 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
-  CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, PendingIngressDispatch,
+  CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
   OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
-import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, textOrNull } from "./records.ts";
+import type { ChildRunRecord, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
+import * as ledger from "./ledger.ts";
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
 import { childLedgerColumns, schema, sessionColumns } from "./schema.ts";
 
-export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
+export { CHILD_RESTART_ERROR } from "./ledger.ts";
 
 export type CanonicalEventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<
   Pick<CanonicalEvent, "parentEventId" | "runId" | "senderId" | "senderName" | "trustTier" | "visibility" | "occurredAt" | "idempotencyKey">
@@ -51,20 +52,18 @@ export function omitImageBlocks(value: unknown): unknown {
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
 export type TurnCommitRequest = RunnerTurnRequest & {
+  parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & { appendToPrompt(prompt: string): string };
   commitContext?: { rewriteGeneration: string; ingressEventId: string; representedEventIds: readonly string[] };
 };
 type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
 const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
-const ledgerScope = `CASE WHEN json_valid(telemetry_json)
-  THEN json_type(telemetry_json, '$.isOrchestrator') = 'true' AND json_extract(telemetry_json, '$.depth') = 1 END`;
-type LedgerOptions = { unresolvedOnly?: boolean; parentSessionId?: string; limit?: number };
 
 export class StateDb {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly bus?: HarnessEventBus;
 
-  constructor(dbPath: string, bus?: HarnessEventBus) {
+  constructor(dbPath: string, bus?: HarnessEventBus, { deferMigrate = false } = {}) {
     this.bus = bus;
     this.dbPath = path.resolve(dbPath);
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
@@ -81,8 +80,8 @@ export class StateDb {
     }
     this.db = new DatabaseSync(this.dbPath);
     try {
-      this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;");
-      this.initializeSchema();
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      if (!deferMigrate) this.migrate();
     } catch (error) {
       this.db.close();
       throw error;
@@ -122,7 +121,8 @@ export class StateDb {
     });
   }
 
-  private initializeSchema(): void {
+  migrate(): void {
+    this.db.exec("PRAGMA journal_mode = WAL;");
     // SQLite cannot drop an auto-index created for a column-level UNIQUE.
     const legacyUnique = this.db.prepare(`
       SELECT 1 FROM pragma_index_list('sessions') AS i, pragma_index_info(i.name) AS c
@@ -162,13 +162,18 @@ export class StateDb {
     for (const [name, type] of Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns })) {
       if (!childColumns.has(name)) this.db.exec(`ALTER TABLE child_runs ADD COLUMN ${name} ${type}`);
     }
-    if (!childColumns.has("remind_count")) {
-      // Legacy restart claims had no timestamp; use the known end time.
-      this.db.exec(`UPDATE child_runs SET remind_count = 1, last_reminded_at = COALESCE(ended_at, started_at)
-        WHERE ${ledgerScope} AND status = 'interrupted' AND json_type(telemetry_json, '$.wakeNotified') = 'true'`);
-    }
+    const unresolvedScope = `resolution IS NULL AND ${ledger.LEDGER_SCOPE_SQL}`;
+    const oldIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_child_runs_unresolved'").get();
+    if (oldIndex && !String(oldIndex.sql).includes(unresolvedScope)) this.db.exec("DROP INDEX idx_child_runs_unresolved");
     this.db.exec(`CREATE INDEX IF NOT EXISTS idx_child_runs_unresolved ON child_runs(parent_session_id, started_at)
-      WHERE resolution IS NULL AND ${ledgerScope}`);
+      WHERE ${unresolvedScope}`);
+    this.db.exec(`UPDATE child_runs SET resolution = 'dismissed', resolution_note = 'Legacy canceled run',
+      resolved_at = COALESCE(ended_at, started_at) WHERE ${unresolvedScope} AND status = 'killed'`);
+    if (!childColumns.has("remind_count")) {
+      this.db.exec(`UPDATE child_runs SET remind_count = 1, last_reminded_at = COALESCE(ended_at, started_at)
+        WHERE ${ledger.LEDGER_SCOPE_SQL} AND status = 'interrupted'
+        AND CASE WHEN json_valid(telemetry_json) THEN json_extract(telemetry_json, '$.wakeNotified') IN (1, 'true') END`);
+    }
     // Old watermarks might already span unseen ingress. Rebuild from canonical history on first use.
     if (!upgraded) this.db.exec("DELETE FROM backend_handles");
   }
@@ -308,8 +313,7 @@ export class StateDb {
       const now = Date.now();
       this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
       this.db.prepare("UPDATE cron_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
-      this.db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ? WHERE status = 'running'")
-        .run(now, CHILD_RESTART_ERROR);
+      ledger.interruptChildRuns(this.db, now);
       this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
     });
   }
@@ -491,6 +495,7 @@ export class StateDb {
       (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at,
+        run_id = COALESCE(outbound_intents.run_id, excluded.run_id),
         platform_receipt_json = COALESCE(excluded.platform_receipt_json, outbound_intents.platform_receipt_json)
       WHERE outbound_intents.session_id = excluded.session_id AND outbound_intents.medium = excluded.medium`)
       .run(intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target),
@@ -645,12 +650,13 @@ export class StateDb {
   }
 
   listCronRuns(jobIds?: string | string[], limit = 50): CronRunRecord[] {
+    const max = sqlLimit(limit);
     const rows = typeof jobIds === "string"
-      ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, limit)
+      ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, max)
       : jobIds
         ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY started_at DESC LIMIT ?")
-          .all(JSON.stringify(jobIds), limit)
-        : this.db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(limit);
+          .all(JSON.stringify(jobIds), max)
+        : this.db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(max);
     return rows.map((r) => ({
       id: String(r.id),
       jobId: String(r.job_id),
@@ -697,201 +703,38 @@ export class StateDb {
   }
 
   // --- Child Runs (Subagents) ---
-  listDescendantSessionIds(sessionId: string): string[] {
-    return this.db.prepare(`
-      WITH RECURSIVE descendants(session_id) AS (
-        SELECT session_id FROM sessions WHERE parent_session_id = ?
-        UNION
-        SELECT s.session_id FROM sessions s JOIN descendants d ON s.parent_session_id = d.session_id
-      ) SELECT session_id FROM descendants
-    `).all(sessionId).map((row) => String(row.session_id));
-  }
+  listDescendantSessionIds(sessionId: string) { return ledger.listDescendantSessionIds(this.db, sessionId); }
+  upsertChildRun(run: ChildRunRecord) { ledger.upsertChildRun(this.db, run); }
+  getChildRun(runId: string) { return ledger.getChildRun(this.db, runId); }
+  getChildRunBySession(sessionId: string) { return ledger.getChildRunBySession(this.db, sessionId); }
+  markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }
+  setChildCardMessageId(runId: string, cardMessageId: string) { ledger.setChildCardMessageId(this.db, runId, cardMessageId); }
 
-  upsertChildRun(run: ChildRunRecord): void {
-    this.db
-      .prepare(
-        `INSERT INTO child_runs (
-          run_id, child_session_id, parent_session_id, label, task, runner, model,
-          status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
-          result_text, error, telemetry_json, resolution, resolved_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(run_id) DO UPDATE SET
-          status = excluded.status,
-          card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
-          ended_at = excluded.ended_at,
-          result_text = excluded.result_text,
-          error = excluded.error,
-          telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json),
-          resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
-          resolution = COALESCE(child_runs.resolution, excluded.resolution)`,
-      )
-      .run(
-        run.runId,
-        run.childSessionId,
-        run.parentSessionId,
-        run.label,
-        run.task,
-        run.runner,
-        run.model,
-        run.status,
-        run.medium,
-        run.channelId,
-        run.threadId,
-        run.cardMessageId,
-        run.startedAt,
-        run.endedAt,
-        run.resultText,
-        run.error,
-        run.telemetry ? JSON.stringify(run.telemetry) : null,
-        run.resolution ?? null,
-        run.resolvedAt ?? null,
-      );
-  }
-
-  getChildRun(runId: string): ChildRunRecord | null {
-    const row = this.db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
-    return row ? StateDb.mapChildRun(row) : null;
-  }
-
-  markChildWakeDelivered(runId: string): void {
-    this.db.prepare(`UPDATE child_runs SET wake_delivered = 1,
-      resolved_at = CASE WHEN status = 'completed' AND resolution IS NULL THEN ? ELSE resolved_at END,
-      resolution = CASE WHEN status = 'completed' AND resolution IS NULL THEN 'resolved' ELSE resolution END
-      WHERE run_id = ?`).run(Date.now(), runId);
+  resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null, opts?: { parentSessionId?: string }) {
+    const entry = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
+    return entry ? ledger.resolutionReceipt(entry) : null;
   }
 
   resolveChildRun(runId: string, resolution: OrchestratorResolution, note?: string | null): LedgerEntry | null {
-    const row = this.db.prepare(`UPDATE child_runs SET resolution = ?, resolution_note = ?, resolved_at = ?
-      WHERE run_id = ? RETURNING *`).get(resolution, note ?? null, Date.now(), runId);
-    return row ? StateDb.mapLedgerEntry(row) : null;
+    return ledger.resolveLedgerEntry(this.db, runId, resolution, note);
   }
 
-  listOrchestratorLedger(opts?: LedgerOptions): LedgerEntry[] {
-    return StateDb.readLedger(this.db, opts);
-  }
-
-  static readOrchestratorLedger(dbPath: string, opts?: LedgerOptions): LedgerEntry[] {
+  listOrchestratorLedger(opts?: ledger.LedgerOptions) { return ledger.listOrchestratorLedger(this.db, opts); }
+  static readOrchestratorLedger(dbPath: string, opts?: ledger.LedgerOptions) {
     const db = openReadOnly(dbPath);
-    try {
-      const columns = new Set(db.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
-      if (!columns.has("telemetry_json")) return [];
-      return StateDb.readLedger(db, opts, columns.has("resolution"));
-    } finally { db.close(); }
+    try { return ledger.readOrchestratorLedger(db, opts); }
+    finally { db.close(); }
+  }
+  countUnresolvedOrchestrators() { return ledger.countUnresolvedOrchestrators(this.db); }
+
+  claimOrchestratorReminders(opts: ledger.ReminderClaim) {
+    return ledger.claimOrchestratorReminders(this.db, (query) => this.write(query), opts);
   }
 
-  private static readLedger(db: DatabaseSync, opts: LedgerOptions = {}, hasResolution = true): LedgerEntry[] {
-    const { unresolvedOnly, parentSessionId, limit = 0 } = opts;
-    return db.prepare(`SELECT * FROM child_runs WHERE ${ledgerScope}
-      ${unresolvedOnly && hasResolution ? "AND resolution IS NULL" : ""}
-      ${parentSessionId !== undefined ? "AND parent_session_id = ?" : ""}
-      ORDER BY started_at DESC, rowid DESC LIMIT ?`)
-      .all(...(parentSessionId !== undefined ? [parentSessionId] : []), limit || -1).map((row) => StateDb.mapLedgerEntry(row));
+  listChildStatus(parentSessionId: string, history: number, orchestratorsOnly = false) {
+    return ledger.listChildStatus(this.db, parentSessionId, history, orchestratorsOnly);
   }
 
-  countUnresolvedOrchestrators(): number {
-    return Number(this.db.prepare(`SELECT COUNT(*) AS count FROM child_runs WHERE resolution IS NULL AND ${ledgerScope}`).get()?.count);
-  }
-
-  claimOrchestratorReminders(opts: {
-    now: number; staleRunningSec: number; remindCooldownSec: number; maxRemindersPerRun: number;
-    runIds?: readonly string[]; excludedRunIds?: readonly string[]; liveActiveRunIds?: readonly string[];
-  }): LedgerEntry[] {
-    const { now, staleRunningSec, remindCooldownSec, maxRemindersPerRun, runIds, excludedRunIds = [], liveActiveRunIds = [] } = opts;
-    if (runIds?.length === 0) return [];
-    // All triggers commit their claim before dispatch and share the same cooldown.
-    return this.write(() => this.db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
-      WHERE resolution IS NULL AND ${ledgerScope}
-        AND (status IN ('failed', 'interrupted') OR (status = 'completed' AND wake_delivered = 0)
-          OR (status = 'running' AND :stale > 0
-            AND COALESCE(json_extract(telemetry_json, '$.lastActivityAt'), started_at) <= :now - :stale
-            AND run_id NOT IN (SELECT value FROM json_each(:active))))
-        AND (last_reminded_at IS NULL OR (:cooldown > 0 AND last_reminded_at <= :now - :cooldown))
-        AND (:max = 0 OR remind_count < :max)
-        AND run_id NOT IN (SELECT value FROM json_each(:excluded))
-        ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
-        AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
-      RETURNING *`).all({
-      now, stale: staleRunningSec * 1000, cooldown: remindCooldownSec * 1000, max: maxRemindersPerRun,
-      excluded: JSON.stringify(excludedRunIds), active: JSON.stringify(liveActiveRunIds),
-      ...(runIds !== undefined && { runIds: JSON.stringify(runIds) }),
-    }).map((row) => StateDb.mapLedgerEntry(row)));
-  }
-
-  getChildRunBySession(sessionId: string): ChildRunRecord | null {
-    const row = this.db.prepare("SELECT * FROM child_runs WHERE child_session_id = ? ORDER BY started_at DESC LIMIT 1").get(sessionId);
-    return row ? StateDb.mapChildRun(row) : null;
-  }
-
-  listChildStatus(parentSessionId: string, history: number, orchestratorsOnly = false): ChildRunRecord[] {
-    const scope = orchestratorsOnly ? "parent_session_id = ? AND json_extract(telemetry_json, '$.isOrchestrator') = 1" : "parent_session_id = ?";
-    const rows = this.db.prepare(`
-      SELECT * FROM child_runs WHERE ${scope} AND status = 'running'
-      UNION ALL
-      SELECT * FROM (SELECT * FROM child_runs WHERE ${scope} AND status <> 'running'
-        ORDER BY ended_at DESC, started_at DESC, rowid DESC LIMIT ?)
-      ORDER BY started_at DESC
-    `).all(parentSessionId, parentSessionId, history || -1);
-    return rows.map(StateDb.mapChildRun);
-  }
-
-  countChildStatuses(parentSessionId: string) {
-    return this.db.prepare("SELECT status, COUNT(*) AS count FROM child_runs WHERE parent_session_id = ? GROUP BY status")
-      .all(parentSessionId).map(({ status, count }) => ({ status: String(status), count: Number(count) }));
-  }
-
-  listChildRuns(parentSessionId?: string, limit = 50): ChildRunRecord[] {
-    const rows = parentSessionId
-      ? (this.db
-          .prepare(
-            "SELECT * FROM child_runs WHERE parent_session_id = ? ORDER BY started_at DESC LIMIT ?",
-          )
-          .all(parentSessionId, limit))
-      : (this.db
-          .prepare("SELECT * FROM child_runs ORDER BY started_at DESC LIMIT ?")
-          .all(limit));
-    return rows.map(StateDb.mapChildRun);
-  }
-
-  private static mapChildRun(row: Row): ChildRunRecord {
-    const child = StateDb.mapChildRunBase(row);
-    return child.telemetry?.depth === 1 && child.telemetry.isOrchestrator ? StateDb.mapLedgerEntry(row, child) : child;
-  }
-
-  private static mapChildRunBase(row: Row): ChildRunRecord {
-    return {
-      runId: String(row.run_id),
-      childSessionId: String(row.child_session_id),
-      parentSessionId: String(row.parent_session_id),
-      label: String(row.label),
-      task: String(row.task),
-      runner: String(row.runner),
-      model: row.model ? String(row.model) : null,
-      status: String(row.status) as ChildRunRecord["status"],
-      medium: textOrNull(row.medium),
-      channelId: textOrNull(row.channel_id),
-      threadId: textOrNull(row.thread_ts),
-      cardMessageId: textOrNull(row.card_message_id),
-      startedAt: Number(row.started_at),
-      endedAt: row.ended_at != null ? Number(row.ended_at) : null,
-      resultText: row.result_text ? String(row.result_text) : null,
-      error: row.error ? String(row.error) : null,
-      ...(typeof row.telemetry_json === "string" && { telemetry: JSON.parse(row.telemetry_json) as ChildRunTelemetry }),
-    };
-  }
-
-  private static mapLedgerEntry(row: Row, child = StateDb.mapChildRunBase(row)): LedgerEntry {
-    return {
-      ...child,
-      resolution: (row.resolution ?? null) as LedgerEntry["resolution"],
-      resolutionNote: textOrNull(row.resolution_note),
-      resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at),
-      wakeDelivered: row.wake_delivered === 1,
-      lastRemindedAt: row.last_reminded_at == null ? null : Number(row.last_reminded_at),
-      remindCount: Number(row.remind_count ?? 0),
-    };
-  }
-
-  setChildCardMessageId(runId: string, cardMessageId: string): void {
-    this.db.prepare("UPDATE child_runs SET card_message_id = ? WHERE run_id = ?").run(cardMessageId, runId);
-  }
+  countChildStatuses(parentSessionId: string) { return ledger.countChildStatuses(this.db, parentSessionId); }
+  listChildRuns(parentSessionId?: string, limit = 50) { return ledger.listChildRuns(this.db, parentSessionId, limit); }
 }

@@ -6,7 +6,7 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
-import { ensureHarnessDirs, loadConfig } from "./config.ts";
+import { ensureHarnessDirs, loadConfig, stateDbPath } from "./config.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { CronScheduler } from "./cron/scheduler.ts";
@@ -62,7 +62,7 @@ export class OodaDaemon {
     this.cfg = cfg;
     this.options = options;
     ensureHarnessDirs(cfg);
-    this.db = new StateDb(path.join(cfg.agent.stateDir, "ooda.db"), this.bus);
+    this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
     this.tools = new ToolRegistry(cfg);
     this.engine = new OodaEngine(cfg, this.db, this.transcripts, this.tools);
@@ -234,7 +234,7 @@ export class OodaDaemon {
     });
     const applied: OodaConfig = {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
-      runtime: next.runtime, permissions: next.permissions, tools: next.tools, plugins,
+      runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
     };
     const restartRequired = (Object.keys(applied) as (keyof OodaConfig)[])
       .filter((section) => !isDeepStrictEqual(applied[section], next[section]));
@@ -306,6 +306,7 @@ export class OodaDaemon {
 
   private async boot(): Promise<Bound> {
     this.releaseLock = this.db.acquireDaemonLock();
+    this.db.migrate();
     this.db.sweepInterruptedOnBoot();
     const dir = this.options.configPath ? path.dirname(this.options.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {

@@ -5,12 +5,16 @@ import { readFileSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { OodaHostContext, OodaPluginManifest, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 import { HARNESS_MCP_NAME, startMcpBridge, wireTools } from "./mcp-bridge.ts";
 
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function nonnegativeInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
 }
 
 const mcpPrefix = `mcp__${HARNESS_MCP_NAME}__`;
@@ -97,6 +101,8 @@ class ClaudeCliRunner implements OodaRunner {
   private async execute(req: TurnRequest, turnSignal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
     const config = this.host.pluginConfig;
+    const killGraceMs = nonnegativeInteger(config.killGraceMs, MAX_TIMER_MS) ?? 1_250;
+    const stderrMaxChars = nonnegativeInteger(config.stderrMaxChars) ?? 4096;
     const idleTimeoutSec = typeof config.idleTimeoutSec === "number" && Number.isFinite(config.idleTimeoutSec) && config.idleTimeoutSec >= 0
       ? config.idleTimeoutSec : req.idleTimeoutSec ?? this.host.defaults.claudeIdleTimeoutSec;
     const idle = new AbortController();
@@ -127,16 +133,16 @@ class ClaudeCliRunner implements OodaRunner {
     });
     if (signal.aborted) return result();
     const tools = wireTools(this.host.listTools(req.allowedToolNames));
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    let cancelIdle: (() => void) | undefined;
     let activeToolCalls = 0;
     let finished = false;
     const resetIdle = () => {
-      clearTimeout(idleTimer);
+      cancelIdle?.();
       if (!(idleTimeoutSec > 0) || activeToolCalls || finished || signal.aborted) return;
-      idleTimer = setTimeout(() => {
+      cancelIdle = startTimer(Math.min(idleTimeoutSec * 1_000, MAX_TIMER_MS), () => {
         idle.abort();
         this.host.logger.warn("Claude CLI idle timeout", { runId: req.runId, idleTimeoutSec, idleTimedOut: true });
-      }, Math.min(idleTimeoutSec * 1000, 2_147_483_647));
+      });
     };
     const bridge = await startMcpBridge(tools, { runId: req.runId, signal },
       async (name, args, call) => {
@@ -171,7 +177,11 @@ class ClaudeCliRunner implements OodaRunner {
         },
       });
       const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
-      const closed = new Promise<void>((resolveClose) => child.once("close", () => resolveClose()));
+      let childClosed = false;
+      const closed = new Promise<void>((resolveClose) => child.once("close", () => {
+        childClosed = true;
+        resolveClose();
+      }));
       const write = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`);
       const initializeId = randomUUID();
       const toolStarts = new Map<string, { name: string; time: number; args: Record<string, unknown> }>();
@@ -180,7 +190,10 @@ class ClaudeCliRunner implements OodaRunner {
       let sent = false;
       let stderr = "";
       child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-4096); });
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+        if (stderrMaxChars) stderr = stderr.slice(-stderrMaxChars);
+      });
       const append = (delta: string) => {
         text += delta;
         req.onEvent?.({ type: "delta", text: delta });
@@ -326,13 +339,20 @@ class ClaudeCliRunner implements OodaRunner {
         });
         return result();
       } finally {
-        clearTimeout(idleTimer);
+        cancelIdle?.();
         signal.removeEventListener("abort", stop);
         lines.close();
         child.stdin.end();
-        const term = setTimeout(() => killProcessGroup(child, "SIGTERM"), 250);
-        const force = setTimeout(() => killProcessGroup(child, "SIGKILL"), 1_250);
-        try { await closed; } finally { clearTimeout(term); clearTimeout(force); }
+        if (!childClosed) {
+          if (killGraceMs === 0) {
+            killProcessGroup(child, "SIGKILL");
+            await closed;
+          } else {
+            const term = startTimer(Math.min(250, Math.floor(killGraceMs / 2)), () => killProcessGroup(child, "SIGTERM"));
+            const force = startTimer(killGraceMs, () => killProcessGroup(child, "SIGKILL"));
+            try { await closed; } finally { term(); force(); }
+          }
+        }
       }
     } finally {
       await bridge.close();

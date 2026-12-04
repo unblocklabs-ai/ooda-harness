@@ -385,13 +385,15 @@ test("plugin rewrites process JSON in place and mirrors output through all resul
   assert.deepEqual(transformed.content.map(item => item.type), ["image", "text", "image", "text"]);
   assert.deepEqual([transformed.content[0], transformed.content[2], transformed.content[3]], [image, image, caption]);
   const parsed = JSON.parse(textOf(transformed.content[1]));
-  assert.equal(parsed.exitCode, 1);
-  assert.equal(parsed.shieldStrategy, "deterministic");
   assert(parsed.output.length < rawLog.length * 0.2);
   assert(parsed.output.includes("AssertionError: expected 825 to equal 850"));
-  assert.equal(transformed.structuredContent?.output, parsed.output);
-  assert.equal(transformed.details?.output, parsed.output);
-  assert(typeof transformed.details?.spillPath === "string");
+  const expected = { ...envelope, output: parsed.output };
+  assert.deepEqual(parsed, expected);
+  assert.deepEqual(transformed.structuredContent, { action: "run", ...expected });
+  const { spillPath } = transformed.details ?? {};
+  assert(typeof spillPath === "string");
+  assert.deepEqual(transformed.details, { ...expected, shieldStrategy: "deterministic", spillPath });
+  await checkSpill({ text: parsed.output, strategy: "deterministic", spillPath }, rawLog);
   assert.equal(server.requests.length, 0);
 });
 

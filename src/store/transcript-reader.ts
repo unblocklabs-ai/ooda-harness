@@ -4,7 +4,8 @@ import type {
   OodaTranscriptReader as TranscriptContract, Principal, SessionRecord, TranscriptCommitEvent, TurnLane, VisibleDeltaPage,
 } from "@unblocklabs/ooda-sdk";
 import type { HarnessEventBus } from "../core/events.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly } from "./records.ts";
+import { countChildStatuses, getChildRunBySession } from "./ledger.ts";
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit } from "./records.ts";
 
 export class OodaTranscriptReader implements TranscriptContract {
   readonly agentId: string;
@@ -42,6 +43,8 @@ export class OodaTranscriptReader implements TranscriptContract {
 
   getSession(sessionId: string): SessionRecord | null { return getSessionById(this.db, sessionId); }
   getSessionByKey(sessionKey: string): SessionRecord | null { return getSessionByKey(this.db, sessionKey); }
+  getChildRunBySession(sessionId: string) { return getChildRunBySession(this.db, sessionId); }
+  countChildStatuses(parentSessionId: string) { return countChildStatuses(this.db, parentSessionId); }
   getConversation(conversationId: string): ConversationRecord | null {
     return getConversation(this.db, conversationId);
   }
@@ -87,7 +90,7 @@ export class OodaTranscriptReader implements TranscriptContract {
       const events = leaf === null ? [] : this.db.prepare(`${ACTIVE_BRANCH}
         WHERE b.seq >= ?${visible} AND (? IS NULL OR e.kind != 'user' OR b.seq < ?)
         ORDER BY b.depth ${opts.tail ? "ASC" : "DESC"} LIMIT ?`)
-        .all(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, opts.limit ?? -1).map(mapEvent);
+        .all(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, sqlLimit(opts.limit)).map(mapEvent);
       if (opts.tail) events.reverse();
       return { session, conversation, rewriteGeneration: session.rewriteGeneration, maxSeq, events };
     });
@@ -117,7 +120,7 @@ export class OodaTranscriptReader implements TranscriptContract {
         const entries = ids && session.activeLeafEventId
           ? matchBranch.all(session.sessionId, session.activeLeafEventId, 0, JSON.stringify(ids)).map(mapEvent) : [];
         if (matchedMetadata || entries.length) results.push({ session, matchedMetadata, entries });
-        if (results.length >= limit) break;
+        if (limit > 0 && results.length >= limit) break;
       }
       return results;
     });
@@ -174,7 +177,7 @@ export class OodaTranscriptReader implements TranscriptContract {
     return this.db.prepare(`SELECT * FROM events
       WHERE (? IS NULL OR session_id = ?) AND observed_at > ? AND seq > ?
       ORDER BY observed_at LIMIT ?`)
-      .all(opts.sessionId ?? null, opts.sessionId ?? null, opts.afterObservedAt ?? -1, opts.afterSeq ?? 0, opts.limit ?? -1)
+      .all(opts.sessionId ?? null, opts.sessionId ?? null, opts.afterObservedAt ?? -1, opts.afterSeq ?? 0, sqlLimit(opts.limit))
       .map(mapEvent);
   }
 }

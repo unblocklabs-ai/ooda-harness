@@ -9,7 +9,7 @@ export function scopeRefs(snapshot: string, prefix: string) {
   return { text, refs };
 }
 
-export function lineDiff(before: string, after: string): string {
+export function lineDiff(before: string, after: string, maxDiffCells: number): string {
   if (before === after) return "(no changes)";
   const old = before ? before.split("\n") : [];
   const next = after ? after.split("\n") : [];
@@ -22,7 +22,7 @@ export function lineDiff(before: string, after: string): string {
   const cols = added.length + 1;
   const cells = (removed.length + 1) * cols;
   // Bound the work for large rewrites. A single replacement hunk is still a valid diff.
-  if (!removed.length || !added.length || cells > 100_000) {
+  if (!removed.length || !added.length || (maxDiffCells > 0 && cells > maxDiffCells)) {
     return hunk(start, start, removed, added).join("\n");
   }
 

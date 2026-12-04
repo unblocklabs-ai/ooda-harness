@@ -2,16 +2,18 @@ import fs from "node:fs";
 import http from "node:http";
 import { createConnection, type ListenOptions } from "node:net";
 import { dirname } from "node:path";
-import { Type } from "typebox";
+import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
-import { thinkingLevelSchema, thinkingLevels } from "../config.ts";
+import { thinkingLevels } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
+import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
-import { serializeCronJob, type CronScheduler } from "../cron/scheduler.ts";
+import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/schema.ts";
+import type { CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorResolutionSchema } from "../subagents/tools.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type OodaConfig, type Principal } from "../types.ts";
+import type { OodaConfig, Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
   getExtraStatus(): Record<string, unknown>;
@@ -20,20 +22,36 @@ export interface ApiStatusProvider {
   subagents?: Pick<SubagentManager, "sweepLedger">;
 }
 
-const string = Type.Optional(Type.String());
 const ledgerResolutionInput = Type.Object({
   runId: Type.String({ minLength: 1 }), resolution: orchestratorResolutionSchema,
   note: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 }, { additionalProperties: false });
-const cliCronJob = Type.Object({
-  id: string, name: string, scheduleExpr: string, payloadText: string, createdBy: string,
-  deliveryMedium: string, deliveryChannel: string, deliveryThreadTs: string, triggerScript: string,
-  scheduleKind: Type.Optional(Type.Union(cronScheduleKinds.map((value) => Type.Literal(value)))),
-  payloadKind: Type.Optional(Type.Union(cronPayloadKinds.map((value) => Type.Literal(value)))),
-  deliveryMode: Type.Optional(Type.Union(cronDeliveryModes.map((value) => Type.Literal(value)))),
-  triggerOnError: Type.Optional(Type.Union(cronTriggerErrorModes.map((value) => Type.Literal(value)))),
-  thinking: Type.Optional(Type.Union([thinkingLevelSchema, Type.Null()])),
-}, { additionalProperties: false });
+class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+type RequestContext = {
+  req: http.IncomingMessage;
+  res: http.ServerResponse;
+  url: URL;
+  unix: boolean;
+  id?: string;
+};
+
+type Route = {
+  access?: "public" | "unix";
+  handle(context: RequestContext): unknown;
+};
+
+function validate<T extends TSchema>(schema: T, input: unknown, message: string) {
+  if (!Check(schema, input)) throw new HttpError(400, message);
+  return input;
+}
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -152,7 +170,11 @@ export class LocalApiServer {
     }
     const raw = Buffer.concat(chunks).toString("utf8").trim();
     if (!raw) return {};
-    return JSON.parse(raw) as Record<string, unknown>;
+    let input: unknown;
+    try { input = JSON.parse(raw); }
+    catch { throw new HttpError(400, "Invalid JSON"); }
+    if (!input || Array.isArray(input) || typeof input !== "object") throw new HttpError(400, "Expected a JSON object");
+    return input as Record<string, unknown>;
   }
 
   private sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -165,214 +187,143 @@ export class LocalApiServer {
     res.end(payload);
   }
 
-  private async handleRequest(
-    req: http.IncomingMessage,
-    res: http.ServerResponse,
-    unix: boolean,
-  ): Promise<void> {
+  private readonly health: Route = {
+    access: "public", handle: () => ({ ok: true, agent: this.cfg.agent.id, pid: process.pid }),
+  };
+
+  private readonly routes: Record<string, Route> = {
+    "GET /health": this.health,
+    "GET /healthz": this.health,
+    "GET /status": { access: "public", handle: () => ({
+      ok: true,
+      agent: this.cfg.agent.id,
+      backend: this.cfg.runtime.backend,
+      model: this.cfg.runtime.model,
+      activeConversations: this.engine.queue.activeKeys(),
+      sessionsCount: this.db.countSessions(),
+      cronJobsCount: this.db.listCronJobs(true).length,
+      unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
+      ...this.statusProvider?.getExtraStatus(),
+    }) },
+    "GET /v1/ledger": { handle: ({ url }) => ({
+      entries: this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" }),
+    }) },
+    "POST /v1/ledger/resolve": { handle: async ({ req }) => {
+      const { runId, resolution, note } = validate(ledgerResolutionInput, await this.readJsonBody(req), "invalid ledger resolution");
+      if (!runId.trim()) throw new HttpError(400, "invalid ledger resolution");
+      const receipt = this.db.resolveLedgerEntry(runId, resolution, note);
+      if (!receipt) throw new HttpError(404, "run_not_found");
+      return receipt;
+    } },
+    "POST /v1/ledger/sweep": { handle: ({ req }) => {
+      const subagents = this.statusProvider?.subagents;
+      if (!subagents) throw new HttpError(503, "ledger_sweep_unavailable");
+      req.resume();
+      return subagents.sweepLedger();
+    } },
+    "GET /v1/sessions": { handle: ({ url }) => {
+      const raw = url.searchParams.get("limit");
+      const limit = raw === null ? 50 : raw.trim() ? Number(raw) : NaN;
+      if (!Number.isSafeInteger(limit) || limit < 0) throw new HttpError(400, "invalid limit");
+      return { sessions: this.db.listSessions(limit) };
+    } },
+    "POST /v1/reload": { handle: async ({ req }) => {
+      if (!this.statusProvider?.reloadConfig) throw new HttpError(503, "config_reload_unavailable");
+      req.resume();
+      return { ok: true, ...await this.statusProvider.reloadConfig() };
+    } },
+    "POST /v1/turns": { handle: (context) => this.runTurn(context) },
+    "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(serializeCronJob) },
+    "POST /v1/cron/upsert": { access: "unix", handle: async ({ req }) => {
+      const cron = this.cron();
+      const body = await this.readJsonBody(req);
+      try { return serializeCronJob(cron.saveCliJob(parseCronJobPatch(body))); }
+      catch (err) { throw new HttpError(400, errorMessage(err)); }
+    } },
+    "POST /v1/cron/run": { access: "unix", handle: async ({ req }) => {
+      const cron = this.cron();
+      const { jobId } = await this.readJsonBody(req);
+      return cron.runNow(String(jobId ?? ""));
+    } },
+    "POST /v1/cron/:id/test": { access: "unix", handle: async ({ req, id }) => {
+      const cron = this.cron();
+      const input = validate(cronTestInput, await this.readJsonBody(req), "Invalid cron test options");
+      let jobId: string;
+      try { jobId = decodeURIComponent(id ?? ""); }
+      catch { throw new HttpError(400, "Malformed cron job ID"); }
+      if (!this.db.getCronJob(jobId)) throw new HttpError(404, `Cron job not found: ${jobId}`);
+      return cron.testJob(jobId, input);
+    } },
+    "POST /v1/steer": { handle: async ({ req }) => {
+      const { sessionId, text } = await this.readJsonBody(req);
+      return { ok: await this.engine.steer(String(sessionId ?? ""), String(text ?? "")) };
+    } },
+    "POST /v1/abort": { handle: async ({ req }) => {
+      const { sessionId } = await this.readJsonBody(req);
+      return { ok: await this.engine.abort(String(sessionId ?? "")) };
+    } },
+  };
+
+  private cron(): NonNullable<ApiStatusProvider["cron"]> {
+    const cron = this.statusProvider?.cron;
+    if (!cron) throw new HttpError(404, "not_found");
+    return cron;
+  }
+
+  private async runTurn({ req, res, unix }: RequestContext) {
+    const abort = new AbortController();
+    const onDisconnect = () => { if (!res.writableEnded) abort.abort(new Error("HTTP client disconnected")); };
+    // A fully read request also closes; only an incomplete request or response disconnects the turn.
+    req.once("close", () => { if (!req.complete) onDisconnect(); });
+    res.once("close", onDisconnect);
+    const body = await this.readJsonBody(req);
+    if (abort.signal.aborted || res.destroyed) return;
+    const cli = unix && body.lane === "cli";
+    const prompt = String(body.prompt ?? "");
+    if (!prompt.trim()) throw new HttpError(400, "prompt is required");
+    const thinking = body.thinkingLevel ?? body.thinking;
+    const thinkingLevel = thinkingLevels.find((level) => level === thinking);
+    if (thinking != null && !thinkingLevel) {
+      throw new HttpError(400, `thinking must be one of: ${thinkingLevels.join(", ")}`);
+    }
+    const timeoutSec = body.timeoutSec;
+    if (timeoutSec !== undefined && !isDuration(timeoutSec, 1000)) {
+      throw new HttpError(400, "timeoutSec must be non-negative and finite (0 = unlimited)");
+    }
+    const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
+    const principal: Principal = cli ? {
+      medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
+    } : {
+      medium: "api",
+      userId: body.userId ? String(body.userId) : undefined,
+      userName: body.userName ? String(body.userName) : undefined,
+      channelId: body.channelId ? String(body.channelId) : undefined,
+      threadId: body.threadId ? String(body.threadId) : undefined,
+      chatType: "internal",
+    };
+    return this.engine.runTurn({
+      sessionKey, lane: cli ? "cli" : "api", prompt: cli ? prompt : prompt.trim(), principal,
+      runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
+      model: body.model ? String(body.model) : undefined, thinkingLevel, timeoutSec, signal: abort.signal,
+    });
+  }
+
+  private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse, unix: boolean): Promise<void> {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
-      if (req.headers.origin !== undefined) {
-        this.sendJson(res, 403, { error: "origin_not_allowed" });
-        return;
-      }
+      if (req.headers.origin !== undefined) throw new HttpError(403, "origin_not_allowed");
       if (req.method === "POST" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
-        this.sendJson(res, 415, { error: "application_json_required" });
-        return;
+        throw new HttpError(415, "application_json_required");
       }
-      const readOnly = req.method === "GET";
-      if (readOnly && (url.pathname === "/health" || url.pathname === "/healthz")) {
-        this.sendJson(res, 200, { ok: true, agent: this.cfg.agent.id, pid: process.pid });
-        return;
-      }
-
-      if (!unix && !(readOnly && url.pathname === "/status") && !this.isAuthorized(req)) {
-        this.sendJson(res, 401, { error: "unauthorized" });
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/status") {
-        this.sendJson(res, 200, {
-          ok: true,
-          agent: this.cfg.agent.id,
-          backend: this.cfg.runtime.backend,
-          model: this.cfg.runtime.model,
-          activeConversations: this.engine.queue.activeKeys(),
-          sessionsCount: this.db.countSessions(),
-          cronJobsCount: this.db.listCronJobs(true).length,
-          unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
-          ...(this.statusProvider?.getExtraStatus() ?? {}),
-        });
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/v1/ledger") {
-        const entries = this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" });
-        this.sendJson(res, 200, { entries });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/ledger/resolve") {
-        const input = await this.readJsonBody(req);
-        if (!Check(ledgerResolutionInput, input) || !input.runId.trim()) {
-          this.sendJson(res, 400, { error: "invalid ledger resolution" });
-          return;
-        }
-        const { runId, resolution, note } = input;
-        const entry = this.db.resolveChildRun(runId, resolution, note);
-        if (!entry) this.sendJson(res, 404, { error: "run_not_found" });
-        else this.sendJson(res, 200, { resolved: true, runId, resolution, note: entry.resolutionNote });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/ledger/sweep") {
-        const subagents = this.statusProvider?.subagents;
-        if (!subagents) this.sendJson(res, 503, { error: "ledger_sweep_unavailable" });
-        else {
-          // Drain the request before returning so Unix keep-alive can reuse the connection.
-          req.resume();
-          this.sendJson(res, 200, await subagents.sweepLedger());
-        }
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/v1/sessions") {
-        const limit = Number(url.searchParams.get("limit") ?? 50);
-        if (!Number.isSafeInteger(limit) || limit < 0) {
-          this.sendJson(res, 400, { error: "invalid limit" });
-          return;
-        }
-        this.sendJson(res, 200, { sessions: this.db.listSessions(limit) });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/reload") {
-        if (!this.statusProvider?.reloadConfig) {
-          this.sendJson(res, 503, { error: "config_reload_unavailable" });
-          return;
-        }
-        this.sendJson(res, 200, { ok: true, ...await this.statusProvider.reloadConfig() });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/turns") {
-        const abort = new AbortController();
-        const onDisconnect = () => { if (!res.writableEnded) abort.abort(new Error("HTTP client disconnected")); };
-        // IncomingMessage also closes on a fully read request. Only a premature
-        // request close or an unfinished response close is a disconnect.
-        req.once("close", () => { if (!req.complete) onDisconnect(); });
-        res.once("close", onDisconnect);
-        const body = await this.readJsonBody(req);
-        if (abort.signal.aborted || res.destroyed) return;
-        const cli = unix && body.lane === "cli";
-        const prompt = String(body.prompt ?? "");
-        if (!prompt.trim()) {
-          this.sendJson(res, 400, { error: "prompt is required" });
-          return;
-        }
-        const thinking = body.thinkingLevel ?? body.thinking;
-        const thinkingLevel = thinkingLevels.find((level) => level === thinking);
-        if (thinking != null && !thinkingLevel) {
-          this.sendJson(res, 400, { error: `thinking must be one of: ${thinkingLevels.join(", ")}` });
-          return;
-        }
-        const timeoutSec = body.timeoutSec;
-        if (timeoutSec !== undefined && !isDuration(timeoutSec, 1000)) {
-          this.sendJson(res, 400, { error: "timeoutSec must be non-negative and finite (0 = unlimited)" });
-          return;
-        }
-        const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
-        const principal: Principal = cli ? {
-          medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
-        } : {
-          medium: "api",
-          userId: body.userId ? String(body.userId) : undefined,
-          userName: body.userName ? String(body.userName) : undefined,
-          channelId: body.channelId ? String(body.channelId) : undefined,
-          threadId: body.threadId ? String(body.threadId) : undefined,
-          chatType: "internal",
-        };
-        const result = await this.engine.runTurn({
-          sessionKey,
-          lane: cli ? "cli" : "api",
-          prompt: cli ? prompt : prompt.trim(),
-          principal,
-          runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
-          model: body.model ? String(body.model) : undefined,
-          thinkingLevel,
-          timeoutSec,
-          signal: abort.signal,
-        });
-        this.sendJson(res, 200, result);
-        return;
-      }
-
-      const cron = unix ? this.statusProvider?.cron : undefined;
-      if (cron && req.method === "GET" && url.pathname === "/v1/cron") {
-        this.sendJson(res, 200, cron.listJobs(true).map(serializeCronJob));
-        return;
-      }
-      if (cron && req.method === "POST" && url.pathname === "/v1/cron/upsert") {
-        try {
-          const job = await this.readJsonBody(req);
-          if (!Check(cliCronJob, job)) throw new Error("Invalid cron job fields");
-          this.sendJson(res, 200, serializeCronJob(cron.saveCliJob(job)));
-        } catch (err) {
-          this.sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-        }
-        return;
-      }
-      if (cron && req.method === "POST" && url.pathname === "/v1/cron/run") {
-        const { jobId } = await this.readJsonBody(req);
-        this.sendJson(res, 200, await cron.runNow(String(jobId ?? "")));
-        return;
-      }
-
-      if (cron && req.method === "POST") {
-        const match = /^\/v1\/cron\/([^/]+)\/test$/.exec(url.pathname);
-        if (match) {
-          const body = await this.readJsonBody(req);
-          if (!body || Array.isArray(body) || typeof body !== "object" ||
-              (body.persistState !== undefined && typeof body.persistState !== "boolean") ||
-              (body.sampleText !== undefined && typeof body.sampleText !== "string")) {
-            this.sendJson(res, 400, { error: "Expected optional boolean persistState and string sampleText" });
-            return;
-          }
-          let jobId: string;
-          try { jobId = decodeURIComponent(match[1]); }
-          catch {
-            this.sendJson(res, 400, { error: "Malformed cron job ID" });
-            return;
-          }
-          if (!this.db.getCronJob(jobId)) {
-            this.sendJson(res, 404, { error: `Cron job not found: ${jobId}` });
-            return;
-          }
-          const { persistState, sampleText } = body;
-          this.sendJson(res, 200, await cron.testJob(jobId, { persistState, sampleText }));
-          return;
-        }
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/steer") {
-        const body = await this.readJsonBody(req);
-        const sessionId = String(body.sessionId ?? "");
-        const text = String(body.text ?? "");
-        const ok = await this.engine.steer(sessionId, text);
-        this.sendJson(res, 200, { ok });
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/v1/abort") {
-        const { sessionId } = await this.readJsonBody(req);
-        this.sendJson(res, 200, { ok: await this.engine.abort(String(sessionId ?? "")) });
-        return;
-      }
-
-      this.sendJson(res, 404, { error: "not_found" });
+      const id = /^\/v1\/cron\/([^/]+)\/test$/.exec(url.pathname)?.[1];
+      const pathname = id === undefined ? url.pathname : "/v1/cron/:id/test";
+      const route = this.routes[`${req.method} ${pathname}`];
+      if (!unix && route?.access !== "public" && !this.isAuthorized(req)) throw new HttpError(401, "unauthorized");
+      if (!route || (route.access === "unix" && !unix)) throw new HttpError(404, "not_found");
+      const result = await route.handle({ req, res, url, unix, id });
+      if (result !== undefined) this.sendJson(res, 200, result);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.sendJson(res, 500, { error: msg });
+      this.sendJson(res, err instanceof HttpError ? err.status : 500, { error: errorMessage(err) });
     }
   }
 }

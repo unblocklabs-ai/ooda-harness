@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -58,6 +60,43 @@ test("browser's named-profile setting leaves the desktop launcher on the dedicat
   } finally {
     if (previous === undefined) delete process.env.XDG_DATA_HOME;
     else process.env.XDG_DATA_HOME = previous;
+    await manager.dispose();
+  }
+});
+
+test("caller and shutdown abort browser startup with no deadline", { timeout: 5000 }, async (t) => {
+  const { dir } = await fixture(t);
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const manager = new BrowserManager({
+    mode: "attach", startupTimeoutMs: 0, profiles: {
+      main: { cdpUrl: `http://127.0.0.1:${address.port}` }, cdp: { cdpUrl: `ws://127.0.0.1:${address.port}` },
+    },
+  }, path.join(dir, "browser.db"));
+  let socket: Duplex | undefined;
+  try {
+    const caller = new AbortController();
+    const arrived = once(server, "request", { signal: t.signal });
+    const rejected = assert.rejects(manager.start(undefined, caller.signal), /cancel startup/);
+    const [, response] = await arrived;
+    const disconnected = once(response, "close", { signal: t.signal });
+    caller.abort(new Error("cancel startup"));
+    await Promise.all([rejected, disconnected]);
+
+    const upgraded = once(server, "upgrade", { signal: t.signal });
+    const stopping = assert.rejects(manager.start("cdp"), /shutting down/);
+    const [request, transport] = await upgraded as [IncomingMessage, Duplex];
+    socket = transport;
+    const accept = createHash("sha1").update(request.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    await once(socket, "data", { signal: t.signal }); // Leave the CDP command unanswered.
+    await Promise.all([once(socket, "end", { signal: t.signal }), stopping, manager.dispose()]);
+  } finally {
+    socket?.destroy();
+    server.closeAllConnections();
     await manager.dispose();
   }
 });
@@ -220,6 +259,8 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
     const [port] = (await readFile(path.join(profileDir, "DevToolsActivePort"), "utf8")).split("\n");
     cfg.plugins = [{ id: "ooda-browser", package: "@unblocklabs/ooda-browser", config: {
       mode: "managed-main", profiles: { main: { cdpPort: Number(port), userDataDir: profileDir } },
+      maxConsoleMessages: 0, maxDownloads: 0, maxBaselines: 0,
+      maxDiagnosticTextChars: 0, maxDiagnosticPreviewChars: 0,
     } }];
     daemon = new OodaDaemon(cfg);
     await daemon.start();
@@ -387,6 +428,37 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
       assert.equal(await page.locator("output").innerText({ timeout: 1000 }), "");
     });
 
+    await t.test("snapshot diffs honor maxDiffCells, with zero allowing larger diffs", async () => {
+      // The larger gap puts the unlimited case above the default cell budget.
+      for (const { maxDiffCells, gap } of [{ maxDiffCells: 1, gap: 1 }, { maxDiffCells: 0, gap: 320 }]) {
+        cfg.plugins[0].config = { ...cfg.plugins[0].config, maxDiffCells };
+        daemon = new OodaDaemon(cfg);
+        try {
+          await daemon.start();
+          const call = (params: Record<string, unknown>) => exec(`diff-budget-${maxDiffCells}`, params);
+          const middle = Array.from({ length: gap }, (_, i) => `<p>Preserved line ${i}</p>`).join("");
+          const html = `<main><p id="first">First before</p>${middle}<p id="last">Last before</p></main>`;
+          await call({ action: "open", url: `data:text/html,${encodeURIComponent(html)}` });
+          await call({ action: "snapshot", selector: "main" });
+          await call({ action: "act", request: { kind: "evaluate", fn: `() => {
+            document.getElementById('first').textContent = 'First after';
+            document.getElementById('last').textContent = 'Last after';
+          }` } });
+          const diff = await call({ action: "snapshot", selector: "main", diff: true });
+          assert.match(diff, /^\+.*First after/m);
+          assert.match(diff, /^\+.*Last after/m);
+          if (maxDiffCells) {
+            assert.match(diff, /^-.*Preserved line 0/m);
+            assert.match(diff, /^\+.*Preserved line 0/m);
+          } else {
+            assert.doesNotMatch(diff, /Preserved line/);
+          }
+        } finally {
+          await daemon.stop();
+        }
+      }
+    });
+
     await t.test("terminal SDK events reap both profiles and leave idle Slack tabs alone", async () => {
       const secondProfile = path.join(dir, "chrome-secondary");
       const secondary = await chromium.launchPersistentContext(secondProfile, launchOpts);
@@ -443,7 +515,10 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
             assert.ok(browser.pages().some((page) => page.url() === `${base}/slack-idle`));
           }
         };
+        assert.equal(children.size, 0, "modern hosts must not subscribe to both terminal events");
+        assert.equal(ephemeral.size, 1);
         for (const notify of children) void notify({ type: "ended", child });
+        for (const notify of ephemeral) await notify(sessions[0]);
         await expectClosed("child");
         for (const notify of ephemeral) void notify(sessions[1]);
         await expectClosed("isolated-cron");
@@ -686,7 +761,7 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
   const { endpoint, packets } = await otlpReceiver(t, true);
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
     endpoint: `${endpoint}/otlp/v1/traces/?tenant=fixture`, serviceName: "test-harness", node: "test-node",
-    headers: { "x-test-token": "token", "Content-Type": "text/plain" }, flushIntervalMs: 60_000,
+    headers: { "x-test-token": "token", "Content-Type": "text/plain" }, flushIntervalMs: 60_000, queueMaxSize: 0,
   } }];
   const warn = t.mock.method(console, "warn", () => {});
   const daemon = new OodaDaemon(cfg);
@@ -863,13 +938,15 @@ test("OTLP periodically exports cumulative metrics while active or dirty and sta
   const { endpoint, packets, waitFor } = await otlpReceiver(t);
   const interval = 40;
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
-    endpoint, flushIntervalMs: interval, traces: false, logs: false,
+    endpoint, flushIntervalMs: interval, activeSpanTtlMs: 1,
+    exportTimeoutMs: 0, traces: false, logs: false,
   } }];
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
   const turn = { kind: "turn", agentId: cfg.agent.id, sessionId: "test-session", lane: "cli", runner: "pi", model: "test-model" } as const;
-  const start = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "start", timestampMs: Date.now() });
+  // The first periodic flush evicts this span, but the turn is still running.
+  const start = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "start", timestampMs: Date.now() - 1000 });
   const end = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "end", durationMs: 100, timestampMs: Date.now() });
   const snapshot = (index: number): OtlpMetric[] => {
     assert.equal(packets[index].url, "/v1/metrics");
@@ -880,8 +957,9 @@ test("OTLP periodically exports cumulative metrics while active or dirty and sta
   const active = (index: number) => snapshot(index).find((metric) => metric.name === "ooda_active_turns")?.gauge?.dataPoints[0];
   const count = (index: number) => snapshot(index).find((metric) => metric.name === "ooda_turns_total")?.sum?.dataPoints[0];
   start("first");
-  await waitFor(2);
+  await waitFor(1);
   assert.equal(active(0)?.asInt, "1");
+  await waitFor(2);
   assert.equal(active(1)?.asInt, "1");
   end("first");
   await waitFor(3);
@@ -896,6 +974,57 @@ test("OTLP periodically exports cumulative metrics while active or dirty and sta
   assert.equal(count(3)?.asInt, "2");
   assert.match(count(2)?.startTimeUnixNano ?? "", /^[0-9]+$/);
   assert.equal(count(3)?.startTimeUnixNano, count(2)?.startTimeUnixNano);
+});
+
+test("OTLP shutdown cancels an in-flight export with no deadline", { timeout: 5000 }, async (t) => {
+  const { cfg } = await fixture(t);
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
+    endpoint: `http://127.0.0.1:${address.port}`, flushIntervalMs: 20, exportTimeoutMs: 0, traces: false, logs: false,
+  } }];
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const arrived = once(server, "request", { signal: t.signal });
+  daemon.engine.observe({
+    kind: "turn", phase: "start", agentId: cfg.agent.id, runId: "waiting", sessionId: "otel",
+    lane: "cli", runner: "pi", timestampMs: Date.now(),
+  });
+  const [req, response] = await arrived;
+  assert.equal(req.url, "/v1/metrics");
+  req.resume();
+  await Promise.all([once(response, "close", { signal: t.signal }), daemon.stop()]);
+});
+
+test("OTLP cache-hit percentages use the usage hint before the legacy runner fallback", async (t) => {
+  const { cfg } = await fixture(t);
+  const { endpoint, packets } = await otlpReceiver(t);
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
+    endpoint, traces: false, metrics: false, flushIntervalMs: 60_000,
+  } }];
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  for (const [runId, runner, cacheReadIncludedInInput] of [
+    ["opt-in", "custom-cli", true], ["legacy", "codex-cli", undefined], ["opt-out", "codex-cli", false],
+  ] as const) {
+    const model = {
+      kind: "model", agentId: cfg.agent.id, runId, sessionId: "session", runner, model: "model",
+      timestampMs: Date.now(), durationMs: 10, inputTokens: 100, cacheReadTokens: 50,
+      usage: { cacheReadIncludedInInput },
+    } as const;
+    daemon.engine.observe(model);
+  }
+  await daemon.stop();
+  assert.equal(packets.length, 1);
+  const logs = JSON.parse(packets[0].body).resourceLogs[0].scopeLogs[0].logRecords as Array<{ body: { stringValue: string } }>;
+  const summaries = logs.map(({ body }) => JSON.parse(body.stringValue));
+  assert.deepEqual(Object.fromEntries(summaries.map(({ runId, cacheHitPct }) => [runId, cacheHitPct])),
+    { "opt-in": 50, legacy: 50, "opt-out": 50 / 150 * 100 });
 });
 
 test("invalid OTLP config warns instead of preventing daemon startup", async (t) => {

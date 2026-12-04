@@ -8,5 +8,5 @@
   "files": ["dist", "ooda.plugin.json"],
   "engines": { "node": ">=22.19.0" },
   "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
-  "dependencies": { "@unblocklabs/ooda-sdk": "0.1.0" }
+  "dependencies": { "@unblocklabs/ooda-sdk": "0.2.0" }
 }

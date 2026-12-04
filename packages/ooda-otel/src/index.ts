@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
-import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
+import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type Pillar = "traces" | "metrics" | "logs";
 type Status = "ok" | "error" | "aborted";
@@ -62,11 +62,14 @@ interface ExportConfig {
   resource: { attributes: ReturnType<typeof attributes> };
   enabled: Record<Pillar, boolean>;
   flushIntervalMs: number;
-  maxQueueSize: number;
+  queueMaxSize: number;
   exportTimeoutMs: number;
+  lossWarnCooldownMs: number;
   activeSpanTtlMs: number;
   agentId: string;
 }
+
+const defaultExportTimeoutMs = 3000;
 
 function exportConfig(host: OodaHostContext): ExportConfig {
   const config = host.pluginConfig;
@@ -108,9 +111,10 @@ function exportConfig(host: OodaHostContext): ExportConfig {
   return {
     endpoint: url, headers, enabled, agentId: host.agentId,
     resource: { attributes: attributes({ "service.name": serviceName, ...dimensions(host.agentId), node }) },
-    flushIntervalMs: integer("flushIntervalMs", 1000, 1, 2_147_483_647),
-    maxQueueSize: integer("maxQueueSize", 2048, 1),
-    exportTimeoutMs: integer("exportTimeoutMs", 3000, 1, 2_147_483_647),
+    flushIntervalMs: integer("flushIntervalMs", 1000, 1, MAX_TIMER_MS),
+    queueMaxSize: integer(config.queueMaxSize === undefined ? "maxQueueSize" : "queueMaxSize", 2048, 0),
+    exportTimeoutMs: integer("exportTimeoutMs", defaultExportTimeoutMs, 0),
+    lossWarnCooldownMs: integer("lossWarnCooldownMs", 60_000, 0),
     activeSpanTtlMs,
   };
 }
@@ -217,6 +221,7 @@ class OtelExporter implements ObservationSink {
   readonly id = "ooda-otel";
   private readonly cfg: ExportConfig;
   private readonly logger: OodaLogger;
+  private readonly activeTurns = new Set<string>();
   private readonly turns = new Map<string, SessionSpan>();
   private readonly turnBySession = new Map<string, SessionSpan>();
   private readonly children = new Map<string, SessionSpan>();
@@ -225,6 +230,7 @@ class OtelExporter implements ObservationSink {
   private readonly logs: ReturnType<typeof logRecord>[] = [];
   private readonly metrics = new Metrics();
   private readonly timer: ReturnType<typeof setInterval>;
+  private readonly lifetime = new AbortController();
   private inFlight?: Promise<void>;
   private disposing?: Promise<void>;
   private queueDrops = 0;
@@ -240,7 +246,7 @@ class OtelExporter implements ObservationSink {
     this.logger = logger;
     this.timer = setInterval(() => {
       this.evictExpired();
-      void this.flush().then(() => this.warnLoss());
+      void this.flush(this.lifetime.signal).then(() => this.warnLoss());
     }, cfg.flushIntervalMs);
     this.timer.unref();
   }
@@ -252,7 +258,11 @@ class OtelExporter implements ObservationSink {
     } catch { /* A malformed observation must never affect the harness. */ }
   }
 
-  private observe(signal: ObservationSignal): void {
+  private observe(signal: ObservationSignal & {
+    // Older hosts flatten model token counts and omit this runner usage hint.
+    usage?: Pick<NonNullable<RunnerTurnResult["usage"]>, "cacheReadIncludedInInput">;
+    cacheReadIncludedInInput?: boolean;
+  }): void {
     const { kind, agentId, runId, timestampMs: at } = signal;
     const durationMs = signal.durationMs !== undefined && Number.isFinite(signal.durationMs)
       ? Math.max(0, signal.durationMs) : undefined;
@@ -284,6 +294,8 @@ class OtelExporter implements ObservationSink {
           this.turnBySession.set(sessionId, entry);
         }
         if (this.cfg.enabled.metrics) {
+          if (terminal) this.activeTurns.delete(runId);
+          else this.activeTurns.add(runId);
           this.metrics.dirty = true;
           if (terminal) {
             const fields = {
@@ -366,17 +378,18 @@ class OtelExporter implements ObservationSink {
       "gen_ai.provider.name": runner, "gen_ai.request.model": model, "gen_ai.tool.name": toolName,
     };
     const attrs = attributes(fields);
+    const { queueMaxSize } = this.cfg;
     if (terminal && this.cfg.enabled.traces) {
-      if (this.spans.length < this.cfg.maxQueueSize) this.spans.push(finish(ref, name, at, attrs, status, tokens));
+      if (!queueMaxSize || this.spans.length < queueMaxSize) this.spans.push(finish(ref, name, at, attrs, status, tokens));
       else this.queueDrops++;
     }
     if (this.cfg.enabled.logs) {
-      if (this.logs.length >= this.cfg.maxQueueSize) {
+      if (queueMaxSize && this.logs.length >= queueMaxSize) {
         this.droppedLogs++;
         return;
       }
-      // Codex reports cache reads as a subset of input; Pi and Claude report them separately.
-      const inputTotal = tokens?.input === undefined ? 0 : runner === "codex-cli" ? tokens.input
+      const readsIncluded = signal.usage?.cacheReadIncludedInInput ?? signal.cacheReadIncludedInInput ?? runner === "codex-cli";
+      const inputTotal = tokens?.input === undefined ? 0 : readsIncluded ? tokens.input
         : tokens.input + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0);
       const cacheHitPct = tokens?.cache_read === undefined || inputTotal === 0 ? undefined
         : Math.min(100, tokens.cache_read / inputTotal * 100);
@@ -397,7 +410,6 @@ class OtelExporter implements ObservationSink {
         if (span.ref.startedAt > cutoff) continue;
         byRun.delete(runId);
         if (bySession.get(span.sessionId) === span) bySession.delete(span.sessionId);
-        if (byRun === this.turns && this.cfg.enabled.metrics) this.metrics.dirty = true;
         if (this.cfg.enabled.traces) this.orphanedSpans++;
       }
     }
@@ -408,7 +420,7 @@ class OtelExporter implements ObservationSink {
     const droppedSpans = this.queueDrops + this.orphanedSpans + this.exportDrops;
     const { failedExports, droppedLogs, queueDrops, orphanedSpans, exportError: error } = this;
     if (!(droppedSpans || droppedLogs || failedExports) || now < this.nextWarningAt) return;
-    this.nextWarningAt = now + 60_000;
+    this.nextWarningAt = now + this.cfg.lossWarnCooldownMs;
     this.queueDrops = this.orphanedSpans = this.exportDrops = this.droppedLogs = this.failedExports = 0;
     this.exportError = undefined;
     try {
@@ -422,14 +434,18 @@ class OtelExporter implements ObservationSink {
     } catch { /* Telemetry and its diagnostics are best-effort. */ }
   }
 
-  private async post(pillar: Pillar, body: object, size: number): Promise<void> {
+  private async post(pillar: Pillar, body: object, size: number, signal: AbortSignal): Promise<void> {
+    const { endpoint, headers, exportTimeoutMs } = this.cfg;
+    const deadline = exportTimeoutMs ? new AbortController() : undefined;
+    const cancel = deadline && startTimer(exportTimeoutMs, () =>
+      deadline.abort(new DOMException("OTLP export timed out", "TimeoutError")));
+    const fetchSignal = deadline ? AbortSignal.any([signal, deadline.signal]) : signal;
     let error: string;
     try {
-      const { endpoint, headers, exportTimeoutMs } = this.cfg;
       const url = new URL(endpoint);
       url.pathname = `${url.pathname.replace(/\/+$/, "")}/v1/${pillar}`;
       const response = await fetch(url, {
-        method: "POST", headers, signal: AbortSignal.timeout(exportTimeoutMs), redirect: "error",
+        method: "POST", headers, signal: fetchSignal, redirect: "error",
         body: JSON.stringify(body),
       });
       await response.body?.cancel().catch(() => undefined);
@@ -437,6 +453,8 @@ class OtelExporter implements ObservationSink {
       error = `HTTP ${response.status}`;
     } catch (cause) {
       error = cause instanceof Error && cause.name === "TimeoutError" ? "Timeout" : "Transport error";
+    } finally {
+      cancel?.();
     }
     this.failedExports++;
     this.exportError = error;
@@ -446,22 +464,22 @@ class OtelExporter implements ObservationSink {
     if (pillar === "metrics") this.metrics.dirty = true;
   }
 
-  private flush(): Promise<void> {
+  private flush(signal: AbortSignal): Promise<void> {
     if (this.inFlight) return this.inFlight;
     const { resource } = this.cfg;
     const scope = { name: this.id };
     const posts: Promise<void>[] = [];
     if (this.spans.length) {
       const spans = this.spans.splice(0);
-      posts.push(this.post("traces", { resourceSpans: [{ resource, scopeSpans: [{ scope, spans }] }] }, spans.length));
+      posts.push(this.post("traces", { resourceSpans: [{ resource, scopeSpans: [{ scope, spans }] }] }, spans.length, signal));
     }
     if (this.logs.length) {
       const logRecords = this.logs.splice(0);
-      posts.push(this.post("logs", { resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }, logRecords.length));
+      posts.push(this.post("logs", { resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }, logRecords.length, signal));
     }
-    if (this.cfg.enabled.metrics && (this.metrics.dirty || this.turns.size)) {
-      const metrics = this.metrics.snapshot(this.cfg.agentId, this.turns.size);
-      posts.push(this.post("metrics", { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }, metrics.length));
+    if (this.cfg.enabled.metrics && (this.metrics.dirty || this.activeTurns.size)) {
+      const metrics = this.metrics.snapshot(this.cfg.agentId, this.activeTurns.size);
+      posts.push(this.post("metrics", { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }, metrics.length, signal));
     }
     if (!posts.length) return Promise.resolve();
     this.inFlight = Promise.all(posts).then(() => {}).finally(() => { this.inFlight = undefined; });
@@ -474,9 +492,25 @@ class OtelExporter implements ObservationSink {
 
   private async shutdown(): Promise<void> {
     clearInterval(this.timer);
-    await this.inFlight;
-    await this.flush();
+    const { signal } = this.lifetime;
+    const unbounded = this.cfg.exportTimeoutMs === 0;
+    const active = this.inFlight;
+    // Preserve bounded graceful exports. Cancel a deadline-free POST rather than
+    // letting it hold shutdown open, and do not retry it during disposal.
+    if (unbounded && active) this.lifetime.abort();
+    try {
+      await active;
+      if (!signal.aborted) {
+        await this.flush(unbounded ? AbortSignal.any([signal, AbortSignal.timeout(defaultExportTimeoutMs)]) : signal);
+      }
+    } finally {
+      this.lifetime.abort();
+    }
+    this.exportDrops += this.spans.length;
+    this.droppedLogs += this.logs.length;
+    this.spans.length = this.logs.length = 0;
     this.warnLoss();
+    this.activeTurns.clear();
     this.turns.clear();
     this.turnBySession.clear();
     this.children.clear();

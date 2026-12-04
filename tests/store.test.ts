@@ -57,6 +57,7 @@ test("ingress is durable and deduped across connections; a rolled-back claim can
   assert.deepEqual(reader.listSessions({ limit: 1, lane: "user", medium: "example-chat" }), [branch?.session]);
   const next = db.commitIngress({ ...ingress, eventKey: "msg-2" });
   db.commitIngress({ ...ingress, eventKey: "msg-other", sessionKey: "other", principal: { ...ingress.principal, accountId: "personal" } });
+  assert.deepEqual(new Set(reader.listSessions({ limit: 0 }).map(({ sessionKey }) => sessionKey)), new Set(["chat", "other"]));
   const queued = db.listPendingIngress("example-chat", { accountId: "work" });
   assert.deepEqual(queued.map(({ eventId }) => eventId), [accepted.eventId, next.eventId]);
   assert.deepEqual(queued[0], {

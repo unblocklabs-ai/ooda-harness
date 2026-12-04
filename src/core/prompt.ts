@@ -1,8 +1,9 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
-import type { TurnLane } from "@unblocklabs/ooda-sdk";
+import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes } from "../config.ts";
 import type { OodaConfig, Principal } from "../types.ts";
+import { startTimer } from "./timer.ts";
 
 async function existing<T>(read: Promise<T>): Promise<T | undefined> {
   try {
@@ -13,42 +14,54 @@ async function existing<T>(read: Promise<T>): Promise<T | undefined> {
   }
 }
 
-const fleetCache = new WeakMap<OodaConfig, { url: string; text: string; expires: number; pending?: Promise<string> }>();
+const fleetCache = new WeakMap<OodaConfig, {
+  url: string; text: string; lastAttempt?: { at: number; failed: boolean }; pending?: Promise<string>;
+}>();
 
-function fleetPrompt(cfg: OodaConfig): Promise<string> | string {
+function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> | string {
   const url = cfg.agent.fleetPromptUrl;
   if (!url) return "";
   let cache = fleetCache.get(cfg);
   if (cache?.url !== url) {
-    cache = { url, text: "", expires: 0 };
+    cache = { url, text: "" };
     fleetCache.set(cfg, cache);
   }
-  if (cache.expires > Date.now()) return cache.text;
+  const { fleetFetchTimeoutMs, fleetCacheTtlMs, fleetErrorBackoffMs } = cfg.prompt;
+  const attempt = cache.lastAttempt;
+  if (attempt && attempt.at + (attempt.failed ? fleetErrorBackoffMs : fleetCacheTtlMs) > Date.now()) return cache.text;
   const entry = cache;
-  return entry.pending ??= (async () => {
+  signal?.throwIfAborted();
+  const pending = entry.pending ??= (async () => {
+    const deadline = fleetFetchTimeoutMs > 0 ? new AbortController() : undefined;
+    const cancel = deadline && startTimer(fleetFetchTimeoutMs, () => deadline.abort());
+    const fetchSignal = signal && deadline ? AbortSignal.any([signal, deadline.signal]) : signal ?? deadline?.signal;
     try {
-      const response = await fetch(url, { signal: AbortSignal.timeout(5_000) });
+      const response = await fetch(url, { signal: fetchSignal });
       if (!response.ok) {
         await response.body?.cancel();
         throw new Error(`Fleet prompt returned HTTP ${response.status}`);
       }
       entry.text = await response.text();
-      entry.expires = Date.now() + 300_000;
+      entry.lastAttempt = { at: Date.now(), failed: false };
     } catch {
-      entry.expires = Date.now() + 30_000;
+      if (!signal?.aborted) entry.lastAttempt = { at: Date.now(), failed: true };
     } finally {
+      cancel?.();
       entry.pending = undefined;
     }
     return entry.text;
   })();
+  return pending;
 }
 
-export async function buildSystemPrompt(cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user"): Promise<string> {
+export async function buildSystemPrompt(
+  cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
+): Promise<string> {
   const { workspace, bootstrapFiles, systemPrompt } = cfg.agent;
   const base = override ?? systemPrompt;
   const shared = principal.chatType === "channel" || principal.chatType === "group";
   const files = bootstrapFiles.filter((file) => (file.lanes ?? defaultBootstrapLanes).includes(lane) && (!shared || !file.privateOnly));
-  const fleet = fleetPrompt(cfg);
+  const fleet = fleetPrompt(cfg, signal);
   const root = files.length ? await existing(realpath(workspace)) : undefined;
 
   const sections = root ? await Promise.all(files.map(async ({ path: file }) => {
@@ -61,5 +74,6 @@ export async function buildSystemPrompt(cfg: OodaConfig, principal: Principal, o
     const text = (await existing(readFile(target, "utf8")))?.trim();
     if (text) return "## " + file + "\n\n" + text;
   })) : [];
-  return [base, ...sections, await fleet].filter(Boolean).join("\n\n");
+  const fleetText = await raceAbort(Promise.resolve(fleet), signal, () => signal?.reason);
+  return [base, ...sections, fleetText].filter(Boolean).join("\n\n");
 }

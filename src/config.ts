@@ -5,7 +5,7 @@ import { Type } from "typebox";
 import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
-import { MAX_NODE_TIMER_MS } from "./core/timer.ts";
+import { MAX_TIMER_MS } from "./core/timer.ts";
 
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
 type ConfigPreset = typeof configPresets[number];
@@ -68,7 +68,7 @@ export function applyConfigPreset(example: unknown, preset: ConfigPreset): unkno
         appToken: "${SLACK_APP_TOKEN}",
         botToken: "${SLACK_BOT_TOKEN}",
         ...(preset === "solo-ea"
-          ? { dmPolicy: "open", groupPolicy: "disabled" }
+          ? { dmPolicy: "allowlist", groupPolicy: "disabled" }
           : { requireMention: true, wakeOnParticipatingThread: true, allowSilentReply: true }),
       },
     });
@@ -109,6 +109,8 @@ export function defaultConfig(): OodaConfig {
       contextStrategy: "append",
       recentEventLimit: 40,
       timeoutSec: 0,
+      shutdownTimeoutMs: 15_000,
+      foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
         defaultTimeoutMs: 0, maxTimeoutMs: 0,
         directTools: [...codemodeDirectTools] },
@@ -145,6 +147,7 @@ export function defaultConfig(): OodaConfig {
         sandboxMode: "danger-full-access",
       },
     },
+    prompt: { fleetFetchTimeoutMs: 5_000, fleetCacheTtlMs: 300_000, fleetErrorBackoffMs: 30_000 },
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
       webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20 },
     plugins: [],
@@ -163,6 +166,7 @@ export function defaultConfig(): OodaConfig {
       enabled: true,
       pollIntervalMs: 5000,
       triggerTimeoutSec: 60,
+      commandMaxOutputChars: 0,
       heartbeat: {
         enabled: true,
         everySec: 1800,
@@ -180,6 +184,7 @@ export function defaultConfig(): OodaConfig {
       maxDepth: 2,
       defaultWaitCheckInSec: 120,
       maxStatusHistory: 10,
+      historyDefaultLimit: 50,
       statusPreviewChars: 400,
       labelMaxWords: 8,
       labelMaxChars: 60,
@@ -194,6 +199,10 @@ export function defaultConfig(): OodaConfig {
       token: "${OODA_API_TOKEN}",
     },
   };
+}
+
+export function stateDbPath(cfg: OodaConfig): string {
+  return path.join(cfg.agent.stateDir, "ooda.db");
 }
 
 export function resolveConfigPath(explicit?: string): string {
@@ -228,7 +237,7 @@ const subagentProfileSchema = Type.Object({
 const reloadableSchemas = {
   config: Type.Object({
     hotReload: Type.Boolean(),
-    reloadDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_NODE_TIMER_MS }),
+    reloadDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
   }),
   agent: Type.Object({
     id: nonempty, name: nonempty, workspace: nonempty, stateDir: nonempty, timezone: nonempty,
@@ -251,6 +260,10 @@ const reloadableSchemas = {
     mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
     mouthTools: strings, recallTools: strings, mouthPrompt: Type.Optional(Type.String()),
     timeoutSec: seconds,
+    shutdownTimeoutMs: nonnegativeInt,
+    foreignContext: Type.Object({
+      maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
+    }),
     codemode: codemodeSchema,
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
@@ -274,6 +287,9 @@ const reloadableSchemas = {
       sandboxMode: Type.String(), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     }),
   }),
+  prompt: Type.Object({
+    fleetFetchTimeoutMs: nonnegativeInt, fleetCacheTtlMs: nonnegativeInt, fleetErrorBackoffMs: nonnegativeInt,
+  }),
   tools: Type.Object({
     processRetentionChars: nonnegativeInt, webSearchDefaultCount: nonnegativeInt, webSearchMaxCount: nonnegativeInt,
     processRunTimeoutSec: seconds, processLogTailChars: nonnegativeInt, webFetchMaxChars: nonnegativeInt,
@@ -290,13 +306,13 @@ const reloadableSchemas = {
   }),
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
-  cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_NODE_TIMER_MS }),
-    triggerTimeoutSec: Type.Optional(seconds),
-    heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: Type.Number({ minimum: 0 }), file: nonempty,
+  cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
+    triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt,
+    heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
-    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, statusPreviewChars: nonnegativeInt,
+    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt, statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
     ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
       remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
@@ -326,21 +342,73 @@ function numberEnv(value: string | undefined) {
   return value === undefined ? undefined : value.trim() ? Number(value) : NaN;
 }
 
-function codemodeEnv() {
-  const { OODA_CODEMODE_MODE, OODA_CODEMODE_INLINE_BUDGET, OODA_CODEMODE_MAX_WORKERS,
-    OODA_CODEMODE_MAX_OUTPUT_TOKENS, OODA_CODEMODE_MODELS } = process.env;
-  return {
-    mode: OODA_CODEMODE_MODE,
-    inlineBudget: numberEnv(OODA_CODEMODE_INLINE_BUDGET),
-    maxWorkers: numberEnv(piWorkersOverride() ?? OODA_CODEMODE_MAX_WORKERS),
-    maxOutputTokens: numberEnv(OODA_CODEMODE_MAX_OUTPUT_TOKENS),
-    defaultTimeoutMs: numberEnv(process.env.OODA_CODEMODE_DEFAULT_TIMEOUT_MS),
-    maxTimeoutMs: numberEnv(process.env.OODA_CODEMODE_MAX_TIMEOUT_MS),
-    directTools: toolListEnv(process.env.OODA_CODEMODE_DIRECT_TOOLS),
-    models: OODA_CODEMODE_MODELS === undefined ? undefined
-      : /^(true|1)$/i.test(OODA_CODEMODE_MODELS) ? true
-      : /^(false|0)$/i.test(OODA_CODEMODE_MODELS) ? false : OODA_CODEMODE_MODELS,
+function boolEnv(value: string | undefined): boolean | string | undefined {
+  if (value === undefined) return;
+  if (/^(true|1)$/i.test(value)) return true;
+  if (/^(false|0)$/i.test(value)) return false;
+  return value; // Let schema validation reject invalid values.
+}
+
+function applyEnv(config: OodaConfig): void {
+  const env = process.env;
+  const overlay = {
+    runtime: {
+      mainRole: env.OODA_MAIN_ROLE,
+      mouthTools: toolListEnv(env.OODA_MOUTH_TOOLS),
+      mouthPrompt: env.OODA_MOUTH_PROMPT,
+      recallTools: toolListEnv(env.OODA_RECALL_TOOLS),
+      shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
+      foreignContext: {
+        maxChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_CHARS),
+        maxExcerptChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_EXCERPT_CHARS),
+        maxLabelChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_LABEL_CHARS),
+      },
+      codemode: {
+        mode: env.OODA_CODEMODE_MODE,
+        inlineBudget: numberEnv(env.OODA_CODEMODE_INLINE_BUDGET),
+        maxWorkers: numberEnv(piWorkersOverride() ?? env.OODA_CODEMODE_MAX_WORKERS),
+        maxOutputTokens: numberEnv(env.OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+        defaultTimeoutMs: numberEnv(env.OODA_CODEMODE_DEFAULT_TIMEOUT_MS),
+        maxTimeoutMs: numberEnv(env.OODA_CODEMODE_MAX_TIMEOUT_MS),
+        directTools: toolListEnv(env.OODA_CODEMODE_DIRECT_TOOLS),
+        models: boolEnv(env.OODA_CODEMODE_MODELS),
+      },
+    },
+    prompt: {
+      fleetFetchTimeoutMs: numberEnv(env.OODA_FLEET_FETCH_TIMEOUT_MS),
+      fleetCacheTtlMs: numberEnv(env.OODA_FLEET_CACHE_TTL_MS),
+      fleetErrorBackoffMs: numberEnv(env.OODA_FLEET_ERROR_BACKOFF_MS),
+    },
+    tools: {
+      processRunTimeoutSec: numberEnv(env.OODA_PROCESS_RUN_TIMEOUT_SEC),
+      processLogTailChars: numberEnv(env.OODA_PROCESS_LOG_TAIL_CHARS),
+      webFetchMaxChars: numberEnv(env.OODA_WEB_FETCH_MAX_CHARS),
+      webFetchTimeoutSec: numberEnv(env.OODA_WEB_FETCH_TIMEOUT_SEC),
+      killGraceMs: numberEnv(env.OODA_KILL_GRACE_MS),
+    },
+    cron: { commandMaxOutputChars: numberEnv(env.OODA_CRON_COMMAND_MAX_OUTPUT_CHARS) },
+    subagents: {
+      maxStatusHistory: numberEnv(env.OODA_SUBAGENTS_MAX_STATUS_HISTORY),
+      historyDefaultLimit: numberEnv(env.OODA_SUBAGENTS_HISTORY_DEFAULT_LIMIT),
+      wakePrompt: env.OODA_SUBAGENTS_WAKE_PROMPT,
+      ledger: {
+        enabled: boolEnv(env.OODA_LEDGER_ENABLED),
+        sweepIntervalSec: numberEnv(env.OODA_LEDGER_SWEEP_SEC),
+        staleRunningSec: numberEnv(env.OODA_LEDGER_STALE_SEC),
+        remindCooldownSec: numberEnv(env.OODA_LEDGER_REMIND_COOLDOWN_SEC),
+        maxRemindersPerRun: numberEnv(env.OODA_LEDGER_MAX_REMINDERS),
+      },
+    },
   };
+  function mergeEnv(target: unknown, fields: Record<string, unknown>): void {
+    // Do not turn a malformed config section into a valid object.
+    if (!isPlainObject(target)) return;
+    for (const [key, value] of Object.entries(fields)) {
+      if (isPlainObject(value)) mergeEnv(target[key], value);
+      else if (value !== undefined) target[key] = value;
+    }
+  }
+  mergeEnv(config, overlay);
 }
 
 export function loadConfig(explicitPath?: string, { required = false } = {}): { config: OodaConfig; configPath: string } {
@@ -364,36 +432,7 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
   }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
-  if (isPlainObject(cfg.runtime)) cfg.runtime = deepMerge(cfg.runtime, {
-    mainRole: process.env.OODA_MAIN_ROLE,
-    mouthTools: toolListEnv(process.env.OODA_MOUTH_TOOLS),
-    mouthPrompt: process.env.OODA_MOUTH_PROMPT,
-    recallTools: toolListEnv(process.env.OODA_RECALL_TOOLS),
-  });
-  if (isPlainObject(cfg.runtime?.codemode)) {
-    cfg.runtime.codemode = deepMerge(cfg.runtime.codemode, codemodeEnv());
-  }
-  if (isPlainObject(cfg.tools)) cfg.tools = deepMerge(cfg.tools, {
-    processRunTimeoutSec: numberEnv(process.env.OODA_PROCESS_RUN_TIMEOUT_SEC),
-    processLogTailChars: numberEnv(process.env.OODA_PROCESS_LOG_TAIL_CHARS),
-    webFetchMaxChars: numberEnv(process.env.OODA_WEB_FETCH_MAX_CHARS),
-    webFetchTimeoutSec: numberEnv(process.env.OODA_WEB_FETCH_TIMEOUT_SEC),
-    killGraceMs: numberEnv(process.env.OODA_KILL_GRACE_MS),
-  });
-  if (isPlainObject(cfg.subagents)) cfg.subagents = deepMerge(cfg.subagents, {
-    maxStatusHistory: numberEnv(process.env.OODA_SUBAGENTS_MAX_STATUS_HISTORY),
-    wakePrompt: process.env.OODA_SUBAGENTS_WAKE_PROMPT,
-  });
-  if (isPlainObject(cfg.subagents?.ledger)) {
-    const enabled = process.env.OODA_LEDGER_ENABLED;
-    cfg.subagents.ledger = deepMerge(cfg.subagents.ledger, {
-      enabled: enabled === undefined ? undefined : /^(true|1)$/i.test(enabled) ? true : /^(false|0)$/i.test(enabled) ? false : enabled,
-      sweepIntervalSec: numberEnv(process.env.OODA_LEDGER_SWEEP_SEC),
-      staleRunningSec: numberEnv(process.env.OODA_LEDGER_STALE_SEC),
-      remindCooldownSec: numberEnv(process.env.OODA_LEDGER_REMIND_COOLDOWN_SEC),
-      maxRemindersPerRun: numberEnv(process.env.OODA_LEDGER_MAX_REMINDERS),
-    });
-  }
+  applyEnv(cfg);
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);

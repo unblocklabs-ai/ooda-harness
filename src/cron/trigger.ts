@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { expandHome } from "../config.ts";
+import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
 import { deadline, runShell } from "../tools/shell.ts";
 
@@ -17,13 +18,14 @@ function compileTrigger(script: string) {
 
 export function validateTriggerScript(script: string): void {
   try { compileTrigger(script); }
-  catch (err) { throw new Error(`Invalid triggerScript: ${err instanceof Error ? err.message : String(err)}`); }
+  catch (err) { throw new Error(`Invalid triggerScript: ${errorMessage(err)}`); }
 }
 
 // A timer on the scheduler thread can stop even a script that never yields.
 // This is an execution boundary, not a sandbox for untrusted code.
 const workerSource = `
   ${compileTrigger.toString()}
+  ${errorMessage.toString()}
   const { parentPort, workerData: { script, trigger } } = require("node:worker_threads");
   const pending = new Map();
   let seq = 0;
@@ -50,7 +52,7 @@ const workerSource = `
       if (state === null || typeof state !== "object") throw new Error("Trigger state must serialize to a JSON object");
     }
     parentPort.postMessage({ result: { fire: res.fire, message: res.message ?? undefined, stateJson } });
-  })().catch((err) => parentPort.postMessage({ error: err instanceof Error ? err.message : String(err) }));
+  })().catch((err) => parentPort.postMessage({ error: errorMessage(err) }));
 `;
 
 async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"], workspace: string, signal: AbortSignal, killGraceMs: number) {
@@ -62,7 +64,8 @@ async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"]
   }
   const timer = deadline(timeoutSeconds, "Trigger command", signal);
   try {
-    const { stdout, stderr, output, exitCode } = await runShell(command, resolve(workspace, expandHome(cwd ?? ".")), timer.signal, { killGraceMs });
+    const { stdout, stderr, output, exitCode } = await runShell(command, resolve(workspace, expandHome(cwd ?? ".")), timer.signal,
+      { maxOutputChars: 0, killGraceMs });
     return { stdout, stderr, aggregated: output, exitCode };
   } finally {
     timer.clear();
@@ -93,7 +96,7 @@ export async function runTrigger(
           const { id, args } = message;
           const task = triggerExec(args, workspace, timer.signal, killGraceMs).then(
             (result) => { if (!timer.signal.aborted) running.postMessage({ id, result }); },
-            (err: unknown) => { if (!timer.signal.aborted) running.postMessage({ id, error: err instanceof Error ? err.message : String(err) }); },
+            (err: unknown) => { if (!timer.signal.aborted) running.postMessage({ id, error: errorMessage(err) }); },
           );
           commands.add(task);
           void task.then(() => commands.delete(task), reject);

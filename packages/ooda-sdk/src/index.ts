@@ -10,7 +10,49 @@
  */
 
 export const SDK_API_VERSION = 1 as const;
-export const SDK_MINOR_VERSION = 2 as const;
+export const SDK_MINOR_VERSION = 3 as const;
+
+export const SILENT_SENTINELS = { NO_REPLY: "NO_REPLY", HEARTBEAT_OK: "HEARTBEAT_OK" } as const;
+
+export function isSilentReply(text: string | null | undefined, lane?: string): boolean {
+  const reply = (text?.trim() ?? "").replace(/^`([^`]*)`$/, "$1");
+  return reply === SILENT_SENTINELS.NO_REPLY ||
+    (reply === SILENT_SENTINELS.HEARTBEAT_OK && (lane === "cron" || lane === "heartbeat"));
+}
+
+export const MAX_TIMER_MS = 2_147_483_647;
+
+export function startTimer(ms: number, fn: () => void): () => void {
+  if (!(ms >= 0 && ms <= Number.MAX_SAFE_INTEGER)) throw new Error("Invalid timer duration");
+  const start = performance.now();
+  let timer: ReturnType<typeof setTimeout>;
+  function arm(remaining: number): void {
+    timer = setTimeout(() => {
+      const left = ms - (performance.now() - start);
+      if (left > 0) arm(left);
+      else fn();
+    }, Math.min(MAX_TIMER_MS, Math.ceil(remaining)));
+  }
+  arm(ms);
+  return () => clearTimeout(timer);
+}
+
+export async function raceAbort<T>(
+  promise: Promise<T>, signal?: AbortSignal, abortError: () => Error = () => new DOMException("Aborted", "AbortError"),
+): Promise<T> {
+  if (!signal) return promise;
+  let abort!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => {
+      try { reject(abortError()); }
+      catch (error) { reject(error); }
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([cancelled, promise]); }
+  finally { signal.removeEventListener("abort", abort); }
+}
 
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
 
@@ -316,6 +358,7 @@ export interface RunnerTurnResult {
     outputTokens?: number;
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
+    cacheReadIncludedInInput?: boolean;
   };
 }
 
@@ -325,6 +368,14 @@ export interface RunnerCapabilities {
   supportsLiveSteer: boolean;
   enforcesHarnessToolList: boolean;
   supportsImages: boolean;
+  commitsOwnTranscript?: boolean;
+  detectsSilentReply?: boolean;
+}
+
+export interface MailboxSteer {
+  peek(): readonly { text: string }[];
+  acknowledge(messages: readonly { text: string }[]): void;
+  legacy(steer: (text: string) => Promise<boolean>): Promise<boolean>;
 }
 
 export interface OodaRunner {
@@ -332,6 +383,7 @@ export interface OodaRunner {
   readonly capabilities: RunnerCapabilities;
   runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult>;
   steer(sessionId: string, text: string): Promise<boolean>;
+  steerMailbox?(sessionId: string, mailbox: MailboxSteer): boolean | Promise<boolean>;
   abort(sessionId: string): Promise<boolean>;
   dispose(): Promise<void>;
 }
@@ -398,6 +450,7 @@ export type ObservationSignal =
       outputTokens?: number;
       cacheReadTokens?: number;
       cacheWriteTokens?: number;
+      cacheReadIncludedInInput?: boolean;
       durationMs: number;
       timestampMs: number;
     }
@@ -531,6 +584,7 @@ export interface ChildRunInfo {
   /** Open in SDK 1.x; tolerate unknown statuses. */
   status: "running" | "completed" | "failed" | "killed" | "interrupted";
   medium: string | null;
+  accountId?: string | null;
   channelId: string | null;
   threadId: string | null;
   cardMessageId: string | null;

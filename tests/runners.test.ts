@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -7,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
+import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
@@ -65,6 +67,39 @@ function toolEvents(events: TurnEvent[]) {
   });
 }
 
+test("CLI runners use their own shutdown grace, including explicit immediate kill", { timeout: 10_000 }, async (t) => {
+  for (const backend of ["claude-cli", "codex-cli"] as const) {
+    for (const immediate of [false, true]) await t.test(`${backend} ${immediate ? "immediate" : "default"}`, async (t) => {
+      const { cfg, dir, engine, start, command } = await fixture(t, backend);
+      const executable = await command(`
+        import { writeFileSync } from "node:fs";
+        import { createInterface } from "node:readline";
+        import { setTimeout as delay } from "node:timers/promises";
+        process.on("SIGTERM", () => {});
+        const send = (message) => console.log(JSON.stringify(message));
+        for await (const line of createInterface({ input: process.stdin })) {
+          const { id, method, type, request_id } = JSON.parse(line);
+          if (type === "control_request") send({ type: "control_response", response: { subtype: "success", request_id } });
+          if (type === "user") send({ type: "result", subtype: "success", result: "done" });
+          if (method === "initialize") send({ id, result: {} });
+          if (method === "thread/start") send({ id, result: { thread: { id: "grace-thread" } } });
+          if (method === "turn/start") send({ id, result: { turn: { id: "grace-turn", status: "completed",
+            items: [{ type: "agentMessage", id: "grace-message", text: "done" }] } } });
+        }
+        await delay(650);
+        writeFileSync("graceful-exit", "flushed");
+      `);
+      cfg.tools.killGraceMs = immediate ? 500 : 0;
+      cfg.plugins[0].config = { command: executable, ...(immediate && { killGraceMs: 0 }) };
+      await start();
+      assert.equal((await engine.runTurn({ principal, sessionKey: "test-grace", prompt: "Finish" })).text, "done");
+      const marker = join(dir, "graceful-exit");
+      if (immediate) await assert.rejects(access(marker), { code: "ENOENT" });
+      else assert.equal(await readFile(marker, "utf8"), "flushed");
+    });
+  }
+});
+
 test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on each turn", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ooda-bootstrap-test-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -95,6 +130,26 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
     "Turn override\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.");
   cfg.agent.bootstrapFiles = [];
   assert.equal(await buildSystemPrompt(cfg, principal), "Base instructions");
+});
+
+test("aborting a turn cancels an in-flight fleet prompt fetch with no fetch deadline", { timeout: 5000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  cfg.agent.fleetPromptUrl = `http://127.0.0.1:${address.port}/fleet`;
+  cfg.prompt.fleetFetchTimeoutMs = 0;
+  await start();
+  const accepted = once(server, "request", { signal: t.signal });
+  const controller = new AbortController();
+  const reason = new Error("Caller canceled turn");
+  const rejected = assert.rejects(engine.runTurn({ principal, sessionKey: "fleet-abort", prompt: "Hold", signal: controller.signal }), reason);
+  const [, response] = await accepted;
+  const disconnected = once(response, "close", { signal: t.signal });
+  controller.abort(reason);
+  await Promise.all([rejected, disconnected]);
 });
 
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {
@@ -532,14 +587,15 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.equal(toolName, "lookup");
   assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "c1"], ["tool_end", "lookup", "c1"]]);
   assert.deepEqual(first.toolCalls?.map((call) => call.toolName), ["lookup"]);
-  assert.deepEqual(first.usage, { inputTokens: 2400, outputTokens: 80, cacheReadTokens: 1780 });
+  assert.deepEqual(first.usage, { inputTokens: 2400, outputTokens: 80, cacheReadTokens: 1780, cacheReadIncludedInInput: true });
   assert.equal(calls.length, 1);
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "c1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal((await runTurn.mock.calls[1].result)?.noReply, true);
-  assert.deepEqual(resumed.usage, { inputTokens: 300, outputTokens: 40, cacheReadTokens: 60 });
+  assert.equal(resumed.noReply, true);
+  assert.deepEqual(resumed.usage, { inputTokens: 300, outputTokens: 40, cacheReadTokens: 60, cacheReadIncludedInInput: true });
   assert.equal(resumed.nativeHandleId, first.nativeHandleId);
   assert.equal(calls[1]?.runId, resumed.runId);
   cfg.permissions.autoApproveRunnerPrompts = false;
@@ -883,6 +939,7 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /first prompt|second prompt|branched prompt|turn-local context/);
   assert.ok((await readdir(dir, { recursive: true })).every((file) => !file.endsWith(".jsonl")));
   assert.equal(fleetFetches, 1);
+  cfg.prompt.fleetCacheTtlMs = 0;
 
   const controller = new AbortController();
   const steered: boolean[] = [];
@@ -903,6 +960,7 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.doesNotMatch(JSON.stringify(transcripts.readActiveBranch(aborted.sessionId)), /discard this undelivered steering|reject steering after abort/);
   await engine.runTurn({ ...input, sessionKey: "abort", prompt: "clean next turn" });
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /discard this undelivered steering|reject steering after abort/);
+  assert.equal(fleetFetches, 3, "a zero TTL fetches the fleet prompt each turn");
 });
 
 test("Pi codemode runs permitted structured tools without replaying nested calls", async (t) => {
@@ -1101,7 +1159,6 @@ test("Pi codemode script deadlines include profile admission", { timeout: 12_000
   cfg.runtime.model = "deadline-model";
   cfg.runtime.codemode.mode = "on";
   cfg.subagents.profiles.worker = { codemode: { maxWorkers: 1 } };
-  const parent = db.ensureSession({ sessionKey: "deadline-parent", lane: "cli", principal });
   let workerHolding!: () => void;
   let workerRelease!: () => void;
   const holding = new Promise<void>((resolve) => { workerHolding = resolve; });
@@ -1133,6 +1190,7 @@ test("Pi codemode script deadlines include profile admission", { timeout: 12_000
     api: "openai-responses", baseUrl, apiKey: "fixture", sessionHeader: "x-ooda-session", models: [{ id: cfg.runtime.model }],
   };
   await start();
+  const parent = db.ensureSession({ sessionKey: "deadline-parent", lane: "cli", principal });
   const spawn = (task: string) => subagents.spawn({ task, profile: "worker", parentSessionId: parent.sessionId, principal });
   const long = spawn("hold profile slot");
   const longDone = subagents.wait(long.runId);
@@ -1149,18 +1207,15 @@ test("Pi codemode script deadlines include profile admission", { timeout: 12_000
 });
 
 test("Pi claims one ordered mailbox across tool waits and native steering", { timeout: 12_000 }, async (t) => {
-  const { cfg, db, tools, subagents, start } = await fixture(t, "pi");
-  const parent = db.ensureSession({ sessionKey: "mailbox-parent", lane: "cli", principal });
-  const ctx: ToolCallContext = {
-    sessionId: parent.sessionId, sessionKey: parent.sessionKey, conversationId: parent.conversationId,
-    agentId: cfg.agent.id, workspace: cfg.agent.workspace, lane: "cli", principal, runId: "mailbox-parent",
-  };
+  const { cfg, db, engine, tools, subagents, start } = await fixture(t, "pi");
   let releaseWorker!: () => void;
   const workerHeld = new Promise<void>((resolve) => { releaseWorker = resolve; });
   let firstSteerConsumed!: () => void;
   const steerObserved = new Promise<void>((resolve) => { firstSteerConsumed = resolve; });
   const beforeWait = ["Use metric units.", "Check both readings."];
   const nativeSteer = "Also report the source.";
+  const duringWake = "Wake preparation correction.";
+  const duringInit = "Pi session initialization correction.";
   let runId: string;
   let workerId: string;
   let step = 0;
@@ -1177,7 +1232,10 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
         { delivered: true, mode: "steered" });
     };
     switch (step++) {
-      case 0: return { name: "sessions_spawn", args: { profile: "worker", task: "Measure a worker reading" } };
+      case 0:
+        assert.equal(userMessages.split(duringWake).length, 2);
+        assert.equal(userMessages.split(duringInit).length, 2);
+        return { name: "sessions_spawn", args: { profile: "worker", task: "Measure a worker reading" } };
       case 1:
         workerId = JSON.parse(output!).runId;
         for (const message of beforeWait) await send(message);
@@ -1206,12 +1264,39 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   };
   cfg.subagents.profiles.worker = { model: "mailbox-worker" };
   await start();
+  const parent = db.ensureSession({ sessionKey: "mailbox-parent", lane: "cli", principal });
+  const ctx: ToolCallContext = {
+    sessionId: parent.sessionId, sessionKey: parent.sessionKey, conversationId: parent.conversationId,
+    agentId: cfg.agent.id, workspace: cfg.agent.workspace, lane: "cli", principal, runId: "mailbox-parent",
+  };
+  let spawnedReady!: () => void;
+  const spawnedIdReady = new Promise<void>((resolve) => { spawnedReady = resolve; });
+  const sendBeforeAdmission = async (message: string) => {
+    await spawnedIdReady;
+    assert.deepEqual((await tools.execute("message_orchestrator", { runId, message }, ctx)).structuredContent,
+      { delivered: false, mode: "queued" });
+  };
+  engine.registerWakeContributor({ id: "wake-mailbox", lanes: ["subagent"], async contribute({ prompt }) {
+    if (prompt.includes("Verify readings")) await sendBeforeAdmission(duringWake);
+    return null;
+  } });
+  const reload = DefaultResourceLoader.prototype.reload;
+  let firstLoad = true;
+  t.mock.method(DefaultResourceLoader.prototype, "reload", async function (this: DefaultResourceLoader) {
+    if (firstLoad) {
+      firstLoad = false;
+      await sendBeforeAdmission(duringInit);
+    }
+    await reload.call(this);
+  });
   const spawned = await tools.execute("spawn_orchestrator", { objective: "Verify readings", context: "" }, ctx);
   runId = String(spawned.structuredContent?.runId);
+  spawnedReady();
   const finished = subagents.wait(runId);
   await Promise.race([steerObserved, finished.then(() => { throw new Error(JSON.stringify(subagents.get(runId))); })]);
   releaseWorker();
   assert.equal((await finished)?.resultText, "Verified.");
+  assert.equal(subagents.get(runId)?.telemetry?.unconsumedParentMessages, undefined);
   assert.equal(postedWait?.wakeReason, "completed");
   assert.deepEqual(postedWait?.parentMessages, []);
 });

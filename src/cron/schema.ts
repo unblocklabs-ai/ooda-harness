@@ -1,0 +1,71 @@
+import { Type, type Static } from "typebox";
+import { Check } from "typebox/value";
+import { thinkingLevelSchema } from "../config.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob } from "../types.ts";
+
+const text = Type.String({ minLength: 1 });
+const nullableText = Type.Union([text, Type.Null()]);
+const trigger = Type.Union([Type.String({
+  description: "Async JavaScript body with trigger ({ state, jobId, now }) and exec({ command, cwd?, timeoutSeconds? }). Return { fire, state?, message? }. Null removes the trigger.",
+}), Type.Null()]);
+
+export const cronJobFields = Type.Partial(Type.Object({
+  name: text,
+  enabled: Type.Boolean(),
+  scheduleKind: Type.Union(cronScheduleKinds.map((value) => Type.Literal(value))),
+  scheduleExpr: text,
+  timezone: text,
+  payloadKind: Type.Union(cronPayloadKinds.map((value) => Type.Literal(value))),
+  payloadText: Type.String(),
+  trigger,
+  triggerScript: trigger,
+  triggerState: Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()]),
+  triggerOnError: Type.Union(cronTriggerErrorModes.map((value) => Type.Literal(value)),
+    { description: "Defaults to fail_closed for commands and fail_open for agent turns." }),
+  timeoutSec: Type.Union([Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 }), Type.Null()],
+    { description: "Timeout in seconds; 0 = unlimited, null = default." }),
+  sessionTarget: text,
+  deliveryMode: Type.Union(cronDeliveryModes.map((value) => Type.Literal(value))),
+  deliveryMedium: nullableText,
+  deliveryChannel: nullableText,
+  deliveryThreadId: nullableText,
+  deliveryThreadTs: nullableText,
+  runner: nullableText,
+  model: nullableText,
+  thinking: Type.Union([thinkingLevelSchema, Type.Null()]),
+}, { additionalProperties: false }));
+
+export const cronUpsertInput = Type.Object({
+  ...cronJobFields.properties,
+  id: Type.Optional(text),
+  createdBy: Type.Optional(nullableText),
+}, { additionalProperties: false });
+
+export type CronJobPatch = Static<typeof cronUpsertInput>;
+
+export function parseCronJobPatch(input: unknown): CronJobPatch {
+  if (!Check(cronUpsertInput, input)) throw new Error("Invalid cron job fields");
+  return input;
+}
+
+export function normalizeCronJobPatch({ trigger, deliveryThreadId, ...fields }: CronJobPatch) {
+  return { ...fields,
+    triggerScript: trigger === undefined ? fields.triggerScript : trigger,
+    deliveryThreadTs: deliveryThreadId === undefined ? fields.deliveryThreadTs : deliveryThreadId,
+  };
+}
+
+export const cronTestInput = Type.Object({
+  persistState: Type.Optional(Type.Boolean({ description: "Write changed trigger state (default false)." })),
+  sampleText: Type.Optional(Type.String({ description: "Check delivery suppression for this exact text." })),
+}, { additionalProperties: false });
+
+export type CronTestOptions = Static<typeof cronTestInput>;
+
+export function cronSessionKey({ id, sessionTarget }: Pick<CronJob, "id" | "sessionTarget">): string {
+  return sessionTarget === "main" ? `cron:${id}:main` : sessionTarget;
+}
+
+export function serializeCronJob(job: CronJob) {
+  return { ...job, deliveryThreadId: job.deliveryThreadTs };
+}

@@ -117,7 +117,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
           // Page.pdf() has no signal option; the equivalent CDP command does.
           const cdp = await page.context().newCDPSession(page);
           try {
-            const { data } = await cdp.send("Page.printToPDF", { printBackground: false }, { signal: actionSignal, timeout: 10_000 });
+            const { data } = await cdp.send("Page.printToPDF", { printBackground: false }, { signal: actionSignal, timeout: manager.actionTimeoutMs });
             await saveFile(file, Buffer.from(data, "base64"), actionSignal);
           } finally {
             await cdp.detach().catch(() => undefined);
@@ -127,9 +127,11 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
         case "act": {
           const request = object(params.request);
           const ref = string(request.ref);
+          const run = ({ page }: { page: Page }, signal: AbortSignal, pwRef?: string) =>
+            act(page, request, signal, manager.actionTimeoutMs, pwRef);
           return ref === undefined
-            ? manager.withTab(owner, profile, id, signal, ({ page }, actionSignal) => act(page, request, actionSignal))
-            : manager.withRef(owner, profile, id, ref, signal, ({ page }, actionSignal, pwRef) => act(page, request, actionSignal, pwRef));
+            ? manager.withTab(owner, profile, id, signal, run)
+            : manager.withRef(owner, profile, id, ref, signal, run);
         }
         default: throw new Error(`Unknown browser action: ${params.action}`);
       }
@@ -143,7 +145,7 @@ async function saveFile(file: string, data: Buffer, signal: AbortSignal): Promis
   await writeFile(file, data, { signal });
 }
 
-async function act(page: Page, request: Record<string, unknown>, signal: AbortSignal, pwRef?: string): Promise<ToolExecutionResult> {
+async function act(page: Page, request: Record<string, unknown>, signal: AbortSignal, actionTimeoutMs: number, pwRef?: string): Promise<ToolExecutionResult> {
   const selector = string(request.selector);
   const timeout = number(request.timeoutMs);
   if (timeout !== undefined && timeout < 0) throw new Error("timeoutMs must be nonnegative");
@@ -190,7 +192,7 @@ async function act(page: Page, request: Record<string, unknown>, signal: AbortSi
       const handle = await page.waitForFunction(async (source) => {
         const value: unknown = globalThis.eval(source);
         return [await (typeof value === 'function' ? value() : value)];
-      }, expression, { signal, timeout: timeout ?? 10_000 });
+      }, expression, { signal, timeout: timeout ?? actionTimeoutMs });
       try {
         const value: unknown = await handle.jsonValue();
         if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");

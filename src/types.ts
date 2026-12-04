@@ -43,11 +43,9 @@ export interface ChildRunTelemetry {
   progressNote: string | null;
   lastActivityAt: number;
   lastTool: string | null;
-  parentUserId?: string;
+  parentUserId?: string; // User on the spawning turn, not the conversation's peer.
   parentAccountId?: string | null;
   wakeOnComplete?: boolean;
-  interruptedByShutdown?: boolean;
-  wakeNotified?: boolean; // Legacy restart claim, read for compatibility.
   unconsumedParentMessages?: string[];
 }
 
@@ -119,7 +117,8 @@ export interface PermissionsConfig {
 export interface CronConfig {
   enabled: boolean;
   pollIntervalMs: number;
-  triggerTimeoutSec?: number; // Default 60; 0 = unlimited.
+  triggerTimeoutSec: number; // 0 = unlimited
+  commandMaxOutputChars: number; // 0 = unlimited
   heartbeat: {
     enabled: boolean;
     everySec: number;
@@ -138,6 +137,7 @@ export interface SubagentsConfig {
   maxDepth: number; // 0 = unlimited
   defaultWaitCheckInSec: number; // 0 = no timer
   maxStatusHistory: number; // 0 = all
+  historyDefaultLimit?: number; // 0 = all
   statusPreviewChars: number; // 0 = full
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited
@@ -197,10 +197,17 @@ export interface OodaConfig {
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
     timeoutSec: number; // 0 = unlimited
+    shutdownTimeoutMs: number; // 0 = unlimited
+    foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig;
     providers: Record<string, CustomProviderConfig>;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;
+  };
+  prompt: {
+    fleetFetchTimeoutMs: number; // 0 = unlimited
+    fleetCacheTtlMs: number; // 0 = no freshness window
+    fleetErrorBackoffMs: number; // 0 = no backoff
   };
   tools: {
     processRetentionChars: number;

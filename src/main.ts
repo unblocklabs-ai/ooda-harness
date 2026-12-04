@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { loadConfig } from "./config.ts";
+import { startTimer } from "./core/timer.ts";
 import { OodaDaemon } from "./daemon.ts";
 
 function parseConfigFlag(argv: string[]): string | undefined {
@@ -16,9 +17,11 @@ async function main(): Promise<void> {
     if (shuttingDown) fatal("second shutdown signal", signal);
     shuttingDown = true;
     console.log(JSON.stringify({ event: "ooda_daemon_stopping", signal }));
-    const timeout = setTimeout(() => fatal("shutdown timed out", signal), 15_000);
+    const { shutdownTimeoutMs } = daemon.cfg.runtime;
+    const cancel = shutdownTimeoutMs > 0
+      ? startTimer(shutdownTimeoutMs, () => fatal("shutdown timed out", signal)) : undefined;
     void daemon.stop().then(() => {
-      clearTimeout(timeout);
+      cancel?.();
       process.exit(0);
     }, (error: unknown) => fatal("shutdown failed", error));
   };

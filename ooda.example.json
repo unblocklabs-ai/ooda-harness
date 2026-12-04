@@ -10,6 +10,8 @@
     "recallTools": ["memory_search", "memory_get"],
     "responder": null,
     "contextStrategy": "append",
+    "shutdownTimeoutMs": 15000,
+    "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
     "codemode": {
       "mode": "off",
       "inlineBudget": 3000,
@@ -19,7 +21,14 @@
       "directTools": ["sessions_spawn", "subagents", "report_progress"]
     }
   },
+  "prompt": {
+    "fleetFetchTimeoutMs": 5000,
+    "fleetCacheTtlMs": 300000,
+    "fleetErrorBackoffMs": 30000
+  },
+  "cron": { "commandMaxOutputChars": 0 },
   "subagents": {
+    "historyDefaultLimit": 50,
     "maxDepth": 2,
     "defaultWaitCheckInSec": 120,
     "ledger": {

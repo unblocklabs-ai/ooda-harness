@@ -1,0 +1,188 @@
+import type { DatabaseSync } from "node:sqlite";
+import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OrchestratorResolution } from "../types.ts";
+import { sqlLimit, textOrNull, type Row } from "./records.ts";
+
+export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
+export const LEDGER_SCOPE_SQL = `CASE WHEN json_valid(telemetry_json) THEN
+  json_type(telemetry_json, '$.isOrchestrator') = 'true'
+  AND json_type(telemetry_json, '$.depth') IN ('integer', 'real')
+  AND json_extract(telemetry_json, '$.depth') = 1 END`;
+
+export function isLedgerOrchestrator(run: ChildRunRecord): boolean {
+  return run.telemetry?.isOrchestrator === true && run.telemetry.depth === 1;
+}
+
+export type LedgerOptions = { unresolvedOnly?: boolean; parentSessionId?: string; limit?: number };
+export type ReminderClaim = {
+  now: number; staleRunningSec: number; remindCooldownSec: number; maxRemindersPerRun: number;
+  includeInterrupted?: boolean;
+  runIds?: readonly string[]; excludedRunIds?: readonly string[]; liveActiveRunIds?: readonly string[];
+};
+type Write = <T>(query: () => T) => T;
+type ResolvedLedgerEntry = LedgerEntry & { resolution: OrchestratorResolution };
+
+export function listDescendantSessionIds(db: DatabaseSync, sessionId: string): string[] {
+  return db.prepare(`
+    WITH RECURSIVE descendants(session_id) AS (
+      SELECT session_id FROM sessions WHERE parent_session_id = ?
+      UNION
+      SELECT s.session_id FROM sessions s JOIN descendants d ON s.parent_session_id = d.session_id
+    ) SELECT session_id FROM descendants
+  `).all(sessionId).map((row) => String(row.session_id));
+}
+
+export function interruptChildRuns(db: DatabaseSync, now: number): void {
+  db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ? WHERE status = 'running'")
+    .run(now, CHILD_RESTART_ERROR);
+}
+
+export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): void {
+  db.prepare(`INSERT INTO child_runs (
+    run_id, child_session_id, parent_session_id, label, task, runner, model,
+    status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
+    result_text, error, telemetry_json, resolution, resolved_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(run_id) DO UPDATE SET
+    status = excluded.status,
+    card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
+    ended_at = excluded.ended_at,
+    result_text = excluded.result_text,
+    error = excluded.error,
+    telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json),
+    resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
+    resolution = COALESCE(child_runs.resolution, excluded.resolution)`)
+    .run(run.runId, run.childSessionId, run.parentSessionId, run.label, run.task, run.runner, run.model,
+      run.status, run.medium, run.channelId, run.threadId, run.cardMessageId, run.startedAt, run.endedAt,
+      run.resultText, run.error, run.telemetry ? JSON.stringify(run.telemetry) : null, run.resolution ?? null, run.resolvedAt ?? null);
+}
+
+export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | null {
+  const row = db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
+  return row ? mapChildRun(row) : null;
+}
+
+export function markChildWakeDelivered(db: DatabaseSync, runId: string): void {
+  db.prepare(`UPDATE child_runs SET wake_delivered = 1,
+    resolved_at = CASE WHEN status = 'completed' AND resolution IS NULL THEN ? ELSE resolved_at END,
+    resolution = CASE WHEN status = 'completed' AND resolution IS NULL THEN 'resolved' ELSE resolution END
+    WHERE run_id = ? AND ${LEDGER_SCOPE_SQL}`).run(Date.now(), runId);
+}
+
+export function resolveLedgerEntry(
+  db: DatabaseSync, runId: string, resolution: OrchestratorResolution, note?: string | null,
+  { parentSessionId }: { parentSessionId?: string } = {},
+): ResolvedLedgerEntry | null {
+  const row = db.prepare(`UPDATE child_runs SET resolution = ?, resolution_note = ?, resolved_at = ?
+    WHERE run_id = ? AND ${LEDGER_SCOPE_SQL}${parentSessionId === undefined ? "" : " AND parent_session_id = ?"} RETURNING *`)
+    .get(resolution, note ?? null, Date.now(), runId, ...(parentSessionId === undefined ? [] : [parentSessionId]));
+  return row ? { ...mapLedgerEntry(row), resolution } : null;
+}
+
+export function resolutionReceipt({ runId, resolution, resolutionNote }: ResolvedLedgerEntry) {
+  return { resolved: true as const, runId, resolution, note: resolutionNote };
+}
+
+export function listOrchestratorLedger(db: DatabaseSync, opts: LedgerOptions = {}, hasResolution = true): LedgerEntry[] {
+  const { unresolvedOnly, parentSessionId, limit } = opts;
+  return db.prepare(`SELECT * FROM child_runs WHERE ${LEDGER_SCOPE_SQL}
+    ${unresolvedOnly && hasResolution ? "AND resolution IS NULL" : ""}
+    ${parentSessionId !== undefined ? "AND parent_session_id = ?" : ""}
+    ORDER BY started_at DESC, rowid DESC LIMIT ?`)
+    .all(...(parentSessionId === undefined ? [] : [parentSessionId]), sqlLimit(limit)).map((row) => mapLedgerEntry(row));
+}
+
+export function readOrchestratorLedger(db: DatabaseSync, opts?: LedgerOptions): LedgerEntry[] {
+  const columns = new Set(db.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
+  return columns.has("telemetry_json") ? listOrchestratorLedger(db, opts, columns.has("resolution")) : [];
+}
+
+export function countUnresolvedOrchestrators(db: DatabaseSync): number {
+  return Number(db.prepare(`SELECT COUNT(*) AS count FROM child_runs WHERE resolution IS NULL AND ${LEDGER_SCOPE_SQL}`).get()?.count);
+}
+
+export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts: ReminderClaim): LedgerEntry[] {
+  const { now, staleRunningSec, remindCooldownSec, maxRemindersPerRun, runIds, includeInterrupted = true,
+    excludedRunIds = [], liveActiveRunIds = [] } = opts;
+  if (runIds?.length === 0) return [];
+  // Commit the claim before dispatch; all triggers share the same cooldown.
+  return write(() => db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
+    WHERE resolution IS NULL AND ${LEDGER_SCOPE_SQL}
+      AND (status = 'failed' OR (:includeInterrupted = 1 AND status = 'interrupted')
+        OR (status = 'completed' AND wake_delivered = 0)
+        OR (status = 'running' AND :stale > 0
+          AND COALESCE(json_extract(telemetry_json, '$.lastActivityAt'), started_at) <= :now - :stale
+          AND run_id NOT IN (SELECT value FROM json_each(:active))))
+      AND (last_reminded_at IS NULL OR (:cooldown > 0 AND last_reminded_at <= :now - :cooldown))
+      AND (:max = 0 OR remind_count < :max)
+      AND run_id NOT IN (SELECT value FROM json_each(:excluded))
+      ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
+      AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
+    RETURNING *`).all({
+    now, stale: staleRunningSec * 1000, cooldown: remindCooldownSec * 1000, max: maxRemindersPerRun,
+    includeInterrupted: Number(includeInterrupted), excluded: JSON.stringify(excludedRunIds), active: JSON.stringify(liveActiveRunIds),
+    ...(runIds !== undefined && { runIds: JSON.stringify(runIds) }),
+  }).map((row) => mapLedgerEntry(row)));
+}
+
+export function getChildRunBySession(db: DatabaseSync, sessionId: string): ChildRunRecord | null {
+  const row = db.prepare("SELECT * FROM child_runs WHERE child_session_id = ? ORDER BY started_at DESC LIMIT 1").get(sessionId);
+  return row ? mapChildRun(row) : null;
+}
+
+export function listChildStatus(db: DatabaseSync, parentSessionId: string, history: number, orchestratorsOnly = false): ChildRunRecord[] {
+  const scope = `parent_session_id = ?${orchestratorsOnly ? ` AND ${LEDGER_SCOPE_SQL}` : ""}`;
+  return db.prepare(`
+    SELECT * FROM child_runs WHERE ${scope} AND status = 'running'
+    UNION ALL
+    SELECT * FROM (SELECT * FROM child_runs WHERE ${scope} AND status <> 'running'
+      ORDER BY ended_at DESC, started_at DESC, rowid DESC LIMIT ?)
+    ORDER BY started_at DESC
+  `).all(parentSessionId, parentSessionId, sqlLimit(history)).map(mapChildRun);
+}
+
+export function countChildStatuses(db: DatabaseSync, parentSessionId: string) {
+  return db.prepare("SELECT status, COUNT(*) AS count FROM child_runs WHERE parent_session_id = ? GROUP BY status")
+    .all(parentSessionId).map(({ status, count }) => ({ status: String(status), count: Number(count) }));
+}
+
+export function listChildRuns(db: DatabaseSync, parentSessionId?: string, limit = 50): ChildRunRecord[] {
+  return db.prepare(`SELECT * FROM child_runs ${parentSessionId ? "WHERE parent_session_id = ?" : ""}
+    ORDER BY started_at DESC LIMIT ?`).all(...(parentSessionId ? [parentSessionId] : []), sqlLimit(limit)).map(mapChildRun);
+}
+
+export function setChildCardMessageId(db: DatabaseSync, runId: string, cardMessageId: string): void {
+  db.prepare("UPDATE child_runs SET card_message_id = ? WHERE run_id = ?").run(cardMessageId, runId);
+}
+
+function mapChildRun(row: Row): ChildRunRecord {
+  const child = mapChildRunBase(row);
+  return isLedgerOrchestrator(child) ? mapLedgerEntry(row, child) : child;
+}
+
+function readTelemetry(value: Row[string] | undefined): ChildRunTelemetry | undefined {
+  if (typeof value !== "string") return;
+  try { return JSON.parse(value) ?? undefined; }
+  catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+}
+
+function mapChildRunBase(row: Row): ChildRunRecord {
+  const telemetry = readTelemetry(row.telemetry_json);
+  return {
+    runId: String(row.run_id), childSessionId: String(row.child_session_id), parentSessionId: String(row.parent_session_id),
+    label: String(row.label), task: String(row.task), runner: String(row.runner), model: row.model ? String(row.model) : null,
+    status: String(row.status) as ChildRunRecord["status"], medium: textOrNull(row.medium),
+    ...(telemetry?.parentAccountId !== undefined && { accountId: telemetry.parentAccountId }),
+    channelId: textOrNull(row.channel_id), threadId: textOrNull(row.thread_ts), cardMessageId: textOrNull(row.card_message_id),
+    startedAt: Number(row.started_at), endedAt: row.ended_at == null ? null : Number(row.ended_at),
+    resultText: row.result_text ? String(row.result_text) : null, error: row.error ? String(row.error) : null,
+    ...(telemetry && { telemetry }),
+  };
+}
+
+function mapLedgerEntry(row: Row, child = mapChildRunBase(row)): LedgerEntry {
+  return {
+    ...child, resolution: (row.resolution ?? null) as LedgerEntry["resolution"], resolutionNote: textOrNull(row.resolution_note),
+    resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at), wakeDelivered: row.wake_delivered === 1,
+    lastRemindedAt: row.last_reminded_at == null ? null : Number(row.last_reminded_at), remindCount: Number(row.remind_count ?? 0),
+  };
+}

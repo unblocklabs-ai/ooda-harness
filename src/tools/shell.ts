@@ -33,7 +33,7 @@ export function deadline(seconds: number, label: string, ...parents: AbortSignal
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { retentionChars = 0, killGraceMs }: { retentionChars?: number; killGraceMs: number },
+  { maxOutputChars, killGraceMs }: { maxOutputChars: number; killGraceMs: number },
 ) {
   signal.throwIfAborted();
   return new Promise<{
@@ -45,7 +45,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     let stdout = "";
     let stderr = "";
     let output = "";
-    const retain = (text: string) => retentionChars > 0 ? text.slice(-retentionChars) : text;
+    const retain = (text: string) => maxOutputChars > 0 ? text.slice(-maxOutputChars) : text;
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout = retain(stdout + chunk);
       output = retain(output + chunk);

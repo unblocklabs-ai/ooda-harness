@@ -18,10 +18,10 @@ export function toolFailure(text: string): ToolExecutionResult {
 
 /** Omit blank optional arguments, without trimming meaningful text. */
 export function omitBlankOptionalStrings(
-  params: Record<string, unknown>, required: readonly string[] = [],
+  params: Record<string, unknown>, preserveBlanks: readonly string[] = [],
 ): Record<string, unknown> {
   return Object.fromEntries(Object.entries(params).filter(([key, value]) =>
-    typeof value !== "string" || value.trim() || required.includes(key)));
+    typeof value !== "string" || value.trim() || preserveBlanks.includes(key)));
 }
 /** Advertise blank optional strings so callers can omit them during execution. */
 export function toolParameters(parameters: TObject): JsonSchemaObject {
