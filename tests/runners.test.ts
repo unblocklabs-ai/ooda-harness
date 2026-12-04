@@ -686,7 +686,7 @@ test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", {
   let sink!: ObservationSink;
   await registerFixturePlugin(otelPlugin, {
     agentId: "test-agent",
-    pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100 },
+    pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100, metrics: false, logs: false },
     logger: { ...console, warn(message, meta) { warnings.push({ message, meta }); } },
   }, {
     registerObservationSink(value: ObservationSink) { sink = value; },

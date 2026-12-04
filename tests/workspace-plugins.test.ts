@@ -555,30 +555,74 @@ test("MCP startup deadline spans all discovery pages and does not publish partia
   await daemon.stop();
 });
 
-interface OtlpSpan {
+interface OtlpAttributes {
+  attributes: Array<{ key: string; value: { stringValue: string } }>;
+}
+
+interface OtlpSpan extends OtlpAttributes {
   name: string;
   traceId: string;
   spanId: string;
   parentSpanId?: string;
-  attributes: Array<{ key: string; value: Record<string, string | boolean> }>;
+  events?: Array<OtlpAttributes & { name: string }>;
   status: { code: number };
 }
 
-test("compiled OTLP observer posts related spans without content and reports collector failures", async (t) => {
-  const { cfg, context } = await fixture(t);
-  const packets: Array<{ body: string; url?: string; method?: string; token?: string | string[] }> = [];
+interface OtlpPoint extends OtlpAttributes {
+  asInt?: string;
+  count?: string;
+  sum?: number;
+  explicitBounds?: number[];
+  bucketCounts?: string[];
+  startTimeUnixNano?: string;
+  timeUnixNano: string;
+}
+
+interface OtlpMetric {
+  name: string;
+  sum?: { aggregationTemporality: number; isMonotonic: boolean; dataPoints: OtlpPoint[] };
+  histogram?: { aggregationTemporality: number; dataPoints: OtlpPoint[] };
+  gauge?: { dataPoints: OtlpPoint[] };
+}
+
+const otlpLabels = ({ attributes }: OtlpAttributes) =>
+  Object.fromEntries(attributes.map(({ key, value }) => [key, value.stringValue]));
+
+async function otlpReceiver(t: TestContext, rejectTraces = false) {
+  const packets: Array<{ body: string; url?: string; method?: string; token?: string | string[]; contentType?: string }> = [];
+  const received = new EventEmitter();
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
-    packets.push({ body: Buffer.concat(chunks).toString("utf8"), url: req.url, method: req.method, token: req.headers["x-test-token"] });
-    res.writeHead(503, { "content-type": "application/json" }).end("{}");
+    packets.push({
+      body: Buffer.concat(chunks).toString("utf8"), url: req.url, method: req.method,
+      token: req.headers["x-test-token"], contentType: req.headers["content-type"],
+    });
+    res.writeHead(rejectTraces && req.url?.includes("/v1/traces") ? 503 : 200, { "content-type": "application/json" }).end("{}");
+    received.emit("packet");
   }).listen(0, "127.0.0.1");
-  t.after(() => new Promise<void>((resolve, reject) => { server.close((error) => error ? reject(error) : resolve()); }));
+  t.after(() => new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+    server.closeAllConnections();
+  }));
   await once(server, "listening");
   const addr = server.address();
   assert.ok(addr && typeof addr !== "string");
+  return {
+    endpoint: `http://127.0.0.1:${addr.port}`, packets,
+    async waitFor(count: number) {
+      const signal = AbortSignal.timeout(3000);
+      while (packets.length < count) await once(received, "packet", { signal });
+    },
+  };
+}
+
+test("compiled OTLP observer exports correlated, content-free traces, metrics, and logs despite collector rejection", async (t) => {
+  const { cfg, context } = await fixture(t);
+  const { endpoint, packets } = await otlpReceiver(t, true);
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
-    endpoint: `http://127.0.0.1:${addr.port}/otlp/?tenant=fixture`, serviceName: "test-harness", headers: { "x-test-token": "token" },
+    endpoint: `${endpoint}/otlp/v1/traces/?tenant=fixture`, serviceName: "test-harness", node: "test-node",
+    headers: { "x-test-token": "token", "Content-Type": "text/plain" }, flushIntervalMs: 60_000,
   } }];
   const warn = t.mock.method(console, "warn", () => {});
   const daemon = new OodaDaemon(cfg);
@@ -596,9 +640,12 @@ test("compiled OTLP observer posts related spans without content and reports col
       const child = { agentId: req.agentId, runId: "child1", childSessionId: "child-session", parentSessionId: req.sessionId, label: "SENSITIVE_LABEL" };
       daemon.engine.observe({ kind: "child_run", phase: "spawned", ...child, timestampMs: Date.now() });
       daemon.engine.observe({ kind: "child_run", phase: "completed", ...child, timestampMs: Date.now() });
+      daemon.engine.observe({
+        kind: "child_run", ...child, phase: "killed", runId: "child2", childSessionId: "killed-session", timestampMs: Date.now(),
+      });
       return {
         runId: req.runId, sessionId: req.sessionId, text: "SENSITIVE_RESULT", runner: this.id,
-        model: "model", durationMs: 10, usage: { inputTokens: 23, outputTokens: 9, cacheReadTokens: 2 },
+        model: "model", durationMs: 1100, usage: { inputTokens: 23, outputTokens: 9, cacheReadTokens: 2, cacheWriteTokens: 3 },
       };
     },
     async steer() { return false; },
@@ -607,33 +654,177 @@ test("compiled OTLP observer posts related spans without content and reports col
   };
   daemon.engine.registerRunner(runner);
   const { principal, sessionKey } = context("session-a");
-  await daemon.engine.runTurn({ sessionKey, principal, prompt: "SENSITIVE_PROMPT", runner: runner.id });
+  const turnResult = await daemon.engine.runTurn({ sessionKey, principal, prompt: "SENSITIVE_PROMPT", runner: runner.id });
+  assert.equal(turnResult.text, "SENSITIVE_RESULT");
   await daemon.stop();
 
-  assert.equal(packets.length, 1);
-  const packet = packets[0];
-  assert.equal(packet.method, "POST");
-  assert.equal(packet.url, "/otlp/v1/traces?tenant=fixture");
-  assert.equal(packet.token, "token");
-  assert.doesNotMatch(packet.body, /SENSITIVE_/);
-  const { resource, scopeSpans } = JSON.parse(packet.body).resourceSpans[0];
-  assert.deepEqual(resource.attributes, [{ key: "service.name", value: { stringValue: "test-harness" } }]);
-  const spans: OtlpSpan[] = scopeSpans[0].spans;
-  const value = (span: OtlpSpan, key: string) => span.attributes.find((attribute) => attribute.key === key)?.value;
+  assert.equal(packets.length, 3);
+  const read = (signal: string, resourceKey: string, scopeKey: string) => {
+    const packet = packets.find(({ url }) => url === `/otlp/v1/${signal}?tenant=fixture`);
+    assert.ok(packet, `missing ${signal} payload`);
+    assert.equal(packet.method, "POST");
+    assert.equal(packet.token, "token");
+    assert.equal(packet.contentType, "application/json");
+    assert.doesNotMatch(packet.body, /SENSITIVE_/);
+    const envelope = JSON.parse(packet.body)[resourceKey][0];
+    assert.deepEqual(otlpLabels(envelope.resource), {
+      "service.name": "test-harness", agent_id: cfg.agent.id, "openclaw.harness.id": "ooda", node: "test-node",
+    });
+    assert.equal(envelope[scopeKey][0].scope.name, "ooda-otel");
+    return envelope[scopeKey][0];
+  };
+  const spans: OtlpSpan[] = read("traces", "resourceSpans", "scopeSpans").spans;
+  const metrics: OtlpMetric[] = read("metrics", "resourceMetrics", "scopeMetrics").metrics;
+  const logs: Array<OtlpAttributes & {
+    traceId: string; spanId: string; severityNumber: number; severityText: string; timeUnixNano: string; body: { stringValue: string };
+  }> = read("logs", "resourceLogs", "scopeLogs").logRecords;
+  const allowlist = new Set([
+    "agent_id", "status", "operation", "result", "error_type", "openclaw.harness.id", "openclaw.agent", "openclaw.lane",
+    "openclaw.provider", "openclaw.model", "openclaw.toolName", "openclaw.outcome", "gen_ai.operation.name",
+    "gen_ai.provider.name", "gen_ai.request.model", "gen_ai.token.type", "gen_ai.tool.name", "error.type",
+  ]);
+  for (const { attributes } of [
+    ...spans, ...spans.flatMap(({ events }) => events ?? []), ...logs,
+    ...metrics.flatMap((metric) => (metric.sum ?? metric.histogram ?? metric.gauge)?.dataPoints ?? []),
+  ]) {
+    for (const { key } of attributes) assert.ok(allowlist.has(key), `unexpected attribute: ${key}`);
+  }
   const turn = spans.find((span) => span.name === "ooda.turn");
   const model = spans.find((span) => span.name === "ooda.model");
   const tool = spans.find((span) => span.name === "ooda.tool");
-  const child = spans.find((span) => span.name === "ooda.child");
-  assert.ok(turn && model && tool && child);
-  for (const span of [model, tool, child]) {
+  assert.ok(turn && model && tool);
+  assert.match(turn.traceId, /^[0-9a-f]{32}$/);
+  assert.equal(turn.parentSpanId, undefined);
+  assert.equal(spans.length, 5);
+  for (const span of spans.filter((span) => span !== turn)) {
     assert.equal(span.traceId, turn.traceId);
     assert.equal(span.parentSpanId, turn.spanId);
+    assert.match(span.spanId, /^[0-9a-f]{16}$/);
   }
-  assert.deepEqual(value(model, "ooda.input_tokens"), { intValue: "23" });
-  assert.deepEqual(value(tool, "ooda.tool_name"), { stringValue: "event_search" });
+  assert.equal(otlpLabels(turn)["openclaw.lane"], "cli");
+  assert.equal(otlpLabels(model)["openclaw.provider"], runner.id);
+  assert.equal(otlpLabels(model)["openclaw.model"], "model");
+  assert.ok(model.events?.some((event) => event.name === "gen_ai.token.count=23" && otlpLabels(event)["gen_ai.token.type"] === "input"));
+  assert.equal(otlpLabels(tool)["openclaw.toolName"], "event_search");
+  assert.equal(otlpLabels(tool).status, "error");
   assert.equal(tool.status.code, 2);
+
+  const counter = (name: string) => {
+    const sum = metrics.find((metric) => metric.name === name)?.sum;
+    assert.ok(sum);
+    assert.equal(sum.aggregationTemporality, 2);
+    assert.equal(sum.isMonotonic, true);
+    return sum.dataPoints;
+  };
+  const [turnCount] = counter("ooda_turns_total");
+  assert.equal(turnCount.asInt, "1");
+  assert.deepEqual(otlpLabels(turnCount), {
+    agent_id: cfg.agent.id, "openclaw.harness.id": "ooda", "openclaw.lane": "cli",
+    "openclaw.provider": runner.id, "gen_ai.request.model": "model", status: "ok",
+  });
+  const tokens = counter("ooda_model_tokens_total");
+  assert.deepEqual(Object.fromEntries(tokens.map((point) => [otlpLabels(point)["gen_ai.token.type"], point.asInt])), {
+    input: "23", output: "9", cache_read: "2", cache_write: "3",
+  });
+  const [toolCount] = counter("ooda_tool_calls_total");
+  assert.equal(toolCount.asInt, "1");
+  assert.equal(otlpLabels(toolCount)["gen_ai.tool.name"], "event_search");
+  assert.equal(otlpLabels(toolCount).result, "executed");
+  assert.deepEqual(Object.fromEntries(counter("ooda_child_runs_total").map((point) => [otlpLabels(point).status, point.asInt])),
+    { ok: "1", aborted: "1" });
+  for (const [name, bounds, duration] of [
+    ["ooda_turn_duration_ms", [100, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000], undefined],
+    ["ooda_model_duration_ms", [100, 500, 1000, 2500, 5000, 15000, 60000], 1100],
+    ["ooda_tool_duration_ms", [10, 50, 200, 1000, 5000, 30000], 7],
+  ] as const) {
+    const histogram = metrics.find((metric) => metric.name === name)?.histogram;
+    assert.ok(histogram);
+    assert.equal(histogram.aggregationTemporality, 2);
+    const [point] = histogram.dataPoints;
+    assert.equal(point.count, "1");
+    assert.deepEqual(point.explicitBounds, bounds);
+    assert.equal(typeof point.sum, "number");
+    if (duration !== undefined) assert.equal(point.sum, duration);
+    const bucket = bounds.findIndex((bound) => point.sum! <= bound);
+    assert.deepEqual(point.bucketCounts, Array.from({ length: bounds.length + 1 }, (_, i) =>
+      i === (bucket < 0 ? bounds.length : bucket) ? "1" : "0"));
+  }
+  assert.equal(metrics.find((metric) => metric.name === "ooda_active_turns")?.gauge?.dataPoints[0].asInt, "0");
+
+  for (const log of logs) {
+    assert.match(log.timeUnixNano, /^[0-9]+$/);
+    assert.equal(log.traceId, turn.traceId);
+    assert.ok(spans.some((span) => span.spanId === log.spanId));
+  }
+  const logFor = (kind: string, phase?: string) => {
+    const log = logs.find(({ body }) => {
+      const summary = JSON.parse(body.stringValue);
+      return summary.kind === kind && summary.phase === phase;
+    });
+    assert.ok(log, `missing ${kind} ${phase ?? ""} log`);
+    return { log, summary: JSON.parse(log.body.stringValue) };
+  };
+  const modelLog = logFor("model");
+  assert.equal(modelLog.log.spanId, model.spanId);
+  assert.equal(modelLog.log.severityNumber, 9);
+  assert.equal(modelLog.log.severityText, "INFO");
+  assert.deepEqual(modelLog.summary, {
+    kind: "model", agentId: cfg.agent.id, runId: turnResult.runId, sessionId: turnResult.sessionId, lane: "cli",
+    runner: runner.id, model: "model", durationMs: 1100, inputTokens: 23, outputTokens: 9,
+    cacheReadTokens: 2, cacheWriteTokens: 3, cacheHitPct: 2 / 28 * 100, status: "ok",
+  });
+  const actionLog = logFor("action");
+  assert.equal(actionLog.log.spanId, tool.spanId);
+  assert.equal(actionLog.log.severityNumber, 17);
+  assert.equal(actionLog.log.severityText, "ERROR");
+  assert.equal(actionLog.summary.toolName, "event_search");
+  assert.equal(actionLog.summary.status, "error");
+  const aborted = logFor("child_run", "killed");
+  assert.equal(aborted.log.severityNumber, 13);
+  assert.equal(aborted.log.severityText, "WARN");
+  assert.equal(aborted.summary.status, "aborted");
   const failure = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP export failed"));
-  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 4, error: "HTTP 503" });
+  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 5, error: "HTTP 503" });
+});
+
+test("OTLP periodically exports cumulative metrics while active or dirty and stays quiet when unchanged", async (t) => {
+  const { cfg } = await fixture(t);
+  const { endpoint, packets, waitFor } = await otlpReceiver(t);
+  const interval = 40;
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
+    endpoint, flushIntervalMs: interval, traces: false, logs: false,
+  } }];
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const turn = { kind: "turn", agentId: cfg.agent.id, sessionId: "test-session", lane: "cli", runner: "pi", model: "test-model" } as const;
+  const start = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "start", timestampMs: Date.now() });
+  const end = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "end", durationMs: 100, timestampMs: Date.now() });
+  const snapshot = (index: number): OtlpMetric[] => {
+    assert.equal(packets[index].url, "/v1/metrics");
+    const { resource, scopeMetrics } = JSON.parse(packets[index].body).resourceMetrics[0];
+    assert.deepEqual(otlpLabels(resource), { "service.name": "ooda-harness", agent_id: cfg.agent.id, "openclaw.harness.id": "ooda" });
+    return scopeMetrics[0].metrics;
+  };
+  const active = (index: number) => snapshot(index).find((metric) => metric.name === "ooda_active_turns")?.gauge?.dataPoints[0];
+  const count = (index: number) => snapshot(index).find((metric) => metric.name === "ooda_turns_total")?.sum?.dataPoints[0];
+  start("first");
+  await waitFor(2);
+  assert.equal(active(0)?.asInt, "1");
+  assert.equal(active(1)?.asInt, "1");
+  end("first");
+  await waitFor(3);
+  assert.equal(active(2)?.asInt, "0");
+  assert.equal(count(2)?.asInt, "1");
+  await delay(3 * interval);
+  assert.equal(packets.length, 3);
+  start("second");
+  end("second");
+  await daemon.stop();
+  assert.equal(packets.length, 4);
+  assert.equal(count(3)?.asInt, "2");
+  assert.match(count(2)?.startTimeUnixNano ?? "", /^[0-9]+$/);
+  assert.equal(count(3)?.startTimeUnixNano, count(2)?.startTimeUnixNano);
 });
 
 test("invalid OTLP config warns instead of preventing daemon startup", async (t) => {

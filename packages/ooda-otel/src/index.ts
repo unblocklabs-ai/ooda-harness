@@ -3,99 +3,213 @@ import { readFileSync } from "node:fs";
 import { defineOodaPlugin } from "@unblocklabs/ooda-sdk";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger } from "@unblocklabs/ooda-sdk";
 
-type AttributeValue = { stringValue: string } | { intValue: string } | { doubleValue: number } | { boolValue: boolean };
-type Attributes = Record<string, string | number | boolean | undefined>;
+type Pillar = "traces" | "metrics" | "logs";
+type Status = "ok" | "error" | "aborted";
+type Attributes = Partial<Record<
+  | "agent_id" | "status" | "operation" | "result" | "error_type"
+  | "openclaw.harness.id" | "openclaw.agent" | "openclaw.lane" | "openclaw.provider"
+  | "openclaw.model" | "openclaw.toolName" | "openclaw.outcome"
+  | "gen_ai.operation.name" | "gen_ai.provider.name" | "gen_ai.request.model"
+  | "gen_ai.token.type" | "gen_ai.tool.name" | "error.type",
+  string
+>>;
 
-function attributes(values: Attributes) {
-  return Object.entries(values).flatMap(([key, value]) => {
-    let encoded: AttributeValue;
-    if (typeof value === "string") encoded = { stringValue: value };
-    else if (typeof value === "boolean") encoded = { boolValue: value };
-    else if (typeof value === "number" && Number.isFinite(value)) {
-      encoded = Number.isSafeInteger(value) ? { intValue: String(value) } : { doubleValue: value };
-    } else return [];
-    return [{ key, value: encoded }];
-  });
+function attributes(values: Record<string, string | undefined>) {
+  return Object.entries(values).flatMap(([key, stringValue]) =>
+    stringValue === undefined ? [] : [{ key, value: { stringValue } }]);
 }
 
-interface SpanIdentity {
-  traceId: string;
-  spanId: string;
-  parentSpanId?: string;
-}
-
-interface ActiveSpan {
-  identity: SpanIdentity;
-  startedAt: number;
-}
-
-interface SessionSpan extends ActiveSpan {
-  sessionId: string;
-}
-
-interface FinishedSpan extends SpanIdentity {
-  name: string;
-  kind: 1;
-  startTimeUnixNano: string;
-  endTimeUnixNano: string;
-  attributes: ReturnType<typeof attributes>;
-  status: { code: 1 | 2 };
-}
-
-function spanIdentity(parent?: SpanIdentity): SpanIdentity {
-  return {
-    traceId: parent?.traceId ?? randomBytes(16).toString("hex"),
-    spanId: randomBytes(8).toString("hex"),
-    ...(parent ? { parentSpanId: parent.spanId } : {}),
-  };
+function dimensions(agentId: string): Attributes {
+  return { agent_id: agentId, "openclaw.harness.id": "ooda" };
 }
 
 function nanos(ms: number): string {
   return String(BigInt(Math.max(0, Math.trunc(ms))) * 1_000_000n);
 }
 
-function finish(span: ActiveSpan, name: string, endedAt: number, fields: Attributes, isError: boolean): FinishedSpan {
+interface Route {
+  lane?: string;
+  runner?: string;
+  model?: string;
+}
+
+interface SpanRef {
+  traceId: string;
+  spanId: string;
+  parentSpanId?: string;
+  startedAt: number;
+}
+
+interface SessionSpan {
+  ref: SpanRef;
+  sessionId: string;
+  route: Route;
+}
+
+function spanRef(startedAt: number, parent?: SpanRef): SpanRef {
   return {
-    ...span.identity, name, kind: 1,
-    startTimeUnixNano: nanos(span.startedAt),
-    endTimeUnixNano: nanos(Math.max(span.startedAt, endedAt)),
-    attributes: attributes({ ...fields, "ooda.is_error": isError }),
-    status: { code: isError ? 2 : 1 },
+    traceId: parent?.traceId ?? randomBytes(16).toString("hex"),
+    spanId: randomBytes(8).toString("hex"),
+    ...(parent && { parentSpanId: parent.spanId }),
+    startedAt,
   };
 }
 
 interface ExportConfig {
   endpoint: URL;
-  serviceName: string;
   headers: Headers;
+  resource: { attributes: ReturnType<typeof attributes> };
+  enabled: Record<Pillar, boolean>;
+  flushIntervalMs: number;
+  maxQueueSize: number;
+  exportTimeoutMs: number;
   activeSpanTtlMs: number;
+  agentId: string;
 }
 
 function exportConfig(host: OodaHostContext): ExportConfig {
-  const { endpoint, serviceName = host.agentId, headers: rawHeaders, activeSpanTtlMs = 3_600_000 } = host.pluginConfig;
-  if (typeof endpoint !== "string" || typeof serviceName !== "string") throw new Error("Otel requires endpoint and serviceName strings");
-  if (typeof activeSpanTtlMs !== "number" || !Number.isFinite(activeSpanTtlMs) || activeSpanTtlMs < 0) {
-    throw new Error("Otel activeSpanTtlMs must be a nonnegative number");
+  const config = host.pluginConfig;
+  const { endpoint = "http://127.0.0.1:4318", serviceName = "ooda-harness", node, headers: rawHeaders } = config;
+  if (typeof endpoint !== "string" || typeof serviceName !== "string" || (node !== undefined && typeof node !== "string")) {
+    throw new Error("OTLP endpoint, serviceName, and node must be strings");
   }
   const url = new URL(endpoint);
-  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("Otel endpoint must use HTTP(S)");
-  if (url.username || url.password) throw new Error("Otel endpoint credentials must be supplied in headers");
-  const pathname = url.pathname.replace(/\/+$/, "");
-  url.pathname = pathname.endsWith("/v1/traces") ? pathname : `${pathname}/v1/traces`;
+  if (url.protocol !== "http:" && url.protocol !== "https:") throw new Error("OTLP endpoint must use HTTP(S)");
+  if (url.username || url.password) throw new Error("OTLP endpoint credentials must be supplied in headers");
+  url.pathname = url.pathname.replace(/\/+$/, "").replace(/\/v1\/(traces|metrics|logs)$/, "") || "/";
+  url.hash = "";
   const headers = new Headers({ "content-type": "application/json" });
   if (rawHeaders !== undefined) {
-    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) throw new Error("Otel headers must be an object");
+    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) throw new Error("OTLP headers must be an object");
     for (const [name, value] of Object.entries(rawHeaders)) {
-      if (typeof value !== "string") throw new Error("Otel headers must contain strings");
-      if (name.toLowerCase() === "content-type") continue;
-      try {
-        headers.set(name, value);
-      } catch {
-        throw new Error("Otel contains an invalid HTTP header");
-      }
+      if (typeof value !== "string") throw new Error("OTLP headers must contain strings");
+      if (name.toLowerCase() !== "content-type") headers.set(name, value);
     }
   }
-  return { endpoint: url, serviceName, headers, activeSpanTtlMs };
+  const enabled = { traces: true, metrics: true, logs: true };
+  for (const key of ["traces", "metrics", "logs"] as const) {
+    const value = config[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") throw new Error(`OTLP ${key} must be a boolean`);
+    enabled[key] = value;
+  }
+  const integer = (key: string, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) => {
+    const value = config[key] === undefined ? fallback : config[key];
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
+      throw new Error(`Invalid OTLP ${key}`);
+    }
+    return value;
+  };
+  const { activeSpanTtlMs = 3_600_000 } = config;
+  if (typeof activeSpanTtlMs !== "number" || !Number.isFinite(activeSpanTtlMs) || activeSpanTtlMs < 0) {
+    throw new Error("OTLP activeSpanTtlMs must be a nonnegative number");
+  }
+  return {
+    endpoint: url, headers, enabled, agentId: host.agentId,
+    resource: { attributes: attributes({ "service.name": serviceName, ...dimensions(host.agentId), node }) },
+    flushIntervalMs: integer("flushIntervalMs", 1000, 1, 2_147_483_647),
+    maxQueueSize: integer("maxQueueSize", 2048, 1),
+    exportTimeoutMs: integer("exportTimeoutMs", 3000, 1, 2_147_483_647),
+    activeSpanTtlMs,
+  };
+}
+
+const turnBuckets = [100, 500, 1000, 2500, 5000, 10000, 30000, 60000, 180000];
+const modelBuckets = [100, 500, 1000, 2500, 5000, 15000, 60000];
+const toolBuckets = [10, 50, 200, 1000, 5000, 30000];
+
+interface Series {
+  attributes: ReturnType<typeof attributes>;
+  startTimeUnixNano: string;
+  sum: number;
+  count: number;
+  bucketCounts: number[];
+}
+
+class Metrics {
+  private readonly instruments = new Map<string, { bounds?: number[]; series: Map<string, Series> }>();
+  dirty = false;
+
+  record(name: string, fields: Attributes, value: number, bounds?: number[]): void {
+    let instrument = this.instruments.get(name);
+    if (!instrument) this.instruments.set(name, instrument = { bounds, series: new Map() });
+    const labels = attributes(fields);
+    const key = JSON.stringify(labels);
+    let point = instrument.series.get(key);
+    if (!point) {
+      point = {
+        attributes: labels, startTimeUnixNano: nanos(Date.now()), sum: 0, count: 0,
+        bucketCounts: bounds ? bounds.map(() => 0).concat(0) : [],
+      };
+      instrument.series.set(key, point);
+    }
+    point.sum += value;
+    if (bounds) {
+      const bucket = bounds.findIndex((bound) => value <= bound);
+      point.bucketCounts[bucket < 0 ? bounds.length : bucket]++;
+      point.count++;
+    }
+    this.dirty = true;
+  }
+
+  snapshot(agentId: string, activeTurns: number) {
+    this.dirty = false;
+    const timeUnixNano = nanos(Date.now());
+    return [
+      { name: "ooda_active_turns", gauge: { dataPoints: [{
+        attributes: attributes(dimensions(agentId)), timeUnixNano, asInt: String(activeTurns),
+      }] } },
+      ...Array.from(this.instruments, ([name, { bounds, series }]) => {
+        const points = [...series.values()];
+        const timed = ({ startTimeUnixNano, attributes }: Series) => ({ startTimeUnixNano, timeUnixNano, attributes });
+        return bounds ? {
+          name, histogram: { aggregationTemporality: 2, dataPoints: points.map((point) => ({
+            ...timed(point), explicitBounds: bounds, bucketCounts: point.bucketCounts.map(String),
+            count: String(point.count), sum: point.sum,
+          })) },
+        } : {
+          name, sum: { aggregationTemporality: 2, isMonotonic: true, dataPoints: points.map((point) => ({
+            ...timed(point), asInt: String(point.sum),
+          })) },
+        };
+      }),
+    ];
+  }
+}
+
+type TokenType = "input" | "output" | "cache_read" | "cache_write";
+function tokenCounts(signal: Extract<ObservationSignal, { kind: "model" }>) {
+  const counts: Partial<Record<TokenType, number>> = {};
+  for (const [key, count] of [
+    ["input", signal.inputTokens], ["output", signal.outputTokens],
+    ["cache_read", signal.cacheReadTokens], ["cache_write", signal.cacheWriteTokens],
+  ] as const) {
+    if (count !== undefined && Number.isSafeInteger(count) && count >= 0) counts[key] = count;
+  }
+  return counts;
+}
+
+function finish(ref: SpanRef, name: string, at: number, attrs: ReturnType<typeof attributes>, status: Status,
+  tokens?: ReturnType<typeof tokenCounts>) {
+  const { startedAt, ...identity } = ref;
+  const endTimeUnixNano = nanos(Math.max(startedAt, at));
+  return {
+    ...identity, name, kind: 1, startTimeUnixNano: nanos(startedAt), endTimeUnixNano, attributes: attrs,
+    status: { code: status === "ok" ? 1 : 2 },
+    // The Alloy allowlist has a token type key, but no token count key.
+    ...(tokens && Object.keys(tokens).length > 0 && { events: Object.entries(tokens).map(([type, count]) => ({
+      name: `gen_ai.token.count=${count}`, timeUnixNano: endTimeUnixNano, attributes: attributes({ "gen_ai.token.type": type }),
+    })) }),
+  };
+}
+
+function logRecord(ref: SpanRef, at: number, attrs: ReturnType<typeof attributes>, status: Status, summary: object) {
+  return {
+    timeUnixNano: nanos(at), traceId: ref.traceId, spanId: ref.spanId,
+    severityNumber: status === "error" ? 17 : status === "aborted" ? 13 : 9,
+    severityText: status === "error" ? "ERROR" : status === "aborted" ? "WARN" : "INFO",
+    attributes: attrs, body: { stringValue: JSON.stringify(summary) },
+  };
 }
 
 class OtelExporter implements ObservationSink {
@@ -106,13 +220,16 @@ class OtelExporter implements ObservationSink {
   private readonly turnBySession = new Map<string, SessionSpan>();
   private readonly children = new Map<string, SessionSpan>();
   private readonly childBySession = new Map<string, SessionSpan>();
-  private readonly pending: FinishedSpan[] = [];
+  private readonly spans: ReturnType<typeof finish>[] = [];
+  private readonly logs: ReturnType<typeof logRecord>[] = [];
+  private readonly metrics = new Metrics();
   private readonly timer: ReturnType<typeof setInterval>;
   private inFlight?: Promise<void>;
   private disposing?: Promise<void>;
   private queueDrops = 0;
   private orphanedSpans = 0;
   private exportDrops = 0;
+  private droppedLogs = 0;
   private failedExports = 0;
   private exportError?: string;
   private nextWarningAt = 0;
@@ -123,72 +240,146 @@ class OtelExporter implements ObservationSink {
     this.timer = setInterval(() => {
       this.evictExpired();
       void this.flush().then(() => this.warnLoss());
-    }, 1000);
+    }, cfg.flushIntervalMs);
     this.timer.unref();
   }
 
   offer(signal: ObservationSignal): void {
-    if (this.disposing) return;
-    const at = signal.timestampMs;
-    const base = { "ooda.agent_id": signal.agentId, "ooda.run_id": signal.runId };
-    if (signal.kind === "child_run") {
-      const { childSessionId, parentSessionId, runId, phase } = signal;
-      const child = this.children.get(runId) ?? {
-        sessionId: childSessionId,
-        identity: spanIdentity(this.turnBySession.get(parentSessionId)?.identity),
-        startedAt: at - (signal.durationMs ?? 0),
-      };
-      if (phase === "spawned") {
-        this.children.set(runId, child);
-        this.childBySession.set(childSessionId, child);
-      } else if (phase === "completed" || phase === "failed" || phase === "killed") {
-        this.enqueue(finish(child, "ooda.child", at, {
-          ...base, "ooda.session_id": childSessionId, "ooda.duration_ms": signal.durationMs,
-          "ooda.phase": phase,
-        }, phase !== "completed" || signal.isError === true));
-        this.children.delete(runId);
-        if (this.childBySession.get(childSessionId) === child) this.childBySession.delete(childSessionId);
-      }
-      return;
-    }
-    const { runId, sessionId } = signal;
-    const fields = { ...base, "ooda.session_id": sessionId, "ooda.duration_ms": signal.durationMs };
-    const turn = this.turns.get(runId);
-    if (signal.kind === "turn") {
-      const span = turn ?? {
-        sessionId,
-        identity: spanIdentity(this.childBySession.get(sessionId)?.identity),
-        startedAt: at - (signal.phase === "start" ? 0 : signal.durationMs ?? 0),
-      };
-      if (signal.phase === "start") {
-        this.turns.set(runId, span);
-        this.turnBySession.set(sessionId, span);
-      } else if (signal.phase === "end") {
-        this.enqueue(finish(span, "ooda.turn", at, {
-          ...fields, "ooda.backend": signal.runner, "ooda.model": signal.model, "ooda.lane": signal.lane,
-        }, signal.isError === true || signal.aborted === true));
-        this.turns.delete(runId);
-        if (this.turnBySession.get(sessionId) === span) this.turnBySession.delete(sessionId);
-      }
-      return;
-    }
-    const span = { identity: spanIdentity(turn?.identity), startedAt: at - signal.durationMs };
-    if (signal.kind === "action") {
-      this.enqueue(finish(span, "ooda.tool", at, {
-        ...fields, "ooda.tool_name": signal.toolName, "ooda.disposition": signal.disposition,
-      }, signal.isError));
-    } else if (signal.kind === "model") {
-      this.enqueue(finish(span, "ooda.model", at, {
-        ...fields, "ooda.backend": signal.runner, "ooda.model": signal.model,
-        "ooda.input_tokens": signal.inputTokens, "ooda.output_tokens": signal.outputTokens,
-        "ooda.cache_read_tokens": signal.cacheReadTokens, "ooda.cache_write_tokens": signal.cacheWriteTokens,
-      }, false));
-    }
+    if (this.disposing || !Number.isFinite(signal.timestampMs)) return;
+    try {
+      this.observe(signal);
+    } catch { /* A malformed observation must never affect the harness. */ }
   }
 
-  private enqueue(span: FinishedSpan): void {
-    if (this.pending.length < 2048) this.pending.push(span);
-    else this.queueDrops++;
+  private observe(signal: ObservationSignal): void {
+    const { kind, agentId, runId, timestampMs: at } = signal;
+    const durationMs = signal.durationMs !== undefined && Number.isFinite(signal.durationMs)
+      ? Math.max(0, signal.durationMs) : undefined;
+    const base = dimensions(agentId);
+    const sessionId = kind === "child_run" ? signal.childSessionId : signal.sessionId;
+    const turn = this.turns.get(runId);
+    const phase = kind === "turn" || kind === "child_run" ? signal.phase : undefined;
+    let entry: SessionSpan;
+    let status: Status;
+    let name: string;
+    let terminal = true;
+    let toolName: string | undefined;
+    let result: string | undefined;
+    let tokens: ReturnType<typeof tokenCounts> | undefined;
+    switch (kind) {
+      case "turn": {
+        if (phase !== "start" && phase !== "end") return;
+        terminal = phase === "end";
+        const parent = this.childBySession.get(sessionId);
+        entry = turn ?? { ref: spanRef(at - (terminal ? durationMs ?? 0 : 0), parent?.ref), sessionId, route: {} };
+        entry.route = { lane: signal.lane, runner: signal.runner ?? entry.route.runner, model: signal.model ?? entry.route.model };
+        name = "ooda.turn";
+        status = signal.aborted ? "aborted" : signal.isError ? "error" : "ok";
+        if (terminal) {
+          this.turns.delete(runId);
+          if (this.turnBySession.get(sessionId) === entry) this.turnBySession.delete(sessionId);
+        } else {
+          this.turns.set(runId, entry);
+          this.turnBySession.set(sessionId, entry);
+        }
+        if (this.cfg.enabled.metrics) {
+          this.metrics.dirty = true;
+          if (terminal) {
+            const fields = {
+              ...base, "openclaw.lane": entry.route.lane, "openclaw.provider": entry.route.runner,
+              "gen_ai.request.model": entry.route.model, status,
+            };
+            this.metrics.record("ooda_turns_total", fields, 1);
+            this.metrics.record("ooda_turn_duration_ms", fields, durationMs ?? Math.max(0, at - entry.ref.startedAt), turnBuckets);
+          }
+        }
+        break;
+      }
+      case "child_run": {
+        if (phase !== "spawned" && phase !== "progress" && phase !== "completed" && phase !== "failed" && phase !== "killed") return;
+        terminal = phase !== "spawned" && phase !== "progress";
+        const parent = this.turnBySession.get(signal.parentSessionId);
+        entry = this.children.get(runId) ?? {
+          ref: spanRef(at - (phase === "spawned" ? 0 : durationMs ?? 0), parent?.ref),
+          sessionId, route: parent?.route ?? {},
+        };
+        name = "ooda.child";
+        toolName = signal.toolName;
+        status = phase === "killed" ? "aborted" : phase === "failed" || signal.isError ? "error" : "ok";
+        if (phase === "spawned") {
+          this.children.set(runId, entry);
+          this.childBySession.set(sessionId, entry);
+        } else if (terminal) {
+          this.children.delete(runId);
+          if (this.childBySession.get(sessionId) === entry) this.childBySession.delete(sessionId);
+          if (this.cfg.enabled.metrics) this.metrics.record("ooda_child_runs_total", { ...base, status }, 1);
+        }
+        break;
+      }
+      case "model":
+        if (turn) Object.assign(turn.route, { runner: signal.runner, model: signal.model });
+        entry = {
+          ref: spanRef(at - (durationMs ?? 0), turn?.ref), sessionId,
+          route: { lane: turn?.route.lane, runner: signal.runner, model: signal.model },
+        };
+        name = "ooda.model";
+        status = "ok";
+        tokens = tokenCounts(signal);
+        if (this.cfg.enabled.metrics) {
+          const fields = { ...base, "openclaw.provider": signal.runner, "gen_ai.request.model": signal.model };
+          for (const [type, count] of Object.entries(tokens)) {
+            this.metrics.record("ooda_model_tokens_total", { ...fields, "gen_ai.token.type": type }, count);
+          }
+          if (durationMs !== undefined) this.metrics.record("ooda_model_duration_ms", fields, durationMs, modelBuckets);
+        }
+        break;
+      case "action":
+        entry = { ref: spanRef(at - (durationMs ?? 0), turn?.ref), sessionId, route: turn?.route ?? {} };
+        name = "ooda.tool";
+        toolName = signal.toolName;
+        result = signal.disposition;
+        status = signal.isError ? "error" : "ok";
+        if (this.cfg.enabled.metrics) {
+          const fields = { ...base, "gen_ai.tool.name": toolName, "openclaw.toolName": toolName, result, status };
+          this.metrics.record("ooda_tool_calls_total", fields, 1);
+          if (durationMs !== undefined) this.metrics.record("ooda_tool_duration_ms", fields, durationMs, toolBuckets);
+        }
+        break;
+      default:
+        return;
+    }
+    if (!this.cfg.enabled.logs && (!terminal || !this.cfg.enabled.traces)) return;
+    const { ref, route: { lane, runner, model } } = entry;
+    const errorType = status === "aborted" ? "aborted" : status === "error" ? `${kind}_error` : undefined;
+    const fields: Attributes = {
+      ...base, status, operation: kind, result, error_type: errorType, "error.type": errorType,
+      "openclaw.agent": agentId, "openclaw.lane": lane, "openclaw.provider": runner, "openclaw.model": model,
+      "openclaw.toolName": toolName, "openclaw.outcome": status,
+      "gen_ai.operation.name": kind === "model" ? "chat" : kind === "action" ? "execute_tool" : undefined,
+      "gen_ai.provider.name": runner, "gen_ai.request.model": model, "gen_ai.tool.name": toolName,
+    };
+    const attrs = attributes(fields);
+    if (terminal && this.cfg.enabled.traces) {
+      if (this.spans.length < this.cfg.maxQueueSize) this.spans.push(finish(ref, name, at, attrs, status, tokens));
+      else this.queueDrops++;
+    }
+    if (this.cfg.enabled.logs) {
+      if (this.logs.length >= this.cfg.maxQueueSize) {
+        this.droppedLogs++;
+        return;
+      }
+      // Codex reports cache reads as a subset of input; Pi and Claude report them separately.
+      const inputTotal = tokens?.input === undefined ? 0 : runner === "codex-cli" ? tokens.input
+        : tokens.input + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0);
+      const cacheHitPct = tokens?.cache_read === undefined || inputTotal === 0 ? undefined
+        : Math.min(100, tokens.cache_read / inputTotal * 100);
+      this.logs.push(logRecord(ref, at, attrs, status, {
+        kind, phase, agentId, runId, sessionId, lane, runner, model, toolName,
+        durationMs: durationMs ?? (terminal ? Math.max(0, at - ref.startedAt) : undefined),
+        inputTokens: tokens?.input, outputTokens: tokens?.output, cacheReadTokens: tokens?.cache_read,
+        cacheWriteTokens: tokens?.cache_write, cacheHitPct, result, status,
+      }));
+    }
   }
 
   private evictExpired(): void {
@@ -196,10 +387,11 @@ class OtelExporter implements ObservationSink {
     const cutoff = Date.now() - this.cfg.activeSpanTtlMs;
     for (const [byRun, bySession] of [[this.turns, this.turnBySession], [this.children, this.childBySession]]) {
       for (const [runId, span] of byRun) {
-        if (span.startedAt > cutoff) continue;
+        if (span.ref.startedAt > cutoff) continue;
         byRun.delete(runId);
         if (bySession.get(span.sessionId) === span) bySession.delete(span.sessionId);
-        this.orphanedSpans++;
+        if (byRun === this.turns && this.cfg.enabled.metrics) this.metrics.dirty = true;
+        if (this.cfg.enabled.traces) this.orphanedSpans++;
       }
     }
   }
@@ -207,46 +399,65 @@ class OtelExporter implements ObservationSink {
   private warnLoss(): void {
     const now = Date.now();
     const droppedSpans = this.queueDrops + this.orphanedSpans + this.exportDrops;
-    if (!droppedSpans || now < this.nextWarningAt) return;
-    const { failedExports, queueDrops, orphanedSpans, exportError: error } = this;
+    const { failedExports, droppedLogs, queueDrops, orphanedSpans, exportError: error } = this;
+    if (!(droppedSpans || droppedLogs || failedExports) || now < this.nextWarningAt) return;
     this.nextWarningAt = now + 60_000;
-    this.queueDrops = this.orphanedSpans = this.exportDrops = this.failedExports = 0;
+    this.queueDrops = this.orphanedSpans = this.exportDrops = this.droppedLogs = this.failedExports = 0;
     this.exportError = undefined;
     try {
-      this.logger.warn(failedExports ? "OTLP export failed" : "OTLP spans dropped", {
-        droppedSpans,
+      this.logger.warn(failedExports ? "OTLP export failed" : "OTLP telemetry dropped", {
+        ...(droppedSpans && { droppedSpans }),
         ...(failedExports && { failedExports, error }),
         ...(queueDrops && { queueDrops }),
         ...(orphanedSpans && { orphanedSpans }),
+        ...(droppedLogs && { droppedLogs }),
       });
     } catch { /* Telemetry and its diagnostics are best-effort. */ }
   }
 
-  private async post(spans: FinishedSpan[]): Promise<void> {
+  private async post(pillar: Pillar, body: object, size: number): Promise<void> {
+    let error: string;
     try {
-      const response = await fetch(this.cfg.endpoint, {
-        method: "POST", headers: this.cfg.headers, signal: AbortSignal.timeout(3000),
-        body: JSON.stringify({ resourceSpans: [{
-          resource: { attributes: attributes({ "service.name": this.cfg.serviceName }) },
-          scopeSpans: [{ scope: { name: "ooda-otel" }, spans }],
-        }] }),
+      const { endpoint, headers, exportTimeoutMs } = this.cfg;
+      const url = new URL(endpoint);
+      url.pathname = `${url.pathname.replace(/\/+$/, "")}/v1/${pillar}`;
+      const response = await fetch(url, {
+        method: "POST", headers, signal: AbortSignal.timeout(exportTimeoutMs), redirect: "error",
+        body: JSON.stringify(body),
       });
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new Error(`HTTP ${response.status}`);
-      }
-      await response.body?.cancel();
-    } catch (error) {
-      this.failedExports++;
-      this.exportDrops += spans.length;
-      this.exportError = error instanceof Error ? error.message : String(error);
+      await response.body?.cancel().catch(() => undefined);
+      if (response.ok) return;
+      error = `HTTP ${response.status}`;
+    } catch (cause) {
+      error = cause instanceof Error && cause.name === "TimeoutError" ? "Timeout" : "Transport error";
     }
+    this.failedExports++;
+    this.exportError = error;
+    if (pillar === "traces") this.exportDrops += size;
+    if (pillar === "logs") this.droppedLogs += size;
+    // A cumulative snapshot can be retried without buffering failed payloads.
+    if (pillar === "metrics") this.metrics.dirty = true;
   }
 
-  flush(): Promise<void> {
+  private flush(): Promise<void> {
     if (this.inFlight) return this.inFlight;
-    if (!this.pending.length) return Promise.resolve();
-    this.inFlight = this.post(this.pending.splice(0)).finally(() => { this.inFlight = undefined; });
+    const { resource } = this.cfg;
+    const scope = { name: this.id };
+    const posts: Promise<void>[] = [];
+    if (this.spans.length) {
+      const spans = this.spans.splice(0);
+      posts.push(this.post("traces", { resourceSpans: [{ resource, scopeSpans: [{ scope, spans }] }] }, spans.length));
+    }
+    if (this.logs.length) {
+      const logRecords = this.logs.splice(0);
+      posts.push(this.post("logs", { resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }, logRecords.length));
+    }
+    if (this.cfg.enabled.metrics && (this.metrics.dirty || this.turns.size)) {
+      const metrics = this.metrics.snapshot(this.cfg.agentId, this.turns.size);
+      posts.push(this.post("metrics", { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }, metrics.length));
+    }
+    if (!posts.length) return Promise.resolve();
+    this.inFlight = Promise.all(posts).then(() => {}).finally(() => { this.inFlight = undefined; });
     return this.inFlight;
   }
 
@@ -272,10 +483,11 @@ export default defineOodaPlugin({
     let cfg: ExportConfig;
     try {
       cfg = exportConfig(host);
-    } catch (error) {
-      host.logger.warn("Invalid config; OTLP export disabled", { error: error instanceof Error ? error.message : String(error) });
+    } catch {
+      try { host.logger.warn("Invalid config; OTLP export disabled"); }
+      catch { /* A broken diagnostics sink must not prevent startup. */ }
       return;
     }
-    registerObservationSink(new OtelExporter(cfg, host.logger));
+    if (Object.values(cfg.enabled).some(Boolean)) registerObservationSink(new OtelExporter(cfg, host.logger));
   },
 });
