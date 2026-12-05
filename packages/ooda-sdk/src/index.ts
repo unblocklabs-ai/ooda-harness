@@ -245,6 +245,7 @@ export interface OutboundIntentRecord {
   readonly target: string;
   readonly threadId?: string;
   readonly status: string;
+  readonly action?: string;
   readonly externalId?: string;
   readonly error?: string;
   readonly createdAt: number;

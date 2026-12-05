@@ -13,6 +13,7 @@ import { HarnessEventBus } from "../src/core/events.ts";
 import { PidLockBusyError } from "../src/core/pid-lock.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
+import { openOodaTranscriptReader } from "../src/store/public-transcript-reader.ts";
 import { schema } from "../src/store/schema.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import { createEventTools } from "../src/tools/event-tools.ts";
@@ -143,6 +144,24 @@ test("opening an existing v1 store installs the outbound query indexes without a
   const indexed = sqlite.prepare("SELECT name FROM pragma_index_info(?)");
   assert.equal(indexed.get("idx_outbound_intents_run_id")?.name, "run_id");
   assert.equal(indexed.get("idx_outbound_intents_updated_at")?.name, "updated_at");
+});
+
+test("public outbound intents expose the receipt action when present", (t) => {
+  const { db } = fixture(t);
+  const { sessionId } = db.commitIngress(ingress);
+  for (const [operationId, action] of [["posted", "post"], ["deleted", "delete"], ["legacy", undefined]] as const) {
+    db.recordOutboundIntent({ operationId, sessionId, medium: "slack", target: { channelId: "C123" }, status: "committed",
+      platformReceipt: { messageId: "123.456", ...(action !== undefined && { action }) } });
+  }
+  const reader = openOodaTranscriptReader({ dbPath: db.dbPath });
+  try {
+    const intents = new Map(reader.listOutboundIntents({ sessionId }).map((intent) => [intent.intentId, intent]));
+    assert.equal(intents.get("posted")?.action, "post");
+    assert.equal(intents.get("deleted")?.action, "delete");
+    const legacy = intents.get("legacy");
+    assert.ok(legacy);
+    assert.equal(Object.hasOwn(legacy, "action"), false);
+  } finally { reader.close(); }
 });
 
 test("the packaged transcript reader tails a live daemon database from a worker without creating state", async (t) => {

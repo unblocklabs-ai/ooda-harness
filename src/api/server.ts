@@ -25,7 +25,7 @@ export interface ApiStatusProvider {
   unquiesce?(): { ok: true; quiesced: false };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
-  invokePluginRpc?(pluginId: string, method: string, params: unknown): Promise<{ result: unknown } | undefined>;
+  invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
 }
 
 const ledgerResolutionInput = Type.Object({
@@ -316,20 +316,26 @@ export class LocalApiServer {
   private async callPluginRpc({ req, res, id, rpcMethod }: RequestContext): Promise<void> {
     const sendError = (status: number, code: string, message: string) =>
       this.sendJson(res, status, { ok: false, error: { code, message } });
+    const reqAbort = new AbortController();
+    const onClose = () => { if (!res.writableEnded) reqAbort.abort(new Error("RPC client disconnected")); };
+    res.once("close", onClose);
     try {
       const pluginId = decodeRouteId(id, "plugin");
       const method = decodeRouteId(rpcMethod, "RPC method");
       const body = await this.readJsonBody(req);
+      if (res.writableEnded || res.destroyed) return;
       if (!Object.hasOwn(body, "params") || Object.keys(body).length !== 1) {
         throw new HttpError(400, 'Expected a JSON object with a "params" field');
       }
-      const call = await this.statusProvider.invokePluginRpc?.(pluginId, method, body.params);
+      const call = await this.statusProvider.invokePluginRpc?.(pluginId, method, body.params, reqAbort.signal);
+      if (res.writableEnded || res.destroyed) return;
       if (!call) {
         sendError(404, "rpc_not_found", "Plugin or RPC method not found");
         return;
       }
       this.sendJson(res, 200, { ok: true, result: call.result ?? null });
     } catch (err) {
+      if (res.writableEnded || res.destroyed) return;
       if (err instanceof DaemonDrainingError) {
         sendError(409, err.code, err.message);
         return;
@@ -339,6 +345,8 @@ export class LocalApiServer {
       const code = err instanceof Error && "code" in err && typeof err.code === "string"
         ? err.code : clientError ? "invalid_params" : "rpc_failed";
       sendError(clientError ? 400 : 500, code, errorMessage(err));
+    } finally {
+      res.off("close", onClose);
     }
   }
 

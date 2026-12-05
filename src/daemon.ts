@@ -138,7 +138,7 @@ export class OodaDaemon {
         return this.subagents.sweepLedger();
       } },
       getStatus: () => this.status(),
-      invokePluginRpc: (pluginId, method, params) => this.invokePluginRpc(pluginId, method, params),
+      invokePluginRpc: (pluginId, method, params, requestSignal) => this.invokePluginRpc(pluginId, method, params, requestSignal),
     });
     this.wireChildObservations();
   }
@@ -213,14 +213,16 @@ export class OodaDaemon {
     return { ok: true, quiesced: false } as const;
   }
 
-  private async invokePluginRpc(pluginId: string, method: string, params: unknown) {
+  private async invokePluginRpc(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal) {
     this.assertAdmission();
     const registrations = this.pluginRpcs.get(pluginId);
     const handler = registrations?.reloaded?.get(method) ?? registrations?.base.get(method);
     if (!handler) return;
     const controller = new AbortController();
+    const signal = requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
+    signal.throwIfAborted();
     this.activeRpcs.add(controller);
-    try { return { result: await handler(params, { signal: controller.signal }) }; }
+    try { return { result: await handler(params, { signal }) }; }
     finally { this.activeRpcs.delete(controller); }
   }
 

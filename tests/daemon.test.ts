@@ -296,6 +296,47 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   return { cfg, configPath };
 }
 
+test("disconnecting a Unix HTTP client aborts an in-flight plugin RPC", { timeout: 10_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  await writeFile(join(dirname(configPath), "node_modules", pluginId, "main.js"), `
+    export default { register({ host }) {
+      let slowSignal;
+      host.registerRpc("signal-state", () => slowSignal?.aborted ?? null);
+      host.registerRpc("slow", (_, { signal }) => {
+        slowSignal = signal;
+        return new Promise((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      });
+    }};
+  `);
+  cfg.runtime.backend = "pi";
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiSocket } = await daemon.start();
+  assert.ok(apiSocket);
+  const path = `/v1/plugins/${pluginId}/rpc/`;
+  const waitForSignal = async (expected: boolean) => {
+    const deadline = Date.now() + 2_000;
+    let aborted: boolean | null;
+    do {
+      const state = await unixRequest(apiSocket, path + "signal-state", { params: null });
+      assert.equal(state.status, 200, state.body);
+      aborted = JSON.parse(state.body).result;
+      if (aborted === expected) return;
+      await delay(10);
+    } while (Date.now() < deadline);
+    assert.equal(aborted, expected, "Unexpected slow RPC signal.aborted state");
+  };
+  const client = request({ socketPath: apiSocket, path: path + "slow", method: "POST",
+    headers: { "content-type": "application/json" } });
+  client.on("error", () => {}); // Destroying the in-flight request emits a socket error.
+  try {
+    client.end('{"params":null}');
+    await waitForSignal(false);
+    client.destroy();
+    await waitForSignal(true);
+  } finally { client.destroy(); }
+});
+
 test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t) => {
   const { cfg, configPath } = await fixture(t);
   const daemon = new OodaDaemon(cfg, { configPath });

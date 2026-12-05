@@ -235,6 +235,7 @@ export class OodaTranscriptReader implements TranscriptContract {
     return this.db.prepare(`SELECT operation_id, run_id, session_id, medium, status, created_at, updated_at,
       json_extract(target_json, '$.channelId') AS target,
       json_extract(target_json, '$.threadId') AS thread_id,
+      json_extract(platform_receipt_json, '$.action') AS action,
       coalesce(json_extract(platform_receipt_json, '$.externalId'), json_extract(platform_receipt_json, '$.messageId')) AS external_id,
       json_extract(platform_receipt_json, '$.error') AS error_message
       FROM outbound_intents
@@ -245,6 +246,7 @@ export class OodaTranscriptReader implements TranscriptContract {
         intentId: String(row.operation_id), runId: String(row.run_id ?? ""), sessionId: String(row.session_id),
         medium: String(row.medium), target: String(row.target ?? ""), status: String(row.status),
         ...(typeof row.thread_id === "string" && { threadId: row.thread_id }),
+        ...(typeof row.action === "string" && { action: row.action }),
         ...(typeof row.external_id === "string" && { externalId: row.external_id }),
         ...(typeof row.error_message === "string" && { error: row.error_message }),
         createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
