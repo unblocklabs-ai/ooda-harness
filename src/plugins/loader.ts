@@ -1,7 +1,7 @@
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertCompatibleSdkVersion } from "@unblocklabs/ooda-sdk";
 import type { OodaPluginApi, OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
@@ -23,30 +23,84 @@ function checkManifest(value: unknown, id: string): asserts value is OodaPluginM
   assertCompatibleSdkVersion({ id: value.id, version: value.version, sdkApiVersion: value.sdkApiVersion });
 }
 
+function declaresPlugin(dir: string, specifier: string): boolean {
+  const file = join(dir, "package.json");
+  if (!existsSync(file)) return false;
+  const pkg = json(file);
+  return record(pkg) && [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
+    .some((deps) => record(deps) && Object.hasOwn(deps, specifier));
+}
+
+function* ancestorDirs(dir: string) {
+  for (let current = resolve(dir); ; current = dirname(current)) {
+    yield current;
+    if (current === dirname(current)) return;
+  }
+}
+
+function runtimePackageDirs(specifier: string, runtimeDir: string, baseDir: string): string[] {
+  const dirs: string[] = [];
+  if (!declaresPlugin(runtimeDir, specifier)) {
+    // Undeclared plugins use the same config-local precedence as the daemon.
+    for (const dir of ancestorDirs(baseDir)) {
+      if (basename(dir) !== "node_modules") dirs.push(join(dir, "node_modules"));
+    }
+  }
+  dirs.push(join(runtimeDir, "node_modules"));
+  // An installed core package may share hoisted dependencies, but a managed
+  // release must not borrow packages from above its release directory.
+  for (const dir of ancestorDirs(dirname(runtimeDir))) {
+    if (basename(dir) === "node_modules") dirs.push(dir);
+  }
+  return dirs;
+}
+
+function defaultPackageDirs(specifier: string, baseDir: string): string[] {
+  const core = realpathSync(resolve(import.meta.dirname, "../.."));
+  const installedModules = dirname(dirname(core));
+  const installedRelease = installedModules.endsWith(`${sep}node_modules`) ? dirname(installedModules) : undefined;
+  const managed = [installedRelease, core].find((dir) => dir && declaresPlugin(dir, specifier));
+  const lookup = (dir: string) => createRequire(resolve(dir, "ooda.json")).resolve.paths(specifier) ?? [];
+  // A declared dependency belongs to the running release. Don't silently
+  // substitute a config-local version if that release's installation is broken.
+  return managed ? [join(managed, "node_modules"), ...(managed === core && installedRelease ? [installedModules] : [])] : [
+    ...lookup(baseDir), ...lookup(process.cwd()), ...(createRequire(import.meta.url).resolve.paths(specifier) ?? []),
+  ];
+}
+
 function findPackage(specifier: string, baseDir: string): string {
   if (!/^(?:@[a-z0-9_.-]+\/)?[a-z0-9_.-]+$/i.test(specifier) || specifier.split("/").some((part) => part === "." || part === "..")) {
     throw new Error(`Invalid npm plugin name: ${specifier}`);
   }
-  const lookup = createRequire(join(baseDir, "ooda.json"));
-  const hostLookup = createRequire(import.meta.url);
-  for (const dir of [...lookup.resolve.paths(specifier) ?? [], ...hostLookup.resolve.paths(specifier) ?? []]) {
+  const runtime = process.env.OODA_RUNTIME_DIR?.trim();
+  const dirs = runtime ? runtimePackageDirs(specifier, resolve(runtime), baseDir) : defaultPackageDirs(specifier, baseDir);
+  for (const dir of dirs) {
     const target = join(dir, specifier);
     if (existsSync(join(target, "package.json")) || existsSync(join(target, "ooda.plugin.json"))) return target;
   }
   throw new Error(`Plugin package not installed: ${specifier}`);
 }
 
-export async function loadPlugin(config: PluginConfig, baseDir: string, api: OodaPluginApi): Promise<void> {
+type PluginInspection = { id: string; package: string; dir: string; manifest: OodaPluginManifest };
+
+export function readPluginManifest(dir: string, expectedId?: string): OodaPluginManifest {
+  const manifestPath = join(dir, "ooda.plugin.json");
+  if (!existsSync(manifestPath)) throw new Error(`Missing ooda.plugin.json: ${dir}`);
+  const manifest = json(manifestPath);
+  const id = expectedId ?? (record(manifest) && typeof manifest.id === "string" ? manifest.id : dir);
+  checkManifest(manifest, id);
+  return manifest;
+}
+
+async function resolvePlugin(config: PluginConfig, baseDir: string) {
   const specifier = expandHome(config.package);
-  const target = isAbsolute(specifier) || specifier.startsWith(".")
-    ? resolve(baseDir, specifier)
-    : findPackage(specifier, baseDir);
+  const target = specifier.startsWith("file:") ? fileURLToPath(new URL(specifier, pathToFileURL(resolve(baseDir) + sep)))
+    : isAbsolute(specifier) || specifier.startsWith("./") || specifier.startsWith("../")
+      ? resolve(baseDir, specifier)
+      : findPackage(specifier, baseDir);
   const directory = statSync(target).isDirectory();
   const dir = directory ? target : dirname(target);
-  const manifestPath = join(dir, "ooda.plugin.json");
-  if (!existsSync(manifestPath)) throw new Error(`Missing ooda.plugin.json for plugin: ${config.id}`);
-  const manifest = json(manifestPath);
-  checkManifest(manifest, config.id);
+  const manifest = readPluginManifest(dir, config.id);
   const entry = resolve(dir, manifest.entry);
   const rel = relative(dir, entry);
   if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
@@ -62,5 +116,17 @@ export async function loadPlugin(config: PluginConfig, baseDir: string, api: Ood
       throw new Error(`Plugin manifest version mismatch: ${config.id}`);
     }
   }
-  await definition.register(api);
+  const inspection: PluginInspection = { id: config.id, package: config.package, dir, manifest };
+  const register = definition.register as (api: OodaPluginApi) => unknown;
+  return { inspection, register: register.bind(definition) };
+}
+
+export async function inspectPlugin(config: PluginConfig, baseDir: string): Promise<PluginInspection> {
+  return (await resolvePlugin(config, baseDir)).inspection;
+}
+
+export async function loadPlugin(config: PluginConfig, baseDir: string, api: OodaPluginApi): Promise<PluginInspection> {
+  const { inspection, register } = await resolvePlugin(config, baseDir);
+  await register(api);
+  return inspection;
 }

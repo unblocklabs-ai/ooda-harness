@@ -10,6 +10,7 @@
     "recallTools": ["memory_search", "memory_get"],
     "responder": null,
     "contextStrategy": "append",
+    "streamIdleTimeoutSec": 600,
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
     "codemode": {
@@ -26,6 +27,8 @@
     "fleetCacheTtlMs": 300000,
     "fleetErrorBackoffMs": 30000
   },
+  "service": { "label": "ai.unblocklabs.ooda-harness", "logMaxBytes": 10485760 },
+  "update": { "healthTimeoutSec": 90, "keepReleases": 3 },
   "cron": { "commandMaxOutputChars": 0 },
   "subagents": {
     "historyDefaultLimit": 50,

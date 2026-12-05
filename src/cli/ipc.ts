@@ -1,0 +1,95 @@
+import http from "node:http";
+import { CliError, EXIT } from "./errors.ts";
+
+export interface IpcOptions {
+  /** Socket inactivity timeout; zero disables it. */
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+const disconnected = new Set(["ENOENT", "ECONNREFUSED", "ECONNRESET", "EPIPE"]);
+
+function unreachable(socketPath: string | null): CliError {
+  return new CliError("DAEMON_UNREACHABLE", socketPath
+    ? `Cannot reach the OODA daemon at ${socketPath}`
+    : "No OODA daemon socket is configured", EXIT.UNREACHABLE);
+}
+
+function decode(text: string): unknown {
+  if (!text) return undefined;
+  try { return JSON.parse(text); }
+  catch { return text; }
+}
+
+export async function ipcRequest(
+  socketPath: string | null, method: string, urlPath: string, body?: unknown, opts: IpcOptions = {},
+): Promise<{ status: number; body: unknown }> {
+  if (!socketPath) throw unreachable(socketPath);
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const fail = (err: NodeJS.ErrnoException) => {
+      reject(disconnected.has(err.code ?? "") ? Object.assign(unreachable(socketPath), { cause: err }) : err);
+    };
+    const req = http.request({
+      socketPath, path: urlPath, method, signal: opts.signal,
+      headers: payload === undefined ? undefined : {
+        "content-type": "application/json", "content-length": Buffer.byteLength(payload),
+      },
+    }, async (res) => {
+      try {
+        res.setEncoding("utf8");
+        let text = "";
+        for await (const chunk of res) text += chunk;
+        resolve({ status: res.statusCode!, body: decode(text) });
+      } catch (err) { fail(err as NodeJS.ErrnoException); }
+    });
+    req.once("error", fail);
+    if (opts.timeoutMs !== undefined && opts.timeoutMs !== 0) {
+      req.setTimeout(opts.timeoutMs, () => req.destroy(new CliError(
+        "DAEMON_TIMEOUT", `The OODA daemon did not respond at ${socketPath}`, EXIT.ERROR,
+      )));
+    }
+    req.end(payload);
+  });
+}
+
+export async function ipcJson<T>(
+  socketPath: string | null, method: string, urlPath: string, body?: unknown, opts?: IpcOptions,
+): Promise<T> {
+  const response = await ipcRequest(socketPath, method, urlPath, body, opts);
+  if (response.status >= 200 && response.status < 300) return response.body as T;
+
+  const data = response.body;
+  const error = data && typeof data === "object" && "error" in data ? data.error : data;
+  const message = error && typeof error === "object" && "message" in error ? error.message : error;
+  throw new CliError(`HTTP_${response.status}`, typeof message === "string" && message.trim()
+    ? message.trim() : `OODA daemon returned HTTP ${response.status}`, EXIT.ERROR, { status: response.status });
+}
+
+export async function isDaemonReachable(socketPath: string | null): Promise<boolean> {
+  try {
+    await ipcRequest(socketPath, "GET", "/status", undefined, { timeoutMs: 1_000 });
+    return true;
+  } catch (err) {
+    if (err instanceof CliError && err.exitCode === EXIT.UNREACHABLE) return false;
+    throw err;
+  }
+}
+
+export async function unquiesceDaemon(socketPath: string | null): Promise<void> {
+  await ipcRequest(socketPath, "POST", "/v1/unquiesce", {}, { timeoutMs: 1_000 }).catch(() => {});
+}
+
+export async function quiesceDaemon(socketPath: string | null, legacy: boolean, timeoutMs = 1_000): Promise<boolean> {
+  try {
+    const { status, body } = await ipcRequest(socketPath, "POST", "/v1/quiesce", { leaseMs: 30_000 }, { timeoutMs });
+    if (status === 409) throw new CliError("DAEMON_BUSY", "Work arrived before shutdown; use --wait or --force", EXIT.BUSY, body);
+    if ((status === 404 || status === 415) && legacy) return false;
+    if (status === 200 && body && typeof body === "object" && "quiesced" in body && body.quiesced === true) return true;
+    throw new CliError("QUIESCE_FAILED", `Unexpected daemon response to quiesce (HTTP ${status})`, EXIT.UNREACHABLE);
+  } catch (err) {
+    // A timeout or a lost reply can mean the daemon already closed admission.
+    if (!(err instanceof CliError && err.code === "DAEMON_BUSY")) await unquiesceDaemon(socketPath);
+    throw err;
+  }
+}

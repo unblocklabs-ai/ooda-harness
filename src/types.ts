@@ -200,6 +200,7 @@ export interface OodaConfig {
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
     timeoutSec: number; // 0 = unlimited
+    streamIdleTimeoutSec: number; // 0 = off
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig;
@@ -227,6 +228,14 @@ export interface OodaConfig {
   cron: CronConfig;
   subagents: SubagentsConfig;
   api: ApiConfig;
+  service: {
+    label: string;
+    logMaxBytes: number; // 0 = off
+  };
+  update: {
+    healthTimeoutSec: number; // 0 = unlimited
+    keepReleases: number; // 0 = keep all
+  };
 }
 
 export const cronScheduleKinds = ["cron", "every", "at"] as const;

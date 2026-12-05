@@ -1,15 +1,16 @@
-import { watch, type FSWatcher } from "node:fs";
+import { realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
 import type {
   MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
-import { ensureHarnessDirs, loadConfig, stateDbPath } from "./config.ts";
+import { ensureHarnessDirs, getPackageVersion, loadConfig, stateDbPath } from "./config.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
-import { CronScheduler } from "./cron/scheduler.ts";
+import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { createCronTools } from "./cron/tools.ts";
 import { loadPlugin } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
@@ -24,6 +25,7 @@ import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult
 
 export interface OodaDaemonOptions {
   configPath?: string;
+  configFingerprint?: string | null;
   localOnly?: boolean;
   onCliWake?: (reply: TurnResult) => void;
 }
@@ -31,6 +33,33 @@ export interface OodaDaemonOptions {
 type Reload = NonNullable<OodaService["onConfigReload"]>;
 type Bound = { apiPort: number | null; apiSocket: string | null };
 type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
+type PluginStatus = { id: string; package: string; version: string | null; enabled: boolean; loaded: boolean };
+const runtimePath = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
+
+/** Share the daemon's gate across HTTP, plugin ingress, and internal turn callers. */
+class DaemonEngine extends OodaEngine {
+  private readonly admit: () => void;
+
+  constructor(admit: () => void, ...args: ConstructorParameters<typeof OodaEngine>) {
+    super(...args);
+    this.admit = admit;
+  }
+
+  override commitIngress(input: Parameters<OodaEngine["commitIngress"]>[0]) {
+    this.admit();
+    return super.commitIngress(input);
+  }
+
+  override async dispatchTurn(input: Parameters<OodaEngine["dispatchTurn"]>[0]) {
+    this.admit();
+    return super.dispatchTurn(input);
+  }
+
+  override async runTurn(input: Parameters<OodaEngine["runTurn"]>[0]) {
+    this.admit();
+    return super.runTurn(input);
+  }
+}
 
 export class OodaDaemon {
   readonly cfg: OodaConfig;
@@ -44,6 +73,13 @@ export class OodaDaemon {
   readonly api: LocalApiServer;
 
   private readonly options: OodaDaemonOptions;
+  private readonly configPath?: string;
+  private readonly bootConfig: OodaConfig;
+  private configFingerprint: string | null;
+  private readonly startedAt = Date.now();
+  private restartRequired: string[] = [];
+  private failedPlugins: string[] = [];
+  private readonly loadedPlugins: PluginStatus[] = [];
   private readonly closeEventTools: () => void;
   private readonly processes = new ProcessManager();
   private releaseLock?: () => void;
@@ -55,17 +91,22 @@ export class OodaDaemon {
   private startPromise?: Promise<Bound>;
   private stopPromise?: Promise<void>;
   private started = false;
+  private quiescing = false;
+  private quiescedUntil: number | null = null;
   private configWatcher?: FSWatcher;
   private reloadTimer?: ReturnType<typeof setTimeout>;
 
   constructor(cfg: OodaConfig, options: OodaDaemonOptions = {}) {
     this.cfg = cfg;
     this.options = options;
+    this.configPath = options.configPath;
+    this.bootConfig = structuredClone(cfg);
+    this.configFingerprint = options.configFingerprint ?? null;
     ensureHarnessDirs(cfg);
     this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
     this.tools = new ToolRegistry(cfg);
-    this.engine = new OodaEngine(cfg, this.db, this.transcripts, this.tools);
+    this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools);
     this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
     this.tools.registerMany(createBuiltinTools(cfg, this.processes));
     const l2 = createEventTools(this.db.dbPath);
@@ -75,19 +116,89 @@ export class OodaDaemon {
       this.mediums.get(medium)?.deliver(target, text), options.localOnly ? options.onCliWake : undefined);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
-      async (id, target) => this.cronMedium(id).previewDelivery?.(target));
+      async (id, target) => this.cronMedium(id).previewDelivery?.(target), () => this.isQuiesced());
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
-    this.api = new LocalApiServer(cfg, this.engine, this.db, {
+    this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
+      quiesce: (options) => this.quiesce(options),
+      unquiesce: () => this.unquiesce(),
       cron: this.cron,
-      subagents: this.subagents,
-      getExtraStatus: () => ({
-        toolsRegistered: this.tools.list().length,
-        mediums: [...this.mediums.keys()],
-        cronEnabled: cfg.cron.enabled,
-      }),
+      subagents: { sweepLedger: () => {
+        this.assertAdmission();
+        return this.subagents.sweepLedger();
+      } },
+      getStatus: () => this.status(),
     });
     this.wireChildObservations();
+  }
+
+  status() {
+    const { cfg } = this;
+    return {
+      ok: true,
+      agent: cfg.agent.id,
+      backend: cfg.runtime.backend,
+      model: cfg.runtime.model,
+      activeConversations: this.engine.queue.activeKeys(),
+      sessionsCount: this.db.countSessions(),
+      cronJobsCount: this.db.listCronJobs(true).length,
+      unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
+      toolsRegistered: this.tools.list().length,
+      mediums: [...this.mediums.keys()],
+      cronEnabled: cfg.cron.enabled,
+      version: getPackageVersion(),
+      pid: process.pid,
+      uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000),
+      runtimePath,
+      configPath: this.configPath ?? null,
+      configFingerprint: this.configFingerprint,
+      restartRequired: [...this.restartRequired],
+      failedPlugins: [...this.failedPlugins],
+      plugins: this.loadedPlugins.map((plugin) => ({ ...plugin })),
+      ...this.backgroundWork(),
+      activeTurns: this.engine.listActiveTurns(),
+      quiescing: this.isQuiesced(),
+      schemaVersion: this.db.getSchemaVersion(),
+    };
+  }
+
+  private backgroundWork() {
+    return {
+      runningChildRuns: this.db.countRunningChildRuns(),
+      runningCronRuns: this.cron.runningCount(),
+      pendingIngress: this.engine.pendingAdmissions,
+    };
+  }
+
+  private isQuiesced(): boolean {
+    if (this.quiescedUntil !== null && Date.now() >= this.quiescedUntil) {
+      this.quiescing = false;
+      this.quiescedUntil = null;
+    }
+    return this.quiescing;
+  }
+
+  private assertAdmission(): void {
+    if (this.isQuiesced()) throw new DaemonDrainingError();
+  }
+
+  quiesce({ leaseMs = 30_000 }: { leaseMs?: number } = {}) {
+    if (this.stopPromise) throw new DaemonDrainingError();
+    const work = this.backgroundWork();
+    const activeTurns = this.engine.listActiveTurns().length;
+    if (activeTurns || work.runningChildRuns || work.runningCronRuns || work.pendingIngress) {
+      return { ok: false, busy: true, activeTurns, ...work } as const;
+    }
+    this.quiescing = true;
+    this.quiescedUntil = leaseMs > 0 ? Date.now() + leaseMs : null;
+    return { ok: true, quiesced: true, leaseMs } as const;
+  }
+
+  unquiesce() {
+    if (this.stopPromise) throw new DaemonDrainingError();
+    this.quiescing = false;
+    this.quiescedUntil = null;
+    return { ok: true, quiesced: false } as const;
   }
 
   private cronMedium(id: string): OodaMedium {
@@ -221,11 +332,11 @@ export class OodaDaemon {
   }
 
   private async applyReload(): Promise<ReloadResult> {
-    const { configPath } = this.options;
+    const { configPath } = this;
     if (!configPath) throw new Error("No config file was configured for this daemon");
-    const { config: next } = loadConfig(configPath, { required: true });
-    const { cfg } = this;
-    const { workspace, stateDir, id, name, timezone } = cfg.agent;
+    const { config: next, configFingerprint } = loadConfig(configPath, { required: true });
+    const { bootConfig, cfg } = this;
+    const { workspace, stateDir, id, name, timezone } = bootConfig.agent;
     const plugins = cfg.plugins.map((current) => {
       const same = next.plugins.find((item) => item.id === current.id && item.package === current.package &&
         (item.enabled ?? true) === (current.enabled ?? true));
@@ -235,9 +346,8 @@ export class OodaDaemon {
     const applied: OodaConfig = {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
       runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
+      service: next.service, update: next.update,
     };
-    const restartRequired = (Object.keys(applied) as (keyof OodaConfig)[])
-      .filter((section) => !isDeepStrictEqual(applied[section], next[section]));
     const reloaded: string[] = [];
     const failedPlugins: string[] = [];
     for (const [i, plugin] of plugins.entries()) {
@@ -245,7 +355,9 @@ export class OodaDaemon {
       if (!handlers?.size) continue;
       const previous = this.resolvedPluginConfig(cfg.plugins[i]);
       const updated = this.resolvedPluginConfig(plugin, next.runtime);
-      if (isDeepStrictEqual(previous, updated)) continue;
+      // A handler may have changed live state before failing. Reconcile it even
+      // when the edit was reverted to the last successfully applied config.
+      if (!this.failedPlugins.includes(plugin.id) && isDeepStrictEqual(previous, updated)) continue;
       try {
         for (const listener of handlers) await listener(structuredClone(updated));
         reloaded.push(plugin.id);
@@ -257,13 +369,19 @@ export class OodaDaemon {
         console.warn(`[reload:${plugin.id}]`, err);
       }
     }
+    const afterReload = { ...applied, api: bootConfig.api, cron: bootConfig.cron, subagents: bootConfig.subagents };
+    const restartRequired = (Object.keys(afterReload) as (keyof OodaConfig)[]).filter((section) =>
+      (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section]));
     Object.assign(cfg, applied);
+    this.restartRequired = restartRequired;
+    this.failedPlugins = failedPlugins;
+    this.configFingerprint = configFingerprint;
     this.watchConfig();
-    return { reloaded, restartRequired, failedPlugins };
+    return { reloaded, restartRequired: [...restartRequired], failedPlugins: [...failedPlugins] };
   }
 
   private watchConfig(): void {
-    const { configPath } = this.options;
+    const { configPath } = this;
     if (!this.started || !configPath || !this.cfg.config.hotReload) {
       this.closeConfigWatcher();
       return;
@@ -308,9 +426,12 @@ export class OodaDaemon {
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
     this.db.sweepInterruptedOnBoot();
-    const dir = this.options.configPath ? path.dirname(this.options.configPath) : this.cfg.agent.workspace;
+    const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
-      if (plugin.enabled !== false) await loadPlugin(plugin, dir, this.pluginApi(plugin));
+      const enabled = plugin.enabled !== false;
+      const loaded = enabled ? await loadPlugin(plugin, dir, this.pluginApi(plugin)) : null;
+      this.loadedPlugins.push({ id: plugin.id, package: plugin.package, version: loaded?.manifest.version ?? null,
+        enabled, loaded: loaded !== null });
     }
     this.engine.getRunner();
     for (const service of this.services.values()) {
@@ -336,6 +457,8 @@ export class OodaDaemon {
   }
 
   private async shutdown(): Promise<void> {
+    this.quiescing = true;
+    this.quiescedUntil = null;
     await this.startPromise?.catch(() => {});
     this.started = false;
     this.closeConfigWatcher();

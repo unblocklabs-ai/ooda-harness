@@ -12,10 +12,59 @@ npm run cli -- doctor --permissions
 npm start
 ```
 
-Use Node 22.19+ or 24. Put provider/API credentials in `.env` or your service
-environment. `npm run cli -- chat --runner pi "Hello"` runs a turn without starting
-the daemon's intake or scheduler. The daemon listens on loopback and/or a Unix
-socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
+Use Node 22.19+ or 24. Put credentials in `.env` next to `ooda.json` or in the
+service environment. The CLI and daemon both accept `--config <path>`.
+Set `OODA_API_TOKEN` for authenticated HTTP control.
+
+## CLI
+
+- **Operate:** `ooda service install|uninstall|status|print` manages a user
+  launchd or systemd unit. Use `ooda start`, `stop`, `restart`, `reload`, and
+  `logs -n 50 -f`. Lifecycle health checks require a Unix socket.
+- **Inspect:** `ooda status [--offline]`, `ooda doctor [--preflight|--permissions]`,
+  and `ooda --version`. Add `--json` for machine-readable output and errors.
+- **Upgrade:** `ooda update --dry-run` previews an update. Select a core/workspace
+  release with `--version` or `--tag`. External plugins stay pinned unless
+  `--all` updates registry versions to latest, leaving file, Git, and npm alias
+  specs alone. Use `update status` to see releases and `update --rollback` to
+  restore the previous compatible release and its paired config. Rollback
+  refuses later config edits unless you pass `--force`.
+  `--no-restart` stages a release for the next `ooda restart`; use
+  `ooda update --discard-staged` to clear it without changing the active release.
+- **Extend:** `ooda plugin list|add|remove|enable|disable|update`. Add an npm
+  spec or local path; pass `--enable` to load it and `--set key=value` to
+  configure it. Removing a plugin leaves its data in place. A staged npm plugin
+  edit is published with its release on restart.
+- **Configure:** `ooda config path|validate|get|set|unset`. Reads show authored
+  values by default. `config get <path> --effective` shows resolved, redacted values.
+  Writes back up the original and request a live reload when possible.
+- **Work:** `ooda chat` (also `ask` or `agent`), `ooda cron`, `ooda ledger`,
+  and `ooda sessions list|show|tail|abort`. Session reads can use `--offline`;
+  abort needs a live daemon.
+- **Recover:** `ooda backup [dest]` snapshots live SQLite. Stop OODA before
+  `ooda restore <file>` (SQLite or, with `zstd` installed, a zstd snapshot);
+  the existing DB and sidecars are kept beside it.
+  Updates also keep a pre-cutover backup and never restore it automatically.
+
+Restarts and updates refuse busy daemons by default. Use `--wait[=sec]` to
+wait for idle (omitted seconds or `0` waits indefinitely), or `--force`
+to proceed despite active work. Set `update.healthTimeoutSec` to `0` for no
+health deadline and `update.keepReleases` to `0` to keep all releases.
+
+For the first upgrade from `0.0.2`, inspect the existing launchd plist or
+systemd user unit. Confirm its label, config path, and process belong to
+this OODA instance. Let active work finish and stop the old service
+before replacing it:
+
+```sh
+npx --package=@unblocklabs/ooda-core@0.0.3 -- ooda service install --replace --no-start
+npx --package=@unblocklabs/ooda-core@0.0.3 -- ooda update --version 0.0.3
+```
+
+Pass the same `--config <path>` to both commands if using a non-default config.
+If the old unit used a different working directory, make `agent.stateDir`
+absolute and point it at the existing database directory. The update backs up
+that database before starting `0.0.3` and migrating it.
 
 ## Configuration
 
@@ -26,6 +75,8 @@ socket. Set `OODA_API_TOKEN` for authenticated HTTP control.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
+- `runtime.streamIdleTimeoutSec` bounds Pi stream inactivity (default `600`;
+  `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`.
 - `runtime.codemode.mode` enables Pi QuickJS: `off` (default), `on` (alongside direct tools), or
   `only` (codemode and the tools in `runtime.codemode.directTools` are declared).
   Call `subagents` waits directly; they do not use a QuickJS worker.

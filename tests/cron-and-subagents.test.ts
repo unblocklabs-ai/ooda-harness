@@ -976,6 +976,7 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger,
   new StateDb(filename).close();
   const old = new DatabaseSync(filename);
   try {
+    old.exec("PRAGMA user_version = 0"); // The legacy cron schema predates versioned migrations.
     const columns = old.prepare("PRAGMA table_info(cron_jobs)").all();
     for (const name of ["trigger_script", "trigger_state_json", "timeout_sec", "thinking"]) {
       if (columns.some((column) => column.name === name)) old.exec(`ALTER TABLE cron_jobs DROP COLUMN ${name}`);
@@ -1022,7 +1023,7 @@ test("a pre-ledger SQLite database opens read-only, then migrates in place witho
       old.prepare(`UPDATE child_runs SET status = 'interrupted', ended_at = 10,
         telemetry_json = json_set(telemetry_json, '$.wakeNotified', json('true')) WHERE run_id = ?`).run(notifiedId);
       old.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = 10 WHERE run_id = ?").run(unnotifiedId);
-      old.exec("DROP INDEX IF EXISTS idx_child_runs_unresolved");
+      old.exec("PRAGMA user_version = 0; DROP INDEX IF EXISTS idx_child_runs_unresolved");
       const existing = new Set(old.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
       for (const column of columns) if (existing.has(column)) old.exec(`ALTER TABLE child_runs DROP COLUMN ${column}`);
       return old.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);

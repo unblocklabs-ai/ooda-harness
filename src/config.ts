@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Type } from "typebox";
+import { parseEnv } from "node:util";
+import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
@@ -109,6 +111,7 @@ export function defaultConfig(): OodaConfig {
       contextStrategy: "append",
       recentEventLimit: 40,
       timeoutSec: 0,
+      streamIdleTimeoutSec: 600,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
@@ -198,6 +201,8 @@ export function defaultConfig(): OodaConfig {
       socketPath: "~/.ooda/ooda.sock",
       token: "${OODA_API_TOKEN}",
     },
+    service: { label: "ai.unblocklabs.ooda-harness", logMaxBytes: 10_485_760 },
+    update: { healthTimeoutSec: 90, keepReleases: 3 },
   };
 }
 
@@ -211,6 +216,103 @@ export function resolveConfigPath(explicit?: string): string {
   const cwdCandidate = path.resolve(process.cwd(), "ooda.json");
   if (fs.existsSync(cwdCandidate)) return cwdCandidate;
   return expandHome("~/.ooda/ooda.json");
+}
+
+export function loadEnvFileIfExists(filePath: string): void {
+  let contents: string;
+  try {
+    contents = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  for (const [key, value] of Object.entries(parseEnv(contents))) {
+    if (process.env[key] === undefined && value !== undefined) process.env[key] = value;
+  }
+}
+
+let packageVersion: string | undefined;
+export function getPackageVersion(): string {
+  return packageVersion ??= (JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string }).version;
+}
+
+const secretKey = /(?:token|apikey|api_key|access_?key_?id|secret|password|passwd|passphrase|cookie|authorization|auth|bearer|credential|private_?key|webhook_?url|database_?url|dsn|key)s?$/i;
+const isSecretKey = (key: string) => secretKey.test(key.replaceAll("-", "_"));
+const isPlaceholder = (value: string) => /^\$\{[A-Za-z0-9_]+\}$/.test(value);
+const redactString = (value: string) => !value || isPlaceholder(value) ? value : "[REDACTED]";
+const secretUrlParam = /(?:token|secret|apikey|accesskey|signature|password|credential|privatekey)$|^(?:key|passwd|pwd|auth|authorization|sig|jwt|bearer|credentials|sas)$/;
+
+function redactUrlParams(params: string): string {
+  return params.replace(/(^|&)([^&=]+)=([^&]*)/g, (part, prefix: string, key: string, value: string) => {
+    const decodedKey = new URLSearchParams(key + "=").keys().next().value;
+    const normalized = decodedKey?.toLowerCase().replace(/[-_]/g, "");
+    return normalized && secretUrlParam.test(normalized) ? `${prefix}${key}=${redactString(value)}` : part;
+  });
+}
+
+function redactUrl(url: string): string {
+  return url.replace(/(^https?:[/\\]+|^[a-z][a-z\d+.-]*:\/\/)([^/?#\\]+)@/i,
+    (_match, scheme: string, userinfo: string) => scheme +
+      (userinfo.split(":").every((part) => !part || isPlaceholder(part)) ? userinfo : "[REDACTED]") + "@",
+  ).replace(/(?:\?([^#]*))?(?:#(.*))?$/, (_match, query?: string, fragment?: string) =>
+    (query === undefined ? "" : "?" + redactUrlParams(query)) +
+    (fragment === undefined ? "" : "#" + redactUrlParams(fragment)),
+  );
+}
+
+function redactUrls(value: string): string {
+  const embedded = value.replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]+/gi, redactUrl);
+  const url = embedded.trim();
+  if (/^https?:\/\//i.test(url) && !/[\r\n]/.test(url) && URL.canParse(url)) {
+    // Keep authored placeholders and escaping instead of reserializing the URL.
+    return embedded.replace(url, () => redactUrl(url));
+  }
+  return embedded;
+}
+
+function redactHeader(value: string): string {
+  return value.replace(/[^\r\n]+/g, (line) => {
+    const parts = /^([^:]+):([ \t]*)(.*)$/.exec(line);
+    if (parts && (isSecretKey(parts[1].trim()) || /^Bearer\s+/i.test(parts[3]))) {
+      return `${parts[1]}:${parts[2]}${redactString(parts[3])}`;
+    }
+    return /^Bearer\s+/i.test(line.trimStart()) ? redactString(line) : redactUrls(line);
+  });
+}
+
+export function redactConfig(cfg: unknown): unknown {
+  function visit(value: unknown, secret = false): unknown {
+    if (typeof value === "string") {
+      return secret ? redactString(value) : redactUrls(value);
+    }
+    if (secret && (typeof value === "number" || typeof value === "boolean")) return "[REDACTED]";
+    if (Array.isArray(value)) {
+      let next: "secret" | "header" | undefined;
+      return value.map((item: unknown) => {
+        const hide = secret || next === "secret";
+        const header = next === "header";
+        next = undefined;
+        if (!hide && typeof item === "string") {
+          if (header) return redactHeader(item);
+          if (item === "-H" || item === "--header") {
+            next = "header";
+            return item;
+          }
+          const attached = /^(--header=|-H=?)(.+)$/s.exec(item);
+          if (attached) return attached[1] + redactHeader(attached[2]);
+          const flag = /^(--[\w-]+)(?:=(.*))?$/s.exec(item);
+          if (flag && isSecretKey(flag[1])) {
+            if (flag[2] !== undefined) return `${flag[1]}=${redactString(flag[2])}`;
+            next = "secret";
+          }
+        }
+        return visit(item, hide);
+      });
+    }
+    if (!isPlainObject(value)) return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, visit(item, secret || isSecretKey(key))]));
+  }
+  return visit(cfg);
 }
 
 const strings = Type.Array(Type.String());
@@ -264,7 +366,7 @@ const reloadableSchemas = {
     thinkingLevel: thinkingLevelSchema,
     mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
     mouthTools: strings, recallTools: strings, mouthPrompt: Type.Optional(Type.String()),
-    timeoutSec: seconds,
+    timeoutSec: seconds, streamIdleTimeoutSec: seconds,
     shutdownTimeoutMs: nonnegativeInt,
     foreignContext: Type.Object({
       maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
@@ -311,6 +413,8 @@ const reloadableSchemas = {
   }),
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
+  service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt }),
+  update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
     triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt,
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
@@ -322,7 +426,39 @@ const reloadableSchemas = {
     ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
       remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
     profiles: Type.Record(nonempty, subagentProfileSchema) }),
-} satisfies Partial<Record<keyof OodaConfig, object>>;
+} satisfies Record<keyof OodaConfig, TSchema>;
+
+const configSchema = Type.Object(reloadableSchemas);
+
+// Use the same schema for typo warnings and validation, including optional keys.
+// Records allow arbitrary names; unknown values (e.g. plugin config) are opaque.
+export function findUnknownConfigKeys(raw: unknown): string[] {
+  const unknown: string[] = [];
+  function visit(value: unknown, schema: TSchema, prefix: string): void {
+    if (Array.isArray(value) && Type.IsArray(schema)) {
+      value.forEach((item, index) => visit(item, schema.items, `${prefix}.${index}`));
+    } else if (isPlainObject(value)) {
+      if (Type.IsUnion(schema)) {
+        const object = schema.anyOf.find((member) => Type.IsObject(member) || Type.IsRecord(member));
+        if (object) visit(value, object, prefix);
+      } else if (Type.IsObject(schema)) {
+        for (const [key, child] of Object.entries(value)) {
+          const dotted = prefix ? `${prefix}.${key}` : key;
+          if (Object.hasOwn(schema.properties, key)) visit(child, schema.properties[key], dotted);
+          else unknown.push(dotted);
+        }
+      } else if (Type.IsRecord(schema)) {
+        const patterns = Object.entries(schema.patternProperties).map(([pattern, child]) => [new RegExp(pattern), child] as const);
+        for (const [key, child] of Object.entries(value)) {
+          const member = patterns.find(([pattern]) => pattern.test(key))?.[1];
+          if (member) visit(child, member, `${prefix}.${key}`);
+        }
+      }
+    }
+  }
+  visit(raw, configSchema, "");
+  return unknown;
+}
 
 // Pi reads its worker pool size from process.env. Don't treat our own write as
 // an operator override when loading a changed config.
@@ -362,6 +498,7 @@ function applyEnv(config: OodaConfig): void {
       mouthTools: toolListEnv(env.OODA_MOUTH_TOOLS),
       mouthPrompt: env.OODA_MOUTH_PROMPT,
       recallTools: toolListEnv(env.OODA_RECALL_TOOLS),
+      streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
       foreignContext: {
         maxChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_CHARS),
@@ -416,18 +553,20 @@ function applyEnv(config: OodaConfig): void {
   mergeEnv(config, overlay);
 }
 
-export function loadConfig(explicitPath?: string, { required = false } = {}): { config: OodaConfig; configPath: string } {
+export function loadConfig(explicitPath?: string, { required = false, authored }: { required?: boolean; authored?: string } = {}) {
   const configPath = resolveConfigPath(explicitPath);
   const base = defaultConfig();
-  let raw: string | undefined;
-  try {
-    raw = fs.readFileSync(configPath, "utf8");
-  } catch (err) {
-    if (required || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  let raw = authored === undefined ? undefined : Buffer.from(authored);
+  if (raw === undefined) {
+    try {
+      raw = fs.readFileSync(configPath);
+    } catch (err) {
+      if (required || (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
   }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(raw ?? "{}");
+    parsed = JSON.parse(raw?.toString("utf8") ?? "{}");
   } catch {
     throw new Error("Invalid JSON in ooda config");
   }
@@ -459,20 +598,22 @@ export function loadConfig(explicitPath?: string, { required = false } = {}): { 
     }
   }
 
-  cfg.agent.workspace = path.resolve(expandHome(cfg.agent.workspace));
-  cfg.agent.stateDir = path.resolve(expandHome(cfg.agent.stateDir));
-  cfg.agent.skillsDirs = cfg.agent.skillsDirs.map((d) => path.resolve(expandHome(d)));
+  const configDir = path.dirname(configPath);
+  const resolvePath = (value: string) => path.resolve(configDir, expandHome(value));
+  cfg.agent.workspace = resolvePath(cfg.agent.workspace);
+  cfg.agent.stateDir = resolvePath(cfg.agent.stateDir);
+  cfg.agent.skillsDirs = cfg.agent.skillsDirs.map(resolvePath);
   if (cfg.api.socketPath) {
-    cfg.api.socketPath = path.resolve(expandHome(cfg.api.socketPath));
+    cfg.api.socketPath = resolvePath(cfg.api.socketPath);
   }
   if (cfg.runtime.claudeCli.configDir) {
-    cfg.runtime.claudeCli.configDir = path.resolve(expandHome(cfg.runtime.claudeCli.configDir));
+    cfg.runtime.claudeCli.configDir = resolvePath(cfg.runtime.claudeCli.configDir);
   }
   if (cfg.runtime.codexCli.codexHome) {
-    cfg.runtime.codexCli.codexHome = path.resolve(expandHome(cfg.runtime.codexCli.codexHome));
+    cfg.runtime.codexCli.codexHome = resolvePath(cfg.runtime.codexCli.codexHome);
   }
 
-  return { config: cfg, configPath };
+  return { config: cfg, configPath, configFingerprint: raw === undefined ? null : createHash("sha256").update(raw).digest("hex") };
 }
 
 export function ensureHarnessDirs(cfg: OodaConfig): void {

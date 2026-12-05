@@ -9,13 +9,109 @@ import type {
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
+import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
 import type { ChildRunRecord, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
 import * as ledger from "./ledger.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
 import { childLedgerColumns, schema, sessionColumns } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
+export const CURRENT_SCHEMA_VERSION = 1;
+
+function getSchemaVersion(db: DatabaseSync): number {
+  return Number(db.prepare("PRAGMA user_version").get()?.user_version);
+}
+
+function assertSupportedSchema(version: number, dbPath: string): void {
+  if (version > CURRENT_SCHEMA_VERSION) {
+    throw new Error(`Database schema version ${version} at ${dbPath} is newer than supported version ${CURRENT_SCHEMA_VERSION}`);
+  }
+}
+
+function quickCheck(db: DatabaseSync): { ok: boolean; detail: string } {
+  try {
+    const detail = db.prepare("PRAGMA quick_check").all().map((row) => String(row.quick_check)).join("\n");
+    return { ok: detail === "ok", detail };
+  } catch (error) {
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export function restoreJournalPath(dbPath: string): string {
+  return `${dbPath}.restore-journal.json`;
+}
+
+export class RestorePendingError extends Error {
+  readonly journalPath: string;
+
+  constructor(journalPath: string) {
+    super(`Database restore pending: ${journalPath}. Re-run ooda restore <file> to reconcile it.`);
+    this.name = "RestorePendingError";
+    this.journalPath = journalPath;
+  }
+}
+
+export function hasUnresolvedRestore(dbPath: string): boolean {
+  const journalPath = restoreJournalPath(dbPath);
+  try {
+    const file = fs.lstatSync(journalPath, { throwIfNoEntry: false });
+    if (!file) return false;
+    if (!file.isFile()) return true;
+    const record: unknown = JSON.parse(fs.readFileSync(journalPath, "utf8"));
+    return !(record && typeof record === "object" && "ready" in record && record.ready === false);
+  } catch {
+    return true;
+  }
+}
+
+function assertNoRestore(dbPath: string, allowUnresolvedRestore = false): void {
+  if (!allowUnresolvedRestore && hasUnresolvedRestore(dbPath)) throw new RestorePendingError(restoreJournalPath(dbPath));
+  const lockPath = path.join(path.dirname(dbPath), "ooda.restore.lock");
+  const pid = readLiveLockPid(lockPath);
+  if (pid !== null) throw new PidLockBusyError(lockPath, pid, "Database restore in progress");
+}
+
+function triggerNames(db: DatabaseSync): string[] {
+  return db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'").all().map(({ name }) => String(name));
+}
+
+// Derive the shared v0.0.2/v1 layout from the DDL, including the FTS table
+// and triggers, but not its SQLite-managed shadow tables.
+let requiredSchema: { tables: ReadonlyMap<string, string[]>; triggers: string[] } | undefined;
+function canonicalSchema() {
+  if (requiredSchema) return requiredSchema;
+  const canonical = new DatabaseSync(":memory:");
+  try {
+    canonical.exec(schema);
+    const tables = canonical.prepare(`SELECT name FROM pragma_table_list
+      WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT GLOB 'sqlite_*'`).all();
+    const columns = canonical.prepare("SELECT name FROM pragma_table_info(?)");
+    return requiredSchema = {
+      tables: new Map(tables.map(({ name }) => [String(name), columns.all(name).map((row) => String(row.name))])),
+      triggers: triggerNames(canonical),
+    };
+  } finally { canonical.close(); }
+}
+
+function schemaIssue(db: DatabaseSync, version: number): string | undefined {
+  if (version < 0 || version > CURRENT_SCHEMA_VERSION) return `Unsupported OODA schema version ${version}`;
+  const required = canonicalSchema();
+  const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(({ name }) => name));
+  const missingTables = [...required.tables.keys()].filter((name) => !tables.has(name));
+  if (missingTables.length) return `Not an OODA database: missing required table(s): ${missingTables.join(", ")}`;
+  const columns = db.prepare("SELECT name FROM pragma_table_info(?)");
+  const issues: string[] = [];
+  for (const [name, expected] of required.tables) {
+    const actual = new Set(columns.all(name).map((row) => row.name));
+    const missing = expected.filter((column) => !actual.has(column));
+    if (missing.length) issues.push(`OODA table ${name} is missing required columns: ${missing.join(", ")}`);
+  }
+  const triggers = new Set(triggerNames(db));
+  const missingTriggers = required.triggers.filter((name) => !triggers.has(name));
+  if (missingTriggers.length) issues.push(`Missing required OODA trigger(s): ${missingTriggers.join(", ")}`);
+  return issues.length ? issues.join("; ") : undefined;
+}
 
 export type CanonicalEventInput = Pick<CanonicalEvent, "kind" | "role" | "payload"> & Partial<
   Pick<CanonicalEvent, "parentEventId" | "runId" | "senderId" | "senderName" | "trustTier" | "visibility" | "occurredAt" | "idempotencyKey">
@@ -62,14 +158,18 @@ export class StateDb {
   readonly dbPath: string;
   private readonly db: DatabaseSync;
   private readonly bus?: HarnessEventBus;
+  private readonly file: fs.Stats;
 
-  constructor(dbPath: string, bus?: HarnessEventBus, { deferMigrate = false } = {}) {
+  constructor(dbPath: string, bus?: HarnessEventBus, { deferMigrate = false, allowUnresolvedRestore = false } = {}) {
     this.bus = bus;
     this.dbPath = path.resolve(dbPath);
+    assertNoRestore(this.dbPath, allowUnresolvedRestore);
     fs.mkdirSync(path.dirname(this.dbPath), { recursive: true });
+    const before = fs.statSync(this.dbPath, { throwIfNoEntry: false });
     if (fs.existsSync(this.dbPath)) {
       const existing = new DatabaseSync(this.dbPath, { readOnly: true });
       try {
+        assertSupportedSchema(getSchemaVersion(existing), this.dbPath);
         const columns = existing.prepare("PRAGMA table_info(sessions)").all();
         if (columns.length && !columns.some((row) => row.name === "session_key")) {
           throw new Error(`Pilot database at ${this.dbPath} uses the legacy schema. Preserve it and its JSONL sessions; use a fresh stateDir or import them before starting v2.`);
@@ -80,6 +180,10 @@ export class StateDb {
     }
     this.db = new DatabaseSync(this.dbPath);
     try {
+      this.file = fs.statSync(this.dbPath);
+      if (before && (before.dev !== this.file.dev || before.ino !== this.file.ino)) {
+        throw new Error(`Database replaced while opening: ${this.dbPath}`);
+      }
       this.db.exec("PRAGMA busy_timeout = 5000;");
       if (!deferMigrate) this.migrate();
     } catch (error) {
@@ -90,50 +194,77 @@ export class StateDb {
 
   close(): void { this.db.close(); }
 
+  getSchemaVersion(): number { return getSchemaVersion(this.db); }
+  quickCheck(): { ok: boolean; detail: string } { return quickCheck(this.db); }
+
+  static inspectSchema(dbPath: string): number | null {
+    return fs.existsSync(dbPath) ? inspectReadOnly(dbPath, getSchemaVersion) : null;
+  }
+
+  static inspectDatabase(dbPath: string) {
+    if (!fs.existsSync(dbPath)) return { exists: false, schemaVersion: null, quickCheck: null,
+      validOodaSchema: false, detail: "Missing database", error: "Missing database" };
+    return inspectReadOnly(dbPath, (db) => {
+      const check = quickCheck(db);
+      let schemaVersion: number | null = null;
+      try { schemaVersion = getSchemaVersion(db); }
+      catch (error) { if (check.ok) throw error; }
+      const issue = check.ok && schemaVersion !== null ? schemaIssue(db, schemaVersion) : check.detail;
+      return { exists: true, schemaVersion, quickCheck: check, validOodaSchema: issue === undefined, detail: issue ?? "ok",
+        ...(issue !== undefined && { error: issue }) };
+    });
+  }
+
   acquireDaemonLock(): () => void {
     const lock = path.join(path.dirname(this.dbPath), "ooda.lock");
+    const verify = () => {
+      assertNoRestore(this.dbPath);
+      const file = fs.statSync(this.dbPath);
+      if (file.dev !== this.file.dev || file.ino !== this.file.ino) throw new Error(`Database replaced: ${this.dbPath}`);
+    };
+    verify();
     // SQLite serializes stale-lock reclamation across contenders. A plain
     // read-PID/unlink/retry can unlink a different daemon's newly acquired lock.
     return this.write(() => {
+      verify();
       const existing = fs.lstatSync(lock, { throwIfNoEntry: false });
       if (existing) {
-        if (!existing.isFile()) throw new Error(`Invalid daemon lock: ${lock}`);
-        const pid = Number(fs.readFileSync(lock, "utf8").trim());
-        if (Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff) {
-          try {
-            process.kill(pid, 0);
-            throw new Error(`Daemon already running (PID ${pid}): ${lock}`);
-          } catch (err) {
-            if ((err as NodeJS.ErrnoException).code === "EPERM") {
-              throw new Error(`Daemon already running (PID ${pid}): ${lock}`);
-            }
-            if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
-          }
-        }
-        fs.unlinkSync(lock);
+        const pid = readLiveLockPid(lock, { reclaimTorn: true });
+        if (pid !== null) throw new PidLockBusyError(lock, pid, "Daemon already running");
+        removeDaemonLock(lock);
       }
-      fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
-      const owner = fs.lstatSync(lock);
-      return () => this.write(() => {
-        const current = fs.lstatSync(lock, { throwIfNoEntry: false });
-        if (current?.ino === owner.ino && current.dev === owner.dev) fs.unlinkSync(lock);
-      });
+      const release = publishDaemonLock(lock);
+      try { verify(); }
+      catch (err) { release(); throw err; }
+      return () => this.write(release);
     });
   }
 
   migrate(): void {
+    const needsMigration = () => {
+      const version = this.getSchemaVersion();
+      assertSupportedSchema(version, this.dbPath);
+      return version < CURRENT_SCHEMA_VERSION;
+    };
+    const pending = needsMigration();
     this.db.exec("PRAGMA journal_mode = WAL;");
+    if (!pending) return;
+    const applySchema = () => {
+      this.applySchema();
+      this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
+    };
     // SQLite cannot drop an auto-index created for a column-level UNIQUE.
     const legacyUnique = this.db.prepare(`
       SELECT 1 FROM pragma_index_list('sessions') AS i, pragma_index_info(i.name) AS c
       WHERE i.origin = 'u' AND c.name = 'session_key'`).get();
     if (!legacyUnique) {
-      this.write(() => this.applySchema());
+      this.write(() => { if (needsMigration()) applySchema(); });
       return;
     }
     this.db.exec("PRAGMA foreign_keys = OFF");
     try {
       this.write(() => {
+        if (!needsMigration()) return;
         this.db.exec(`CREATE TABLE sessions_v1 ${sessionColumns};
           INSERT INTO sessions_v1 (session_id, session_key, conversation_id, lane, parent_session_id,
             active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at)
@@ -141,7 +272,7 @@ export class StateDb {
             active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at FROM sessions;
           DROP TABLE sessions;
           ALTER TABLE sessions_v1 RENAME TO sessions;`);
-        this.applySchema();
+        applySchema();
         if (this.db.prepare("PRAGMA foreign_key_check").get()) {
           throw new Error("Session migration would violate database foreign keys");
         }
@@ -650,13 +781,17 @@ export class StateDb {
   }
 
   listCronRuns(jobIds?: string | string[], limit = 50): CronRunRecord[] {
+    return StateDb.queryCronRuns(this.db, jobIds, limit);
+  }
+
+  private static queryCronRuns(db: DatabaseSync, jobIds: string | string[] | undefined, limit: number): CronRunRecord[] {
     const max = sqlLimit(limit);
     const rows = typeof jobIds === "string"
-      ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, max)
+      ? db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, max)
       : jobIds
-        ? this.db.prepare("SELECT * FROM cron_runs WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY started_at DESC LIMIT ?")
+        ? db.prepare("SELECT * FROM cron_runs WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY started_at DESC LIMIT ?")
           .all(JSON.stringify(jobIds), max)
-        : this.db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(max);
+        : db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(max);
     return rows.map((r) => ({
       id: String(r.id),
       jobId: String(r.job_id),
@@ -737,4 +872,7 @@ export class StateDb {
 
   countChildStatuses(parentSessionId: string) { return ledger.countChildStatuses(this.db, parentSessionId); }
   listChildRuns(parentSessionId?: string, limit = 50) { return ledger.listChildRuns(this.db, parentSessionId, limit); }
+  countRunningChildRuns(): number {
+    return Number(this.db.prepare("SELECT COUNT(*) AS count FROM child_runs WHERE status = 'running'").get()?.count);
+  }
 }

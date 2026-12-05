@@ -1,4 +1,6 @@
 import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
 import type { SQLOutputValue } from "node:sqlite";
 import type { CanonicalEvent, ConversationRecord, SessionRecord, TurnLane } from "@unblocklabs/ooda-sdk";
 
@@ -32,6 +34,23 @@ export function openReadOnly(dbPath: string): DatabaseSync {
     db.close();
     throw error;
   }
+}
+
+/** Avoid creating WAL sidecars on a stopped, checkpointed database. */
+export function inspectReadOnly<T>(dbPath: string, inspect: (db: DatabaseSync) => T): T {
+  if (!fs.existsSync(`${dbPath}-wal`)) {
+    const db = new DatabaseSync(`${pathToFileURL(dbPath).href}?immutable=1`, { readOnly: true });
+    try {
+      const result = inspect(db);
+      if (!fs.existsSync(`${dbPath}-wal`)) return result;
+    } finally { db.close(); }
+  }
+  // A live WAL must be read with normal SQLite locking. Don't create a
+  // shared-memory index for an orphaned WAL during a read-only inspection.
+  if (!fs.existsSync(`${dbPath}-shm`)) throw new Error(`WAL needs SQLite recovery before inspection: ${dbPath}`);
+  const db = openReadOnly(dbPath);
+  try { return inspect(db); }
+  finally { db.close(); }
 }
 
 export function mapSession(row: Row): SessionRecord {

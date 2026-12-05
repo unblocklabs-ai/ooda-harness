@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { loadConfig } from "./config.ts";
+import path from "node:path";
+import { loadConfig, loadEnvFileIfExists, resolveConfigPath } from "./config.ts";
 import { startTimer } from "./core/timer.ts";
 import { OodaDaemon } from "./daemon.ts";
 
@@ -10,8 +11,11 @@ function parseConfigFlag(argv: string[]): string | undefined {
 }
 
 async function main(): Promise<void> {
-  const { config, configPath } = loadConfig(parseConfigFlag(process.argv.slice(2)));
-  const daemon = new OodaDaemon(config, { configPath });
+  const explicit = parseConfigFlag(process.argv.slice(2));
+  const configFile = resolveConfigPath(explicit);
+  loadEnvFileIfExists(path.join(path.dirname(configFile), ".env"));
+  const { config, configPath, configFingerprint } = loadConfig(configFile);
+  const daemon = new OodaDaemon(config, { configPath, configFingerprint });
   let shuttingDown = false;
   const shutdown = (signal: string) => {
     if (shuttingDown) fatal("second shutdown signal", signal);

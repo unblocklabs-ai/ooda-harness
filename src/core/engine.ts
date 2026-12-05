@@ -38,6 +38,8 @@ const mouthDirective = "Mouth role: Answer conversational or memory questions di
 
 type ActiveRun = {
   runner: OodaRunner;
+  startedAt: number;
+  lastActivityAt: number;
   abort: AbortController;
   context: ToolCallContext;
   allowedToolNames: string[];
@@ -83,6 +85,9 @@ export class OodaEngine {
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
   private stopping = false;
+  private admitting = 0;
+
+  get pendingAdmissions(): number { return this.admitting; }
 
   constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry) {
     this.cfg = cfg;
@@ -127,7 +132,9 @@ export class OodaEngine {
 
   commitIngress(input: IngestMessageInput): IngestCommitReceipt {
     if (this.stopping) throw new Error("Engine is stopping");
-    return this.db.commitIngress(input, undefined, this.cfg);
+    this.admitting++;
+    try { return this.db.commitIngress(input, undefined, this.cfg); }
+    finally { this.admitting--; }
   }
 
   runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
@@ -158,9 +165,15 @@ export class OodaEngine {
 
   private enqueue(key: string, task: () => Promise<RunnerTurnResult>): Promise<RunnerTurnResult> {
     if (this.stopping) return Promise.reject(new Error("Engine is stopping"));
+    this.admitting++;
     const promise = this.queue.enqueue(key, () => {
-      if (this.stopping) throw new Error("Engine is stopping");
-      return task();
+      try {
+        if (this.stopping) throw new Error("Engine is stopping");
+        return task();
+      } finally {
+        // execute() registers the active turn before its first await.
+        this.admitting--;
+      }
     });
     this.pending.add(promise);
     void promise.then(() => this.pending.delete(promise), () => this.pending.delete(promise));
@@ -236,7 +249,7 @@ export class OodaEngine {
     const context: ToolCallContext = {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
     };
-    const active = { runner, abort, context, allowedToolNames, toolCalled: false };
+    const active: ActiveRun = { runner, startedAt: started, lastActivityAt: started, abort, context, allowedToolNames, toolCalled: false };
     this.active.set(sessionId, active);
     this.activeByRunId.set(runId, active);
     const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
@@ -250,6 +263,7 @@ export class OodaEngine {
     let afterTool = false;
     let terminalText = "";
     const publish = (event: TurnEvent) => {
+      active.lastActivityAt = Date.now();
       if (event.type === "delta" || event.type === "thinking") outputStarted = true;
       if (event.type === "tool_start" || event.type === "tool_end") {
         active.toolCalled = true;
@@ -376,6 +390,15 @@ export class OodaEngine {
         aborted: finalResult.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
       });
     }
+  }
+
+  listActiveTurns(): Array<{
+    sessionId: string; sessionKey: string; runId: string; runner: string; startedAt: number; lastActivityAt: number;
+  }> {
+    return [...this.active.values()].map(({ context, runner, startedAt, lastActivityAt }) => ({
+      sessionId: context.sessionId, sessionKey: context.sessionKey, runId: context.runId,
+      runner: runner.id, startedAt, lastActivityAt,
+    }));
   }
 
   async executeTool(

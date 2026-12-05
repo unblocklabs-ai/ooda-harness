@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import fs from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -7,7 +8,8 @@ import { test } from "node:test";
 import type { TestContext } from "node:test";
 import type { IngestMessageInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { HarnessEventBus } from "../src/core/events.ts";
-import { StateDb } from "../src/store/db.ts";
+import { PidLockBusyError } from "../src/core/pid-lock.ts";
+import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
 import { schema } from "../src/store/schema.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
@@ -246,6 +248,231 @@ test("visible transcript pages retain image metadata without inline image bytes"
   assert.deepEqual(page.events[0]?.payload.images, [{ mimeType: "image/png", bytes: 512 * 1024, omitted: true }]);
 });
 
+test("schema inspection leaves a missing database alone and reports the version and integrity once migrated", (t) => {
+  const { db, dir } = fixture(t);
+  const missing = path.join(dir, "missing.db");
+  assert.deepEqual(StateDb.inspectDatabase(missing), { exists: false, schemaVersion: null, quickCheck: null,
+    validOodaSchema: false, detail: "Missing database", error: "Missing database" });
+  assert.equal(existsSync(missing), false);
+  const sqlite = new DatabaseSync(db.dbPath, { readOnly: true });
+  try {
+    assert.equal(sqlite.prepare("PRAGMA user_version").get()?.user_version, CURRENT_SCHEMA_VERSION);
+  } finally {
+    sqlite.close();
+  }
+  assert.equal(db.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
+  const check = { ok: true, detail: "ok" };
+  assert.deepEqual(db.quickCheck(), check);
+  assert.deepEqual(StateDb.inspectDatabase(db.dbPath), { exists: true, schemaVersion: CURRENT_SCHEMA_VERSION, quickCheck: check,
+    validOodaSchema: true, detail: "ok" });
+  const corrupt = path.join(dir, "corrupt.db");
+  writeFileSync(corrupt, "Not a SQLite database");
+  const inspected = StateDb.inspectDatabase(corrupt);
+  assert.equal(inspected.exists, true);
+  assert.equal(inspected.schemaVersion, null);
+  assert.equal(inspected.quickCheck?.ok, false);
+  assert.equal(inspected.validOodaSchema, false);
+  assert.match(inspected.quickCheck?.detail ?? "", /not a database/);
+});
+
+test("opening a VACUUM INTO snapshot restores WAL mode without changing its transcript", (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId } = db.commitIngress(ingress);
+  const snapshot = path.join(dir, "snapshot.db");
+  const source = new DatabaseSync(db.dbPath);
+  try { source.prepare("VACUUM INTO ?").run(snapshot); }
+  finally { source.close(); }
+  const journalMode = () => {
+    const sql = new DatabaseSync(snapshot, { readOnly: true });
+    try { return sql.prepare("PRAGMA journal_mode").get()?.journal_mode; }
+    finally { sql.close(); }
+  };
+  assert.equal(journalMode(), "delete");
+  assert.equal(StateDb.inspectSchema(snapshot), CURRENT_SCHEMA_VERSION);
+  const restored = new StateDb(snapshot);
+  try {
+    assert.equal(journalMode(), "wal");
+    assert.equal(restored.getSessionById(sessionId)?.sessionKey, ingress.sessionKey);
+  } finally { restored.close(); }
+});
+
+test("schema inspection rejects healthy non-OODA and legacy SQLite snapshots", (t) => {
+  const { dir } = fixture(t);
+  const snapshot = path.join(dir, "not-ooda.db");
+  const sql = new DatabaseSync(snapshot);
+  try {
+    sql.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}; CREATE TABLE notes (body TEXT)`);
+    const unrelated = StateDb.inspectDatabase(snapshot);
+    assert.equal(unrelated.quickCheck?.ok, true);
+    assert.equal(unrelated.validOodaSchema, false);
+    assert.match(unrelated.detail, /missing.*sessions/i);
+    sql.exec(schema);
+    sql.exec("ALTER TABLE sessions RENAME COLUMN session_key TO pilot_key");
+    const pilot = StateDb.inspectDatabase(snapshot);
+    assert.equal(pilot.validOodaSchema, false);
+    assert.match(pilot.detail, /sessions.*missing.*session_key/i);
+  } finally { sql.close(); }
+});
+
+test("schema inspection names missing tables", (t) => {
+  const { db, dir } = fixture(t);
+  const source = new DatabaseSync(db.dbPath);
+  t.after(() => source.close());
+  const tables = source.prepare("SELECT name FROM pragma_table_list WHERE type IN ('table', 'virtual') AND name NOT GLOB 'sqlite_*'").all();
+  for (const { name } of tables) {
+    const snapshot = path.join(dir, `without-${name}.db`);
+    source.prepare("VACUUM INTO ?").run(snapshot);
+    const copy = new DatabaseSync(snapshot, { enableForeignKeyConstraints: false });
+    try { copy.exec(`DROP TABLE "${name}"`); }
+    finally { copy.close(); }
+    const inspection = StateDb.inspectDatabase(snapshot);
+    assert.equal(inspection.validOodaSchema, false);
+    assert.equal(inspection.error, `Not an OODA database: missing required table(s): ${name}`);
+  }
+});
+
+test("schema inspection accepts a canonical v0.0.2 snapshot without upgrading it", (t) => {
+  const { dir } = fixture(t);
+  const file = path.join(dir, "v0.0.2.db");
+  const sql = new DatabaseSync(file);
+  try { sql.exec(schema); }
+  finally { sql.close(); }
+  const inspected = StateDb.inspectDatabase(file);
+  assert.equal(inspected.schemaVersion, 0);
+  assert.equal(inspected.validOodaSchema, true, inspected.error);
+  assert.equal(StateDb.inspectSchema(file), 0);
+});
+
+test("schema inspection rejects a current database missing a ledger column", (t) => {
+  const { db } = fixture(t);
+  const sql = new DatabaseSync(db.dbPath);
+  try { sql.exec("ALTER TABLE child_runs RENAME COLUMN resolution TO old_resolution"); }
+  finally { sql.close(); }
+  const inspected = StateDb.inspectDatabase(db.dbPath);
+  assert.equal(inspected.schemaVersion, CURRENT_SCHEMA_VERSION);
+  assert.equal(inspected.quickCheck?.ok, true);
+  assert.equal(inspected.validOodaSchema, false);
+  assert.match(inspected.error ?? "", /child_runs.*missing.*\bresolution\b/);
+});
+
+test("schema inspection rejects a current database missing an events FTS trigger", (t) => {
+  const { db } = fixture(t);
+  const sql = new DatabaseSync(db.dbPath);
+  try { sql.exec("DROP TRIGGER events_fts_insert"); }
+  finally { sql.close(); }
+  const inspected = StateDb.inspectDatabase(db.dbPath);
+  assert.equal(inspected.schemaVersion, CURRENT_SCHEMA_VERSION);
+  assert.equal(inspected.quickCheck?.ok, true);
+  assert.equal(inspected.validOodaSchema, false);
+  assert.match(inspected.error ?? "", /missing.*events_fts_insert/i);
+});
+
+test("an unresolved restore fences writable opens and daemon lock acquisition", (t) => {
+  const { db, dir } = fixture(t);
+  const journalPath = `${db.dbPath}.restore-journal.json`;
+  const assertFenced = (open: () => void) => assert.throws(open, { name: "RestorePendingError", journalPath });
+  for (const journal of ['{"ready":true}', "{torn"]) {
+    writeFileSync(journalPath, journal);
+    assertFenced(() => new StateDb(db.dbPath).close());
+    assertFenced(() => db.acquireDaemonLock()());
+    assert.equal(existsSync(path.join(dir, "ooda.lock")), false);
+    assert.equal(StateDb.inspectDatabase(db.dbPath).validOodaSchema, true);
+  }
+  writeFileSync(journalPath, '{"ready":false}');
+  new StateDb(db.dbPath).close();
+});
+
+test("daemon locks are decimal PID files, respect legacy owners, and recover torn writes", (t) => {
+  const { db, dir } = fixture(t);
+  const lock = path.join(dir, "ooda.lock");
+  const meta = lock + ".meta";
+  const assertBusy = () => assert.throws(() => db.acquireDaemonLock(),
+    (err) => err instanceof PidLockBusyError && err.pid === process.pid && err.lockPath === lock);
+  fs.writeFileSync(lock, `${process.pid}\n`);
+  assertBusy();
+  assert.equal(fs.existsSync(meta), false);
+  fs.writeFileSync(meta, JSON.stringify({ pid: process.pid + 1, startId: "different-process" }));
+  assertBusy();
+  fs.writeFileSync(meta, '{"pid":');
+  assertBusy();
+  for (const contents of ["", '{"pid":', "invalid"]) {
+    fs.writeFileSync(lock, contents);
+    const release = db.acquireDaemonLock();
+    assert.equal(fs.readFileSync(lock, "utf8"), `${process.pid}\n`);
+    assert.equal(Number(fs.readFileSync(lock)), process.pid);
+    assert.equal(JSON.parse(fs.readFileSync(meta, "utf8")).pid, process.pid);
+    assertBusy();
+    release();
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(fs.existsSync(meta), false);
+  }
+});
+
+test("Linux lock identity uses boot ID and field 22 after the final parenthesis", (t) => {
+  const { db, dir } = fixture(t);
+  const lock = path.join(dir, "ooda.lock");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+  let statAvailable = true;
+  const read = fs.readFileSync;
+  t.mock.method(fs, "readFileSync", (...args: unknown[]) => {
+    if (args[0] === "/proc/sys/kernel/random/boot_id") return "fixture-boot\n";
+    if (args[0] === `/proc/${process.pid}/stat`) {
+      if (!statAvailable) throw Object.assign(new Error("proc unavailable"), { code: "ENOENT" });
+      return `${process.pid} (odd ) name) S ${Array(18).fill(0).join(" ")} 123456 99`;
+    }
+    return Reflect.apply(read, fs, args);
+  });
+  try {
+    fs.writeFileSync(lock, `${process.pid}\n`);
+    fs.writeFileSync(lock + ".meta", JSON.stringify({ pid: process.pid, startId: "fixture-boot:old" }));
+    statAvailable = false;
+    assert.throws(() => db.acquireDaemonLock(), PidLockBusyError);
+    statAvailable = true;
+    const release = db.acquireDaemonLock();
+    assert.deepEqual(JSON.parse(fs.readFileSync(lock + ".meta", "utf8")),
+      { pid: process.pid, startId: "fixture-boot:123456" });
+    assert.throws(() => db.acquireDaemonLock(), PidLockBusyError);
+    release();
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+  }
+});
+
+test("failed lock publication leaves neither a partial PID nor its sidecar or temporary files", (t) => {
+  const { db, dir } = fixture(t);
+  const before = fs.readdirSync(dir).sort();
+  const fsync = fs.fsyncSync;
+  let writes = 0;
+  const fault = t.mock.method(fs, "fsyncSync", (fd: number) => {
+    if (++writes === 2) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    return fsync(fd);
+  });
+  assert.throws(() => db.acquireDaemonLock(), { code: "ENOSPC" });
+  assert.deepEqual(fs.readdirSync(dir).sort(), before);
+  fault.mock.restore();
+  db.acquireDaemonLock()();
+});
+
+test("opening a newer database refuses migration without changing its version or schema", (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-future-schema-"));
+  const dbPath = path.join(dir, "ooda.db");
+  const sqlite = new DatabaseSync(dbPath);
+  t.after(() => { sqlite.close(); rmSync(dir, { recursive: true }); });
+  const future = CURRENT_SCHEMA_VERSION + 1;
+  sqlite.exec(`PRAGMA user_version = ${future}; CREATE TABLE future_data (value TEXT); INSERT INTO future_data VALUES ('keep');`);
+  const inspected = StateDb.inspectDatabase(dbPath);
+  assert.equal(inspected.schemaVersion, future);
+  assert.equal(inspected.validOodaSchema, false);
+  assert.match(inspected.error ?? "", /Unsupported OODA schema version/);
+  assert.throws(() => new StateDb(dbPath), /schema version .* newer than supported version/);
+  assert.throws(() => new StateDb(dbPath, undefined, { deferMigrate: true }), /schema version .* newer than supported version/);
+  assert.equal(sqlite.prepare("PRAGMA user_version").get()?.user_version, future);
+  assert.equal(sqlite.prepare("SELECT journal_mode FROM pragma_journal_mode").get()?.journal_mode, "delete");
+  assert.equal(sqlite.prepare("SELECT value FROM future_data").get()?.value, "keep");
+  assert.equal(sqlite.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'sessions'").get(), undefined);
+});
+
 test("opening an old pilot database refuses migration without discarding it", (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), "ooda-pilot-"));
   const dbPath = path.join(dir, "ooda.db");
@@ -278,6 +505,7 @@ test("an existing globally unique session key can be reused after archiving with
     legacy.close();
   }
   const db = new StateDb(dbPath);
+  assert.equal(db.getSchemaVersion(), CURRENT_SCHEMA_VERSION);
   const reader = new OodaTranscriptReader(dbPath, "test-agent");
   t.after(() => { reader.close(); db.close(); });
   assert.equal(reader.getSessionByKey(ingress.sessionKey), null);

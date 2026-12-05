@@ -13,9 +13,19 @@ import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
 import { codemodeExtension, contentText, foreignToolContext, mapPiEntriesToCanonicalEvents, withoutNestedRecords } from "./pi-history.ts";
+import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
 const WAKE_CONTEXT = "ooda-context";
 const codemodePrompt = "Prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
+
+function isProviderProgress(data: unknown): boolean {
+  if (data === null || typeof data !== "object" || !("type" in data) || typeof data.type !== "string") return false;
+  if (!/^(?:response\.(?:created$|in_progress$|completed$|output_item\.|content_part\.|output_text\.|reasoning[_.]|function_call[_.]|refusal\.)|content_block_(?:start|delta|stop)$|message_(?:start|delta|stop)$)/.test(data.type)) return false;
+  if (!/(?:\.|_)delta$/.test(data.type)) return true;
+  const delta = "delta" in data ? data.delta : undefined;
+  return typeof delta === "string" ? delta.length > 0 : Boolean(delta && typeof delta === "object" &&
+    Object.entries(delta).some(([key, value]) => key !== "type" && value !== ""));
+}
 
 interface ActiveTurn {
   controller: AbortController;
@@ -136,10 +146,20 @@ export class PiRunner implements OodaRunner {
     let session: AgentSession | undefined;
     let unsubscribe: (() => void) | undefined;
     let aborting: Promise<void> | undefined;
+    let stall: StreamIdleError | undefined;
+    let terminalCause: "stall" | "abort" | undefined;
+    let idle: ReturnType<typeof createStreamIdleWatchdog> | undefined;
+    let compacting = false;
+    const stopSession = (current: AgentSession): void => {
+      current.clearQueue();
+      aborting ??= current.abort().catch(() => undefined);
+    };
     const abort = (): void => {
       if (this.active.get(req.sessionId) !== turn || !signal.aborted || !session) return;
-      session.clearQueue();
-      aborting ??= session.abort().catch(() => undefined);
+      if (terminalCause) return;
+      terminalCause = "abort";
+      idle?.stop();
+      stopSession(session);
     };
     try {
       const provider = req.provider ?? settings.provider;
@@ -196,6 +216,9 @@ export class PiRunner implements OodaRunner {
         )}`] : [])].filter(Boolean).join("\n\n");
       const toolStarts = new Map<string, { time: number; args: Record<string, unknown>; parentToolCallId?: string }>();
       const turnExtension: ExtensionFactory = (pi) => {
+        if (settings.streamIdleTimeoutSec > 0) pi.on("provider_stream_event", ({ data }) => {
+          if (!compacting && isProviderProgress(data)) idle?.touch();
+        });
         pi.on("before_agent_start", (event) => {
           event.systemPromptOptions.customPrompt = codemodeFactory ? req.systemPrompt + "\n\n" + codemodePrompt : req.systemPrompt;
         });
@@ -264,8 +287,55 @@ export class PiRunner implements OodaRunner {
       let terminalText = "";
       let providerError: string | undefined;
       const modelSession = session;
+      const prepareRequest = modelSession.agent.prepareRequest;
+      modelSession.agent.prepareRequest = (request, runSignal) => {
+        runSignal?.throwIfAborted();
+        return prepareRequest?.(request, runSignal);
+      };
+      let agentStarted = false;
+      idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
+        if (terminalCause || signal.aborted) return;
+        terminalCause = "stall";
+        stall = err;
+        stopSession(modelSession);
+      });
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
       unsubscribe = session.subscribe((event) => {
+        switch (event.type) {
+          case "agent_start":
+            agentStarted = true;
+            // Prompt auth/input preflight can outlive an abort, before Pi has
+            // a run controller. Forward the latched abort to the new run.
+            if (terminalCause || signal.aborted) modelSession.agent.abort();
+            else idle?.touch();
+            break;
+          case "compaction_start":
+            compacting = true;
+            if (terminalCause || signal.aborted) modelSession.abortCompaction();
+            else idle?.compaction();
+            break;
+          case "compaction_end":
+            compacting = false;
+            if (agentStarted) idle?.touch();
+            // Pre-prompt compaction can finish before image/input prep.
+            else idle?.pause();
+            break;
+          case "summarization_retry_scheduled":
+            if (compacting) idle?.compaction(event.delayMs);
+            break;
+          case "summarization_retry_attempt_start":
+            if (compacting) idle?.compaction();
+            break;
+          case "tool_execution_start": idle?.hold(); break;
+          case "tool_execution_end": idle?.release(); break;
+          case "message_update": {
+            const update = event.assistantMessageEvent;
+            if (!("delta" in update) || update.delta) idle?.touch();
+            break;
+          }
+          default:
+            if (agentStarted && !compacting) idle?.touch(event.type === "auto_retry_start" ? event.delayMs : 0);
+        }
         switch (event.type) {
           case "turn_end": {
             // Pi polls steering after the whole tool batch. A wait in that batch
@@ -328,16 +398,23 @@ export class PiRunner implements OodaRunner {
           }
         }
       });
-      await session.prompt(req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt, {
-        images: req.images?.map((image) => ({ type: "image", ...image })),
-        expandPromptTemplates: false,
-      });
+      const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
+      const images = req.images?.map((image) => ({ type: "image" as const, ...image }));
+      try {
+        await session.prompt(prompt, { images, expandPromptTemplates: false });
+      } catch (err) {
+        // Preserve the watchdog error even if Pi throws during cancellation.
+        if (terminalCause !== "stall") throw err;
+      } finally {
+        idle?.stop();
+      }
+      if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
       const text = messages.join("\n\n");
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(text), usage, noReply, toolCalls,
         nativeHandleId: situated || providerError ? null : sessionManager.getSessionId() };
-      if (entries.length > beforePrompt || !signal.aborted) {
+      if (entries.length > beforePrompt || !signal.aborted || terminalCause === "stall") {
         const newEntries = entries.slice(beforePrompt);
         const turnEntries = codemodeFactory ? newEntries.map(withoutNestedRecords) : newEntries;
         const commitContext = req.commitContext && {
@@ -349,12 +426,14 @@ export class PiRunner implements OodaRunner {
           events: mapPiEntriesToCanonicalEvents(turnEntries, req, noReply), reset: !saved,
         });
       }
+      if (stall) throw stall;
       if (providerError && !signal.aborted) throw new Error(providerError);
       return final;
     } catch (err) {
-      if (signal.aborted) return result("");
+      if (signal.aborted && terminalCause !== "stall") return result("");
       throw err;
     } finally {
+      idle?.stop();
       turn.closing = true;
       signal.removeEventListener("abort", abort);
       unsubscribe?.();

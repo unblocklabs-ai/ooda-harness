@@ -57,6 +57,13 @@ type RunResult = CronRunRecord & {
 };
 type ClaimedSlot = { run: RunResult; nextRunAt: number | null };
 
+export class DaemonDrainingError extends Error {
+  readonly code = "DAEMON_DRAINING";
+  readonly retryable = true;
+
+  constructor() { super("Daemon is draining; retry after it resumes"); }
+}
+
 const heartbeatId = "builtin:heartbeat";
 
 function newRun(jobId: string, startedAt = Date.now()): RunResult {
@@ -111,6 +118,7 @@ export class CronScheduler {
   private pollTimer?: ReturnType<typeof setInterval>;
   private cancelHeartbeat?: () => void;
   private readonly bus?: HarnessEventBus;
+  private readonly isQuiescing: () => boolean;
 
   constructor(
     cfg: OodaConfig,
@@ -119,6 +127,7 @@ export class CronScheduler {
     deliverToChannel?: Deliver,
     bus?: HarnessEventBus,
     previewDestination?: PreviewDelivery,
+    isQuiescing: () => boolean = () => false,
   ) {
     this.cfg = cfg;
     this.db = db;
@@ -126,6 +135,7 @@ export class CronScheduler {
     this.deliverToChannel = deliverToChannel;
     this.bus = bus;
     this.previewDestination = previewDestination;
+    this.isQuiescing = isQuiescing;
   }
 
   private readonly cfg: OodaConfig;
@@ -156,6 +166,10 @@ export class CronScheduler {
 
   getJob(id: string): CronJob | null {
     return this.db.getCronJob(id);
+  }
+
+  runningCount(): number {
+    return this.operations.size;
   }
 
   listJobs(includeDisabled = true): CronJob[] {
@@ -240,12 +254,14 @@ export class CronScheduler {
   }
 
   async runNow(jobId: string, principal?: Principal): Promise<RunResult> {
+    if (this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
     return this.track(job, principal);
   }
 
   async testJob(jobId: string, { persistState = false, sampleText = "Sample output" }: CronTestOptions = {}) {
+    if (this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
     return this.trackOperation((async () => ({
@@ -278,6 +294,7 @@ export class CronScheduler {
   }
 
   private poll(): void {
+    if (this.isQuiescing()) return;
     const now = Date.now();
     for (const job of this.listJobs(false)) {
       if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.id)) {
@@ -300,7 +317,7 @@ export class CronScheduler {
       const { enabled, everySec, targetChannel } = this.cfg.cron.heartbeat;
       if (!enabled || everySec <= 0) return;
       this.scheduleHeartbeat(everySec * 1000);
-      if (this.runningJobs.has(heartbeatId)) return;
+      if (this.isQuiescing() || this.runningJobs.has(heartbeatId)) return;
       const now = Date.now();
       const job: CronJob = {
         id: heartbeatId, name: "Heartbeat", enabled: true, timezone: this.cfg.agent.timezone,

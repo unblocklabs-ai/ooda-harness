@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import { AgentSession, DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
@@ -16,6 +16,7 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig } from "../src/config.ts";
 import { buildSystemPrompt } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
@@ -1098,7 +1099,8 @@ type PiFixtureRequest = {
   tools: { name: string }[];
   input: Array<{ role?: string; type?: string; output?: string; content?: unknown }>;
 };
-type PiFixtureReply = string | { name: string; args: Record<string, unknown> };
+type PiFixtureReply = string | { name: string; args: Record<string, unknown> } |
+  { text: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
 
 test("Mouth refuses a runner that can expose native tools outside the scoped loadout", async (t) => {
   const { cfg, engine, start, command, dir } = await fixture(t, "codex-cli");
@@ -1124,22 +1126,29 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       for await (const chunk of req) body += chunk;
       const response = await reply(JSON.parse(body), req.headers);
       const id = ++index;
-      const item = typeof response === "string"
-        ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
-          content: [{ type: "output_text", text: response, annotations: [] }] }
-        : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.name,
-          arguments: JSON.stringify(response.args), status: "completed" };
+      const item = typeof response !== "string" && "name" in response
+        ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.name,
+          arguments: JSON.stringify(response.args), status: "completed" }
+        : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+          content: [{ type: "output_text", text: typeof response === "string" ? response : response.text, annotations: [] }] };
       res.writeHead(200, { "content-type": "text/event-stream" });
       const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
       emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
       emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
-      if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
+      const emitDelta = (delta: string) => emit("response.output_text.delta", { output_index: 0, delta });
+      if (typeof response === "string") emitDelta(response);
+      else if ("text" in response) {
+        if (response.stream) await response.stream(res, emitDelta);
+        else emitDelta(response.text);
+      }
+      if (res.destroyed) return;
       emit("response.output_item.done", { output_index: 0, item });
       emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
-        usage: { input_tokens: 10, output_tokens: 5 } } });
+        usage: { input_tokens: typeof response !== "string" && "text" in response ? response.inputTokens ?? 10 : 10, output_tokens: 5 } } });
       res.end();
     } catch (err) {
-      res.writeHead(400);
+      if (res.destroyed) return;
+      if (!res.headersSent) res.writeHead(400);
       res.end(String(err));
     }
   });
@@ -1152,6 +1161,185 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
   assert.ok(address && typeof address !== "string");
   return `http://127.0.0.1:${address.port}`;
 }
+
+const idleTimeoutSec = 0.5;
+
+async function stallFixtureStream(res: ServerResponse, keepalive: "silent" | "comment" | "parsed", ms: number) {
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+  const frames = keepalive === "silent" ? undefined : setInterval(() => res.write(keepalive === "comment" ? ": keepalive\n\n"
+    : 'data: {"type":"ping"}\n\ndata: {"type":"keepalive"}\n\ndata: {}\n\n'), 40);
+  try {
+    await delay(ms, undefined, { signal: controller.signal });
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+  } finally {
+    clearInterval(frames);
+  }
+}
+
+function configurePiFixture(cfg: ReturnType<typeof defaultConfig>, baseUrl: string) {
+  const provider = "idle-fixture";
+  Object.assign(cfg.runtime, { provider, model: "fixture-model", thinkingLevel: "off" });
+  cfg.runtime.providers[provider] = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+}
+
+test("Pi rejects silent and keepalive-only streams, even during a late abort", { timeout: 10_000 }, async (t) => {
+  for (const scenario of ["silent", "comment", "parsed", "late abort"] as const) await t.test(scenario, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    const user = new AbortController();
+    let request = 0;
+    const baseUrl = await piFixtureEndpoint(t, () => ++request === 2 ? {
+      text: "late reply",
+      async stream(res, emitDelta) {
+        await stallFixtureStream(res, scenario === "late abort" ? "silent" : scenario, idleTimeoutSec * 4000);
+        if (!res.destroyed) emitDelta("late reply");
+      },
+    } : "ready");
+    configurePiFixture(cfg, baseUrl);
+    await start();
+    const run = (prompt: string, signal?: AbortSignal) => engine.runTurn({ sessionKey: "pi:idle", principal, prompt, signal });
+    const { sessionId } = await run("Warm up");
+    const previous = db.loadPiSession(sessionId);
+    assert.ok(previous);
+    assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId);
+    cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    if (scenario === "late abort") {
+      const abort = AgentSession.prototype.abort;
+      t.mock.method(AgentSession.prototype, "abort", async function (this: AgentSession) {
+        const teardown = abort.call(this);
+        // Let the runner start stall teardown, then abort before it settles.
+        await Promise.resolve();
+        user.abort();
+        await teardown;
+      });
+    }
+    await assert.rejects(run("Stall this stream", user.signal), (error) =>
+      error instanceof StreamIdleError && error.code === "STREAM_IDLE_TIMEOUT" && error.retryable === true);
+    assert.equal(user.signal.aborted, scenario === "late abort");
+    assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+    assert.ok((db.loadPiSession(sessionId)?.entries.length ?? 0) > previous.entries.length);
+    assert.equal((await run("Recover")).text, "ready");
+  });
+});
+
+test("Pi excludes prompt preflight from stream idle and forwards preflight abort to the new run", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  let requests = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => { requests++; return "provider reply"; }));
+  cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+  await start();
+  const prompt = AgentSession.prototype.prompt;
+  const controller = new AbortController();
+  t.mock.method(AgentSession.prototype, "prompt", async function (this: AgentSession, ...args: Parameters<typeof prompt>) {
+    // Hold the SDK at prompt entry, before it has an abortable agent run.
+    if (args[0] === "cancel before run") controller.abort();
+    else await delay(idleTimeoutSec * 2000);
+    return prompt.apply(this, args);
+  });
+  const run = (prompt: string, signal?: AbortSignal) =>
+    engine.runTurn({ sessionKey: "pi:preflight", principal, prompt, signal });
+  assert.equal((await run("slow preflight")).text, "provider reply");
+  assert.equal((await run("cancel before run", controller.signal)).aborted, true);
+  assert.equal(requests, 1);
+});
+
+test("Pi gives hidden compaction streams bounded grace", { timeout: 12_000 }, async (t) => {
+  const inMemory = SettingsManager.inMemory;
+  t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
+    inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
+  for (const hung of [false, true]) await t.test(hung ? "hung summary" : "slow healthy summary", async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    let replies = 0;
+    let summaries = 0;
+    let onSummaryClose!: (disconnected: boolean) => void;
+    const summaryClosed = new Promise<boolean>((resolve) => { onSummaryClose = resolve; });
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      if (JSON.stringify(body.input).includes("<conversation>")) {
+        summaries++;
+        return { text: "compacted history", async stream(res, emitDelta) {
+          res.once("close", () => { onSummaryClose(!res.writableEnded); });
+          await stallFixtureStream(res, "silent", idleTimeoutSec * (hung ? 14_000 : 2400));
+          if (!res.destroyed) emitDelta("compacted history");
+        } };
+      }
+      return { text: ++replies === 1 ? "old history" : "current reply", inputTokens: replies === 1 ? 10 : 1000 };
+    }));
+    cfg.runtime.providers["idle-fixture"].models![0].contextWindow = 1024;
+    cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    await start();
+    const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:compaction", principal, prompt });
+    const { sessionId } = await run("Old turn");
+    const next = run(`Current turn ${"context ".repeat(100)}`);
+    if (hung) {
+      await assert.rejects(next, StreamIdleError);
+      assert.equal(await summaryClosed, true);
+    } else {
+      assert.equal((await next).text, "current reply");
+      const entries = db.loadPiSession(sessionId)?.entries as Array<{ type: string; summary?: string }> | undefined;
+      assert.ok(entries?.some((entry) => entry.type === "compaction" && entry.summary === "compacted history"));
+    }
+    assert.equal(summaries, 1);
+  });
+});
+
+test("Pi's stream idle watchdog pauses during a tool lasting five idle windows", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, tools, start } = await fixture(t, "pi");
+  let request = 0;
+  const baseUrl = await piFixtureEndpoint(t, () => ++request === 1 ? { name: "slow_tool", args: {} } : "tool complete");
+  configurePiFixture(cfg, baseUrl);
+  cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+  tools.register({
+    name: "slow_tool", label: "Slow tool", description: "Complete a long operation",
+    parameters: { type: "object" },
+    async execute(_args, { signal }) {
+      await delay(idleTimeoutSec * 5000, undefined, { signal });
+      return { content: [{ type: "text", text: "finished" }] };
+    },
+  });
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:idle-tool", principal, prompt: "Use the slow tool" });
+  assert.equal(turn.text, "tool complete");
+  assert.equal(turn.toolCalls?.[0]?.resultText, "finished");
+});
+
+test("Pi with stream idle timeout disabled completes a quiet stream", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  const baseUrl = await piFixtureEndpoint(t, () => ({
+    text: "late reply",
+    async stream(res, emitDelta) {
+      await stallFixtureStream(res, "silent", idleTimeoutSec * 2000);
+      if (!res.destroyed) emitDelta("late reply");
+    },
+  }));
+  configurePiFixture(cfg, baseUrl);
+  cfg.runtime.streamIdleTimeoutSec = 0;
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:idle-off", principal, prompt: "Wait for the reply" });
+  assert.equal(turn.text, "late reply");
+  assert.ok(turn.nativeHandleId);
+});
+
+test("steady Pi SSE deltas keep a slow stream alive", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  const parts = ["One ", "piece ", "at ", "a ", "time."];
+  const baseUrl = await piFixtureEndpoint(t, () => ({
+    text: parts.join(""),
+    async stream(res, emitDelta) {
+      for (const part of parts) {
+        await delay(idleTimeoutSec * 300);
+        if (res.destroyed) return;
+        emitDelta(part);
+      }
+    },
+  }));
+  configurePiFixture(cfg, baseUrl);
+  cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:idle-deltas", principal, prompt: "Stream a slow reply" });
+  assert.equal(turn.text, parts.join(""));
+  assert.ok(turn.nativeHandleId);
+});
 
 test("Pi codemode script deadlines include profile admission", { timeout: 12_000 }, async (t) => {
   const { cfg, db, tools, subagents, start } = await fixture(t, "pi");

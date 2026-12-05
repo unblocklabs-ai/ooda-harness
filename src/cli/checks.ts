@@ -1,0 +1,117 @@
+import fs from "node:fs";
+import path from "node:path";
+import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config.ts";
+import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "./authored.ts";
+import { errorMessage } from "../core/errors.ts";
+import { inspectPlugin } from "../plugins/loader.ts";
+import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
+import type { OodaConfig } from "../types.ts";
+import { checkBin, daemonStatus, serviceFor } from "./host.ts";
+
+type Check = { id: string; status: "pass" | "warn" | "fail"; detail: string; fix?: string };
+
+export function checkUnknownKeys(raw: unknown): Check {
+  const keys = findUnknownConfigKeys(raw);
+  return {
+    id: "config-unknown-keys", status: keys.length ? "warn" : "pass",
+    detail: keys.length ? `Unknown config keys: ${keys.join(", ")}` : "No unknown config keys",
+  };
+}
+
+function checkService(config: OodaConfig, configPath: string): Check {
+  const id = "service-unit";
+  if (process.platform !== "darwin" && process.platform !== "linux") {
+    return { id, status: "warn", detail: `No service manager for ${process.platform}` };
+  }
+  const unit = serviceFor(config, configPath).unitPath();
+  if (!fs.existsSync(unit)) return { id, status: "warn", detail: `Service not installed: ${unit}`, fix: "ooda service install" };
+  try {
+    const text = fs.readFileSync(unit, "utf8");
+    const node = process.platform === "darwin"
+      ? text.match(/<key>\s*ProgramArguments\s*<\/key>\s*<array>\s*<string>([^<]+)/)?.[1]
+        ?.replace(/&(amp|lt|gt|quot|apos);/g, (_, entity: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[entity]!)
+      : text.match(/^\s*ExecStart\s*=\s*[:@+-]*(?:"((?:\\.|[^"])*)"|([^"\s]+))/m)?.slice(1).find(Boolean)
+        ?.replace(/^[:@+-]+/, "")
+        .replace(/\\x([\da-f]{2})|\\(["\\])|%%/gi, (_, hex, escaped) => hex ? String.fromCharCode(parseInt(hex, 16)) : escaped ?? "%");
+    if (!node || !path.isAbsolute(node) || !fs.statSync(node).isFile()) throw new Error(`Invalid node path: ${node ?? "(missing)"}`);
+    fs.accessSync(node, fs.constants.X_OK);
+    return { id, status: "pass", detail: unit };
+  } catch (err) {
+    return { id, status: "fail", detail: `${unit}: ${errorMessage(err)}`, fix: "ooda service install --node <path> --replace" };
+  }
+}
+
+export async function doctorReport(configPath: string, preflight: boolean) {
+  const [major, minor, patch] = process.versions.node.split(".").map(Number);
+  const nodeOk = major > 22 || (major === 22 && (minor > 19 || (minor === 19 && patch >= 0)));
+  const configExists = fs.existsSync(configPath);
+  const checks: Check[] = [{ id: "node-engine", status: nodeOk ? "pass" : "fail", detail: `${process.version} (requires >=22.19.0)` }];
+  let config: OodaConfig | undefined;
+  try {
+    ({ config } = loadConfig(configPath, { required: preflight }));
+    checks.push({ id: "config-valid", status: "pass", detail: configExists ? configPath : "Using defaults; no config file" });
+  } catch (err) {
+    checks.push({ id: "config-valid", status: "fail", detail: `${configPath}: ${errorMessage(err)}` });
+  }
+  try { checks.push(checkUnknownKeys(authoredObject(configPath, readAuthored(configPath)))); }
+  catch { /* The config-valid check reports parse and read failures. */ }
+
+  const plugins = config?.plugins.filter((plugin) => plugin.enabled !== false) ?? [];
+  const binaries = {
+    claude: preflight ? null : checkBin(config?.runtime.claudeCli.command ?? "claude"),
+    codex: preflight ? null : checkBin(config?.runtime.codexCli.command ?? "codex"),
+    chrome: preflight ? null : checkBin("google-chrome-stable") ?? checkBin("google-chrome") ?? checkBin("chromium")
+      ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+  };
+  if (config) {
+    const failures: string[] = [];
+    for (const plugin of plugins) {
+      try { await inspectPlugin(plugin, path.dirname(configPath)); }
+      catch (err) { failures.push(`${plugin.id}: ${errorMessage(err)}`); }
+    }
+    checks.push({ id: "plugins-preflight", status: failures.length ? "fail" : "pass",
+      detail: failures.length ? failures.join("\n") : `${plugins.length} enabled plugins checked` });
+    const dbPath = stateDbPath(config);
+    const dbCheck = preflight ? "sqlite-schema" : "sqlite-integrity";
+    try {
+      const inspection = preflight ? undefined : StateDb.inspectDatabase(dbPath);
+      const version = inspection ? inspection.schemaVersion : StateDb.inspectSchema(dbPath);
+      const invalid = (inspection?.exists && !inspection.validOodaSchema) ||
+        (version !== null && (!Number.isSafeInteger(version) || version < 0 || version > CURRENT_SCHEMA_VERSION));
+      const detail = invalid && inspection ? inspection.error ?? inspection.quickCheck?.detail ?? "Not an OODA database"
+        : version === null ? "No database yet" : `Schema ${version} (supports up to ${CURRENT_SCHEMA_VERSION})`;
+      checks.push({ id: dbCheck, status: invalid ? "fail" : "pass", detail });
+    } catch (err) {
+      checks.push({ id: dbCheck, status: "fail", detail: `${dbPath}: ${errorMessage(err)}` });
+    }
+    if (!preflight) {
+      checks.push(checkService(config, configPath));
+      let detail = "Daemon not reachable";
+      let status: Check["status"] = "warn";
+      try {
+        const live = await daemonStatus(config);
+        if (live) {
+          const installed = getPackageVersion();
+          status = live.version === installed ? "pass" : "warn";
+          detail = `Daemon ${live.version ?? "(unknown)"}; CLI ${installed}`;
+        }
+      } catch (err) { status = "warn"; detail = errorMessage(err); }
+      checks.push({ id: "version-sync", status, detail });
+    }
+  }
+  if (!preflight) {
+    const missing = Object.entries(binaries).filter(([, binary]) => !binary).map(([name]) => name);
+    checks.push({ id: "binaries", status: missing.length ? "warn" : "pass",
+      detail: missing.length ? `Optional binaries not found: ${missing.join(", ")}` : "Claude, Codex and Chrome found" });
+  }
+  return {
+    ok: !checks.some(({ status }) => status === "fail"),
+    supportedSchemaVersion: CURRENT_SCHEMA_VERSION,
+    nodeVersion: process.version, platform: process.platform, configPath, configExists,
+    agent: config?.agent.id ?? null, backend: config?.runtime.backend ?? null,
+    provider: config?.runtime.provider ?? null, model: config?.runtime.model ?? null, binaries,
+    plugins: plugins.map(({ id, package: pkg }) => ({ id, package: pkg })),
+    codexLbKeySet: Boolean(process.env.CODEX_LB_API_KEY), anthropicKeySet: Boolean(process.env.ANTHROPIC_API_KEY),
+    geminiKeySet: Boolean(process.env.GEMINI_API_KEY), checks,
+  };
+}

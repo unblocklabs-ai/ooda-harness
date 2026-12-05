@@ -9,15 +9,20 @@ import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
 import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/schema.ts";
-import type { CronScheduler } from "../cron/scheduler.ts";
+import { DaemonDrainingError, type CronScheduler } from "../cron/scheduler.ts";
 import type { StateDb } from "../store/db.ts";
+import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorResolutionSchema } from "../subagents/tools.ts";
 import type { OodaConfig, Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
-  getExtraStatus(): Record<string, unknown>;
+  getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
+  quiesce?(options?: { leaseMs?: number }): { ok: true; quiesced: true; leaseMs: number } | {
+    ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number; pendingIngress: number;
+  };
+  unquiesce?(): { ok: true; quiesced: false };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
 }
@@ -51,6 +56,18 @@ type Route = {
 function validate<T extends TSchema>(schema: T, input: unknown, message: string) {
   if (!Check(schema, input)) throw new HttpError(400, message);
   return input;
+}
+
+function queryLimit(url: URL): number {
+  const raw = url.searchParams.get("limit");
+  const limit = raw === null ? 50 : raw.trim() ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(limit) || limit < 0) throw new HttpError(400, "invalid limit");
+  return limit;
+}
+
+function decodeRouteId(id: string | undefined, label: string): string {
+  try { return decodeURIComponent(id ?? ""); }
+  catch { throw new HttpError(400, `Malformed ${label} ID`); }
 }
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
@@ -101,17 +118,20 @@ export class LocalApiServer {
   private readonly cfg: OodaConfig;
   private readonly engine: OodaEngine;
   private readonly db: StateDb;
-  private readonly statusProvider?: ApiStatusProvider;
+  private readonly transcripts: OodaTranscriptReader;
+  private readonly statusProvider: ApiStatusProvider;
 
   constructor(
     cfg: OodaConfig,
     engine: OodaEngine,
     db: StateDb,
-    statusProvider?: ApiStatusProvider,
+    transcripts: OodaTranscriptReader,
+    statusProvider: ApiStatusProvider,
   ) {
     this.cfg = cfg;
     this.engine = engine;
     this.db = db;
+    this.transcripts = transcripts;
     this.statusProvider = statusProvider;
   }
 
@@ -194,17 +214,12 @@ export class LocalApiServer {
   private readonly routes: Record<string, Route> = {
     "GET /health": this.health,
     "GET /healthz": this.health,
-    "GET /status": { access: "public", handle: () => ({
-      ok: true,
-      agent: this.cfg.agent.id,
-      backend: this.cfg.runtime.backend,
-      model: this.cfg.runtime.model,
-      activeConversations: this.engine.queue.activeKeys(),
-      sessionsCount: this.db.countSessions(),
-      cronJobsCount: this.db.listCronJobs(true).length,
-      unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
-      ...this.statusProvider?.getExtraStatus(),
-    }) },
+    "GET /status": { access: "public", handle: ({ req, unix }) => {
+      const status = this.statusProvider.getStatus();
+      if (unix || this.isAuthorized(req)) return status;
+      const { ok, agent, version, pid, uptimeSec } = status;
+      return { ok, agent, version, pid, uptimeSec };
+    } },
     "GET /v1/ledger": { handle: ({ url }) => ({
       entries: this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" }),
     }) },
@@ -216,24 +231,45 @@ export class LocalApiServer {
       return receipt;
     } },
     "POST /v1/ledger/sweep": { handle: ({ req }) => {
-      const subagents = this.statusProvider?.subagents;
+      const subagents = this.statusProvider.subagents;
       if (!subagents) throw new HttpError(503, "ledger_sweep_unavailable");
       req.resume();
       return subagents.sweepLedger();
     } },
-    "GET /v1/sessions": { handle: ({ url }) => {
-      const raw = url.searchParams.get("limit");
-      const limit = raw === null ? 50 : raw.trim() ? Number(raw) : NaN;
-      if (!Number.isSafeInteger(limit) || limit < 0) throw new HttpError(400, "invalid limit");
-      return { sessions: this.db.listSessions(limit) };
+    "GET /v1/sessions": { handle: ({ url }) => ({ sessions: this.db.listSessions(queryLimit(url)) }) },
+    "GET /v1/sessions/by-key": { handle: ({ url }) => {
+      const key = url.searchParams.get("key");
+      if (!key) throw new HttpError(400, "key is required");
+      return this.sessionSnapshot(this.db.getSessionByKey(key), queryLimit(url));
+    } },
+    "GET /v1/sessions/:id": { handle: ({ id, url }) => {
+      const key = decodeRouteId(id, "session");
+      return this.sessionSnapshot(this.db.getSessionById(key) ?? this.db.getSessionByKey(key), queryLimit(url));
     } },
     "POST /v1/reload": { handle: async ({ req }) => {
-      if (!this.statusProvider?.reloadConfig) throw new HttpError(503, "config_reload_unavailable");
+      if (!this.statusProvider.reloadConfig) throw new HttpError(503, "config_reload_unavailable");
       req.resume();
       return { ok: true, ...await this.statusProvider.reloadConfig() };
     } },
+    "POST /v1/quiesce": { handle: async ({ req, res }) => {
+      if (!this.statusProvider.quiesce) throw new HttpError(503, "quiesce_unavailable");
+      const { leaseMs } = await this.readJsonBody(req);
+      if (leaseMs !== undefined && (typeof leaseMs !== "number" || !Number.isFinite(leaseMs) || leaseMs < 0)) {
+        throw new HttpError(400, "leaseMs must be non-negative and finite (0 = no expiry)");
+      }
+      const result = this.statusProvider.quiesce({ leaseMs });
+      this.sendJson(res, result.ok ? 200 : 409, result);
+    } },
+    "POST /v1/unquiesce": { handle: ({ req }) => {
+      if (!this.statusProvider.unquiesce) throw new HttpError(503, "quiesce_unavailable");
+      req.resume();
+      return this.statusProvider.unquiesce();
+    } },
     "POST /v1/turns": { handle: (context) => this.runTurn(context) },
     "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(serializeCronJob) },
+    "GET /v1/cron/runs": { access: "unix", handle: ({ url }) => this.db.listCronRuns(url.searchParams.get("jobId") ?? undefined, queryLimit(url)) },
+    "GET /v1/cron/:id/runs": { access: "unix", handle: ({ id, url }) =>
+      this.db.listCronRuns(decodeRouteId(id, "cron job"), queryLimit(url)) },
     "POST /v1/cron/upsert": { access: "unix", handle: async ({ req }) => {
       const cron = this.cron();
       const body = await this.readJsonBody(req);
@@ -248,9 +284,7 @@ export class LocalApiServer {
     "POST /v1/cron/:id/test": { access: "unix", handle: async ({ req, id }) => {
       const cron = this.cron();
       const input = validate(cronTestInput, await this.readJsonBody(req), "Invalid cron test options");
-      let jobId: string;
-      try { jobId = decodeURIComponent(id ?? ""); }
-      catch { throw new HttpError(400, "Malformed cron job ID"); }
+      const jobId = decodeRouteId(id, "cron job");
       if (!this.db.getCronJob(jobId)) throw new HttpError(404, `Cron job not found: ${jobId}`);
       return cron.testJob(jobId, input);
     } },
@@ -264,8 +298,14 @@ export class LocalApiServer {
     } },
   };
 
+  private sessionSnapshot(session: ReturnType<StateDb["getSessionById"]>, limit: number) {
+    const snapshot = session && this.transcripts.readActiveBranch(session.sessionId, { limit, tail: true, forContext: true });
+    if (!snapshot) throw new HttpError(404, "session_not_found");
+    return snapshot;
+  }
+
   private cron(): NonNullable<ApiStatusProvider["cron"]> {
-    const cron = this.statusProvider?.cron;
+    const cron = this.statusProvider.cron;
     if (!cron) throw new HttpError(404, "not_found");
     return cron;
   }
@@ -312,18 +352,29 @@ export class LocalApiServer {
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       if (req.headers.origin !== undefined) throw new HttpError(403, "origin_not_allowed");
-      if (req.method === "POST" && req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+      const bodylessQuiesce = (url.pathname === "/v1/quiesce" || url.pathname === "/v1/unquiesce") &&
+        req.headers["transfer-encoding"] === undefined &&
+        (req.headers["content-length"] === undefined || req.headers["content-length"] === "0");
+      if (req.method === "POST" && !bodylessQuiesce &&
+          req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
         throw new HttpError(415, "application_json_required");
       }
-      const id = /^\/v1\/cron\/([^/]+)\/test$/.exec(url.pathname)?.[1];
-      const pathname = id === undefined ? url.pathname : "/v1/cron/:id/test";
-      const route = this.routes[`${req.method} ${pathname}`];
+      const cronRoute = /^\/v1\/cron\/([^/]+)\/(test|runs)$/.exec(url.pathname);
+      const sessionId = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname)?.[1];
+      const id = cronRoute?.[1] ?? sessionId;
+      const pathname = cronRoute ? `/v1/cron/:id/${cronRoute[2]}`
+        : sessionId !== undefined ? "/v1/sessions/:id" : url.pathname;
+      const route = this.routes[`${req.method} ${url.pathname}`] ?? this.routes[`${req.method} ${pathname}`];
       if (!unix && route?.access !== "public" && !this.isAuthorized(req)) throw new HttpError(401, "unauthorized");
       if (!route || (route.access === "unix" && !unix)) throw new HttpError(404, "not_found");
       const result = await route.handle({ req, res, url, unix, id });
       if (result !== undefined) this.sendJson(res, 200, result);
     } catch (err) {
-      this.sendJson(res, err instanceof HttpError ? err.status : 500, { error: errorMessage(err) });
+      if (err instanceof DaemonDrainingError) {
+        this.sendJson(res, 409, { error: err.message, code: err.code, busy: true, retryable: err.retryable });
+      } else {
+        this.sendJson(res, err instanceof HttpError ? err.status : 500, { error: errorMessage(err) });
+      }
     }
   }
 }
