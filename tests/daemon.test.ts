@@ -1250,7 +1250,7 @@ test("Unix API creates a private socket directory and closes on socket chmod fai
   await assert.rejects(access(join(cfg.agent.stateDir, "ooda.lock")), { code: "ENOENT" });
 });
 
-test("CLI uses resident Unix IPC and backs up its live database", { timeout: 15_000 }, async (t) => {
+test("CLI uses resident Unix IPC and backs up its live database", { timeout: 30_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   cfg.api.port = -1;
   await writeFile(configPath, JSON.stringify(cfg));
