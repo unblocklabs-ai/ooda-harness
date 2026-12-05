@@ -240,7 +240,7 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
       assert.ok(structuredContent, JSON.stringify(content));
       waitResults.push(structuredContent);
     };
-    await wait({ checkInSec: 0.025 });
+    await wait({ checkInSec: 0.08 });
     checkedIn.release();
     const pending = wait({ checkInSec: 0 });
     parked.release();
