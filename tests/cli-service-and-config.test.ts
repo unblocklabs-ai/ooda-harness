@@ -421,7 +421,7 @@ test("systemd refuses drop-ins that change the executable or argv, even with an 
   const calls: string[] = [];
   const args = [spec.nodePath, spec.entryPath, "--config", spec.configPath];
   let command: SupervisorReply["execStart"] = [spec.nodePath, args];
-  const svc = createServiceManager({ spec: localSpec(tempDir(t)), platform: "linux", exec: async (cmd, args) => {
+  const svc = createServiceManager({ spec: localSpec(tempDir(t)), platform: "linux", env: { USER: "bek" }, exec: async (cmd, args) => {
     if (cmd === "busctl") return execStartReply(command);
     const verb = args[1];
     calls.push(verb);
@@ -457,7 +457,7 @@ test("systemd replacement verifies Node and restores the running local or vendor
     let enabled = false;
     let pid = 4321;
     let reloads = 0;
-    const svc = createServiceManager({ spec: replacement, platform: "linux", exec: async (cmd, args) => {
+    const svc = createServiceManager({ spec: replacement, platform: "linux", env: { USER: "bek" }, exec: async (cmd, args) => {
       const result = (stdout = "", code = 0) => ({ stdout, code, stderr: "" });
       const installed = reloads > 0 && fs.existsSync(svc.unitPath());
       const loaded = loadedUnit(vendor && !installed ? "/usr/lib/systemd/user/" + unit : svc.unitPath(),

@@ -48,7 +48,9 @@ function home(t: TestContext, symlinked = false) {
   };
   write(configPath, authored);
   const { config } = loadConfig(configPath);
-  const run = (...args: string[]) => exec(process.execPath, [cli, "--config", configPath, ...args], { cwd: root, timeout: 10_000 });
+  const run = (...args: string[]) => exec(process.execPath, [cli, "--config", configPath, ...args], {
+    cwd: root, timeout: 10_000, env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config") },
+  });
   return { root, socket, configPath, config, authored, run };
 }
 
@@ -1180,7 +1182,7 @@ if (dependencies[dependency]) {
 }
 `, { mode: 0o700 });
   const run = (...args: string[]) => exec(process.execPath, [cli, "--config", configPath, ...args], {
-    cwd: root, timeout: 10_000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    cwd: root, timeout: 10_000, env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config"), PATH: `${bin}:${process.env.PATH}` },
   });
   const manager = new Releases(configPath, config, { ...host });
   const before = fs.readFileSync(configPath, "utf8");
