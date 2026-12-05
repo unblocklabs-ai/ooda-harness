@@ -244,6 +244,7 @@ export class PiRunner implements OodaRunner {
               const output = await this.tools.execute(tool.name, args, {
                 agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
                 runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
+                ...(req.originPrincipal && { originPrincipal: { ...req.originPrincipal } }),
                 ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
                 signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
               });

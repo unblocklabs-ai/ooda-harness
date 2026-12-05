@@ -21,6 +21,11 @@ export const childLedgerColumns = {
   remind_count: "INTEGER NOT NULL DEFAULT 0",
 };
 
+export const outboundIntentIndexes = `
+  CREATE INDEX IF NOT EXISTS idx_outbound_intents_run_id ON outbound_intents(run_id);
+  CREATE INDEX IF NOT EXISTS idx_outbound_intents_updated_at ON outbound_intents(updated_at);
+`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,
@@ -138,6 +143,7 @@ export const schema = `
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
   );
+  ${outboundIntentIndexes}
 
   CREATE TABLE IF NOT EXISTS cron_jobs (
     id TEXT PRIMARY KEY NOT NULL,

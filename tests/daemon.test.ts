@@ -701,7 +701,7 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
   const expectBusy = async (activeTurns: number, runningCronRuns: number, pendingIngress = 0) => {
     const response = await request("/v1/quiesce");
     assert.equal(response.status, 409);
-    assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns, pendingIngress });
+    assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns, pendingIngress, activeRpcs: 0 });
     assert.equal(daemon.status().quiescing, false);
   };
 
@@ -838,7 +838,7 @@ test("SDK host binds delegated tool authority to the exact committed ingress and
       runId: result.runId, lane: "user", principal: { ...admin, trustTier: "trusted_operator" },
       workspace: cfg.agent.workspace, toolCallId: "host-call-42", hasSignal: true,
     },
-    recent: [], configExposed: false, dbPathExposed: false, executableListed: false,
+    recent: [], configExposed: false, dbPathExposed: true, executableListed: false,
   });
   assert.equal((await daemon.tools.execute("fixture_closed_run", { runId: result.runId }, ctx)).isError, true);
 });

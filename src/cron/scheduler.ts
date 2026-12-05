@@ -253,11 +253,11 @@ export class CronScheduler {
     return this.db.deleteCronJob(id);
   }
 
-  async runNow(jobId: string, principal?: Principal): Promise<RunResult> {
+  async runNow(jobId: string, principal?: Principal, originPrincipal?: Principal): Promise<RunResult> {
     if (this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
-    return this.track(job, principal);
+    return this.track(job, principal, undefined, originPrincipal);
   }
 
   async testJob(jobId: string, { persistState = false, sampleText = "Sample output" }: CronTestOptions = {}) {
@@ -331,8 +331,8 @@ export class CronScheduler {
     });
   }
 
-  private track(job: CronJob, principal?: Principal, slot?: ClaimedSlot): Promise<RunResult> {
-    return this.trackOperation(this.execute(job, principal, slot));
+  private track(job: CronJob, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
+    return this.trackOperation(this.execute(job, principal, slot, originPrincipal));
   }
 
   private trackOperation<T>(promise: Promise<T>): Promise<T> {
@@ -341,7 +341,7 @@ export class CronScheduler {
     return promise;
   }
 
-  private async execute(job: CronJob, principal?: Principal, slot?: ClaimedSlot): Promise<RunResult> {
+  private async execute(job: CronJob, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
     if (this.runningJobs.has(job.id)) throw new Error(`Cron job is already running: ${job.id}`);
     this.runningJobs.add(job.id);
     try {
@@ -403,11 +403,11 @@ export class CronScheduler {
             // A background task announcing to a room must not load private bootstrap files.
             const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
             const turn = await this.engine.runTurn({
-              sessionKey, prompt, runner: job.runner ?? undefined, model: job.model ?? undefined,
+              sessionKey, prompt, cleanUserText: payload, runner: job.runner ?? undefined, model: job.model ?? undefined,
               thinkingLevel: job.thinking ?? undefined,
               lane: job.payloadKind === "heartbeat" ? "heartbeat" : "cron", jobId: job.id,
               timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,
-              principal: publicDelivery ? { ...source, chatType: "channel" } : source,
+              principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: originPrincipal ?? source,
             });
             run.sessionId = turn.sessionId;
             output = turn.text;

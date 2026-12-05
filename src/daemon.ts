@@ -7,12 +7,12 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
-import { ensureHarnessDirs, getPackageVersion, loadConfig, stateDbPath } from "./config.ts";
+import { ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { createCronTools } from "./cron/tools.ts";
-import { loadPlugin } from "./plugins/loader.ts";
+import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { StateDb } from "./store/db.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
@@ -34,6 +34,12 @@ type Reload = NonNullable<OodaService["onConfigReload"]>;
 type Bound = { apiPort: number | null; apiSocket: string | null };
 type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
 type PluginStatus = { id: string; package: string; version: string | null; enabled: boolean; loaded: boolean };
+type RpcHandler = Parameters<OodaHostContext["registerRpc"]>[1];
+type RpcRegistrations = {
+  base: Map<string, RpcHandler>;
+  reloaded?: Map<string, RpcHandler>;
+  staging?: { rpcs: Map<string, RpcHandler>; capabilities: Map<string, unknown> };
+};
 const runtimePath = realpathSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."));
 
 /** Share the daemon's gate across HTTP, plugin ingress, and internal turn callers. */
@@ -80,6 +86,10 @@ export class OodaDaemon {
   private restartRequired: string[] = [];
   private failedPlugins: string[] = [];
   private readonly loadedPlugins: PluginStatus[] = [];
+  private readonly pluginSkillDirs: PluginSkillDir[] = [];
+  private readonly capabilities = new Map<string, { pluginId: string; impl: unknown }>();
+  private readonly pluginRpcs = new Map<string, RpcRegistrations>();
+  private readonly activeRpcs = new Set<AbortController>();
   private readonly closeEventTools: () => void;
   private readonly processes = new ProcessManager();
   private releaseLock?: () => void;
@@ -108,7 +118,7 @@ export class OodaDaemon {
     this.tools = new ToolRegistry(cfg);
     this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools);
     this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
-    this.tools.registerMany(createBuiltinTools(cfg, this.processes));
+    this.tools.registerMany(createBuiltinTools(cfg, this.processes, this.pluginSkillDirs));
     const l2 = createEventTools(this.db.dbPath);
     this.closeEventTools = l2.close;
     this.tools.registerMany(l2.tools);
@@ -128,6 +138,7 @@ export class OodaDaemon {
         return this.subagents.sweepLedger();
       } },
       getStatus: () => this.status(),
+      invokePluginRpc: (pluginId, method, params) => this.invokePluginRpc(pluginId, method, params),
     });
     this.wireChildObservations();
   }
@@ -167,6 +178,7 @@ export class OodaDaemon {
       runningChildRuns: this.db.countRunningChildRuns(),
       runningCronRuns: this.cron.runningCount(),
       pendingIngress: this.engine.pendingAdmissions,
+      activeRpcs: this.activeRpcs.size,
     };
   }
 
@@ -186,7 +198,7 @@ export class OodaDaemon {
     if (this.stopPromise) throw new DaemonDrainingError();
     const work = this.backgroundWork();
     const activeTurns = this.engine.listActiveTurns().length;
-    if (activeTurns || work.runningChildRuns || work.runningCronRuns || work.pendingIngress) {
+    if (activeTurns || work.runningChildRuns || work.runningCronRuns || work.pendingIngress || work.activeRpcs) {
       return { ok: false, busy: true, activeTurns, ...work } as const;
     }
     this.quiescing = true;
@@ -199,6 +211,17 @@ export class OodaDaemon {
     this.quiescing = false;
     this.quiescedUntil = null;
     return { ok: true, quiesced: false } as const;
+  }
+
+  private async invokePluginRpc(pluginId: string, method: string, params: unknown) {
+    this.assertAdmission();
+    const registrations = this.pluginRpcs.get(pluginId);
+    const handler = registrations?.reloaded?.get(method) ?? registrations?.base.get(method);
+    if (!handler) return;
+    const controller = new AbortController();
+    this.activeRpcs.add(controller);
+    try { return { result: await handler(params, { signal: controller.signal }) }; }
+    finally { this.activeRpcs.delete(controller); }
   }
 
   private cronMedium(id: string): OodaMedium {
@@ -272,10 +295,13 @@ export class OodaDaemon {
       this.reloadHandlers.set(plugin.id, handlers);
     };
     const daemon = this;
+    const rpc: RpcRegistrations = { base: new Map() };
+    this.pluginRpcs.set(plugin.id, rpc);
     const host: OodaHostContext = {
       sdkApiVersion: SDK_API_VERSION,
       sdkMinorVersion: SDK_MINOR_VERSION,
       agentId: cfg.agent.id, agentName: cfg.agent.name, timezone: cfg.agent.timezone,
+      agent: cfg.agent.id, configPath: resolveConfigPath(this.configPath),
       workspace: cfg.agent.workspace, stateDir: cfg.agent.stateDir,
       get defaults() { return {
         provider: cfg.runtime.provider, model: cfg.runtime.model, thinkingLevel: cfg.runtime.thinkingLevel,
@@ -283,6 +309,20 @@ export class OodaDaemon {
       }; },
       get pluginConfig() { return daemon.resolvedPluginConfig(cfg.plugins.find((item) => item.id === plugin.id) ?? plugin); },
       logger, transcripts: this.transcripts.pluginView(),
+      registerCapability: (name, impl) => {
+        if (!name.trim()) throw new Error("Capability name must not be empty");
+        const existing = this.capabilities.get(name);
+        if (existing && existing.pluginId !== plugin.id) {
+          throw new Error(`Capability "${name}" is already registered by plugin "${existing.pluginId}"`);
+        }
+        if (rpc.staging) rpc.staging.capabilities.set(name, impl);
+        else this.capabilities.set(name, { pluginId: plugin.id, impl });
+      },
+      capability: <T = unknown>(name: string) => this.capabilities.get(name)?.impl as T | undefined,
+      registerRpc: (method, handler) => {
+        if (!method.trim() || typeof handler !== "function") throw new Error("RPC requires a method name and handler");
+        (rpc.staging?.rpcs ?? rpc.base).set(method, handler);
+      },
       children: {
         onEvent: (listener) => this.bus.on("child.lifecycle", (event) => listener(structuredClone(event))),
         setCardMessageId: (id, messageId) => this.db.setChildCardMessageId(id, messageId),
@@ -358,8 +398,14 @@ export class OodaDaemon {
       // A handler may have changed live state before failing. Reconcile it even
       // when the edit was reverted to the last successfully applied config.
       if (!this.failedPlugins.includes(plugin.id) && isDeepStrictEqual(previous, updated)) continue;
+      const rpc = this.pluginRpcs.get(plugin.id);
+      // Keep boot handlers across config-only reloads. Replace reload-scoped handlers only on success.
+      const staging = { rpcs: new Map<string, RpcHandler>(), capabilities: new Map<string, unknown>() };
+      if (rpc) rpc.staging = staging;
       try {
         for (const listener of handlers) await listener(structuredClone(updated));
+        if (rpc) rpc.reloaded = staging.rpcs;
+        for (const [name, impl] of staging.capabilities) this.capabilities.set(name, { pluginId: plugin.id, impl });
         reloaded.push(plugin.id);
       } catch (err) {
         plugins[i] = cfg.plugins[i];
@@ -367,6 +413,8 @@ export class OodaDaemon {
         if (plugin.id === "ooda-runner-codex") applied.runtime = { ...applied.runtime, codexCli: cfg.runtime.codexCli };
         failedPlugins.push(plugin.id);
         console.warn(`[reload:${plugin.id}]`, err);
+      } finally {
+        if (rpc) rpc.staging = undefined;
       }
     }
     const afterReload = { ...applied, api: bootConfig.api, cron: bootConfig.cron, subagents: bootConfig.subagents };
@@ -430,6 +478,7 @@ export class OodaDaemon {
     for (const plugin of this.cfg.plugins) {
       const enabled = plugin.enabled !== false;
       const loaded = enabled ? await loadPlugin(plugin, dir, this.pluginApi(plugin)) : null;
+      if (loaded) this.pluginSkillDirs.push(...loaded.skillDirs);
       this.loadedPlugins.push({ id: plugin.id, package: plugin.package, version: loaded?.manifest.version ?? null,
         enabled, loaded: loaded !== null });
     }
@@ -459,6 +508,7 @@ export class OodaDaemon {
   private async shutdown(): Promise<void> {
     this.quiescing = true;
     this.quiescedUntil = null;
+    for (const controller of this.activeRpcs) controller.abort(new DaemonDrainingError());
     await this.startPromise?.catch(() => {});
     this.started = false;
     this.closeConfigWatcher();
@@ -468,6 +518,8 @@ export class OodaDaemon {
     for (const stop of this.cleanups.reverse()) {
       try { await stop(); } catch (err) { console.warn("[plugin stop]", err); }
     }
+    this.pluginRpcs.clear();
+    this.capabilities.clear();
     this.closeEventTools();
     this.transcripts.close();
     try { this.releaseLock?.(); }

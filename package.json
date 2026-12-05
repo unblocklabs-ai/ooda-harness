@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-core",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "type": "module",
   "workspaces": [
     "packages/*"
@@ -12,7 +12,9 @@
     "LICENSE"
   ],
   "exports": {
-    ".": "./dist/index.js"
+    ".": "./dist/index.js",
+    "./package.json": "./package.json",
+    "./transcript-reader": "./dist/store/public-transcript-reader.js"
   },
   "engines": {
     "node": ">=22.19.0"
@@ -35,7 +37,7 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-codemode": "1.7.0",
     "@earendil-works/pi-coding-agent": "1.7.0",
-    "@unblocklabs/ooda-sdk": "0.0.3",
+    "@unblocklabs/ooda-sdk": "0.0.4",
     "croner": "^9.0.0",
     "typebox": "1.3.27"
   },

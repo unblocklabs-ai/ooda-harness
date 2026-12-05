@@ -1,5 +1,5 @@
 import { startTimer, type MediumDeliveryTarget, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
-import type { OodaEngine } from "../core/engine.ts";
+import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import type { StateDb } from "../store/db.ts";
 import { isLedgerOrchestrator } from "../store/ledger.ts";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OodaConfig, Principal } from "../types.ts";
@@ -14,6 +14,7 @@ type Options = {
   db: StateDb;
   engine: OodaEngine;
   liveRuns: () => Iterable<LiveRun>;
+  parentTurnOptions: (sessionId: string) => Partial<DispatchTurnInput> | undefined;
   preview: (text: string | null) => string | null;
   deliver?: Deliver;
   onCliWake?: (reply: RunnerTurnResult) => void;
@@ -123,7 +124,7 @@ export class LedgerCoordinator {
   }
 
   private async runParentWake(child: ChildRunRecord, prompt: string, displayText: string, principal?: Principal) {
-    const { db, engine, deliver, onCliWake } = this.options;
+    const { db, engine, deliver, onCliWake, parentTurnOptions } = this.options;
     const parent = db.getSessionById(child.parentSessionId);
     if (this.abort.signal.aborted || !parent || parent.status === "archived") return;
     const { channelId, threadId } = child;
@@ -139,10 +140,13 @@ export class LedgerCoordinator {
         userId: child.telemetry?.parentUserId || directPeer || undefined, channelId: channelId ?? undefined, threadId: threadId ?? undefined,
       };
     }
+    const options = parentTurnOptions(parent.sessionId);
     const result = await engine.runTurn({
+      ...options,
       sessionKey: parent.sessionKey, lane: parent.lane,
       expectedSessionId: parent.sessionId, signal: this.abort.signal,
-      principal: { ...principal, messageId: undefined, isBot: true }, displayText, prompt,
+      principal: { ...principal, messageId: undefined, isBot: true }, displayText, prompt, cleanUserText: "",
+      originPrincipal: options?.originPrincipal ?? child.telemetry?.originPrincipal,
     });
     if (this.abort.signal.aborted || result.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId) return;
     if (!sendReply || result.noReply || !result.text.trim()) return { delivered: false };

@@ -1,4 +1,5 @@
 import { strict as assert } from "node:assert";
+import { once } from "node:events";
 import fs from "node:fs";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,6 +7,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
+import { Worker } from "node:worker_threads";
 import type { IngestMessageInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { PidLockBusyError } from "../src/core/pid-lock.ts";
@@ -88,8 +90,7 @@ test("visible cursors page the selected branch, skip hidden events and reset aft
   assert.equal(first.cursor, "0:" + hidden.seq);
   assert.equal(first.hasMore, true);
   const bounded = reader.readVisibleDelta({ sessionId, cursor: first.cursor, maxBytes: 1 });
-  assert.equal(bounded.status, "unavailable");
-  assert.equal(bounded.cursor, first.cursor);
+  assert.deepEqual(bounded, { status: "unavailable", cursor: first.cursor, hasMore: false, events: [] });
   const second = reader.readVisibleDelta({ sessionId, cursor: first.cursor });
   assert.deepEqual(second.events.map((event) => event.seq), [old.seq]);
   assert.equal(second.hasMore, false);
@@ -111,6 +112,131 @@ test("visible cursors page the selected branch, skip hidden events and reset aft
   assert.deepEqual(reader.eventsSince({ afterObservedAt: root.observedAt, limit: 2 }).map((event) => event.eventId),
     [hidden.eventId, old.eventId]);
   assert.equal(reader.readVisibleDelta({ sessionId: "missing" }).status, "missing");
+});
+
+test("a one-event transcript page does not decode later branch payloads", (t) => {
+  const { db, reader } = fixture(t);
+  const { sessionId, eventId } = db.commitIngress(ingress);
+  const later = db.appendEvent(sessionId, { kind: "assistant", role: "assistant", payload: { text: "later" } });
+  // A corrupt later payload cannot break a page that does not contain it.
+  const sqlite = new DatabaseSync(db.dbPath);
+  try { sqlite.prepare("UPDATE events SET payload_json = ? WHERE event_id = ?").run("{", later.eventId); }
+  finally { sqlite.close(); }
+  const branch = reader.readActiveBranch(sessionId, { limit: 1 });
+  assert.deepEqual(branch?.events.map((event) => event.eventId), [eventId]);
+  assert.equal(branch?.maxSeq, later.seq);
+  const delta = reader.readVisibleDelta({ sessionId, maxMessages: 1 });
+  assert.equal(delta.status, "ok");
+  assert.deepEqual(delta.events.map((event) => event.eventId), [eventId]);
+  assert.ok(delta.hasMore);
+  assert.equal(reader.readVisibleDelta({ sessionId, cursor: delta.cursor }).status, "unavailable");
+});
+
+test("opening an existing v1 store installs the outbound query indexes without a schema bump", (t) => {
+  const { db } = fixture(t);
+  const sqlite = new DatabaseSync(db.dbPath);
+  t.after(() => sqlite.close());
+  sqlite.exec("DROP INDEX IF EXISTS idx_outbound_intents_run_id; DROP INDEX IF EXISTS idx_outbound_intents_updated_at");
+  const reopened = new StateDb(db.dbPath);
+  t.after(() => reopened.close());
+  assert.equal(reopened.getSchemaVersion(), 1);
+  const indexed = sqlite.prepare("SELECT name FROM pragma_index_info(?)");
+  assert.equal(indexed.get("idx_outbound_intents_run_id")?.name, "run_id");
+  assert.equal(indexed.get("idx_outbound_intents_updated_at")?.name, "updated_at");
+});
+
+test("the packaged transcript reader tails a live daemon database from a worker without creating state", async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-transcript-worker-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const dbPath = path.join(dir, "ooda.db");
+  const db = new StateDb(dbPath);
+  const release = db.acquireDaemonLock();
+  const { sessionId } = db.commitIngress(ingress);
+  const large = db.appendEvent(sessionId, { kind: "assistant", role: "assistant", payload: { text: "大".repeat(1000) } });
+  const run = (filename: string, live: boolean) => new Worker(`
+    const { parentPort, workerData: { filename, sessionId, sessionKey, live, after } } = require("node:worker_threads");
+    (async () => {
+      const { openOodaTranscriptReader } = await import("@unblocklabs/ooda-core/transcript-reader");
+      let reader;
+      try { reader = openOodaTranscriptReader({ dbPath: filename }); }
+      catch (err) { parentPort.postMessage({ openError: err.message }); return; }
+      const meta = reader.getSessionMeta(sessionId);
+      if (!live) {
+        reader.close();
+        reader.close();
+        parentPort.postMessage({ meta });
+        return;
+      }
+      const first = reader.readVisibleDelta({ sessionId, maxMessages: 1 });
+      const truncated = reader.readVisibleDelta({ sessionId, cursor: first.cursor, maxBytes: 1024, skipOversized: true });
+      parentPort.once("message", () => {
+        try {
+          parentPort.postMessage({
+            session: reader.getSession(sessionId), byKey: reader.getSessionByKey(sessionKey),
+            sessions: reader.listSessions({ limit: 0 }), branch: reader.readBranch(sessionId),
+            meta: reader.getSessionMeta(sessionId),
+            delta: reader.readVisibleDelta({ sessionId, cursor: truncated.cursor }),
+            events: reader.eventsSince({ sinceObservedAt: after, sessionId, limit: 1 }),
+            intents: reader.listOutboundIntents({ runId: "run", sessionId, sinceMs: 0, limit: 0 }),
+            ascIntents: reader.listOutboundIntents({ order: "asc" }).map(({ intentId, target }) => [intentId, target]),
+            descIntents: reader.listOutboundIntents({ order: "desc" }).map(({ intentId }) => intentId),
+            noIntents: reader.listOutboundIntents({ sinceMs: Number.MAX_SAFE_INTEGER }),
+          });
+        } finally { reader.close(); }
+      });
+      parentPort.postMessage({ meta, truncated });
+    })();
+  `, { eval: true, workerData: { filename, sessionId, sessionKey: ingress.sessionKey, live, after: large.observedAt } });
+  let finalMeta: unknown;
+  try {
+    const before = fs.readdirSync(dir).sort();
+    const worker = run(dbPath, true);
+    try {
+      const [initial] = await once(worker, "message");
+      assert.deepEqual(initial, {
+        meta: { rewriteGeneration: "0", maxSeq: large.seq, archived: false },
+        truncated: { status: "ok", rewriteGeneration: "0", cursor: `0:${large.seq}`, hasMore: false, events: [],
+          truncated: true, truncatedSeq: large.seq, truncatedEventId: large.eventId },
+      });
+      const next = db.appendEvent(sessionId, { kind: "assistant", role: "assistant", payload: { text: "after the oversized event" } });
+      db.recordOutboundIntent({ operationId: "intent", sessionId, runId: "run", medium: "fixture",
+        target: { channelId: "room", threadId: "thread" }, status: "failed", platformReceipt: { messageId: "external", error: "failed" } });
+      db.recordOutboundIntent({ operationId: "other-intent", sessionId, runId: "other", medium: "fixture",
+        target: { channelId: "other-room" }, status: "in_flight" });
+      const sqlite = new DatabaseSync(dbPath);
+      try {
+        sqlite.prepare("UPDATE outbound_intents SET updated_at = updated_at + 100, target_json = ? WHERE operation_id = 'other-intent'")
+          .run('{"channelId":null}');
+      } finally { sqlite.close(); }
+      worker.postMessage(null);
+      const [live] = await once(worker, "message");
+      assert.equal(live.session.sessionId, sessionId);
+      assert.deepEqual(live.byKey, live.session);
+      assert.deepEqual(live.sessions, [live.session]);
+      assert.deepEqual(live.branch.events.slice(1), [large, next]);
+      assert.deepEqual(live.meta, { rewriteGeneration: "0", maxSeq: next.seq, archived: false });
+      assert.deepEqual(live.events, [next]);
+      assert.deepEqual(live.delta.events, [next]);
+      assert.deepEqual(live.noIntents, []);
+      assert.deepEqual(live.ascIntents, [["intent", "room"], ["other-intent", ""]]);
+      assert.deepEqual(live.descIntents, ["other-intent", "intent"]);
+      const [{ createdAt, updatedAt, ...intent }] = live.intents;
+      assert.equal(live.intents.length, 1);
+      assert.deepEqual(intent, { intentId: "intent", runId: "run", sessionId, medium: "fixture",
+        target: "room", threadId: "thread", status: "failed", externalId: "external", error: "failed" });
+      assert.ok(createdAt > 0 && updatedAt >= createdAt);
+      assert.deepEqual(fs.readdirSync(dir).sort(), before);
+      const rewritten = db.appendEvent(sessionId, { parentEventId: large.parentEventId, kind: "assistant", role: "assistant", payload: { text: "rewritten" } });
+      finalMeta = { rewriteGeneration: "1", maxSeq: rewritten.seq, archived: false };
+    } finally { await worker.terminate(); }
+  } finally {
+    release();
+    db.close();
+  }
+  assert.deepEqual(fs.readdirSync(dir), ["ooda.db"]);
+  assert.deepEqual((await once(run(dbPath, false), "message"))[0], { meta: finalMeta });
+  assert.match((await once(run(path.join(dir, "missing.db"), false), "message"))[0].openError, /unable to open database/i);
+  assert.deepEqual(fs.readdirSync(dir), ["ooda.db"]);
 });
 
 test("a failure committing canonical output rolls back the Pi entry delta", (t) => {

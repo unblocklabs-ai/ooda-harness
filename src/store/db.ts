@@ -14,7 +14,7 @@ import type { ChildRunRecord, CronJobRecord, CronRunRecord, LedgerEntry, OodaCon
 import * as ledger from "./ledger.ts";
 import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
-import { childLedgerColumns, schema, sessionColumns } from "./schema.ts";
+import { childLedgerColumns, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
@@ -248,7 +248,10 @@ export class StateDb {
     };
     const pending = needsMigration();
     this.db.exec("PRAGMA journal_mode = WAL;");
-    if (!pending) return;
+    if (!pending) {
+      this.db.exec(outboundIntentIndexes);
+      return;
+    }
     const applySchema = () => {
       this.applySchema();
       this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);

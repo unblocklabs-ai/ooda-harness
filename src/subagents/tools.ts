@@ -76,6 +76,7 @@ export function createSubagentAndSessionTools(
     }), ({ objective, context, profile = "orchestrator", ...params }, ctx) => {
       const { runId, childSessionId, status } = subagents.spawn({
         ...params, profile, objective, task: context, parentSessionId: ctx.sessionId, principal: ctx.principal,
+        originPrincipal: ctx.originPrincipal,
         isOrchestrator: true, wakeOnComplete: true,
       });
       return result({ runId, childSessionId, status });
@@ -112,7 +113,9 @@ export function createSubagentAndSessionTools(
       backend: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
-      const { runId, childSessionId, status } = subagents.spawn({ ...params, parentSessionId: ctx.sessionId, principal: ctx.principal });
+      const { runId, childSessionId, status } = subagents.spawn({
+        ...params, parentSessionId: ctx.sessionId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
+      });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
     tool("subagents", "List, inspect, wait for, steer, or kill your child agents. Call wait directly, not in codemode. Omit runIds to wait for all active children.", Type.Object({
@@ -180,7 +183,8 @@ export function createSubagentAndSessionTools(
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
       // Never hold the calling turn open while the target's keyed queue drains.
-      void engine.runTurn({ sessionKey: session.sessionKey, lane: session.lane, prompt, principal: ctx.principal }).catch((err: unknown) => {
+      void engine.runTurn({ sessionKey: session.sessionKey, lane: session.lane, prompt,
+        principal: ctx.principal, originPrincipal: ctx.originPrincipal }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
       return result({ sessionId: session.sessionId, status: "queued" });

@@ -1,6 +1,5 @@
-import type { ChildRunInfo, ContextStrategy, RunnerTurnRequest as SdkRunnerTurnRequest, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
 export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
-import type { ThinkingLevel } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
 
@@ -48,6 +47,7 @@ export interface ChildRunTelemetry {
   lastTool: string | null;
   parentUserId?: string; // User on the spawning turn, not the conversation's peer.
   parentAccountId?: string | null;
+  originPrincipal?: Principal;
   wakeOnComplete?: boolean;
   unconsumedParentMessages?: string[];
 }

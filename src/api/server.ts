@@ -20,11 +20,12 @@ export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
   quiesce?(options?: { leaseMs?: number }): { ok: true; quiesced: true; leaseMs: number } | {
-    ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number; pendingIngress: number;
+    ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number; pendingIngress: number; activeRpcs: number;
   };
   unquiesce?(): { ok: true; quiesced: false };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
+  invokePluginRpc?(pluginId: string, method: string, params: unknown): Promise<{ result: unknown } | undefined>;
 }
 
 const ledgerResolutionInput = Type.Object({
@@ -46,6 +47,7 @@ type RequestContext = {
   url: URL;
   unix: boolean;
   id?: string;
+  rpcMethod?: string;
 };
 
 type Route = {
@@ -266,6 +268,7 @@ export class LocalApiServer {
       return this.statusProvider.unquiesce();
     } },
     "POST /v1/turns": { handle: (context) => this.runTurn(context) },
+    "POST /v1/plugins/:id/rpc/:method": { handle: (context) => this.callPluginRpc(context) },
     "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(serializeCronJob) },
     "GET /v1/cron/runs": { access: "unix", handle: ({ url }) => this.db.listCronRuns(url.searchParams.get("jobId") ?? undefined, queryLimit(url)) },
     "GET /v1/cron/:id/runs": { access: "unix", handle: ({ id, url }) =>
@@ -308,6 +311,35 @@ export class LocalApiServer {
     const cron = this.statusProvider.cron;
     if (!cron) throw new HttpError(404, "not_found");
     return cron;
+  }
+
+  private async callPluginRpc({ req, res, id, rpcMethod }: RequestContext): Promise<void> {
+    const sendError = (status: number, code: string, message: string) =>
+      this.sendJson(res, status, { ok: false, error: { code, message } });
+    try {
+      const pluginId = decodeRouteId(id, "plugin");
+      const method = decodeRouteId(rpcMethod, "RPC method");
+      const body = await this.readJsonBody(req);
+      if (!Object.hasOwn(body, "params") || Object.keys(body).length !== 1) {
+        throw new HttpError(400, 'Expected a JSON object with a "params" field');
+      }
+      const call = await this.statusProvider.invokePluginRpc?.(pluginId, method, body.params);
+      if (!call) {
+        sendError(404, "rpc_not_found", "Plugin or RPC method not found");
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, result: call.result ?? null });
+    } catch (err) {
+      if (err instanceof DaemonDrainingError) {
+        sendError(409, err.code, err.message);
+        return;
+      }
+      const clientError = err instanceof HttpError ? err.status === 400
+        : err instanceof Error && "status" in err && err.status === 400;
+      const code = err instanceof Error && "code" in err && typeof err.code === "string"
+        ? err.code : clientError ? "invalid_params" : "rpc_failed";
+      sendError(clientError ? 400 : 500, code, errorMessage(err));
+    }
   }
 
   private async runTurn({ req, res, unix }: RequestContext) {
@@ -361,13 +393,14 @@ export class LocalApiServer {
       }
       const cronRoute = /^\/v1\/cron\/([^/]+)\/(test|runs)$/.exec(url.pathname);
       const sessionId = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname)?.[1];
-      const id = cronRoute?.[1] ?? sessionId;
-      const pathname = cronRoute ? `/v1/cron/:id/${cronRoute[2]}`
+      const rpcRoute = /^\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/.exec(url.pathname);
+      const id = rpcRoute?.[1] ?? cronRoute?.[1] ?? sessionId;
+      const pathname = rpcRoute ? "/v1/plugins/:id/rpc/:method" : cronRoute ? `/v1/cron/:id/${cronRoute[2]}`
         : sessionId !== undefined ? "/v1/sessions/:id" : url.pathname;
       const route = this.routes[`${req.method} ${url.pathname}`] ?? this.routes[`${req.method} ${pathname}`];
       if (!unix && route?.access !== "public" && !this.isAuthorized(req)) throw new HttpError(401, "unauthorized");
       if (!route || (route.access === "unix" && !unix)) throw new HttpError(404, "not_found");
-      const result = await route.handle({ req, res, url, unix, id });
+      const result = await route.handle({ req, res, url, unix, id, rpcMethod: rpcRoute?.[2] });
       if (result !== undefined) this.sendJson(res, 200, result);
     } catch (err) {
       if (err instanceof DaemonDrainingError) {

@@ -515,6 +515,29 @@ test("a live CLI completion without a delivery handler remains pending", async (
   assert.deepEqual(f.db.listOrchestratorLedger({ unresolvedOnly: true }).map((entry) => [entry.runId, entry.wakeDelivered]), [[runId, false]]);
 });
 
+test("interrupted-run recovery wakes the parent with its saved origin and no user text", async (t) => {
+  const f = await fixture(t);
+  const originPrincipal = { ...f.ctx.principal, userId: "original-user", messageId: "102.0" };
+  const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
+    originPrincipal, task: "Continue work", isOrchestrator: true });
+  await f.subagents.settleSession(f.parent.sessionId);
+  f.db.upsertChildRun({ ...f.db.getChildRun(runId)!, status: "running", endedAt: null });
+  f.db.sweepInterruptedOnBoot();
+  const cleanTexts: Array<string | undefined> = [];
+  f.engine.registerWakeContributor({ id: "recovery-context", async contribute({ cleanUserText }) {
+    cleanTexts.push(cleanUserText);
+    return null;
+  } });
+  const restarted = new SubagentManager(f.cfg, f.db, f.engine, f.bus);
+  try { await restarted.recoverInterrupted(); }
+  finally { await restarted.dispose(); }
+  const wake = f.requests.at(-1);
+  assert.equal(wake?.sessionId, f.parent.sessionId);
+  assert.match(wake.prompt, /Internal orchestrator ledger reminder/);
+  assert.deepEqual(wake.originPrincipal, originPrincipal);
+  assert.deepEqual(cleanTexts, [""]);
+});
+
 test("two parked orchestrators make room for both depth-two workers", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.maxConcurrent = 2;

@@ -18,6 +18,7 @@ Delivery: Do not post full prose summaries directly into the user's thread—ret
 interface SpawnInput {
   parentSessionId: string;
   principal: Principal;
+  originPrincipal?: Principal;
   task: string;
   label?: string;
   profile?: string;
@@ -93,7 +94,29 @@ export class SubagentManager {
     this.engine = engine;
     this.bus = bus;
     this.ledger = new LedgerCoordinator({ cfg, db, engine, deliver, onCliWake,
-      liveRuns: () => this.work.values(), preview: (text) => this.preview(text) });
+      liveRuns: () => this.work.values(), preview: (text) => this.preview(text),
+      parentTurnOptions: (sessionId) => {
+        const parent = this.db.getChildRunBySession(sessionId);
+        if (!parent) return;
+        return {
+          ...this.profileTurnOptions(parent.telemetry?.profile ?? undefined, parent.telemetry?.isOrchestrator),
+          runner: parent.runner, model: parent.model ?? undefined, originPrincipal: parent.telemetry?.originPrincipal,
+        };
+      },
+    });
+  }
+
+  private profileTurnOptions(name?: string, isOrchestrator?: boolean) {
+    const profiles = this.cfg.subagents.profiles;
+    const profile = name && Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+    return {
+      provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
+      systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt : undefined),
+      bootstrapFiles: profile?.bootstrapFiles,
+      codemodeOverride: profile?.directTools === undefined ? profile?.codemode : { ...profile.codemode, directTools: profile.directTools },
+      codemodeScope: name,
+      allowedToolNames: profile?.toolsAllow, deniedToolNames: profile?.toolsDeny, timeoutSec: profile?.timeoutSec,
+    };
   }
 
   spawn(input: SpawnInput): ChildRunRecord {
@@ -107,7 +130,8 @@ export class SubagentManager {
     if (!task.trim()) throw new Error("task is required");
     const parent = this.bySession.get(input.parentSessionId);
     if (parent?.termination) throw new Error("Parent subagent is terminating");
-    const depth = (parent?.telemetry.depth ?? this.db.getChildRunBySession(input.parentSessionId)?.telemetry?.depth ?? 0) + 1;
+    const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(input.parentSessionId)?.telemetry;
+    const depth = (parentTelemetry?.depth ?? 0) + 1;
     if (settings.maxDepth > 0 && depth > settings.maxDepth) {
       throw new Error(`Subagent depth ${depth} exceeds maxDepth ${settings.maxDepth}`);
     }
@@ -130,11 +154,13 @@ export class SubagentManager {
     };
     const session = this.db.ensureSession({ sessionKey: `subagent:${runId}`, lane: "subagent", principal, title: label }, input.parentSessionId);
     const now = Date.now();
+    const originPrincipal = { ...(input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal) };
     const telemetry: ChildRunTelemetry = {
       depth, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
       lastActivityAt: now, progressNote: null, lastTool: null,
       ...(isOrchestrator && input.principal.userId && { parentUserId: input.principal.userId }),
       parentAccountId: input.principal.accountId ?? null,
+      originPrincipal,
       ...(input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
     const child: ChildRunRecord = {
@@ -144,15 +170,13 @@ export class SubagentManager {
       endedAt: null, resultText: null, error: null, telemetry: { ...telemetry },
     };
     const abort = new AbortController();
+    const profileOptions = this.profileTurnOptions(input.profile, isOrchestrator);
     const turn: ChildWork["turn"] = {
+      ...profileOptions,
       sessionKey: session.sessionKey, lane: "subagent", prompt: task, runner: backend, model: model ?? undefined,
-      provider: input.provider ?? profile?.provider, thinkingLevel: input.thinkingLevel ?? profile?.thinkingLevel,
-      systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt : undefined),
-      bootstrapFiles: profile?.bootstrapFiles,
-      codemodeOverride: profile?.directTools === undefined ? profile?.codemode : { ...profile.codemode, directTools: profile.directTools },
-      codemodeScope: input.profile,
-      allowedToolNames: profile?.toolsAllow, deniedToolNames: profile?.toolsDeny, timeoutSec: profile?.timeoutSec,
+      provider: input.provider ?? profileOptions.provider, thinkingLevel: input.thinkingLevel ?? profileOptions.thinkingLevel,
       parentSessionId: input.parentSessionId, title: label, principal, signal: abort.signal,
+      originPrincipal,
       parentMailbox: {
         peek: () => [...work.inbox],
         acknowledge: (messages) => {

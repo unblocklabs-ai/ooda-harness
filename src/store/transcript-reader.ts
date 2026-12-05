@@ -1,21 +1,27 @@
 import type { DatabaseSync } from "node:sqlite";
 import type {
   ActiveBranchSnapshot, CanonicalEvent, ConversationRecord,
-  OodaTranscriptReader as TranscriptContract, Principal, SessionRecord, TranscriptCommitEvent, TurnLane, VisibleDeltaPage,
+  OodaTranscriptReader as TranscriptContract, OutboundIntentRecord, Principal, SessionRecord, TranscriptCommitEvent, TurnLane, VisibleDeltaPage,
 } from "@unblocklabs/ooda-sdk";
 import type { HarnessEventBus } from "../core/events.ts";
 import { countChildStatuses, getChildRunBySession } from "./ledger.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit } from "./records.ts";
 
 export class OodaTranscriptReader implements TranscriptContract {
   readonly agentId: string;
+  readonly dbPath: string;
+  readonly readerModuleUrl = new URL(
+    import.meta.url.endsWith(".ts") ? "./public-transcript-reader.ts" : "./public-transcript-reader.js",
+    import.meta.url,
+  ).href;
   private readonly db: DatabaseSync;
   private readonly bus?: HarnessEventBus;
 
-  constructor(dbPath: string, agentId: string, bus?: HarnessEventBus) {
+  constructor(dbPath: string, agentId: string, bus?: HarnessEventBus, db = openReadOnly(dbPath)) {
     this.bus = bus;
     this.agentId = agentId;
-    this.db = openReadOnly(dbPath);
+    this.dbPath = dbPath;
+    this.db = db;
   }
 
   close(): void { this.db.close(); }
@@ -23,12 +29,16 @@ export class OodaTranscriptReader implements TranscriptContract {
   pluginView(): TranscriptContract {
     return {
       agentId: this.agentId,
+      dbPath: this.dbPath,
+      readerModuleUrl: this.readerModuleUrl,
       listSessions: (opts) => this.listSessions(opts),
       getSession: (id) => this.getSession(id),
       getSessionByKey: (key) => this.getSessionByKey(key),
       getConversation: (id) => this.getConversation(id),
       readActiveBranch: (id, opts) => this.readActiveBranch(id, opts),
       readVisibleDelta: (opts) => this.readVisibleDelta(opts),
+      eventsSince: (opts) => this.eventsSince(opts),
+      listOutboundIntents: (opts) => this.listOutboundIntents(opts),
       onCommitted: (listener) => this.onCommitted(listener),
     };
   }
@@ -59,6 +69,26 @@ export class OodaTranscriptReader implements TranscriptContract {
     finally { this.db.exec("ROLLBACK"); }
   }
 
+  private branchEventReader() {
+    const payload = this.db.prepare("SELECT * FROM events WHERE event_id = ?");
+    return (eventId: string) => {
+      const row = payload.get(eventId);
+      if (!row) throw new Error("Missing branch event in read snapshot");
+      return mapEvent(row);
+    };
+  }
+
+  getSessionMeta(sessionId: string) {
+    return this.snapshot(() => {
+      const session = this.getSession(sessionId);
+      return session && {
+        rewriteGeneration: session.rewriteGeneration,
+        maxSeq: this.leafSeq(session.activeLeafEventId),
+        archived: session.status === "archived",
+      };
+    });
+  }
+
   findActiveIngress(
     sessionId: string, prompt: string, principal: Principal, eventId?: string,
   ): CanonicalEvent | undefined {
@@ -87,10 +117,13 @@ export class OodaTranscriptReader implements TranscriptContract {
       const maxSeq = this.leafSeq(leaf);
       const start = opts.fromSeq ?? 0;
       const visible = opts.forContext ? VISIBLE : "";
-      const events = leaf === null ? [] : this.db.prepare(`${ACTIVE_BRANCH}
+      const rows = leaf === null ? [] : this.db.prepare(`${ACTIVE_BRANCH_CTE}
+        SELECT b.event_id FROM branch b JOIN events e USING (event_id)
         WHERE b.seq >= ?${visible} AND (? IS NULL OR e.kind != 'user' OR b.seq < ?)
         ORDER BY b.depth ${opts.tail ? "ASC" : "DESC"} LIMIT ?`)
-        .all(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, sqlLimit(opts.limit)).map(mapEvent);
+        .iterate(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, sqlLimit(opts.limit));
+      const readEvent = this.branchEventReader();
+      const events = Array.from(rows, ({ event_id }) => readEvent(String(event_id)));
       if (opts.tail) events.reverse();
       return { session, conversation, rewriteGeneration: session.rewriteGeneration, maxSeq, events };
     });
@@ -126,9 +159,8 @@ export class OodaTranscriptReader implements TranscriptContract {
     });
   }
 
-  readVisibleDelta(opts: {
-    sessionId: string; cursor?: string | null; maxMessages?: number; maxBytes?: number;
-  }): VisibleDeltaPage {
+  readVisibleDelta(opts: Parameters<TranscriptContract["readVisibleDelta"]>[0]): VisibleDeltaPage {
+    const unavailable: VisibleDeltaPage = { status: "unavailable", cursor: opts.cursor ?? null, hasMore: false, events: [] };
     try {
       return this.snapshot(() => {
         const session = this.getSession(opts.sessionId);
@@ -145,17 +177,27 @@ export class OodaTranscriptReader implements TranscriptContract {
         let bytes = 0;
         let hasMore = false;
         if (activeLeafEventId) {
-          const rows = this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq > ? ORDER BY b.depth DESC`)
+          const readEvent = this.branchEventReader();
+          const rows = this.db.prepare(`${ACTIVE_BRANCH_CTE}
+            SELECT b.event_id, b.seq, (e.kind IN ('user', 'assistant')${VISIBLE}) AS visible
+            FROM branch b JOIN events e USING (event_id) WHERE b.seq > ? ORDER BY b.depth DESC`)
             .iterate(opts.sessionId, activeLeafEventId, seq + 1, seq);
-          for (const row of rows) {
-            const event = mapEvent(row);
-            if ((event.kind === "user" || event.kind === "assistant") &&
-              !event.visibility.isHidden && !event.visibility.isSynthetic && !event.visibility.deliveryMirror) {
+          for (const { event_id, seq: eventSeq, visible } of rows) {
+            if (visible) {
+              if (maxMessages > 0 && events.length >= maxMessages) {
+                hasMore = true;
+                break;
+              }
+              const event = readEvent(String(event_id));
               const size = Buffer.byteLength(JSON.stringify(event));
-              if ((maxMessages > 0 && events.length >= maxMessages) || (maxBytes > 0 && bytes + size > maxBytes)) {
-                // Do not advance past an oversized event: callers can retry with a larger page.
+              if (maxBytes > 0 && bytes + size > maxBytes) {
                 if (events.length === 0) {
-                  return { status: "unavailable", rewriteGeneration, cursor: `${rewriteGeneration}:${seq}`, hasMore: true, events };
+                  if (opts.skipOversized !== true) return unavailable;
+                  return {
+                    status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${event.seq}`,
+                    hasMore: event.seq < this.leafSeq(activeLeafEventId), events, truncated: true,
+                    truncatedSeq: event.seq, truncatedEventId: event.eventId,
+                  };
                 }
                 hasMore = true;
                 break;
@@ -163,21 +205,49 @@ export class OodaTranscriptReader implements TranscriptContract {
               bytes += size;
               events.push(event);
             }
-            seq = event.seq;
+            seq = Number(eventSeq);
           }
         }
         return { status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${seq}`, hasMore, events };
       });
     } catch {
-      return { status: "unavailable", cursor: opts.cursor ?? null, hasMore: false, events: [] };
+      return unavailable;
     }
   }
 
-  eventsSince(opts: { afterObservedAt?: number; sessionId?: string; afterSeq?: number; limit?: number }): CanonicalEvent[] {
+  eventsSince(opts: Parameters<TranscriptContract["eventsSince"]>[0] & {
+    afterObservedAt?: number; afterSeq?: number;
+  }): CanonicalEvent[] {
     return this.db.prepare(`SELECT * FROM events
       WHERE (? IS NULL OR session_id = ?) AND observed_at > ? AND seq > ?
       ORDER BY observed_at LIMIT ?`)
-      .all(opts.sessionId ?? null, opts.sessionId ?? null, opts.afterObservedAt ?? -1, opts.afterSeq ?? 0, sqlLimit(opts.limit))
+      .all(opts.sessionId ?? null, opts.sessionId ?? null, opts.sinceObservedAt ?? opts.afterObservedAt ?? -1,
+        opts.afterSeq ?? 0, sqlLimit(opts.limit))
       .map(mapEvent);
+  }
+
+  listOutboundIntents({ runId, sessionId, sinceMs, limit, order }: NonNullable<Parameters<TranscriptContract["listOutboundIntents"]>[0]> = {}): OutboundIntentRecord[] {
+    const where: string[] = [];
+    const values: Array<string | number> = [];
+    if (runId != null) { where.push("run_id = ?"); values.push(runId); }
+    if (sessionId != null) { where.push("session_id = ?"); values.push(sessionId); }
+    if (sinceMs != null) { where.push("updated_at >= ?"); values.push(sinceMs); }
+    return this.db.prepare(`SELECT operation_id, run_id, session_id, medium, status, created_at, updated_at,
+      json_extract(target_json, '$.channelId') AS target,
+      json_extract(target_json, '$.threadId') AS thread_id,
+      coalesce(json_extract(platform_receipt_json, '$.externalId'), json_extract(platform_receipt_json, '$.messageId')) AS external_id,
+      json_extract(platform_receipt_json, '$.error') AS error_message
+      FROM outbound_intents
+      ${where.length ? "WHERE " + where.join(" AND ") : ""}
+      ORDER BY updated_at ${order === "asc" ? "ASC" : "DESC"}, operation_id LIMIT ?`)
+      .all(...values, sqlLimit(limit))
+      .map((row) => ({
+        intentId: String(row.operation_id), runId: String(row.run_id ?? ""), sessionId: String(row.session_id),
+        medium: String(row.medium), target: String(row.target ?? ""), status: String(row.status),
+        ...(typeof row.thread_id === "string" && { threadId: row.thread_id }),
+        ...(typeof row.external_id === "string" && { externalId: row.external_id }),
+        ...(typeof row.error_message === "string" && { error: row.error_message }),
+        createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+      }));
   }
 }

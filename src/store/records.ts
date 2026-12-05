@@ -9,13 +9,14 @@ export type Row = Record<string, SQLOutputValue>;
 export const sqlLimit = (n = 0): number => n > 0 ? n : -1;
 
 // Sequence is an append cursor; parent links define the selected history.
-export const ACTIVE_BRANCH = `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth) AS (
+export const ACTIVE_BRANCH_CTE = `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth) AS (
   SELECT event_id, parent_event_id, seq, 0 FROM events WHERE session_id = ? AND event_id = ?
   UNION ALL
   SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1
     FROM branch b JOIN events e ON e.event_id = b.parent_event_id
     WHERE e.seq < b.seq AND e.seq >= ?
-) SELECT e.* FROM branch b JOIN events e USING (event_id)`;
+)`;
+export const ACTIVE_BRANCH = `${ACTIVE_BRANCH_CTE} SELECT e.* FROM branch b JOIN events e USING (event_id)`;
 export const VISIBLE = `
   AND coalesce(json_extract(e.visibility_json, '$.isHidden'), 0) = 0
   AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0

@@ -92,7 +92,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
             && (target === ctx.sessionId || target === ctx.sessionKey)) {
             return denied("Cannot wait for a cron run targeting the current session");
           }
-          const run = await scheduler.runNow(job.id, ctx.principal);
+          const run = await scheduler.runNow(job.id, ctx.principal, ctx.originPrincipal);
           return result({ run }, run.status === "error");
         }
         const { scheduleKind, scheduleExpr, payloadKind, deliveryMode, deliveryChannel, deliveryMedium, deliveryThreadTs } = fields;

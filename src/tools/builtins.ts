@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { expandHome } from "../config.ts";
+import type { PluginSkillDir } from "../plugins/loader.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
 import { deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
@@ -24,27 +25,25 @@ function stopProcess(rec: ManagedProcess, graceMs: number, completed = false): P
   return rec.termination ??= terminateProcessGroup(rec.child, graceMs, completed);
 }
 
-function walkSkillFiles(dirs: string[]): Array<{ name: string; file: string; description: string }> {
-  const results: Array<{ name: string; file: string; description: string }> = [];
+function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[]) {
   const seen = new Set<string>();
-  for (const root of dirs) {
-    if (!fs.existsSync(root)) continue;
-    const entries = fs.readdirSync(root, { withFileTypes: true });
+  for (const { dir, packageRoot } of dirs) {
+    if (!fs.existsSync(dir)) continue;
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name, "en"));
     for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      const skillFile = path.join(root, entry.name, "SKILL.md");
-      if (!fs.existsSync(skillFile) || seen.has(entry.name)) continue;
+      if (!entry.isDirectory() || seen.has(entry.name)) continue;
+      const file = path.join(dir, entry.name, "SKILL.md");
+      if (!fs.existsSync(file)) continue;
+      const resolved = fs.realpathSync(file);
+      if (packageRoot) {
+        const rel = path.relative(packageRoot, resolved);
+        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue;
+      }
+      if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isFile()) continue;
       seen.add(entry.name);
-      const head = fs.readFileSync(skillFile, "utf8").slice(0, 1200);
-      const descMatch = head.match(/^description:\s*(.+)$/m);
-      results.push({
-        name: entry.name,
-        file: skillFile,
-        description: descMatch ? descMatch[1].trim() : "",
-      });
+      yield { name: entry.name, file, resolved };
     }
   }
-  return results;
 }
 
 export class ProcessManager {
@@ -232,7 +231,8 @@ function readableHtml(html: string): string {
     .replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): HarnessTool[] {
+export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, pluginSkillDirs: readonly PluginSkillDir[] = []): HarnessTool[] {
+  const skillFiles = () => walkSkillFiles([...cfg.agent.skillsDirs.map((dir) => ({ dir })), ...pluginSkillDirs]);
   const webFetchTool: HarnessTool = {
     name: "web_fetch",
     label: "Web Fetch",
@@ -341,7 +341,10 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
     parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
       const q = String(params.query ?? "").toLowerCase().trim();
-      const all = walkSkillFiles(cfg.agent.skillsDirs);
+      const all = Array.from(skillFiles(), ({ name, file, resolved }) => {
+        const head = fs.readFileSync(resolved, "utf8").slice(0, 1200);
+        return { name, file, description: head.match(/^description:\s*(.+)$/m)?.[1].trim() ?? "" };
+      });
       const filtered = q
         ? all.filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
         : all;
@@ -358,13 +361,14 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager): 
     parameters: { type: "object", required: ["name"], properties: { name: { type: "string" } } },
     async execute(params) {
       const target = String(params.name ?? "").trim();
-      const found = walkSkillFiles(cfg.agent.skillsDirs).find((s) => s.name === target);
-      if (!found) {
-        return { content: [{ type: "text", text: `Skill not found: ${target}` }], isError: true };
+      for (const { name, resolved } of skillFiles()) {
+        if (name !== target) continue;
+        return {
+          content: [{ type: "text", text: fs.readFileSync(resolved, "utf8") }],
+          details: { skillName: name, skillPath: resolved },
+        };
       }
-      return {
-        content: [{ type: "text", text: fs.readFileSync(found.file, "utf8") }],
-      };
+      return { content: [{ type: "text", text: `Skill not found: ${target}` }], isError: true };
     },
   };
 

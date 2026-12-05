@@ -2,7 +2,7 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { assertCompatibleSdkVersion } from "@unblocklabs/ooda-sdk";
+import { assertCompatibleSdkVersion, OODA_PLUGIN_API_MINOR } from "@unblocklabs/ooda-sdk";
 import type { OodaPluginApi, OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
 import type { PluginConfig } from "../types.ts";
@@ -21,6 +21,43 @@ function checkManifest(value: unknown, id: string): asserts value is OodaPluginM
       typeof value.entry !== "string" || !value.entry) throw new Error(`Invalid OODA plugin manifest: ${id}`);
   if (value.id !== id) throw new Error(`Plugin id mismatch: expected ${id}, got ${value.id}`);
   assertCompatibleSdkVersion({ id: value.id, version: value.version, sdkApiVersion: value.sdkApiVersion });
+  const { minSdkMinor, skills } = value;
+  if (minSdkMinor !== undefined) {
+    if (typeof minSdkMinor !== "number" || !Number.isSafeInteger(minSdkMinor) || minSdkMinor < 0) {
+      throw new Error(`Invalid minSdkMinor for plugin "${id}": expected a non-negative integer`);
+    }
+    if (minSdkMinor > OODA_PLUGIN_API_MINOR) throw new Error(
+      `Plugin "${id}" requires OODA SDK minor ${minSdkMinor}, but this host provides minor ${OODA_PLUGIN_API_MINOR}. ` +
+      "Upgrade ooda-core or pin a compatible plugin release.",
+    );
+  }
+  if (skills !== undefined && (!Array.isArray(skills) ||
+      skills.some((dir) => typeof dir !== "string" || !dir.trim() || isAbsolute(dir)))) {
+    throw new Error(`Invalid skills for plugin "${id}": expected relative directory paths`);
+  }
+}
+
+function isOutside(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
+}
+
+export type PluginSkillDir = { dir: string; packageRoot: string };
+
+function resolveSkillDirs(dir: string, manifest: OodaPluginManifest): PluginSkillDir[] {
+  if (!manifest.skills?.length) return [];
+  const root = realpathSync(dir);
+  return manifest.skills.map((skillDir) => {
+    const entry = resolve(root, skillDir);
+    const escaped = () => new Error(`Plugin "${manifest.id}" skills directory must be inside its package: ${skillDir}`);
+    if (isOutside(root, entry)) throw escaped();
+    if (!statSync(entry, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`Plugin "${manifest.id}" skills directory not found: ${skillDir}`);
+    }
+    const resolved = realpathSync(entry);
+    if (isOutside(root, resolved)) throw escaped();
+    return { dir: resolved, packageRoot: root };
+  });
 }
 
 function declaresPlugin(dir: string, specifier: string): boolean {
@@ -81,7 +118,7 @@ function findPackage(specifier: string, baseDir: string): string {
   throw new Error(`Plugin package not installed: ${specifier}`);
 }
 
-type PluginInspection = { id: string; package: string; dir: string; manifest: OodaPluginManifest };
+type PluginInspection = { id: string; package: string; dir: string; manifest: OodaPluginManifest; skillDirs: PluginSkillDir[] };
 
 export function readPluginManifest(dir: string, expectedId?: string): OodaPluginManifest {
   const manifestPath = join(dir, "ooda.plugin.json");
@@ -101,9 +138,9 @@ async function resolvePlugin(config: PluginConfig, baseDir: string) {
   const directory = statSync(target).isDirectory();
   const dir = directory ? target : dirname(target);
   const manifest = readPluginManifest(dir, config.id);
+  const skillDirs = resolveSkillDirs(dir, manifest);
   const entry = resolve(dir, manifest.entry);
-  const rel = relative(dir, entry);
-  if (rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+  if (isOutside(dir, entry)) {
     throw new Error(`Plugin entry must be inside its package: ${config.id}`);
   }
   if (![".js", ".mjs", ".cjs"].includes(extname(entry))) throw new Error(`Plugin entry must be compiled JavaScript: ${entry}`);
@@ -116,7 +153,7 @@ async function resolvePlugin(config: PluginConfig, baseDir: string) {
       throw new Error(`Plugin manifest version mismatch: ${config.id}`);
     }
   }
-  const inspection: PluginInspection = { id: config.id, package: config.package, dir, manifest };
+  const inspection: PluginInspection = { id: config.id, package: config.package, dir, manifest, skillDirs };
   const register = definition.register as (api: OodaPluginApi) => unknown;
   return { inspection, register: register.bind(definition) };
 }

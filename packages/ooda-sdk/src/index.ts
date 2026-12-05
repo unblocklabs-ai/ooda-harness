@@ -9,8 +9,10 @@
  * - 3 hook primitives: WakeContributor, ObservationSink, and committed EventLog cursors.
  */
 
-export const SDK_API_VERSION = 1 as const;
-export const SDK_MINOR_VERSION = 3 as const;
+export const OODA_PLUGIN_API_VERSION = 1;
+export const OODA_PLUGIN_API_MINOR = 4;
+export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
+export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 
 export const SILENT_SENTINELS = { NO_REPLY: "NO_REPLY", HEARTBEAT_OK: "HEARTBEAT_OK" } as const;
 
@@ -127,6 +129,8 @@ export interface ToolExecutionResult {
   isError?: boolean;
 }
 
+export type ToolResult = ToolExecutionResult;
+
 export interface ToolCallContext {
   agentId: string;
   sessionId: string;
@@ -138,6 +142,8 @@ export interface ToolCallContext {
   readonly isCodemodeNested?: boolean;
   lane: TurnLane;
   principal: Principal;
+  /** Attribution only; tool permissions use principal. */
+  originPrincipal?: Principal;
   workspace: string;
   signal?: AbortSignal;
 }
@@ -227,6 +233,24 @@ export interface CanonicalEvent {
   idempotencyKey: string | null;
 }
 
+export type TranscriptEventRecord = CanonicalEvent;
+
+/** Read-only projection of the durable outbound intent and its receipt. */
+export interface OutboundIntentRecord {
+  readonly intentId: string;
+  /** Empty when the intent was recorded without a run ID. */
+  readonly runId: string;
+  readonly sessionId: string;
+  readonly medium: string;
+  readonly target: string;
+  readonly threadId?: string;
+  readonly status: string;
+  readonly externalId?: string;
+  readonly error?: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
 export interface ActiveBranchSnapshot {
   session: SessionRecord;
   conversation: ConversationRecord;
@@ -242,6 +266,10 @@ export interface VisibleDeltaPage {
   cursor: string | null;
   hasMore: boolean;
   events: CanonicalEvent[];
+  /** The cursor advanced past an event larger than maxBytes; readBranch can retrieve it in full. */
+  truncated?: boolean;
+  truncatedSeq?: number;
+  truncatedEventId?: string;
 }
 
 export interface TranscriptCommitEvent {
@@ -261,6 +289,8 @@ export interface TranscriptCommitEvent {
  */
 export interface OodaTranscriptReader {
   readonly agentId: string;
+  readonly dbPath: string;
+  readonly readerModuleUrl: string;
   listSessions(opts?: { limit?: number; lane?: TurnLane; medium?: string }): SessionRecord[];
   getSession(sessionId: string): SessionRecord | null;
   getSessionByKey(sessionKey: string): SessionRecord | null;
@@ -271,9 +301,21 @@ export interface OodaTranscriptReader {
     cursor?: string | null;
     maxMessages?: number;
     maxBytes?: number;
+    /** Advance past a single event that cannot fit even on an empty page. Defaults to false. */
+    skipOversized?: boolean;
   }): VisibleDeltaPage;
+  eventsSince(opts: { sinceObservedAt?: number; limit?: number; sessionId?: string }): TranscriptEventRecord[];
+  listOutboundIntents(opts?: { runId?: string; sessionId?: string; sinceMs?: number; limit?: number; order?: "asc" | "desc" }): OutboundIntentRecord[];
   /** Subscribe to a lossy post-commit wake hint. The cursor remains the source of truth. */
   onCommitted(listener: (ev: TranscriptCommitEvent) => void | Promise<void>): () => void;
+}
+
+/** Read-only connection opened by a plugin worker via readerModuleUrl. */
+export interface PublicOodaTranscriptReader extends Pick<OodaTranscriptReader,
+  "listSessions" | "getSession" | "getSessionByKey" | "readVisibleDelta" | "eventsSince" | "listOutboundIntents"> {
+  readBranch: OodaTranscriptReader["readActiveBranch"];
+  getSessionMeta(sessionId: string): { rewriteGeneration: string; maxSeq: number; archived: boolean } | null;
+  close(): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -318,6 +360,7 @@ export interface RunnerTurnRequest {
   prompt: string;
   images?: InboundImage[];
   principal: Principal;
+  originPrincipal?: Principal;
   provider?: string;
   model?: string;
   thinkingLevel?: ThinkingLevel;
@@ -401,6 +444,11 @@ export interface WakeContext {
   contextStrategy: ContextStrategy;
   prompt: string;
   principal: Principal;
+  ingressEventId?: string;
+  cleanUserText?: string;
+  allowedToolNames?: string[];
+  /** Root ancestor for attribution, not permission checks. */
+  originPrincipal?: Principal;
   recentEvents: CanonicalEvent[];
   deadlineMs: number;
   signal?: AbortSignal;
@@ -563,6 +611,8 @@ export interface DispatchAcceptedTurnInput {
   ingressEventId?: string;
   sessionKey: string;
   prompt: string;
+  /** Human-visible user text before the medium hydrates history. */
+  cleanUserText?: string;
   images?: InboundImage[];
   principal: Principal;
   lane?: TurnLane;
@@ -630,13 +680,17 @@ export interface OodaPluginManifest {
   name: string;
   version: string;
   sdkApiVersion: number;
+  minSdkMinor?: number;
   entry: string;
+  skills?: string[];
 }
 
 export interface OodaHostContext {
   readonly sdkApiVersion: number;
   readonly sdkMinorVersion: number;
   readonly agentId: string;
+  readonly agent: string;
+  readonly configPath: string;
   readonly agentName: string;
   readonly workspace: string;
   readonly stateDir: string;
@@ -652,6 +706,11 @@ export interface OodaHostContext {
   readonly logger: OodaLogger;
   readonly transcripts: OodaTranscriptReader;
   readonly children: ChildLifecycleEvents;
+
+  registerCapability<T = unknown>(name: string, impl: T): void;
+  capability<T = unknown>(name: string): T | undefined;
+  /** Handlers may use the second argument to cancel their work on daemon shutdown. */
+  registerRpc(method: string, handler: (params: unknown, ctx: { signal: AbortSignal }) => Promise<unknown> | unknown): void;
 
   /**
    * Atomically dedupe & commit an inbound message into canonical SQLite events
@@ -700,6 +759,8 @@ export interface OodaHostContext {
   onEphemeralSessionEnded?(listener: (ev: EphemeralSessionEndedEvent) => void | Promise<void>): () => void;
 
 }
+
+export type OodaHost = OodaHostContext;
 
 export interface ToolResultTransformInput {
   toolName: string;

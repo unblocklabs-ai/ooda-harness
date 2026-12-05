@@ -20,6 +20,7 @@ type TurnOverrides = {
   systemPromptAddition?: string;
   allowedToolNames?: string[];
   deniedToolNames?: string[];
+  originPrincipal?: Principal;
   codemodeOverride?: RunnerTurnRequest["codemodeOverride"];
   codemodeScope?: string;
   signal?: AbortSignal;
@@ -28,7 +29,7 @@ type TurnOverrides = {
   bootstrapFiles?: ProfileBootstrapFile[];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
-  Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent"> & TurnOverrides & {
+  Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent" | "cleanUserText"> & TurnOverrides & {
   parentSessionId?: string;
   expectedSessionId?: string;
   jobId?: string;
@@ -61,7 +62,12 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
     });
     return await Promise.race([
       cancelled,
-      Promise.resolve().then(() => signal.aborted ? null : contributor.contribute({ ...ctx, deadlineMs, signal })),
+      Promise.resolve().then(() => signal.aborted ? null : contributor.contribute({
+        ...ctx, deadlineMs, signal, principal: { ...ctx.principal },
+        recentEvents: ctx.recentEvents.map((event) => ({ ...event })),
+        originPrincipal: ctx.originPrincipal && { ...ctx.originPrincipal },
+        allowedToolNames: ctx.allowedToolNames && [...ctx.allowedToolNames],
+      })),
     ]);
   } catch (err) {
     console.warn(`[wake:${contributor.id}]`, err);
@@ -145,8 +151,10 @@ export class OodaEngine {
         throw new Error("Target session is no longer active");
       }
       const prompt = input.parentMailbox?.appendToPrompt(input.prompt) ?? input.prompt;
-      const receipt = this.db.commitIngress({ ...input, prompt, eventKey: randomUUID() }, input.parentSessionId, this.cfg);
-      const turn = { ...input, prompt, sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
+      const receipt = this.db.commitIngress({ ...input, prompt, displayText: input.displayText ?? input.prompt,
+        eventKey: randomUUID() }, input.parentSessionId, this.cfg);
+      const turn = { ...input, prompt,
+        sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
       if (!ingress) throw new Error("Committed ingress event not found on active branch");
       return this.execute(turn, ingress, input.jobId);
@@ -248,6 +256,7 @@ export class OodaEngine {
     const stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
     const context: ToolCallContext = {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
+      ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
     };
     const active: ActiveRun = { runner, startedAt: started, lastActivityAt: started, abort, context, allowedToolNames, toolCalled: false };
     this.active.set(sessionId, active);
@@ -299,7 +308,10 @@ export class OodaEngine {
       const recentEvents = snapshot.events;
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt, principal: { ...principal }, recentEvents, deadlineMs: 0, signal,
+        prompt, principal, recentEvents, deadlineMs: 0, signal,
+        ingressEventId: ingress.eventId, cleanUserText: input.cleanUserText ?? (ingress.visibility.isSynthetic ? ""
+          : ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "")),
+        allowedToolNames, originPrincipal: input.originPrincipal,
       };
       const contributions = await Promise.all([...this.contributors.values()]
         .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
@@ -315,6 +327,7 @@ export class OodaEngine {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt: input.parentMailbox?.appendToPrompt(prompt) ?? prompt,
         parentMailbox: input.parentMailbox, images: input.images, principal: { ...principal },
+        ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
         provider: input.provider ?? cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
@@ -410,7 +423,11 @@ export class OodaEngine {
     const runSignal = signal ? AbortSignal.any([turnSignal, signal]) : turnSignal;
     runSignal.throwIfAborted();
     active.toolCalled = true;
-    return this.tools.execute(name, params, { ...active.context, principal: { ...active.context.principal }, toolCallId, signal: runSignal });
+    const { originPrincipal } = active.context;
+    return this.tools.execute(name, params, {
+      ...active.context, principal: { ...active.context.principal }, toolCallId, signal: runSignal,
+      ...(originPrincipal && { originPrincipal: { ...originPrincipal } }),
+    });
   }
 
   isRunning(sessionId: string): boolean {
