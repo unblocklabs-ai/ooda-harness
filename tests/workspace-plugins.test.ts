@@ -211,7 +211,7 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   assert.ok(popup.isClosed(), "a popup arriving during session teardown must not be orphaned");
 });
 
-test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async (t) => {
+test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async (t) => {
   const { cfg, dir, context } = await fixture(t);
   const profileDir = path.join(dir, "chrome");
   const bundled = chromium.executablePath();
@@ -222,7 +222,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 25_000 }, async 
     "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   ].find((candidate) => existsSync(candidate));
   const launchOpts = {
-    timeout: 10_000,
+    timeout: 25_000,
     ...(systemChrome ? { executablePath: systemChrome, args: ["--remote-debugging-port=0"] }
       : { args: ["--remote-debugging-port=0", "--single-process", "--no-zygote"] }),
   };

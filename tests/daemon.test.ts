@@ -184,6 +184,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             req.onEvent?.({ type: 'tool_end', toolCallId: 'tool-call', toolName: 'example', isError: false,
               durationMs: 1, summary: 'private-tool-output' });
             if (req.prompt === 'slow CLI request' || req.prompt === 'disconnect probe') {
+              if (req.prompt === 'disconnect probe') state.disconnectStarted = true;
               await new Promise(resolve => {
                 const done = () => { clearTimeout(timer); req.signal.removeEventListener('abort', done); resolve(); };
                 const timer = setTimeout(done, 1000);
@@ -348,9 +349,17 @@ test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t)
   });
   const watchdog = AbortSignal.timeout(5000);
   let session = daemon.db.getSessionByKey("api:disconnect");
-  while (!session || !daemon.engine.isRunning(session.sessionId)) {
+  let started = false;
+  while (!session || !started) {
     await delay(5, undefined, { signal: watchdog });
     session = daemon.db.getSessionByKey("api:disconnect");
+    if (session) {
+      const probe = await daemon.tools.execute("fixture_capture", {}, {
+        sessionId: session.sessionId, sessionKey: session.sessionKey, conversationId: session.conversationId,
+        agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, lane: "api", runId: "capture-started",
+      });
+      started = probe.details?.disconnectStarted === true;
+    }
   }
   disconnected.abort();
   await assert.rejects(request, { name: "AbortError" });
