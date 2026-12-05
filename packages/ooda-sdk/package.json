@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-sdk",
-  "version": "0.2.0",
+  "version": "0.0.1",
   "description": "Stable plugin SDK contract for OODA Pi fleet harness",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,12 +11,27 @@
       "import": "./dist/index.js"
     }
   },
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "engines": {
     "node": ">=22.19.0"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unblocklabs-ai/ooda-harness.git",
+    "directory": "packages/ooda-sdk"
+  },
+  "homepage": "https://github.com/unblocklabs-ai/ooda-harness#readme",
+  "bugs": {
+    "url": "https://github.com/unblocklabs-ai/ooda-harness/issues"
   }
 }

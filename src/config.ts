@@ -116,7 +116,7 @@ export function defaultConfig(): OodaConfig {
         directTools: [...codemodeDirectTools] },
       providers: {
         "codex-lb": {
-          baseUrl: process.env.CODEX_LB_BASE_URL || "http://192.168.1.27:2455/backend-api/codex",
+          baseUrl: process.env.CODEX_LB_BASE_URL || "http://127.0.0.1:2455/backend-api/codex",
           api: "openai-responses",
           apiKey: "${CODEX_LB_API_KEY}",
           authHeader: true,

@@ -1,13 +1,43 @@
 {
   "name": "@unblocklabs/ooda-browser",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "exports": { ".": "./dist/index.js", "./ooda.plugin.json": "./ooda.plugin.json" },
-  "files": ["dist", "ooda.plugin.json"],
-  "engines": { "node": ">=22.19.0" },
-  "scripts": { "build": "tsc -p tsconfig.json", "typecheck": "tsc -p tsconfig.json --noEmit" },
-  "dependencies": { "@unblocklabs/ooda-sdk": "0.2.0", "playwright-core": "^1.65.0", "ws": "^8.23.1" },
-  "devDependencies": { "@types/ws": "^8.18.2" }
+  "exports": {
+    ".": "./dist/index.js",
+    "./ooda.plugin.json": "./ooda.plugin.json"
+  },
+  "files": [
+    "dist",
+    "ooda.plugin.json"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@unblocklabs/ooda-sdk": "0.0.1",
+    "playwright-core": "^1.65.0",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unblocklabs-ai/ooda-harness.git",
+    "directory": "packages/ooda-browser"
+  },
+  "homepage": "https://github.com/unblocklabs-ai/ooda-harness#readme",
+  "bugs": {
+    "url": "https://github.com/unblocklabs-ai/ooda-harness/issues"
+  }
 }
