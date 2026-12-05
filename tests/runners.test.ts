@@ -297,7 +297,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   while (Date.now() < deadline) {
     try {
       interrupted = await readFile(join(dir, "claude-interrupted"), "utf8");
-      break;
+      if (interrupted) break;
     } catch {
       await new Promise((r) => setTimeout(r, 20));
     }
