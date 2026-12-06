@@ -540,9 +540,12 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
         finally { await headless.close(); }
       }
       const chromeBin = executable.replaceAll("'", "'\\''");
+      const extraFlags = systemChrome
+        ? "--disable-breakpad --no-sandbox"
+        : "--disable-breakpad --no-sandbox --single-process --no-zygote";
       const executablePath = path.join(dir, "test-chrome.sh");
       await writeFile(executablePath,
-        `#!/bin/sh\nexec '${chromeBin}' --disable-breakpad --no-sandbox --single-process --no-zygote "$@"\n`, { mode: 0o700 });
+        `#!/bin/sh\nexec '${chromeBin}' ${extraFlags} "$@"\n`, { mode: 0o700 });
       const stateDir = path.join(dir, "owned-browser");
       await mkdir(stateDir);
       const manager = new BrowserManager({ executablePath, headless: true, settleTimeoutMs: 75, profiles: {

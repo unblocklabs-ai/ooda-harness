@@ -303,6 +303,7 @@ async function attachCDP(url: string, artifactsDir: string | undefined, signal: 
 interface Launch {
   child: ChildProcess;
   exited: Promise<void>;
+  announced: Promise<void>;
   done: boolean;
   error?: Error;
   endpoint?: string;
@@ -310,16 +311,21 @@ interface Launch {
 
 function launchChrome(executable: string, args: string[]): Launch {
   const child = spawn(executable, [...args, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-  const launch: Launch = { child, exited: Promise.resolve(), done: false };
+  let resolveAnnounced!: () => void;
+  const announced = new Promise<void>((resolve) => { resolveAnnounced = resolve; });
+  const launch: Launch = { child, exited: Promise.resolve(), announced, done: false };
   createInterface({ input: child.stderr }).on("line", (line) => {
     // Chrome emits this only after binding its own DevTools socket. A PID or a
     // successful port probe alone cannot distinguish a child from an incumbent.
     const endpoint = /^DevTools listening on (ws:\/\/\S+)$/.exec(line)?.[1];
-    if (endpoint) launch.endpoint = endpoint;
+    if (endpoint) {
+      launch.endpoint = endpoint;
+      resolveAnnounced();
+    }
   });
   launch.exited = new Promise((resolve) => {
     child.once("error", (error) => { launch.error = error; });
-    child.once("close", () => { launch.done = true; resolve(); });
+    child.once("close", () => { launch.done = true; resolveAnnounced(); resolve(); });
   });
   return launch;
 }
@@ -701,8 +707,23 @@ export class BrowserManager {
     signal.throwIfAborted();
     if (!profile.launchLocal) return external;
     let launch = slot.child;
-    const attachment = (url: string): { url: string; ownership: Ownership } =>
-      launch && !launch.done && launch.endpoint === url ? { url, ownership: { kind: "provenChild", child: launch } } : external;
+    const attachment = async (url: string): Promise<{ url: string; ownership: Ownership }> => {
+      if (launch && !launch.done && !launch.endpoint) {
+        // Chrome prints "DevTools listening on ..." right after binding its socket;
+        // let a racing stderr line arrive before falling back to external ownership.
+        const settle = new AbortController();
+        try {
+          await Promise.race([
+            launch.announced,
+            delay(100, undefined, { ref: false, signal: AbortSignal.any([signal, settle.signal]) })
+              .catch((error) => { if (!settle.signal.aborted) throw error; }),
+          ]);
+        } finally {
+          settle.abort();
+        }
+      }
+      return launch && !launch.done && launch.endpoint === url ? { url, ownership: { kind: "provenChild", child: launch } } : external;
+    };
     const incumbent = await endpointReady(profile.cdpUrl, signal);
     if (incumbent) return attachment(incumbent);
     if (!launch) {
