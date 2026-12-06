@@ -78,6 +78,42 @@ test("ingress is durable and deduped across connections; a rolled-back claim can
   assert.deepEqual(db.listPendingIngress("unrelated"), []);
 });
 
+test("branch rewrites and archival retire only the ingress that can no longer run", (t) => {
+  const { db } = fixture(t);
+  const first = db.commitIngress(ingress);
+  const detached = db.commitIngress({ ...ingress, eventKey: "detached" });
+  const sibling = db.commitIngress({ ...ingress, eventKey: "other-session", sessionKey: "other-session" });
+  assert.ok(first.eventId && detached.eventId && sibling.eventId);
+  const pending = () => db.listPendingIngress(ingress.principal.medium).map(({ eventId }) => eventId).sort();
+  db.setActiveLeaf(first.sessionId, first.eventId);
+  assert.deepEqual(pending(), [first.eventId, sibling.eventId].sort());
+  assert.equal(db.claimIngressDispatch(detached.eventId, "late-replay"), false);
+
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  sql.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(first.sessionId);
+  assert.deepEqual(pending(), [sibling.eventId]);
+  assert.equal(db.claimIngressDispatch(first.eventId, "archive-replay"), false);
+  const replacement = db.commitIngress({ ...ingress, eventKey: "new-session" });
+  assert.notEqual(replacement.sessionId, first.sessionId);
+  assert.deepEqual(pending(), [replacement.eventId, sibling.eventId].sort());
+});
+
+test("reopening after a legacy branch rewrite retires detached queued ingress even with the archive trigger installed", (t) => {
+  const { db } = fixture(t);
+  const first = db.commitIngress(ingress);
+  const detached = db.commitIngress({ ...ingress, eventKey: "detached-by-old-writer" });
+  const old = new DatabaseSync(db.dbPath);
+  try {
+    old.prepare("UPDATE sessions SET active_leaf_event_id = ? WHERE session_id = ?").run(first.eventId!, first.sessionId);
+  } finally { old.close(); }
+  const reopened = new StateDb(db.dbPath);
+  try {
+    assert.deepEqual(reopened.listPendingIngress(ingress.principal.medium).map(({ eventId }) => eventId), [first.eventId]);
+    assert.equal(reopened.claimIngressDispatch(detached.eventId!, "late-replay"), false);
+  } finally { reopened.close(); }
+});
+
 test("visible cursors page the selected branch, skip hidden events and reset after a rewrite", (t) => {
   const { db, reader } = fixture(t);
   const receipt = db.commitIngress(ingress);
@@ -163,6 +199,95 @@ test("public outbound intents expose the receipt action when present", (t) => {
     assert.ok(legacy);
     assert.equal(Object.hasOwn(legacy, "action"), false);
   } finally { reader.close(); }
+});
+
+test("outbound metadata backfill cannot resurrect a deleted post or reassign its owner", (t) => {
+  const { db, reader } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { sessionId } = db.commitIngress(ingress);
+  const other = db.commitIngress({ ...ingress, eventKey: "delete", sessionKey: "moderation" });
+  const target = { channelId: "C123", threadId: "root", accountId: "work" };
+  const post = { operationId: "post", sessionId, medium: "slack", target, status: "committed" as const,
+    platformReceipt: { action: "post", messageId: "message" } };
+  db.recordOutboundIntent(post);
+  t.mock.timers.tick(1);
+  db.recordOutboundIntent({ operationId: "delete", sessionId: other.sessionId, medium: "slack", status: "committed",
+    target: { channelId: "C123", accountId: "work" }, platformReceipt: { action: "delete", externalId: "message" } });
+  t.mock.timers.tick(1);
+  db.recordOutboundIntent({ ...post, runId: "answer", platformReceipt: { ...post.platformReceipt, note: "backfilled" } });
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  db.recordOutboundIntent({ ...post, platformReceipt: { error: "metadata only" } });
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  const [intent] = reader.listOutboundIntents({ runId: "answer", sinceMs: Date.now() - 1 });
+  assert.equal(intent?.updatedAt, Date.now(), "metadata updates must remain visible to transcript readers");
+  assert.equal(intent?.error, "metadata only");
+  for (const key of ["channelId", "threadId", "accountId"] as const) {
+    assert.throws(() => db.recordOutboundIntent({ ...post, target: { ...target, [key]: "different" } }), /conflicting/);
+  }
+  assert.throws(() => db.recordOutboundIntent({ ...post, runId: "unrelated-run" }), /conflicting/);
+});
+
+test("same-tick outbound effects compare commit order, not intent insertion order", (t) => {
+  const { db } = fixture(t);
+  t.mock.timers.enable({ apis: ["Date"] });
+  const { sessionId } = db.commitIngress(ingress);
+  const target = { channelId: "C123" };
+  const effect = (action: "post" | "delete", status: "in_flight" | "committed") => db.recordOutboundIntent({
+    operationId: action, sessionId, runId: "answer", medium: "slack", target, status,
+    platformReceipt: status === "committed" ? { action, messageId: "message" } : undefined,
+  });
+  effect("delete", "in_flight");
+  effect("post", "in_flight");
+  effect("post", "committed");
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), true);
+  effect("delete", "committed");
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  db.recordOutboundIntent({ operationId: "repost", sessionId, runId: "answer", medium: "slack", target,
+    status: "committed", platformReceipt: { messageId: "message" } });
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), true);
+});
+
+test("legacy outbound metadata timestamps cannot certify a deleted post on upgrade or reopen", (t) => {
+  const { db } = fixture(t);
+  const { sessionId } = db.commitIngress(ingress);
+  const target = { channelId: "C123" };
+  const old = new DatabaseSync(db.dbPath);
+  try {
+    old.exec("DROP INDEX idx_outbound_intents_committed_at; ALTER TABLE outbound_intents DROP COLUMN committed_at");
+    const write = old.prepare(`INSERT INTO outbound_intents
+      (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at)
+      VALUES (?, ?, 'answer', 'slack', ?, 'committed', ?, ?, ?)`);
+    write.run("post", sessionId, JSON.stringify(target), '{"action":"post","messageId":"message"}', 1, 3);
+    write.run("delete", sessionId, JSON.stringify(target), '{"action":"delete","messageId":"message"}', 2, 2);
+  } finally { old.close(); }
+  for (let reopen = 0; reopen < 2; reopen++) {
+    const upgraded = new StateDb(db.dbPath);
+    try {
+      assert.equal(upgraded.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+      upgraded.recordOutboundIntent({ operationId: "post", sessionId, runId: "answer", medium: "slack", target,
+        status: "committed", platformReceipt: { note: "late metadata" } });
+    } finally { upgraded.close(); }
+  }
+  const raw = new DatabaseSync(db.dbPath, { readOnly: true });
+  try { assert.equal(raw.prepare("SELECT committed_at FROM outbound_intents WHERE operation_id = 'post'").get()?.committed_at, null); }
+  finally { raw.close(); }
+});
+
+test("failed outbound updates cannot attach a receipt to a committed delivery", (t) => {
+  const { db, reader } = fixture(t);
+  const { sessionId } = db.commitIngress(ingress);
+  const intent = { operationId: "receipt", sessionId, runId: "answer", medium: "slack", target: { channelId: "C123" } };
+  db.recordOutboundIntent({ ...intent, status: "committed" });
+  for (const status of ["failed", "unknown"] as const) {
+    db.recordOutboundIntent({ ...intent, status, platformReceipt: { action: "delete", messageId: "unconfirmed" } });
+    assert.equal(reader.listOutboundIntents({ sessionId })[0]?.externalId, undefined);
+  }
+  db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: { action: "post", messageId: "confirmed" } });
+  assert.equal(reader.listOutboundIntents({ sessionId })[0]?.externalId, "confirmed");
+  const retry = { ...intent, operationId: "retry" };
+  db.recordOutboundIntent({ ...retry, status: "failed", platformReceipt: { action: "delete", messageId: "unconfirmed" } });
+  db.recordOutboundIntent({ ...retry, status: "committed" });
+  assert.equal(reader.listOutboundIntents({ sessionId }).find(({ intentId }) => intentId === "retry")?.externalId, undefined);
 });
 
 test("the packaged transcript reader tails a live daemon database from a worker without creating state", async (t) => {
@@ -582,6 +707,44 @@ test("schema inspection accepts a canonical v0.0.2 snapshot without upgrading it
   assert.equal(inspected.schemaVersion, 0);
   assert.equal(inspected.validOodaSchema, true, inspected.error);
   assert.equal(StateDb.inspectSchema(file), 0);
+});
+
+test("a v1 snapshot opens without trusting unstamped cron history", (t) => {
+  const { dir } = fixture(t);
+  const file = path.join(dir, "v1-cron.db");
+  const sql = new DatabaseSync(file);
+  try {
+    sql.exec(`${schema}
+      PRAGMA user_version = 1;
+      INSERT INTO cron_jobs (id, name, schedule_kind, schedule_expr, timezone, payload_kind, payload_text, created_at, updated_at)
+        VALUES ('job', 'Existing job', 'every', '1h', 'UTC', 'agentTurn', 'Check status', 1, 1);
+      INSERT INTO cron_runs (id, job_id, started_at, status, summary, error, session_id)
+        VALUES ('unknown-owner', 'job', 1, 'error', 'Private result', 'Private error', 'private-session'),
+               ('old-heartbeat', 'builtin:heartbeat', 1, 'ok', 'Healthy', NULL, NULL);`);
+  } finally { sql.close(); }
+  const inspection = StateDb.inspectDatabase(file);
+  assert.equal(inspection.schemaVersion, 1);
+  assert.equal(inspection.validOodaSchema, true, inspection.error);
+  const migrated = new StateDb(file);
+  try {
+    assert.equal(migrated.getSchemaVersion(), 1);
+    const job = migrated.getCronJob("job");
+    assert.equal(job?.name, "Existing job");
+    assert.ok(job);
+    assert.deepEqual(migrated.listCronRuns("job"), []);
+    assert.deepEqual(migrated.listCronRuns().map(({ id }) => id), ["old-heartbeat"]);
+    const run = { id: "known-owner", jobId: "job", startedAt: 2, endedAt: 3, status: "ok" as const,
+      summary: "Current result", error: null, sessionId: null };
+    migrated.recordCronRun(run, job.instanceId);
+    assert.deepEqual(migrated.listCronRuns("job"), [run]);
+  } finally { migrated.close(); }
+  const reopened = new StateDb(file);
+  try {
+    assert.deepEqual(reopened.listCronRuns("job").map(({ id }) => id), ["known-owner"]);
+  } finally { reopened.close(); }
+  const raw = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(raw.prepare("SELECT summary FROM cron_runs WHERE id = 'unknown-owner'").get()?.summary, "Private result"); }
+  finally { raw.close(); }
 });
 
 test("schema inspection rejects a current database missing a ledger column", (t) => {

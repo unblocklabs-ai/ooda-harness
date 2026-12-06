@@ -13,11 +13,12 @@ import type { StateDb } from "../store/db.ts";
 import { deadline, runShell } from "../tools/shell.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
+import { HEARTBEAT_CRON_ID, type CronJobInstance, type CronRunScope } from "./read.ts";
 import { cronSessionKey, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
-type Deliver = (job: CronJob, run: CronRunRecord, text: string) => Promise<void>;
-type PreviewDelivery = (medium: string, target: MediumDeliveryTarget) => Promise<MediumDeliveryTarget | undefined>;
+type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
+type PreviewDelivery = (medium: string, target: MediumDeliveryTarget, signal: AbortSignal) => Promise<MediumDeliveryTarget | undefined>;
 type JobFields = Omit<CronJob, "createdAt" | "updatedAt" | "lastRunAt" | "nextRunAt" | "lastStatus" | "lastError">;
 type JobInput = Partial<JobFields> & (
   Pick<JobFields, "id"> | Pick<JobFields, "scheduleKind" | "scheduleExpr" | "payloadKind">
@@ -63,8 +64,6 @@ export class DaemonDrainingError extends Error {
 
   constructor() { super("Daemon is draining; retry after it resumes"); }
 }
-
-const heartbeatId = "builtin:heartbeat";
 
 function newRun(jobId: string, startedAt = Date.now()): RunResult {
   return { id: randomUUID(), jobId, startedAt, endedAt: null, status: "running", summary: null, error: null, sessionId: null };
@@ -145,7 +144,7 @@ export class CronScheduler {
   private readonly previewDestination?: PreviewDelivery;
 
   start(): void {
-    if (!this.cfg.cron.enabled || this.pollTimer) return;
+    if (this.shutdown.signal.aborted || !this.cfg.cron.enabled || this.pollTimer) return;
     this.pollTimer = setInterval(() => this.poll(), this.cfg.cron.pollIntervalMs);
     this.poll();
     const heartbeat = this.cfg.cron.heartbeat;
@@ -160,11 +159,12 @@ export class CronScheduler {
   }
 
   async drain(): Promise<void> {
-    this.shutdown.abort();
+    this.stop();
+    this.shutdown.abort(new Error("Cron scheduler stopped"));
     await Promise.allSettled(this.operations);
   }
 
-  getJob(id: string): CronJob | null {
+  getJob(id: string): CronJobInstance | null {
     return this.db.getCronJob(id);
   }
 
@@ -172,17 +172,17 @@ export class CronScheduler {
     return this.operations.size;
   }
 
-  listJobs(includeDisabled = true): CronJob[] {
+  listJobs(includeDisabled = true): CronJobInstance[] {
     return this.db.listCronJobs(includeDisabled);
   }
 
-  listRuns(jobIds?: string | string[], limit?: number): CronRunRecord[] {
-    return this.db.listCronRuns(jobIds, limit);
+  listRuns(scope?: CronRunScope, limit?: number): CronRunRecord[] {
+    return this.db.listCronRuns(scope, limit);
   }
 
-  upsertJob(input: JobInput): CronJob {
+  upsertJob(input: JobInput): CronJobInstance {
     const id = input.id ?? randomUUID();
-    if (id === heartbeatId) throw new Error("Reserved heartbeat job ID");
+    if (id === HEARTBEAT_CRON_ID) throw new Error("Reserved heartbeat job ID");
     const previous = this.getJob(id);
     const scheduleKind = input.scheduleKind ?? previous?.scheduleKind;
     const scheduleExpr = input.scheduleExpr ?? previous?.scheduleExpr;
@@ -233,8 +233,7 @@ export class CronScheduler {
     if (job.enabled) {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
     }
-    this.db.upsertCronJob(job);
-    return job;
+    return this.db.upsertCronJob(job);
   }
 
   saveCliJob(patch: CronJobPatch): CronJob {
@@ -254,14 +253,14 @@ export class CronScheduler {
   }
 
   async runNow(jobId: string, principal?: Principal, originPrincipal?: Principal): Promise<RunResult> {
-    if (this.isQuiescing()) throw new DaemonDrainingError();
+    if (this.shutdown.signal.aborted || this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
     return this.track(job, principal, undefined, originPrincipal);
   }
 
   async testJob(jobId: string, { persistState = false, sampleText = "Sample output" }: CronTestOptions = {}) {
-    if (this.isQuiescing()) throw new DaemonDrainingError();
+    if (this.shutdown.signal.aborted || this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
     return this.trackOperation((async () => ({
@@ -281,7 +280,8 @@ export class CronScheduler {
       return preview;
     }
     try {
-      const resolved = await this.previewDestination?.(medium, preview.target);
+      this.shutdown.signal.throwIfAborted();
+      const resolved = await this.previewDestination?.(medium, preview.target, this.shutdown.signal);
       if (resolved) {
         preview.target = resolved;
         preview.resolved = true;
@@ -297,7 +297,7 @@ export class CronScheduler {
     if (this.isQuiescing()) return;
     const now = Date.now();
     for (const job of this.listJobs(false)) {
-      if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.id)) {
+      if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.instanceId)) {
         try {
           const run = newRun(job.id, now);
           const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
@@ -317,10 +317,10 @@ export class CronScheduler {
       const { enabled, everySec, targetChannel } = this.cfg.cron.heartbeat;
       if (!enabled || everySec <= 0) return;
       this.scheduleHeartbeat(everySec * 1000);
-      if (this.isQuiescing() || this.runningJobs.has(heartbeatId)) return;
+      if (this.isQuiescing() || this.runningJobs.has(HEARTBEAT_CRON_ID)) return;
       const now = Date.now();
-      const job: CronJob = {
-        id: heartbeatId, name: "Heartbeat", enabled: true, timezone: this.cfg.agent.timezone,
+      const job: CronJobInstance = {
+        id: HEARTBEAT_CRON_ID, instanceId: HEARTBEAT_CRON_ID, name: "Heartbeat", enabled: true, timezone: this.cfg.agent.timezone,
         scheduleKind: "every", scheduleExpr: String(everySec), payloadKind: "heartbeat", payloadText: "",
         sessionTarget: "main", deliveryMode: targetChannel ? "announce" : "none", deliveryChannel: targetChannel,
         deliveryThreadTs: null, deliveryMedium: this.cfg.cron.heartbeat.targetMedium,
@@ -331,7 +331,7 @@ export class CronScheduler {
     });
   }
 
-  private track(job: CronJob, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
+  private track(job: CronJobInstance, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
     return this.trackOperation(this.execute(job, principal, slot, originPrincipal));
   }
 
@@ -341,9 +341,9 @@ export class CronScheduler {
     return promise;
   }
 
-  private async execute(job: CronJob, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
-    if (this.runningJobs.has(job.id)) throw new Error(`Cron job is already running: ${job.id}`);
-    this.runningJobs.add(job.id);
+  private async execute(job: CronJobInstance, principal?: Principal, slot?: ClaimedSlot, originPrincipal?: Principal): Promise<RunResult> {
+    if (this.runningJobs.has(job.instanceId)) throw new Error(`Cron job is already running: ${job.id}`);
+    this.runningJobs.add(job.instanceId);
     try {
       const run = slot?.run ?? newRun(job.id);
       if (job.triggerScript != null) {
@@ -351,10 +351,11 @@ export class CronScheduler {
         run.triggerStateUpdated = false;
         run.triggerState = job.triggerState ?? null;
       }
-      if (!slot) this.db.recordCronRun(run); // Manual runs and heartbeat do not consume a persisted slot.
+      if (!slot) this.db.recordCronRun(run, job.instanceId); // Manual runs and heartbeat do not consume a persisted slot.
       const isolatedKey = job.sessionTarget === "isolated" ? `cron:${job.id}:${run.id}` : undefined;
       try {
         let output = "";
+        let turnRunId: string | undefined;
         let commandError: string | undefined;
         let noReply = false;
         const gate = await this.evaluateCronTrigger(job, true);
@@ -410,6 +411,7 @@ export class CronScheduler {
               principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: originPrincipal ?? source,
             });
             run.sessionId = turn.sessionId;
+            turnRunId = turn.runId;
             output = turn.text;
             noReply = turn.noReply ?? false;
             run.summary = output || null;
@@ -419,7 +421,8 @@ export class CronScheduler {
         if (run.status === "running") {
           if (commandError) run.error = [run.error, commandError].filter(Boolean).join("; ");
           if (!noReply && allowsAnnouncement(job, output)) {
-            await this.deliverToChannel?.(job, run, output);
+            this.shutdown.signal.throwIfAborted();
+            await this.deliverToChannel?.(job, run, output, this.shutdown.signal, turnRunId);
           }
           run.status = commandError ? "error" : "ok";
         }
@@ -439,11 +442,11 @@ export class CronScheduler {
       }
       return run;
     } finally {
-      this.runningJobs.delete(job.id);
+      this.runningJobs.delete(job.instanceId);
     }
   }
 
-  private async evaluateCronTrigger(job: CronJob, persistState: boolean): Promise<GateReceipt> {
+  private async evaluateCronTrigger(job: CronJobInstance, persistState: boolean): Promise<GateReceipt> {
     const started = performance.now();
     const stateBefore = job.triggerState ?? null;
     const gate: GateReceipt = { hasTrigger: job.triggerScript != null, fire: true, message: null,

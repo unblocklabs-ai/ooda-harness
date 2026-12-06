@@ -21,6 +21,7 @@ export interface DaemonStatus extends Record<string, unknown> {
   runningChildRuns?: number;
   runningCronRuns?: number;
   pendingIngress?: number;
+  activeReloads?: number;
   runtimePath?: string;
   configFingerprint?: string | null;
   plugins?: Array<{ id: string; package?: string; enabled?: boolean; loaded?: boolean; version?: string | null }>;

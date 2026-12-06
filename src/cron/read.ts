@@ -1,6 +1,44 @@
 import fs from "node:fs";
-import { openReadOnly, textOrNull, type Row } from "../store/records.ts";
-import type { CronJob } from "../types.ts";
+import type { DatabaseSync } from "node:sqlite";
+import { openReadOnly, sqlLimit, textOrNull, type Row } from "../store/records.ts";
+import type { CronJob, CronJobRecord, CronRunRecord } from "../types.ts";
+
+export const HEARTBEAT_CRON_ID = "builtin:heartbeat";
+export type CronJobInstance = CronJobRecord & { readonly instanceId: string };
+export type CronRunScope = string | readonly (string | Pick<CronJobInstance, "id" | "instanceId">)[];
+
+export function queryCronRuns(db: DatabaseSync, scope?: CronRunScope, limit = 50): CronRunRecord[] {
+  const runColumns = db.prepare("PRAGMA table_info(cron_runs)").all();
+  if (!runColumns.length) return [];
+  const stamped = runColumns.some(({ name }) => name === "job_instance_id");
+  const currentJobs = stamped && db.prepare("SELECT 1 FROM pragma_table_info('cron_jobs') WHERE name = 'instance_id'").get();
+  const wanted = (typeof scope === "string" ? [scope] : scope)?.map((job) =>
+    typeof job === "string" ? { id: job } : { id: job.id, instanceId: job.instanceId });
+  // A fixed-owner heartbeat is the only legacy history that can be attributed.
+  const rows = db.prepare(`WITH current_jobs(id, instance_id) AS (
+      ${currentJobs ? "SELECT id, instance_id FROM cron_jobs WHERE id <> $heartbeat UNION ALL" : ""}
+      SELECT $heartbeat, $heartbeat
+    ), wanted AS (
+      SELECT value ->> '$.id' AS id, value ->> '$.instanceId' AS instance_id FROM json_each($scope)
+    ) SELECT r.* FROM current_jobs AS j JOIN cron_runs AS r ON r.job_id = j.id
+      AND (${stamped ? "r.job_instance_id = j.instance_id OR (r.job_instance_id IS NULL AND j.id = $heartbeat)" : "j.id = $heartbeat"})
+    WHERE $scope IS NULL OR EXISTS (SELECT 1 FROM wanted AS w
+      WHERE w.id = j.id AND (w.instance_id IS NULL OR w.instance_id = j.instance_id))
+    ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?`)
+    .all({ heartbeat: HEARTBEAT_CRON_ID, scope: wanted ? JSON.stringify(wanted) : null }, sqlLimit(limit));
+  return rows.map((row) => ({
+    id: String(row.id), jobId: String(row.job_id), startedAt: Number(row.started_at),
+    endedAt: row.ended_at == null ? null : Number(row.ended_at), status: row.status as CronRunRecord["status"],
+    summary: textOrNull(row.summary) || null, error: textOrNull(row.error) || null, sessionId: textOrNull(row.session_id) || null,
+  }));
+}
+
+export function readCronRuns(file: string, jobId: string | undefined, limit: number): CronRunRecord[] {
+  if (!fs.existsSync(file)) return [];
+  const db = openReadOnly(file);
+  try { return queryCronRuns(db, jobId, limit); }
+  finally { db.close(); }
+}
 
 // Offline readers do not open StateDb, which owns schema migration.
 export function readCronJobs(file: string): CronJob[] {

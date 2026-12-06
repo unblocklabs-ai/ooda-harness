@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import { access, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -116,10 +117,12 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
   if (sdkApiVersion === 1) await writeFile(join(pkg, "main.js"), `
     export default {
       register({host, registerRunner, registerWakeContributor, registerObservationSink, registerTool, registerMedium, registerService}) {
-        const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [], ephemeral: [], restartPrompts: [] };
+        const state = { wake: [], observations: [], committed: [], deliveries: [], deliveryContexts: [], handles: [], reload: [], ephemeral: [], restartPrompts: [], mediumLifecycle: [] };
         const mediumId = host.pluginConfig.medium ?? 'fixture';
         let connected = false;
         let finishDelivery;
+        let stopDelivery;
+        let finishReload;
         host.onEphemeralSessionEnded?.((event) => state.ephemeral.push(event));
         const boot = host.pluginConfig.boot;
         if (boot) registerService({ id: 'stall-startup',
@@ -337,21 +340,45 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             return {content: []};
           }});
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
-          async execute({ releaseDelivery }) {
+          async execute({ releaseDelivery, releaseReload }) {
             if (releaseDelivery) finishDelivery?.();
+            if (releaseReload) finishReload?.();
             return { content: [], details: { ...structuredClone(state), pluginConfig: host.pluginConfig } };
           }});
         registerMedium({id: mediumId, async start() { connected = true; state.pendingOnStart = host.listPendingIngress?.(mediumId) },
-          async stop() { connected = false },
-          async previewDelivery(target) { return { ...target, channelId: 'resolved-' + target.channelId } },
+          async stop() { connected = false; state.mediumLifecycle.push('stop'); stopDelivery?.(); },
+          async previewDelivery(target, opts) {
+            if (host.pluginConfig.stopReleasesCron) await new Promise((_, reject) => {
+              const timer = setTimeout(() => reject(Error('preview did not receive shutdown signal')), 2000);
+              opts?.signal?.addEventListener('abort', () => {
+                clearTimeout(timer);
+                reject(Error('preview observed cancellation'));
+              }, { once: true });
+              state.previewWaiting = true;
+            });
+            return { ...target, channelId: 'resolved-' + target.channelId };
+          },
           async onConfigReload(plugin) {
+            if (plugin.copy === 'hold') {
+              state.reloadWaiting = true;
+              await new Promise(resolve => { finishReload = resolve; });
+              connected = true;
+              state.mediumLifecycle.push('reactivated');
+            }
             await new Promise((resolve) => setTimeout(resolve, 20));
             if (plugin.copy === 'reject') throw Error('fixture rejects update');
             state.reload.push(plugin.copy);
           },
-          async deliver(target, text) {
+          async deliver(target, text, opts) {
             if (!connected) throw Error('medium is offline');
             state.deliveries.push({target, text});
+            const { signal, ...context } = opts ?? {};
+            state.deliveryContexts.push(context);
+            if (host.pluginConfig.stopReleasesCron) await new Promise((_, reject) => {
+              finishDelivery = () => reject(Error('delivery was manually released'));
+              stopDelivery = () => reject(Error(opts?.signal?.aborted
+                ? 'transport stopped after cancellation' : 'transport stopped without cancellation'));
+            });
             if (host.pluginConfig.holdDelivery) await new Promise((resolve) => { finishDelivery = resolve; });
             return {messageId: 'platform-receipt'};
           }});
@@ -401,6 +428,56 @@ test("disconnecting a Unix HTTP client aborts an in-flight plugin RPC", { timeou
     client.destroy();
     await waitForSignal(true);
   } finally { client.destroy(); }
+});
+
+test("shutdown drains a disconnected RPC's final SQLite write", { timeout: 5000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  await writeFile(join(dirname(configPath), "node_modules", pluginId, "main.js"), `
+    import { access, writeFile } from "node:fs/promises";
+    import { setTimeout as delay } from "node:timers/promises";
+    export default { register({ host }) {
+      host.registerRpc("drain", async ({ path, sessionId }, { signal }) => {
+        const aborted = new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+        await writeFile(path + "-entered", "");
+        await aborted;
+        await writeFile(path + "-cancelled", "");
+        for (;;) {
+          try { await access(path + "-release"); break; } catch { await delay(5); }
+        }
+        host.recordOutboundIntent({ operationId: "rpc-cleanup", sessionId, medium: "fixture",
+          target: { channelId: "room" }, status: "committed" });
+      });
+    }};
+  `);
+  cfg.runtime.backend = "pi";
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiSocket } = await daemon.start();
+  assert.ok(apiSocket);
+  const { sessionId } = daemon.db.ensureSession({ sessionKey: "rpc-cleanup", principal });
+  const path = join(cfg.agent.workspace, "rpc");
+  const waitFor = async (marker: string) => {
+    while (!fs.existsSync(path + marker)) await delay(5, undefined, { signal: t.signal });
+  };
+  const client = request({ socketPath: apiSocket, path: `/v1/plugins/${pluginId}/rpc/drain`, method: "POST",
+    headers: { "content-type": "application/json" } });
+  client.on("error", () => {});
+  try {
+    client.end(JSON.stringify({ params: { path, sessionId } }));
+    await waitFor("-entered");
+    client.destroy();
+    await waitFor("-cancelled");
+    const stopping = daemon.stop();
+    assert.equal(await Promise.race([stopping.then(() => "stopped"), delay(80, "pending")]), "pending");
+  } finally {
+    client.destroy();
+    await writeFile(path + "-release", "");
+    await daemon.stop();
+  }
+  const db = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT status FROM outbound_intents WHERE operation_id = 'rpc-cleanup'").get()?.status, "committed");
+  } finally { db.close(); }
 });
 
 test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t) => {
@@ -753,6 +830,10 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
     { sessionId: child.childSessionId, sessionKey: `subagent:${child.runId}`, lane: "subagent" },
   ]);
   const observations = captured?.observations as ObservationSignal[];
+  const cronTurn = observations.find((item) => item.kind === "turn" && item.phase === "start" && item.sessionId === cronRun.sessionId);
+  assert.ok(cronTurn && cronTurn.runId !== cronRun.id);
+  assert.deepEqual(captured?.deliveryContexts, [{ runId: cronTurn.runId }]);
+  assert.equal(daemon.transcripts.listOutboundIntents({ runId: cronTurn.runId })[0]?.intentId, `cron:${cronRun.id}`);
   assert.deepEqual([...new Set(observations.map(({ kind }) => kind))].sort(), ["action", "child_run", "model", "turn"]);
   assert.ok(observations.some((signal) => signal.kind === "child_run" && signal.label === "fixture-child"));
   assert.doesNotMatch(JSON.stringify(observations), /private|wake-system|enriched|tool-call/);
@@ -845,7 +926,7 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
     const response = await request("/v1/quiesce");
     assert.equal(response.status, 409);
     assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns,
-      pendingIngress, activeRpcs: 0, pendingWakes: 0 });
+      pendingIngress, activeRpcs: 0, activeReloads: 0, pendingWakes: 0 });
     assert.equal(daemon.status().quiescing, false);
   };
 
@@ -882,9 +963,11 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
   assert.equal(JSON.parse(completed.body).gate.stateWritten, true);
   assert.equal(daemon.status().runningCronRuns, 0);
 
-  const quiesced = await request("/v1/quiesce", { leaseMs: 0 });
+  const quiesced = await request("/v1/quiesce", { leaseMs: 0, leaseToken: "maintenance" });
   assert.equal(quiesced.status, 200);
-  assert.deepEqual(JSON.parse(quiesced.body), { ok: true, quiesced: true, leaseMs: 0 });
+  const { leaseToken, ...lease } = JSON.parse(quiesced.body);
+  assert.equal(leaseToken, "maintenance");
+  assert.deepEqual(lease, { ok: true, quiesced: true, leaseMs: 0 });
   for (const [path, input] of [["/v1/turns", { prompt: "blocked" }], ["/v1/cron/run", { jobId: job.id }],
     [`/v1/cron/${job.id}/test`, { persistState: true }]] as const) {
     const response = await request(path, input);
@@ -898,7 +981,7 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
     payloadKind: "command", payloadText: "printf resumed" });
   await delay(100);
   assert.deepEqual(daemon.cron.listRuns(due.id), []);
-  const resumed = await request("/v1/unquiesce");
+  const resumed = await request("/v1/unquiesce", { leaseToken });
   assert.equal(resumed.status, 200);
   assert.deepEqual(JSON.parse(resumed.body), { ok: true, quiesced: false });
   assert.equal((await request("/v1/turns", { prompt: "resumed" })).status, 200);
@@ -925,7 +1008,7 @@ test("quiesce and shutdown count a child wake through outbound commit and ledger
     const busy = await unixRequest(apiSocket, "/v1/quiesce", null);
     assert.equal(busy.status, 409);
     assert.deepEqual(JSON.parse(busy.body), { ok: false, busy: true, activeTurns: 0, runningChildRuns: 0,
-      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, pendingWakes: 1 });
+      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, activeReloads: 0, pendingWakes: 1 });
     assert.equal(daemon.status().quiescing, false);
     let stopped = false;
     void daemon.stop().then(() => { stopped = true; });
@@ -957,7 +1040,167 @@ test("a turn that fails before dispatch does not prevent quiescing", async (t) =
   assert.equal(daemon.status().pendingIngress, 0);
   const quiesced = await unixRequest(apiSocket, "/v1/quiesce", null);
   assert.equal(quiesced.status, 200);
-  assert.deepEqual(JSON.parse(quiesced.body), { ok: true, quiesced: true, leaseMs: 30_000 });
+  const { leaseToken, ...lease } = JSON.parse(quiesced.body);
+  assert.equal(typeof leaseToken, "string");
+  assert.deepEqual(lease, { ok: true, quiesced: true, leaseMs: 30_000 });
+});
+
+test("an exception setting up a claimed turn interrupts ingress without a daemon restart", async (t) => {
+  const { cfg } = await fixture(t);
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const input = { eventKey: "setup-failure", sessionKey: "setup-failure", prompt: "claimed", principal };
+  const { eventId, sessionId } = daemon.engine.commitIngress(input);
+  assert.ok(eventId);
+  const setup = t.mock.method(daemon.tools, "available", () => { throw new Error("tool inventory failed"); });
+  await assert.rejects(daemon.engine.dispatchTurn({ ...input, sessionId, ingressEventId: eventId }), /tool inventory failed/);
+  setup.mock.restore();
+  const sql = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
+  try {
+    assert.equal(sql.prepare("SELECT status FROM ingress_dispatches WHERE event_id = ?").get(eventId)?.status, "interrupted");
+  } finally { sql.close(); }
+  assert.equal(daemon.engine.isRunning(sessionId), false);
+  assert.equal((await daemon.engine.dispatchTurn({ ...input, sessionId, ingressEventId: eventId })).noReply, true);
+});
+
+test("a retired parked-steering disposer cannot remove a newer waiter", { timeout: 5_000 }, async (t) => {
+  const { cfg } = await fixture(t);
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  let resolve!: () => void;
+  const ready = new Promise<void>((done) => { resolve = done; });
+  const controller = new AbortController();
+  const turn = daemon.engine.runTurn({ sessionKey: "parked-steering", principal, prompt: "slow CLI request",
+    signal: controller.signal, onEvent: () => resolve() });
+  try {
+    await Promise.race([ready, turn]);
+    const [active] = daemon.engine.listActiveTurns();
+    assert.ok(active);
+    const disposeOld = daemon.engine.onParkedSteer(active.sessionId, () => false);
+    disposeOld();
+    let received: string | undefined;
+    const disposeNew = daemon.engine.onParkedSteer(active.sessionId, (text) => { received = text; return true; });
+    try {
+      disposeOld();
+      assert.equal(await daemon.engine.steer(active.sessionId, "changed plans"), true);
+      assert.equal(received, "changed plans");
+    } finally { disposeNew(); }
+  } finally {
+    controller.abort();
+    await turn;
+  }
+});
+
+test("quiesce cannot overlap an active configuration reload", { timeout: 5_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiSocket } = await daemon.start();
+  assert.ok(apiSocket);
+  const session = daemon.db.ensureSession({ sessionKey: "reload-probe", principal });
+  const capture = (params: Record<string, unknown> = {}) => daemon.tools.execute("fixture_capture", params, {
+    ...session, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, runId: "reload-probe",
+  });
+  await writeFile(configPath, JSON.stringify({ ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy: "hold" } }] }));
+  const reloading = unixRequest(apiSocket, "/v1/reload", {});
+  try {
+    while (!(await capture()).details?.reloadWaiting) await delay(5, undefined, { signal: t.signal });
+    const response = await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 0, leaseToken: "reload-probe" });
+    assert.equal(response.status, 409);
+    assert.equal(JSON.parse(response.body).activeReloads, 1);
+  } finally {
+    await capture({ releaseReload: true });
+    assert.equal((await reloading).status, 200);
+  }
+  assert.equal((await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 0, leaseToken: "reload-probe" })).status, 200);
+  assert.equal((await unixRequest(apiSocket, "/v1/reload", {})).status, 409);
+});
+
+test("the config watcher defers one reload until an explicit resume or lease expiry", { timeout: 5000 }, async (t) => {
+  for (const resume of ["explicit", "expiry"] as const) await t.test(resume, async (t) => {
+    // Deliver the fs.watch notification at the OS boundary; file reads, debounce and
+    // admission below are real. macOS can reject native watch handles in sandbox.
+    const watcher = Object.assign(new EventEmitter(), { close() {} });
+    const watch = t.mock.method(fs, "watch", (_path: string, _options: unknown, onChange: fs.WatchListener<string>) =>
+      watcher.on("change", onChange));
+    syncBuiltinESMExports();
+    t.after(() => { watch.mock.restore(); syncBuiltinESMExports(); });
+    const { cfg, configPath } = await fixture(t);
+    Object.assign(cfg.config, { hotReload: true, reloadDebounceMs: 20 });
+    const daemon = new OodaDaemon(cfg, { configPath });
+    t.after(() => daemon.stop());
+    await daemon.start();
+    const session = daemon.db.ensureSession({ sessionKey: "watcher-probe", principal });
+    const capture = () => daemon.tools.execute("fixture_capture", {}, {
+      ...session, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, runId: "watcher-probe",
+    });
+    assert.ok(daemon.quiesce({ leaseMs: resume === "explicit" ? 0 : 350, leaseToken: "watcher" }).ok);
+    for (const copy of ["intermediate", "latest"]) {
+      await writeFile(configPath, JSON.stringify({ ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy } }] }));
+      watcher.emit("change", "change", "ooda.json");
+      await delay(70);
+    }
+    assert.deepEqual((await capture()).details?.reload, []);
+    if (resume === "explicit") assert.ok(daemon.unquiesce({ leaseToken: "watcher" }).ok);
+    // No API or status poll to drive expiry. The deferred reload must start on its own.
+    let reloaded: unknown;
+    for (let i = 0; i < 100; i++) {
+      reloaded = (await capture()).details?.reload;
+      if (Array.isArray(reloaded) && reloaded.length) break;
+      await delay(10, undefined, { signal: t.signal });
+    }
+    assert.deepEqual(reloaded, ["latest"]);
+  });
+});
+
+test("shutdown cancels cron promptly and stops the transport after an admitted reload", { timeout: 8_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.plugins[0].config = { stopReleasesCron: true };
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const job = daemon.cron.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command",
+    payloadText: "printf 'shutdown delivery'", deliveryMode: "announce", deliveryMedium: "fixture", deliveryChannel: "room" });
+  const session = daemon.db.ensureSession({ sessionKey: "shutdown-probe", principal });
+  const capture = (params: Record<string, unknown> = {}) => daemon.tools.execute("fixture_capture", params, {
+    ...session, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, runId: "shutdown-probe",
+  });
+  const preview = daemon.cron.testJob(job.id);
+  const running = daemon.cron.runNow(job.id);
+  const deadline = new AbortController();
+  let reload: ReturnType<OodaDaemon["reloadConfig"]> | undefined;
+  try {
+    for (;;) {
+      const { details } = await capture();
+      if (details?.previewWaiting && Array.isArray(details.deliveries) && details.deliveries.length) break;
+      await delay(5, undefined, { signal: t.signal });
+    }
+    await writeFile(configPath, JSON.stringify({ ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy: "hold" } }] }));
+    reload = daemon.reloadConfig();
+    while (!(await capture()).details?.reloadWaiting) await delay(5, undefined, { signal: t.signal });
+    const stopping = daemon.stop();
+    assert.match((await preview).delivery.error ?? "", /preview observed cancellation/);
+    assert.deepEqual((await capture()).details?.mediumLifecycle, [], "medium must remain active until reload exits");
+    await capture({ releaseReload: true });
+    await Promise.race([stopping, delay(2_500, undefined, { signal: deadline.signal }).then(() => assert.fail("shutdown did not drain"))]);
+  } finally {
+    deadline.abort();
+    await capture({ releaseReload: true });
+    await reload;
+    // Release the old implementation's deadlock so the regression fails without hanging the suite.
+    if (daemon.cron.runningCount()) await capture({ releaseDelivery: true });
+  }
+  const run = await running;
+  assert.match(run.error ?? "", /transport stopped after cancellation/);
+  assert.deepEqual((await capture()).details?.mediumLifecycle, ["reactivated", "stop"]);
+  assert.deepEqual((await capture()).details?.deliveryContexts, [{}]);
+  const sql = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
+  try {
+    assert.deepEqual({ ...sql.prepare("SELECT status, run_id FROM outbound_intents WHERE operation_id = ?").get(`cron:${run.id}`) },
+      { status: "unknown", run_id: null });
+  } finally { sql.close(); }
 });
 
 test("quiesce rejects invalid leases and reopens admission at the lease deadline", async (t) => {
@@ -969,16 +1212,32 @@ test("quiesce rejects invalid leases and reopens admission at the lease deadline
   for (const leaseMs of [-1, "120", null]) {
     assert.equal((await unixRequest(apiSocket, "/v1/quiesce", { leaseMs })).status, 400);
   }
+  assert.equal((await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 0 })).status, 400);
+  assert.throws(() => daemon.quiesce({ leaseMs: 0 }), /leaseToken is required/);
   t.mock.timers.enable({ apis: ["Date"] });
   const quiesced = await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 120 });
   assert.equal(quiesced.status, 200);
-  assert.deepEqual(JSON.parse(quiesced.body), { ok: true, quiesced: true, leaseMs: 120 });
+  const { leaseToken: expiredToken, ...lease } = JSON.parse(quiesced.body);
+  assert.deepEqual(lease, { ok: true, quiesced: true, leaseMs: 120 });
   assert.equal(daemon.status().quiescing, true);
   t.mock.timers.tick(119);
   assert.equal((await unixRequest(apiSocket, "/v1/turns", { prompt: "blocked" })).status, 409);
   t.mock.timers.tick(1);
   assert.equal((await unixRequest(apiSocket, "/v1/turns", { prompt: "admitted" })).status, 200);
   assert.equal(daemon.status().quiescing, false);
+  const current = await unixRequest(apiSocket, "/v1/quiesce", { leaseMs: 0, leaseToken: "unlimited" });
+  assert.equal(current.status, 200);
+  const { leaseToken } = JSON.parse(current.body);
+  for (const body of [null, { leaseToken: expiredToken }]) {
+    assert.equal((await unixRequest(apiSocket, "/v1/unquiesce", body)).status, 409);
+  }
+  assert.equal(typeof leaseToken, "string");
+  assert.notEqual(leaseToken, expiredToken);
+  assert.equal((await unixRequest(apiSocket, "/v1/quiesce", {})).status, 409, "another caller cannot take the lease");
+  t.mock.timers.tick(120_000);
+  assert.equal((await unixRequest(apiSocket, "/v1/turns", { prompt: "still blocked" })).status, 409);
+  assert.equal((await unixRequest(apiSocket, "/v1/unquiesce", { leaseToken })).status, 200);
+  assert.equal((await unixRequest(apiSocket, "/v1/turns", { prompt: "now admitted" })).status, 200);
 });
 
 test("SDK host binds delegated tool authority to the exact committed ingress and live run", async (t) => {
@@ -1036,6 +1295,11 @@ test("a denied committed ingress is rejected once and cannot replay after restar
   const { eventId: ingressEventId, sessionId } = daemon.engine.commitIngress(input);
   assert.ok(ingressEventId);
   const dispatch = () => daemon.engine.dispatchTurn({ ...input, sessionId, ingressEventId });
+  const sql = new DatabaseSync(daemon.db.dbPath);
+  try {
+    sql.exec(`CREATE TRIGGER reject_denied_dispatch BEFORE UPDATE OF status ON ingress_dispatches
+      WHEN NEW.status = 'dispatched' BEGIN SELECT RAISE(ABORT, 'denied ingress must not dispatch'); END`);
+  } finally { sql.close(); }
   cfg.permissions.deny = [principal.userId];
   await assert.rejects(dispatch(), /Turn denied by permissions.deny/);
   assert.equal((await dispatch()).noReply, true, "duplicate dispatch should not send a second failure");
@@ -1154,8 +1418,10 @@ test("daemon reclaims a crashed socket and a dead PID, fences a second owner, an
       const queued = commit("queued across reboot");
       assert.ok(dispatched.eventId && queued.eventId);
       assert.equal(seed.claimIngressDispatch(dispatched.eventId, "lost-run"), true);
+      const job = daemon.cron.upsertJob({ id: "job", enabled: false, scheduleKind: "every", scheduleExpr: "1h",
+        payloadKind: "agentTurn", payloadText: "Check status" });
       seed.recordCronRun({ id: "lost-cron", jobId: "job", startedAt: 1, endedAt: null, status: "running",
-        summary: null, error: null, sessionId: null });
+        summary: null, error: null, sessionId: null }, job.instanceId);
       const childSession = seed.ensureSession({ sessionKey: "subagent:lost", principal, lane: "subagent" }, queued.sessionId);
       seed.upsertChildRun({ runId: "lost-child", childSessionId: childSession.sessionId, parentSessionId: queued.sessionId,
         startedAt: 1, endedAt: null, status: "running", resultText: null, error: null, label: "child", task: "task",
@@ -1174,8 +1440,14 @@ test("daemon reclaims a crashed socket and a dead PID, fences a second owner, an
   const dispatchStatus = (id: string) => sql.prepare("SELECT status FROM ingress_dispatches WHERE event_id = ?").get(id)?.status;
   assert.equal(dispatchStatus(dispatched.eventId), "interrupted");
   assert.equal(dispatchStatus(queued.eventId), "queued");
-  assert.equal(daemon.db.listCronRuns("job")[0].status, "interrupted");
-  assert.ok(daemon.db.listCronRuns("job")[0].endedAt);
+  const [interrupted] = daemon.db.listCronRuns("job");
+  assert.equal(interrupted.status, "interrupted");
+  assert.ok(interrupted.endedAt);
+  assert.match(interrupted.error ?? "", /restart/i);
+  const recoveredJob = daemon.cron.getJob("job");
+  assert.equal(recoveredJob?.lastStatus, interrupted.status);
+  assert.equal(recoveredJob?.lastRunAt, interrupted.startedAt);
+  assert.equal(recoveredJob?.lastError, interrupted.error);
   assert.equal(daemon.db.getChildRun("lost-child")?.status, "interrupted");
   assert.ok(daemon.db.getChildRun("lost-child")?.endedAt);
   assert.equal(sql.prepare("SELECT status FROM outbound_intents WHERE operation_id = 'lost-send'").get()?.status, "unknown");
@@ -1212,7 +1484,7 @@ test("Unix API counts active command crons and honors cron history limits", { ti
   const job = daemon.cron.upsertJob({ name: "Command fixture", scheduleKind: "every", scheduleExpr: "5m",
     payloadKind: "command", payloadText: "while [ ! -f finish-command ]; do sleep 0.05; done", timeoutSec: 5 });
   for (let i = 0; i < 51; i++) daemon.db.recordCronRun({ id: `fixture-${i}`, jobId: job.id, startedAt: i,
-    endedAt: i + 1, status: "ok", summary: null, error: null, sessionId: null });
+    endedAt: i + 1, status: "ok", summary: null, error: null, sessionId: null }, job.instanceId);
   const active = daemon.cron.runNow(job.id);
   try {
     const { status, body } = await unixRequest(apiSocket, "/status");
@@ -1425,10 +1697,11 @@ test("a ledger sweep during maintenance preserves the only durable reminder", as
   const { runId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Complete without a wake", isOrchestrator: true });
   await daemon.subagents.settleSession(parent.sessionId);
   assert.equal(daemon.db.getChildRun(runId)?.status, "completed");
-  assert.equal(daemon.quiesce({ leaseMs: 0 }).ok, true);
+  const lease = daemon.quiesce({ leaseMs: 0, leaseToken: "ledger-maintenance" });
+  assert.ok(lease.ok);
   assert.deepEqual(await daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
   assert.equal(daemon.db.getChildRun(runId)?.remindCount, 0);
-  daemon.unquiesce();
+  daemon.unquiesce({ leaseToken: lease.leaseToken });
   assert.equal((await daemon.subagents.sweepLedger()).entries[0]?.runId, runId);
   assert.equal(daemon.db.getChildRun(runId)?.remindCount, 1);
 });

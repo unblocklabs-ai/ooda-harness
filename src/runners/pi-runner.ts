@@ -11,7 +11,7 @@ import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
 import { isSilentReply } from "../core/sentinels.ts";
-import type { StateDb, TurnCommitRequest } from "../store/db.ts";
+import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
 import { codemodeExtension, contentText, foreignToolContext, mapPiEntryToCanonicalEvents, piToolResultEvent, projectImages,
@@ -38,9 +38,12 @@ interface ActiveTurn {
   mailbox?: Pick<MailboxSteer, "peek" | "acknowledge">;
   queuedSteers: Set<object>;
   closing: boolean;
+  terminalCause?: { kind: "stall"; cause: StreamIdleError } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
   forkPoint?: (toolCallId: string) => string | undefined;
 }
+
+type Persistence = { kind: "uncommitted" } | { kind: "committed" } | { kind: "failed"; cause: unknown };
 
 export class PiRunner implements OodaRunner {
   readonly id = "pi";
@@ -151,15 +154,25 @@ export class PiRunner implements OodaRunner {
     if (signal.aborted) return result("");
     const record = this.db.getSessionById(req.sessionId);
     if (!record) throw new Error(`Unknown session: ${req.sessionId}`);
-    if (!this.runtime || !isDeepStrictEqual(this.runtime.providers, settings.providers)) {
-      this.runtime = { providers: settings.providers, value: this.createRuntime(settings.providers) };
+    let cached = this.runtime;
+    if (!cached || !isDeepStrictEqual(cached.providers, settings.providers)) {
+      this.runtime = cached = { providers: settings.providers, value: this.createRuntime(settings.providers) };
     }
-    const runtime = await this.runtime.value;
+    let runtime: ModelRuntime;
+    try {
+      runtime = await cached.value;
+    } catch (err) {
+      if (this.runtime === cached) this.runtime = undefined;
+      throw err;
+    }
     let session: AgentSession | undefined;
     let unsubscribe: (() => void) | undefined;
     let aborting: Promise<void> | undefined;
-    let stall: StreamIdleError | undefined;
-    let terminalCause: "stall" | "abort" | undefined;
+    const persistence: { state: Persistence } = { state: { kind: "uncommitted" } };
+    const failPersistence = (cause: unknown): void => {
+      persistence.state = { kind: "failed", cause };
+      turn.terminalCause = { kind: "persistence" };
+    };
     let idle: ReturnType<typeof createStreamIdleWatchdog> | undefined;
     let compacting = false;
     const stopSession = (current: AgentSession): void => {
@@ -168,8 +181,8 @@ export class PiRunner implements OodaRunner {
     };
     const abort = (): void => {
       if (this.active.get(req.sessionId) !== turn || !signal.aborted || !session) return;
-      if (terminalCause) return;
-      terminalCause = "abort";
+      if (turn.terminalCause) return;
+      turn.terminalCause = { kind: "abort" };
       idle?.stop();
       stopSession(session);
     };
@@ -184,10 +197,9 @@ export class PiRunner implements OodaRunner {
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
       const availableTools = this.tools.list(req.allowedToolNames);
       let mailboxRevision = req.parentMailbox?.revision();
-      let journalFailure: { cause: unknown } | undefined;
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
       const beforeTool = (wait = false) => {
-        if (journalFailure) throw journalFailure.cause;
+        if (persistence.state.kind === "failed") throw persistence.state.cause;
         signal.throwIfAborted();
         if (this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) throw new Error("Session branch changed during the turn");
         // A direct wait can drain the inbox while other calls are still running. A
@@ -359,7 +371,8 @@ export class PiRunner implements OodaRunner {
       let promptEntryId: string | undefined;
       let assistantEntryId: string | undefined;
       if (!situated) turn.forkPoint = (toolCallId) => {
-        if (signal.aborted || journalFailure || this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) return;
+        if (signal.aborted || persistence.state.kind === "failed" ||
+            this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) return;
         const tool = toolStarts.get(toolCallId);
         if (!tool || tool.parentToolCallId !== undefined || !assistantEntryId) return;
         const entry = sessionManager.getEntry(assistantEntryId);
@@ -387,8 +400,18 @@ export class PiRunner implements OodaRunner {
         return (clean.id === promptEntryId && req.internalWake) || wakeEntryIds.has(clean.id)
           ? { ...restored, oodaInternalWake: true } : restored;
       };
+      const journal = (delta: Pick<PiSessionDelta, "header" | "entries" | "events">, replaced?: string[]): boolean => {
+        try {
+          this.db.journalPiStep(req, generation, delta, replaced);
+          return true;
+        } catch (cause) {
+          failPersistence(cause);
+          modelSession.agent.abort();
+          return false;
+        }
+      };
       const flushJournal = (holdTerminal = true) => {
-        if (journalFailure || sessionManager.getEntryCount() === journaledThrough) return;
+        if (persistence.state.kind !== "uncommitted" || sessionManager.getEntryCount() === journaledThrough) return;
         const entries = sessionManager.getEntries();
         const leaf = entries.at(-1);
         // A terminal assistant reply belongs in the same transaction as ingress settlement and handle coverage.
@@ -398,15 +421,9 @@ export class PiRunner implements OodaRunner {
         const native = entries.slice(journaledThrough, end).map(nativeEntry);
         const events = native.slice(Math.max(0, beforePrompt - journaledThrough))
           .flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys));
-        try {
-          // Replace temporary result entries with Pi's own graph entries as it appends them.
-          const replaced = native.flatMap(({ id }) => nativeResultKeys.get(id) ?? []);
-          this.db.journalPiStep(req, generation, { header, entries: native, events }, replaced);
-          journaledThrough = end;
-        } catch (cause) {
-          journalFailure = { cause };
-          modelSession.agent.abort();
-        }
+        // Replace temporary result entries with Pi's own graph entries as it appends them.
+        const replaced = native.flatMap(({ id }) => nativeResultKeys.get(id) ?? []);
+        if (journal({ header, entries: native, events }, replaced)) journaledThrough = end;
       };
       const appendMessage = sessionManager.appendMessage.bind(sessionManager);
       sessionManager.appendMessage = (message) => {
@@ -424,16 +441,15 @@ export class PiRunner implements OodaRunner {
       const prepareRequest = modelSession.agent.prepareRequest;
       modelSession.agent.prepareRequest = (request, runSignal) => {
         flushJournal(false); // A subsequent request means a previously held reply was intermediate.
-        if (journalFailure) throw journalFailure.cause;
+        if (persistence.state.kind === "failed") throw persistence.state.cause;
         runSignal?.throwIfAborted();
         mailboxRevision = req.parentMailbox?.revision();
         return prepareRequest?.(request, runSignal);
       };
       let agentStarted = false;
       idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
-        if (terminalCause || signal.aborted) return;
-        terminalCause = "stall";
-        stall = err;
+        if (turn.terminalCause || signal.aborted) return;
+        turn.terminalCause = { kind: "stall", cause: err };
         stopSession(modelSession);
       });
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
@@ -449,12 +465,12 @@ export class PiRunner implements OodaRunner {
             agentStarted = true;
             // Prompt auth/input preflight can outlive an abort, before Pi has
             // a run controller. Forward the latched abort to the new run.
-            if (terminalCause || signal.aborted) modelSession.agent.abort();
+            if (turn.terminalCause || signal.aborted) modelSession.agent.abort();
             else idle?.touch();
             break;
           case "compaction_start":
             compacting = true;
-            if (terminalCause || signal.aborted) modelSession.abortCompaction();
+            if (turn.terminalCause || signal.aborted) modelSession.abortCompaction();
             else idle?.compaction();
             break;
           case "compaction_end":
@@ -477,7 +493,7 @@ export class PiRunner implements OodaRunner {
             break;
           case "message_update": {
             const update = event.assistantMessageEvent;
-            if (!("delta" in update) || update.delta) idle?.touch();
+            if (!compacting && (!("delta" in update) || update.delta)) idle?.touch();
             break;
           }
           default:
@@ -488,8 +504,9 @@ export class PiRunner implements OodaRunner {
             completedResultKeys.clear();
             // Direct waits get first claim; otherwise project the remaining inbox in order.
             const mailbox = turn.mailbox;
-            const pending = mailboxDelivery ? undefined : mailbox?.peek();
-            if (mailbox && pending?.length && !signal.aborted) {
+            if (!mailbox || mailboxDelivery || turn.terminalCause || signal.aborted) break;
+            const pending = mailbox.peek();
+            if (pending.length) {
               const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
                 timestamp: Date.now() };
               mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
@@ -513,7 +530,7 @@ export class PiRunner implements OodaRunner {
           case "message_end": {
             const message = event.message;
             if (message.role !== "assistant") break;
-            providerError = message.stopReason === "error" ? message.errorMessage ?? "Pi model request failed" : undefined;
+            providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
             providerAborted = message.stopReason === "aborted";
             terminalText = terminalAssistantText(message);
             usage.inputTokens += message.usage.input;
@@ -535,25 +552,21 @@ export class PiRunner implements OodaRunner {
             const summary = parentToolCallId === undefined ? contentText(event.result.content) : undefined;
             // Pi appends results to native history in request order after a parallel batch.
             // Publish each completed result to the canonical branch as soon as it is available.
-            if (parentToolCallId === undefined && assistantEntryId && !journalFailure) {
+            if (parentToolCallId === undefined && assistantEntryId && persistence.state.kind === "uncommitted") {
               const key = `pi:${req.runId}:${assistantEntryId}:result:${event.toolCallId}`;
               const { content = [], details, usage } = event.result;
               const message = { role: "toolResult" as const, toolName: event.toolName, toolCallId: event.toolCallId,
                 timestamp: Date.now(), isError: event.isError, durationMs, content, usage, details,
               };
-              try {
-                // Keep the completed bytes even if the process dies before Pi assigns a native
-                // ID. This detached result can never become the resumable leaf.
-                const entry = withOriginalImages(
-                  withoutNestedRecords({ type: "message", id: key, parentId: assistantEntryId,
-                    timestamp: new Date(message.timestamp).toISOString(), message }),
-                  originalToolImages.get(event.toolCallId),
-                );
-                this.db.journalPiStep(req, generation, { header, entries: [entry], events: [piToolResultEvent(entry.message, req, key)] });
+              // Keep the completed bytes even if the process dies before Pi assigns a native
+              // ID. This detached result can never become the resumable leaf.
+              const entry = withOriginalImages(
+                withoutNestedRecords({ type: "message", id: key, parentId: assistantEntryId,
+                  timestamp: new Date(message.timestamp).toISOString(), message }),
+                originalToolImages.get(event.toolCallId),
+              );
+              if (journal({ header, entries: [entry], events: [piToolResultEvent(entry.message, req, key)] })) {
                 completedResultKeys.set(event.toolCallId, key);
-              } catch (cause) {
-                journalFailure = { cause };
-                modelSession.agent.abort();
               }
             }
             if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
@@ -573,35 +586,44 @@ export class PiRunner implements OodaRunner {
         await session.prompt(prompt, { images, expandPromptTemplates: false });
       } catch (err) {
         // Preserve the watchdog error even if Pi throws during cancellation.
-        if (terminalCause !== "stall") throw err;
+        if (turn.terminalCause?.kind !== "stall") throw err;
       } finally {
         idle?.stop();
       }
-      if (journalFailure) throw journalFailure.cause;
+      if (persistence.state.kind === "failed") throw persistence.state.cause;
+      const stall = turn.terminalCause?.kind === "stall" ? turn.terminalCause.cause : undefined;
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
-      if (entries.length > beforePrompt || !signal.aborted || terminalCause === "stall") {
+      if (entries.length > beforePrompt || !signal.aborted || stall) {
         const turnEntries = entries.slice(beforePrompt).map(withoutNestedRecords);
         const representedRecovery = turnEntries.some((entry) => entry.type === "custom_message" && entry.customType === RECOVERED_TOOLS);
         const commitContext = req.commitContext && { ...req.commitContext, representedEventIds: !appendHistory ? []
           : [...missedHistory, ...(representedRecovery ? recoveredTools : [])].map(({ eventId }) => eventId) };
-        this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, {
+        const delta: PiSessionDelta = {
           header, entries: entries.slice(journaledThrough).map(nativeEntry), rewriteGeneration: generation,
           ...(childHistory && { forkRecoveryFloor: {
             messages: childHistory.messagesFromSeq, tools: toolLimit ? recoveredTools[0]?.seq : undefined,
           } }),
           activeLeafId: sessionManager.getLeafId(),
           events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys)),
-        });
+        };
+        try {
+          this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, delta);
+        } catch (cause) {
+          failPersistence(cause);
+          throw cause;
+        }
+        persistence.state = { kind: "committed" };
       }
       if (stall) throw stall;
       if (providerError && !signal.aborted) throw new Error(providerError);
       return final;
     } catch (err) {
-      if (signal.aborted && terminalCause !== "stall") return result("");
+      if (persistence.state.kind === "failed") throw persistence.state.cause;
+      if (signal.aborted && turn.terminalCause?.kind !== "stall") return result("");
       throw err;
     } finally {
       idle?.stop();
@@ -625,7 +647,7 @@ export class PiRunner implements OodaRunner {
   async steer(sessionId: string, text: string): Promise<boolean> {
     const turn = this.active.get(sessionId);
     const session = turn?.session;
-    if (!session || session.isIdle || turn.closing || turn.signal.aborted) return false;
+    if (!session || session.isIdle || turn.closing || turn.terminalCause || turn.signal.aborted) return false;
     // Queue plain harness input synchronously. AgentSession.steer awaits input hooks before enqueueing.
     const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
     turn.queuedSteers.add(message);
@@ -635,7 +657,7 @@ export class PiRunner implements OodaRunner {
 
   steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean {
     const turn = this.active.get(sessionId);
-    if (!turn?.session || turn.session.isIdle || turn.closing || turn.signal.aborted) return false;
+    if (!turn?.session || turn.session.isIdle || turn.closing || turn.terminalCause || turn.signal.aborted) return false;
     turn.mailbox = mailbox;
     return true;
   }

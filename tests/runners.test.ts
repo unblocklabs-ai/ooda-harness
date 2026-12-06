@@ -8,7 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { AgentSession, DefaultResourceLoader, SessionManager, SettingsManager, type FileEntry } from "@earendil-works/pi-coding-agent";
+import { AgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+  type AgentSessionEvent, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
@@ -2123,6 +2124,76 @@ test("codemode returns valid JSON spill envelopes and keeps Pi's original file u
   assert.equal(await readFile(unrelated, "utf8"), "keep");
 });
 
+test("Pi preserves SQLite failures across explicit timeout and rejects steering after a journal failure", { timeout: 10_000 }, async (t) => {
+  for (const phase of ["step journal", "terminal commit"] as const) await t.test(phase, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    const journal = phase === "step journal";
+    const role = journal ? "toolResult" : "assistant";
+    const failure = `injected ${phase} failure`;
+    cfg.runtime.codemode.mode = "off";
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => journal ? { name: "lookup", args: { key: "receipt" } } : {
+      text: "partial reply",
+      async stream(res, emitDelta) {
+        emitDelta("partial reply");
+        await stallFixtureStream(res, "silent", 3000);
+      },
+    }));
+    await start();
+    const sql = new DatabaseSync(db.dbPath);
+    try {
+      sql.exec(`CREATE TRIGGER reject_pi_write BEFORE INSERT ON pi_entries
+        WHEN json_extract(NEW.entry_json, '$.message.role') = '${role}'
+        BEGIN SELECT RAISE(ABORT, '${failure}'); END`);
+    } finally { sql.close(); }
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let now = Math.ceil(performance.now());
+    t.mock.method(performance, "now", () => now);
+    const sessionKey = `pi:${phase}`;
+    let deadlineFired = false;
+    let steer: Promise<boolean> | undefined;
+    await assert.rejects(engine.runTurn({ sessionKey, principal, prompt: "Do work", timeoutSec: 1,
+      onEvent(event) {
+        if (event.type !== (journal ? "tool_end" : "delta") || deadlineFired) return;
+        const { sessionId } = db.getSessionByKey(sessionKey)!;
+        if (journal) steer = engine.steer(sessionId, "Do not enqueue after journal failure");
+        now += 1001;
+        t.mock.timers.tick(1000);
+        deadlineFired = engine.activeTurnSignal(sessionId)?.aborted === true;
+      },
+    }), { message: failure });
+    assert.equal(deadlineFired, true);
+    if (journal) assert.equal(await steer, false);
+  });
+});
+
+test("Pi rejects an error stop that has no provider message", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => { throw new Error("Provider error fixture"); }));
+  const subscribe = AgentSession.prototype.subscribe;
+  t.mock.method(AgentSession.prototype, "subscribe", function (this: AgentSession, listen: Parameters<typeof subscribe>[0]) {
+    return subscribe.call(this, (event) => listen(event.type === "message_end" && event.message.role === "assistant" &&
+      event.message.stopReason === "error" ? { ...event, message: { ...event.message, errorMessage: "" } } : event));
+  });
+  await start();
+  const sessionKey = "pi:empty-error";
+  await assert.rejects(engine.runTurn({ sessionKey, principal, prompt: "Request a reply" }), { message: "Pi model request failed" });
+  const record = db.getSessionByKey(sessionKey);
+  assert.ok(record);
+  assert.equal(db.getBackendHandle(record.sessionId, "pi"), null);
+});
+
+test("Pi retries runtime creation on the next turn after a rejection", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => "Recovered"));
+  await start();
+  const failure = new Error("Transient runtime initialization failure");
+  const create = t.mock.method(ModelRuntime, "create", async () => { throw failure; });
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:runtime-retry", principal, prompt });
+  await assert.rejects(run("First attempt"), (err) => err === failure);
+  create.mock.restore();
+  assert.equal((await run("Try again")).text, "Recovered");
+});
+
 test("Pi rejects silent and keepalive-only streams, even during a late abort", { timeout: 10_000 }, async (t) => {
   for (const scenario of ["silent", "comment", "parsed", "late abort"] as const) await t.test(scenario, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
@@ -2143,9 +2214,12 @@ test("Pi rejects silent and keepalive-only streams, even during a late abort", {
     assert.ok(previous);
     assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId);
     cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    let steering: Promise<boolean> | undefined;
     if (scenario === "late abort") {
       const abort = AgentSession.prototype.abort;
       t.mock.method(AgentSession.prototype, "abort", async function (this: AgentSession) {
+        // Stall is already latched, but the caller hasn't aborted and Pi is still busy.
+        steering = engine.steer(sessionId, "Too late");
         const teardown = abort.call(this);
         // Let the runner start stall teardown, then abort before it settles.
         await Promise.resolve();
@@ -2155,6 +2229,7 @@ test("Pi rejects silent and keepalive-only streams, even during a late abort", {
     }
     await assert.rejects(run("Stall this stream", user.signal), (error) =>
       error instanceof StreamIdleError && error.code === "STREAM_IDLE_TIMEOUT" && error.retryable === true);
+    if (scenario === "late abort") assert.equal(await steering, false);
     assert.equal(user.signal.aborted, scenario === "late abort");
     assert.equal(db.getBackendHandle(sessionId, "pi"), null);
     assert.ok((db.loadPiSession(sessionId)?.entries.length ?? 0) > previous.entries.length);
@@ -2183,12 +2258,25 @@ test("Pi excludes prompt preflight from stream idle and forwards preflight abort
   assert.equal(requests, 1);
 });
 
-test("Pi gives hidden compaction streams bounded grace", { timeout: 12_000 }, async (t) => {
+test("Pi gives hidden compaction streams bounded grace despite late message updates", { timeout: 12_000 }, async (t) => {
   const inMemory = SettingsManager.inMemory;
   t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
     inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
   for (const hung of [false, true]) await t.test(hung ? "hung summary" : "slow healthy summary", async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
+    const subscribe = AgentSession.prototype.subscribe;
+    let lastUpdate: Extract<AgentSessionEvent, { type: "message_update" }> | undefined;
+    let deliveredLateUpdate = false;
+    t.mock.method(AgentSession.prototype, "subscribe", function (this: AgentSession, listen: Parameters<typeof subscribe>[0]) {
+      return subscribe.call(this, (event) => {
+        listen(event);
+        if (event.type === "message_update" && event.assistantMessageEvent.type === "text_delta") lastUpdate = event;
+        if (event.type === "compaction_start" && lastUpdate) {
+          deliveredLateUpdate = true;
+          listen(lastUpdate);
+        }
+      });
+    });
     let replies = 0;
     let summaries = 0;
     let onSummaryClose!: (disconnected: boolean) => void;
@@ -2219,6 +2307,7 @@ test("Pi gives hidden compaction streams bounded grace", { timeout: 12_000 }, as
       assert.ok(entries?.some((entry) => entry.type === "compaction" && entry.summary === "compacted history"));
     }
     assert.equal(summaries, 1);
+    assert.ok(deliveredLateUpdate);
   });
 });
 

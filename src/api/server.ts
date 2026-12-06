@@ -19,11 +19,11 @@ import type { OodaConfig, Principal } from "../types.ts";
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
-  quiesce?(options?: { leaseMs?: number }): { ok: true; quiesced: true; leaseMs: number } | {
+  quiesce?(options?: { leaseMs?: number; leaseToken?: string }): { ok: true; quiesced: true; leaseMs: number; leaseToken: string } | {
     ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number;
-    pendingIngress: number; activeRpcs: number; pendingWakes: number;
+    pendingIngress: number; activeRpcs: number; activeReloads: number; pendingWakes: number;
   };
-  unquiesce?(): { ok: true; quiesced: false };
+  unquiesce?(options?: { leaseToken?: string }): { ok: true; quiesced: false } | { ok: false; quiesced: true; error: string };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
@@ -256,17 +256,27 @@ export class LocalApiServer {
     } },
     "POST /v1/quiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.quiesce) throw new HttpError(503, "quiesce_unavailable");
-      const { leaseMs } = await this.readJsonBody(req);
-      if (leaseMs !== undefined && (typeof leaseMs !== "number" || !Number.isFinite(leaseMs) || leaseMs < 0)) {
-        throw new HttpError(400, "leaseMs must be non-negative and finite (0 = no expiry)");
+      const { leaseMs, leaseToken } = await this.readJsonBody(req);
+      if (leaseMs !== undefined && !isDuration(leaseMs)) {
+        throw new HttpError(400, "leaseMs must be a non-negative timer duration (0 = no expiry)");
       }
-      const result = this.statusProvider.quiesce({ leaseMs });
+      if (leaseToken !== undefined && (typeof leaseToken !== "string" || !leaseToken.trim())) {
+        throw new HttpError(400, "leaseToken must be a non-empty string");
+      }
+      if (leaseMs === 0 && leaseToken === undefined) {
+        throw new HttpError(400, "leaseToken is required when leaseMs is 0");
+      }
+      const result = this.statusProvider.quiesce({ leaseMs, leaseToken });
       this.sendJson(res, result.ok ? 200 : 409, result);
     } },
-    "POST /v1/unquiesce": { handle: ({ req }) => {
+    "POST /v1/unquiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.unquiesce) throw new HttpError(503, "quiesce_unavailable");
-      req.resume();
-      return this.statusProvider.unquiesce();
+      const { leaseToken } = await this.readJsonBody(req);
+      if (leaseToken !== undefined && (typeof leaseToken !== "string" || !leaseToken.trim())) {
+        throw new HttpError(400, "leaseToken must be a non-empty string");
+      }
+      const result = this.statusProvider.unquiesce({ leaseToken });
+      this.sendJson(res, result.ok ? 200 : 409, result);
     } },
     "POST /v1/turns": { handle: (context) => this.runTurn(context) },
     "POST /v1/plugins/:id/rpc/:method": { handle: (context) => this.callPluginRpc(context) },

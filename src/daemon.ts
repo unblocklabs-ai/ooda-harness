@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -10,6 +11,7 @@ import { LocalApiServer } from "./api/server.ts";
 import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
+import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { createCronTools } from "./cron/tools.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
@@ -34,6 +36,7 @@ export interface OodaDaemonOptions {
 type Reload = NonNullable<OodaService["onConfigReload"]>;
 type Bound = { apiPort: number | null; apiSocket: string | null };
 type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
+type Admission = { kind: "open" } | { kind: "quiesced"; leaseToken: string; expiresAt: number | null } | { kind: "stopping" };
 type PluginStatus = { id: string; package: string; version: string | null; enabled: boolean; loaded: boolean };
 type RpcHandler = Parameters<OodaHostContext["registerRpc"]>[1];
 type OutboundDelivery = Pick<Parameters<OodaHostContext["recordOutboundIntent"]>[0],
@@ -83,22 +86,25 @@ export class OodaDaemon {
   private readonly pluginSkillDirs: PluginSkillDir[] = [];
   private readonly capabilities = new Map<string, { pluginId: string; impl: unknown }>();
   private readonly pluginRpcs = new Map<string, RpcRegistrations>();
-  private readonly activeRpcs = new Set<AbortController>();
+  private readonly activeRpcs = new Map<AbortController, Promise<unknown>>();
   private readonly closeEventTools: () => void;
   private readonly processes = new ProcessManager();
   private releaseLock?: () => void;
   private readonly mediums = new Map<string, OodaMedium>();
+  private readonly startedMedia = new Set<OodaMedium>();
   private readonly services = new Map<string, OodaService>();
   private readonly cleanups: (() => Promise<void>)[] = [];
   private readonly reloadHandlers = new Map<string, Set<Reload>>();
   private reloadTail: Promise<unknown> = Promise.resolve();
+  private activeReloads = 0;
   private startPromise?: Promise<Bound>;
   private stopPromise?: Promise<void>;
   private started = false;
-  private quiescing = false;
-  private quiescedUntil: number | null = null;
+  private admission: Admission = { kind: "open" };
+  private cancelLeaseExpiry?: () => void;
   private configWatcher?: FSWatcher;
   private reloadTimer?: ReturnType<typeof setTimeout>;
+  private pendingWatchReload = false;
   private piSpillCleanup?: ReturnType<typeof startPiSpillCleanup>;
 
   constructor(cfg: OodaConfig, options: OodaDaemonOptions = {}) {
@@ -127,13 +133,14 @@ export class OodaDaemon {
       return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
-    this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
-      async (id, target) => this.cronMedium(id).previewDelivery?.(target), () => this.isQuiesced());
+    this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text, signal, turnRunId) =>
+      this.deliverCron(job, run, text, signal, turnRunId), this.bus,
+      async (id, target, signal) => this.cronMedium(id).previewDelivery?.(target, { signal }), () => this.isQuiesced());
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       quiesce: (options) => this.quiesce(options),
-      unquiesce: () => this.unquiesce(),
+      unquiesce: (options) => this.unquiesce(options),
       cron: this.cron,
       subagents: { sweepLedger: () => {
         this.assertAdmission();
@@ -181,38 +188,55 @@ export class OodaDaemon {
       runningCronRuns: this.cron.runningCount(),
       pendingIngress: this.engine.pendingAdmissions,
       activeRpcs: this.activeRpcs.size,
+      activeReloads: this.activeReloads,
       pendingWakes: this.subagents.pendingWakeCount,
     };
   }
 
   private isQuiesced(): boolean {
-    if (this.quiescedUntil !== null && Date.now() >= this.quiescedUntil) {
-      this.quiescing = false;
-      this.quiescedUntil = null;
+    if (this.admission.kind === "quiesced" && this.admission.expiresAt !== null && Date.now() >= this.admission.expiresAt) {
+      this.reopenAdmission();
     }
-    return this.quiescing;
+    return this.admission.kind !== "open";
+  }
+
+  private reopenAdmission(): void {
+    this.cancelLeaseExpiry?.();
+    this.cancelLeaseExpiry = undefined;
+    this.admission = { kind: "open" };
+    this.flushWatchReload();
   }
 
   private assertAdmission(): void {
     if (this.isQuiesced()) throw new DaemonDrainingError();
   }
 
-  quiesce({ leaseMs = 30_000 }: { leaseMs?: number } = {}) {
-    if (this.stopPromise) throw new DaemonDrainingError();
+  quiesce({ leaseMs = 30_000, leaseToken }: { leaseMs?: number; leaseToken?: string } = {}) {
+    if (this.admission.kind === "stopping") throw new DaemonDrainingError();
+    if (!isDuration(leaseMs)) throw new Error("leaseMs must be a non-negative timer duration (0 = no expiry)");
+    if (leaseMs === 0 && !leaseToken?.trim()) throw new Error("leaseToken is required when leaseMs is 0");
+    const held = this.isQuiesced();
     const work = this.backgroundWork();
     const activeTurns = this.engine.listActiveTurns().length;
-    if (activeTurns || Object.values(work).some((count) => count > 0)) {
+    if ((held && this.admission.kind === "quiesced" && leaseToken !== this.admission.leaseToken) ||
+      activeTurns || Object.values(work).some((count) => count > 0)) {
       return { ok: false, busy: true, activeTurns, ...work } as const;
     }
-    this.quiescing = true;
-    this.quiescedUntil = leaseMs > 0 ? Date.now() + leaseMs : null;
-    return { ok: true, quiesced: true, leaseMs } as const;
+    leaseToken ??= randomUUID();
+    this.cancelLeaseExpiry?.();
+    const admission = this.admission = { kind: "quiesced", leaseToken, expiresAt: leaseMs > 0 ? Date.now() + leaseMs : null };
+    this.cancelLeaseExpiry = leaseMs > 0 ? startTimer(leaseMs, () => {
+      if (this.admission === admission) this.reopenAdmission();
+    }) : undefined;
+    return { ok: true, quiesced: true, leaseMs, leaseToken } as const;
   }
 
-  unquiesce() {
-    if (this.stopPromise) throw new DaemonDrainingError();
-    this.quiescing = false;
-    this.quiescedUntil = null;
+  unquiesce({ leaseToken }: { leaseToken?: string } = {}) {
+    if (this.admission.kind === "stopping") throw new DaemonDrainingError();
+    if (this.isQuiesced() && this.admission.kind === "quiesced" && this.admission.leaseToken !== leaseToken) {
+      return { ok: false, quiesced: true, error: "quiesce_lease_mismatch" } as const;
+    }
+    this.reopenAdmission();
     return { ok: true, quiesced: false } as const;
   }
 
@@ -223,9 +247,12 @@ export class OodaDaemon {
     if (!handler) return;
     const controller = new AbortController();
     const signal = requestSignal ? AbortSignal.any([controller.signal, requestSignal]) : controller.signal;
-    signal.throwIfAborted();
-    this.activeRpcs.add(controller);
-    try { return { result: await handler(params, { signal }) }; }
+    const handling = Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return handler(params, { signal });
+    });
+    this.activeRpcs.set(controller, handling);
+    try { return { result: await handling }; }
     finally { this.activeRpcs.delete(controller); }
   }
 
@@ -255,17 +282,18 @@ export class OodaDaemon {
     });
   }
 
-  private async deliverCron(job: CronJobRecord, run: CronRunRecord, text: string): Promise<void> {
+  private async deliverCron(job: CronJobRecord, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string): Promise<void> {
     const { deliveryMedium: medium, deliveryChannel: channelId } = job;
     if (!medium || !channelId) throw new Error("Cron announcement requires a medium and channel");
     const target: MediumDeliveryTarget = { channelId, threadId: job.deliveryThreadTs };
+    const source = turnRunId === undefined ? {} : { runId: turnRunId };
     const intent = {
       operationId: `cron:${run.id}`, sessionId: run.sessionId ?? this.db.ensureSession({
         sessionKey: `cron:${job.id}:deliveries`, lane: "cron", principal: { medium: "cron", chatType: "internal" },
       }).sessionId,
-      runId: run.id, medium, target,
+      ...source, medium, target,
     };
-    await this.deliverWithIntent(intent, () => this.cronMedium(medium).deliver(target, text));
+    await this.deliverWithIntent(intent, () => this.cronMedium(medium).deliver(target, text, { signal, ...source }));
   }
 
   private async deliverWithIntent(intent: OutboundDelivery, send: Send) {
@@ -376,8 +404,9 @@ export class OodaDaemon {
   }
 
   reloadConfig(): Promise<ReloadResult> {
-    if (this.stopPromise) return Promise.reject(new Error("Daemon closed"));
-    const reload = this.reloadTail.then(() => this.applyReload());
+    if (this.isQuiesced()) return Promise.reject(new DaemonDrainingError());
+    this.activeReloads++;
+    const reload = this.reloadTail.then(() => this.applyReload()).finally(() => { this.activeReloads--; });
     this.reloadTail = reload.catch(() => {});
     return reload;
   }
@@ -451,19 +480,24 @@ export class OodaDaemon {
     this.configWatcher = watch(path.dirname(configPath), { persistent: false }, (_event, filename) => {
       if (filename !== null && filename !== path.basename(configPath)) return;
       clearTimeout(this.reloadTimer);
-      this.reloadTimer = setTimeout(async () => {
-        try {
-          const { restartRequired } = await this.reloadConfig();
-          if (restartRequired.length) console.warn("[config] restart required:", restartRequired.join(", "));
-        } catch (err) {
-          console.warn("[config] reload failed:", err);
-        }
+      this.reloadTimer = setTimeout(() => {
+        this.pendingWatchReload = true;
+        this.flushWatchReload();
       }, this.cfg.config.reloadDebounceMs).unref();
     });
     this.configWatcher.on("error", (err) => {
       this.closeConfigWatcher();
       console.warn("[config] watcher failed:", err);
     });
+  }
+
+  private flushWatchReload(): void {
+    if (!this.pendingWatchReload || this.admission.kind !== "open") return;
+    this.pendingWatchReload = false;
+    if (!this.started || !this.cfg.config.hotReload) return;
+    void this.reloadConfig().then(({ restartRequired }) => {
+      if (restartRequired.length) console.warn("[config] restart required:", restartRequired.join(", "));
+    }).catch((err: unknown) => console.warn("[config] reload failed:", err));
   }
 
   private closeConfigWatcher(): void {
@@ -509,7 +543,7 @@ export class OodaDaemon {
     }
     if (this.options.localOnly) return { apiPort: null, apiSocket: null };
     for (const medium of this.mediums.values()) {
-      this.cleanups.push(() => medium.stop());
+      this.startedMedia.add(medium);
       await medium.start();
     }
     const bound = await this.api.start();
@@ -527,16 +561,22 @@ export class OodaDaemon {
   }
 
   private async shutdown(): Promise<void> {
-    this.quiescing = true;
-    this.quiescedUntil = null;
-    for (const controller of this.activeRpcs) controller.abort(new DaemonDrainingError());
+    this.admission = { kind: "stopping" };
+    this.cancelLeaseExpiry?.();
+    for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
+    const rpcsDrained = Promise.allSettled(this.activeRpcs.values());
     await this.startPromise?.catch(() => {});
     this.started = false;
     this.closeConfigWatcher();
-    await this.reloadTail;
+    const cronDrained = this.cron.drain();
+    // Stop after admitted reloads (which can reactivate a medium), without waiting on
+    // cron or turn drains: some media only release their pending deliveries in stop().
+    const mediaStopped = this.reloadTail.then(() => Promise.all([...this.startedMedia].reverse().map(async (medium) => {
+      try { await medium.stop(); } catch (err) { console.warn(`[medium stop:${medium.id}]`, err); }
+    })));
+    await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.engine.dispose(),
+      cronDrained, this.processes.stop()]);
     await this.piSpillCleanup?.stop();
-    this.cron.stop();
-    await Promise.allSettled([this.api.stop(), this.subagents.dispose(), this.engine.dispose(), this.cron.drain(), this.processes.stop()]);
     for (const stop of this.cleanups.reverse()) {
       try { await stop(); } catch (err) { console.warn("[plugin stop]", err); }
     }

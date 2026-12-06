@@ -10,12 +10,13 @@ const wakePrompt = "Continue the conversation without reintroducing yourself or 
 const completionDirective = "A child completed. Verify its result against the objective and deliver the answer, or finish any remaining work. Do not delegate the completed work again.";
 
 type SweepResult = { notifiedRuns: number; entries: LedgerEntry[] };
-type LiveRun = { child: ChildRunRecord; telemetry: ChildRunTelemetry; termination?: object };
+type LiveRun = { child: ChildRunRecord; telemetry: ChildRunTelemetry; ending: boolean };
 type Options = {
   cfg: OodaConfig;
   db: StateDb;
   engine: OodaEngine;
   liveRuns: () => Iterable<LiveRun>;
+  heldReceiptIds: () => Iterable<string>;
   parentTurnOptions: (sessionId: string) => Partial<DispatchTurnInput> | undefined;
   preview: (text: string | null) => string | null;
   deliver?: Deliver;
@@ -67,12 +68,12 @@ export class LedgerCoordinator {
     catch { return { notifiedRuns: 0, entries: [] }; }
     const now = Date.now();
     const { staleRunningSec, remindCooldownSec, maxRemindersPerRun } = cfg.subagents.ledger;
-    const excludedRunIds = [...this.wakeups.values()].flatMap((wake) => wake.runIds);
+    const excludedRunIds = [...this.options.heldReceiptIds(), ...[...this.wakeups.values()].flatMap((wake) => wake.runIds)];
     const live = new Map<string, ChildRunTelemetry>();
     const liveActiveRunIds: string[] = [];
-    for (const { child: { runId }, telemetry, termination } of liveRuns()) {
+    for (const { child: { runId }, telemetry, ending } of liveRuns()) {
       live.set(runId, telemetry);
-      if (termination || telemetry.lastActivityAt > now - staleRunningSec * 1000) liveActiveRunIds.push(runId);
+      if (ending || telemetry.lastActivityAt > now - staleRunningSec * 1000) liveActiveRunIds.push(runId);
     }
     const reminders = db.claimOrchestratorReminders({
       now, staleRunningSec, remindCooldownSec, maxRemindersPerRun, runIds, excludedRunIds, liveActiveRunIds, includeInterrupted,

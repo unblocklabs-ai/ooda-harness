@@ -35,6 +35,7 @@ interface PendingTransaction {
   previousMaxSchemaVersion: number;
   previousPid?: number | null;
   previousStartId?: string | null;
+  leaseToken?: string;
   targetStartAttempted?: boolean;
   wasRunning: boolean;
   previousConfigBackup: string | null;
@@ -199,11 +200,13 @@ async function checkGuard(
     const runningChildRuns = status?.runningChildRuns ?? 0;
     const runningCronRuns = status?.runningCronRuns ?? 0;
     const pendingIngress = status?.pendingIngress ?? 0;
-    if (options.force || !(activeTurns.length || legacyConversations.length || runningChildRuns > 0 || runningCronRuns > 0 || pendingIngress > 0)) return status;
+    const activeReloads = status?.activeReloads ?? 0;
+    if (options.force || !(activeTurns.length || legacyConversations.length || runningChildRuns > 0 || runningCronRuns > 0 || pendingIngress > 0 || activeReloads > 0)) return status;
     if (options.waitSec === undefined || time.now() >= deadline) {
       throw busy(`Daemon busy: ${activeTurns.length} active turns, ${legacyConversations.length} active conversations, ${runningChildRuns} running child runs, ${runningCronRuns} running cron runs, ${pendingIngress} pending ingress` +
+        (activeReloads ? `, ${activeReloads} active config reloads` : "") +
         (options.waitSec === undefined ? "; use --wait or --force" : "; wait timed out"),
-      { activeTurns, activeConversations: legacyConversations, runningChildRuns, runningCronRuns, pendingIngress });
+      { activeTurns, activeConversations: legacyConversations, runningChildRuns, runningCronRuns, pendingIngress, activeReloads });
     }
     await time.sleep(Math.min(250, deadline - time.now()));
   }
@@ -311,6 +314,7 @@ export class Releases {
         ![tx.targetMaxSchemaVersion, tx.previousMaxSchemaVersion].every((version) => Number.isSafeInteger(version) && version >= 0) ||
         ![tx.targetRuntimePath, tx.previousRuntimePath].every((file) => typeof file === "string" && path.isAbsolute(file)) ||
         typeof tx.wasRunning !== "boolean" || typeof tx.startTarget !== "boolean" ||
+        (tx.leaseToken !== undefined && typeof tx.leaseToken !== "string") ||
         (tx.targetConfigSnapshot !== null && typeof tx.targetConfigSnapshot !== "string") ||
         (tx.previousConfigBackup !== null && this.backupKind(tx.previousConfigBackup) !== "config") ||
         (tx.backup !== null && this.backupKind(tx.backup) !== "db")) {
@@ -563,12 +567,14 @@ export class Releases {
   private async stopForCutover(opts: GuardOptions, deadline: number, live: DaemonStatus | undefined, version: string, prepared?: ReleaseState) {
     if (!live) return;
     const socket = socketPath(this.config);
+    const leaseToken = prepared?.pendingTransaction?.leaseToken ?? randomUUID();
     let quiesced = false;
     try {
       while (!opts.force) {
         if (this.time.now() >= deadline) throw busy("Timed out quiescing the daemon");
         try {
-          quiesced = await quiesceDaemon(socket, legacy(live.version ?? version), Math.max(1, Math.min(1_000, deadline - this.time.now())));
+          quiesced = await quiesceDaemon(socket, legacy(live.version ?? version), leaseToken,
+            Math.max(1, Math.min(1_000, deadline - this.time.now())));
           break;
         } catch (err) {
           if (opts.waitSec === undefined || !(err instanceof CliError) || !["DAEMON_BUSY", "DAEMON_TIMEOUT"].includes(err.code)) throw err;
@@ -585,7 +591,7 @@ export class Releases {
     }
     try { await this.service.stop({ currentPid: live.pid }); }
     catch (err) {
-      if (quiesced) await unquiesceDaemon(socket);
+      if (quiesced) await unquiesceDaemon(socket, leaseToken);
       throw err;
     }
   }
@@ -736,6 +742,7 @@ export class Releases {
     const tx: PendingTransaction = {
       ...change, previousConfigBackup: backup, previousConfigFingerprint: configFingerprint(before), targetConfigSnapshot: after,
       previousPid: live?.pid ?? null, previousStartId: live?.pid ? daemonStartId(live.pid) : null, targetStartAttempted: false,
+      ...(live && { leaseToken: randomUUID() }),
       startedAt: new Date(this.time.now()).toISOString(), backup: null,
     };
     const prepared: ReleaseState = { ...registered, pendingTransaction: tx };
@@ -827,7 +834,6 @@ export class Releases {
       if (live?.pid && unambiguous &&
         (!legacy(tx.targetVersion) || (published && live.configFingerprint === identity.configFingerprint)) &&
         await ownsDaemonPid(this.service)(live.pid)) {
-        await unquiesceDaemon(socketPath(targetConfig));
         return this.finishForward(state, tx);
       }
     }
@@ -842,7 +848,6 @@ export class Releases {
       await this.health(targetConfig, tx.targetVersion, undefined, authored, tx.targetRuntimePath);
     }
     catch { return; } // Cannot prove forward recovery; apply the guarded rollback.
-    await unquiesceDaemon(socketPath(targetConfig));
     return this.finishForward(state, tx);
   }
 
@@ -859,7 +864,7 @@ export class Releases {
         const sameIdentity = live?.pid === supervisor.pid && typeof live.runtimePath === "string" &&
           sameRuntime(live.runtimePath, tx.previousRuntimePath) && live.configFingerprint === tx.previousConfigFingerprint;
         if (sameProcess || sameIdentity) {
-          await unquiesceDaemon(socketPath(this.config));
+          await unquiesceDaemon(socketPath(this.config), tx.leaseToken);
           const settled = this.clearPending(state);
           this.save(settled);
           return { state: settled };

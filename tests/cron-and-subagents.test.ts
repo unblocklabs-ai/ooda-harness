@@ -189,7 +189,7 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
       objective: "Verify two slices", context: "current context", constraints: "keep slices separate",
     }));
     // Synchronous waits suppress a completion wake even for wakeOnComplete:true.
-    const rootWait = f.subagents.wait(runId);
+    const rootWait = f.subagents.wait(runId, undefined, undefined, f.parent.sessionId);
     await bothStarted.done;
     await checked.done;
     const [status] = f.subagents.getStatus(f.parent.sessionId, runId);
@@ -214,6 +214,44 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
     assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, runId)[0].childCounts,
       { running: 0, completed: 2, failed: 0, killed: 0 });
   });
+});
+
+test("only the parent wait owns receipts; wait-all returns both children and observers still allow a completion wake", { timeout: 5000 }, async (t) => {
+  const delivered: string[] = [];
+  const f = await fixture(t, async (_medium, _target, text) => { delivered.push(text); return {}; });
+  const release = { left: gate(), right: gate(), observed: gate() };
+  f.setResponse(async ({ prompt, lane }) => {
+    if (lane === "user") return { text: "Background result" };
+    assert.ok(prompt === "left" || prompt === "right" || prompt === "observed");
+    await release[prompt].done;
+    return { text: prompt };
+  });
+  const spawn = (task: string) => f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
+    task, isOrchestrator: true, wakeOnComplete: true }).runId;
+  const [left, right, observed] = ["left", "right", "observed"].map(spawn);
+  const parentWait = f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [left, right], wakeOn: "all", checkInSec: 0 });
+  let returned = false;
+  void parentWait.then(() => { returned = true; });
+  const leftWait = f.subagents.wait(left);
+  const observer = f.subagents.wait(observed);
+  await assert.rejects(f.subagents.wait(observed, undefined, undefined, "another-session"), /Child run not found/);
+
+  release.left.release();
+  assert.equal((await leftWait)?.resolution, null);
+  assert.equal(returned, false);
+  assert.deepEqual(delivered, []);
+  release.right.release();
+  const receipts = await parentWait;
+  assert.deepEqual(receipts.completed.map(({ resultText }) => resultText), ["left", "right"]);
+  assert.equal(receipts.wakeReason, "completed");
+  assert.equal(f.db.getChildRun(left)?.resolution, "resolved");
+  assert.equal(f.db.getChildRun(right)?.resolution, "resolved");
+  release.observed.release();
+  const child = await observer;
+  assert.equal(child?.resultText, "observed");
+  await f.subagents.settleSession(f.parent.sessionId);
+  assert.deepEqual(delivered, ["Background result"]);
+  assert.equal(f.db.getChildRun(observed)?.wakeDelivered, true);
 });
 
 test("wait check-in reports live telemetry and a parent correction wakes a parked orchestrator exactly once", { timeout: 5000 }, async (t) => {
@@ -340,6 +378,144 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
   assert.ok(f.requests.every(({ signal }) => signal?.aborted));
   assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, rootId)[0].childCounts,
     { running: 0, completed: 0, failed: 0, killed: 3 });
+});
+
+function rejectTerminalWrite(db: StateDb, runId: string) {
+  const sql = new DatabaseSync(db.dbPath);
+  try {
+    // runId is an internally generated UUID. Fail only this run's transition.
+    sql.exec(`CREATE TRIGGER fail_child_terminal BEFORE UPDATE OF status ON child_runs
+      WHEN OLD.run_id = '${runId}' AND NEW.status <> 'running'
+      BEGIN SELECT RAISE(ABORT, 'terminal write rejected'); END`);
+  } finally { sql.close(); }
+}
+
+test("a rejected wait-all releases its successful sibling's completion wake", { timeout: 5000 }, async (t) => {
+  const delivered: string[] = [];
+  const f = await fixture(t, async (_medium, _target, text) => { delivered.push(text); return {}; });
+  const finishRight = gate();
+  f.setResponse(async ({ prompt, lane }) => {
+    if (lane === "user") return { text: "Recovered left receipt" };
+    if (prompt === "right") await finishRight.done;
+    return { text: prompt };
+  });
+  const [left, right] = ["left", "right"].map((task) => f.subagents.spawn({
+    parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task, isOrchestrator: true, wakeOnComplete: true,
+  }).runId);
+  rejectTerminalWrite(f.db, right);
+  const waiting = assert.rejects(f.subagents.waitMany({
+    requesterSessionId: f.parent.sessionId, runIds: [left, right], checkInSec: 0,
+  }), /terminal write rejected/);
+  assert.equal((await f.subagents.wait(left))?.status, "completed");
+  assert.deepEqual(delivered, []);
+  finishRight.release();
+  await waiting;
+  await assert.rejects(f.subagents.settleSession(f.parent.sessionId), /terminal persistence failed/);
+  assert.deepEqual(delivered, ["Recovered left receipt"]);
+  assert.equal(f.db.getChildRun(left)?.wakeDelivered, true);
+});
+
+test("an unsuccessful orchestrator cancels queued descendants even if its terminal write fails", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 1;
+  const { principal } = f.ctx;
+  const fail = gate();
+  f.setResponse(async ({ prompt }) => {
+    if (prompt !== "parent") return { text: prompt };
+    await fail.done;
+    throw new Error("runner failed");
+  });
+  const root = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal, task: "parent", isOrchestrator: true });
+  const queued = f.subagents.spawn({ parentSessionId: root.childSessionId, principal, task: "never launch" });
+  rejectTerminalWrite(f.db, root.runId);
+  const waiting = assert.rejects(f.subagents.wait(root.runId), /terminal write rejected/);
+  fail.release();
+  await waiting;
+  assert.equal((await f.subagents.wait(queued.runId))?.status, "killed");
+  assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["parent"]);
+});
+
+test("failed child terminal commit rejects current and later waits without reporting a receipt", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const release = gate();
+  f.setResponse(async () => { await release.done; return { text: "not committed" }; });
+  const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "commit failure" });
+  rejectTerminalWrite(f.db, runId);
+  const existing = assert.rejects(f.subagents.wait(runId), /terminal write rejected/);
+  release.release();
+  await existing;
+  assert.equal(f.db.getChildRun(runId)?.status, "running");
+  await assert.rejects(f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [runId], timeoutMs: 20 }), /terminal write rejected/);
+});
+
+test("a committed child still emits its ended event with the merged card if a subsequent read fails", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const release = gate();
+  f.setResponse(async () => { await release.done; return { text: "verified" }; });
+  const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "write receipt" });
+  f.db.setChildCardMessageId(runId, "card-from-transport");
+  const ended: ChildRunInfo[] = [];
+  f.bus.on("child.lifecycle", (event) => { if (event.type === "ended") ended.push(event.child); });
+  const get = f.db.getChildRun.bind(f.db);
+  const read = t.mock.method(f.db, "getChildRun", (id: string) => {
+    const row = get(id);
+    if (id === runId && row?.status === "completed") throw new Error("post-commit reader unavailable");
+    return row;
+  });
+  try {
+    release.release();
+    await f.subagents.settleSession(f.parent.sessionId);
+    assert.deepEqual(ended.map((child) => [child.resultText, child.cardMessageId]), [["verified", "card-from-transport"]]);
+  } finally { read.mock.restore(); }
+});
+
+test("tree stop finalizes every queued child after a sibling's terminal commit fails", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 1;
+  const { principal } = f.ctx;
+  const root = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal, task: "hold permit", isOrchestrator: true });
+  const queued = ["left queued", "right queued"].map((task) => f.subagents.spawn({ parentSessionId: root.childSessionId, principal, task }));
+  const first = f.db.listDescendantSessionIds(root.childSessionId).at(-1);
+  const failing = queued.find((child) => child.childSessionId === first)!;
+  const sibling = queued.find((child) => child !== failing)!;
+  rejectTerminalWrite(f.db, failing.runId);
+  const failedWait = assert.rejects(f.subagents.wait(failing.runId), /terminal write rejected/);
+  const siblingWait = f.subagents.wait(sibling.runId, 50);
+  let stopError: unknown;
+  try { f.subagents.terminate(f.parent.sessionId, root.runId, "stop tree"); }
+  catch (err) { stopError = err; }
+  await failedWait;
+  assert.equal(f.db.getChildRun(sibling.runId)?.status, "killed", "the sibling must be finalized despite the earlier error");
+  assert.equal((await siblingWait)?.status, "killed");
+  assert.equal((await f.subagents.wait(root.runId))?.status, "killed");
+  assert.ok(f.requests.every(({ prompt }) => !prompt.endsWith("queued")));
+  assert.ok(stopError instanceof AggregateError);
+  assert.match(String(stopError.errors[0]), /terminal write rejected/);
+});
+
+test("tree stop fences premarked queued children even if abort listeners reenter drain", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 1;
+  const ready = gate();
+  const { principal } = f.ctx;
+  let independent: string | undefined;
+  f.setResponse(async ({ prompt, signal }) => {
+    if (prompt !== "hold permit") return { text: prompt };
+    signal?.addEventListener("abort", () => {
+      independent = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal, task: "independent" }).runId;
+    }, { once: true });
+    ready.release();
+    return new Promise(() => {});
+  });
+  const root = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal, task: "hold permit", isOrchestrator: true });
+  await ready.done;
+  const queued = f.subagents.spawn({ parentSessionId: root.childSessionId, principal, task: "never launch" });
+  f.cfg.subagents.maxConcurrent = 2;
+  assert.equal(f.subagents.terminate(f.parent.sessionId, root.runId), 2);
+  assert.equal(f.db.getChildRun(queued.runId)?.status, "killed", "the queued run must be finalized by the synchronous stop batch");
+  assert.ok(independent);
+  assert.equal((await f.subagents.wait(independent))?.resultText, "independent");
+  assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["hold permit", "independent"]);
 });
 
 test("a delivered completion resolves; failed delivery and stale work get grouped, bounded reminders", { timeout: 5000 }, async (t) => {
@@ -569,8 +745,56 @@ test("two parked orchestrators make room for both depth-two workers", { timeout:
   }
 });
 
+test("a partially resumed parent leaves the ordinary permit available for its queued worker", { timeout: 1500 }, async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.maxConcurrent = 1;
+  const start = gate(), occupying = gate(), releaseControl = gate(), firstWorker = gate(), parked = gate();
+  const interrupt = new AbortController();
+  const spawn = (parentSessionId: string, task: string, isOrchestrator = false) =>
+    f.subagents.spawn({ parentSessionId, principal: f.ctx.principal, task, isOrchestrator });
+  f.setResponse(async ({ prompt, sessionId }) => {
+    if (prompt === "first worker") await firstWorker.done;
+    if (prompt.endsWith("worker")) return { text: prompt };
+    await start.done;
+    const worker = spawn(sessionId, `${prompt} worker`).runId;
+    const wait = (signal?: AbortSignal) => f.subagents.waitMany({
+      requesterSessionId: sessionId, runIds: [worker], checkInSec: 0, signal,
+    });
+    const pending = wait();
+    if (prompt === "first") {
+      assert.equal((await pending).wakeReason, "parent_message");
+      occupying.release();
+      await releaseControl.done;
+    } else {
+      const early = wait(interrupt.signal);
+      parked.release();
+      assert.equal((await early).wakeReason, "aborted");
+      assert.equal((await pending).completed[0]?.resultText, "second worker");
+    }
+    return { text: "both receipts" };
+  });
+  const first = spawn(f.parent.sessionId, "first", true);
+  const second = spawn(f.parent.sessionId, "second", true);
+  start.release();
+  try {
+    await parked.done;
+    await f.subagents.message(first.runId, "Check in");
+    await occupying.done;
+    interrupt.abort();
+    await nextTick();
+    firstWorker.release();
+    assert.equal((await f.subagents.wait(second.runId, 450))?.resultText, "both receipts");
+  } finally {
+    firstWorker.release();
+    releaseControl.release();
+  }
+});
+
 test("parked controllers share one extra resumption permit while workers occupy ordinary slots", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let monotonicNow = Math.ceil(performance.now());
+  t.mock.method(performance, "now", () => monotonicNow);
   f.cfg.subagents.maxConcurrent = 1;
   const startFirst = gate();
   const parked = [gate(), gate()];
@@ -578,7 +802,11 @@ test("parked controllers share one extra resumption permit while workers occupy 
   const parkAgain = gate();
   const finishWorker = gate();
   const workerReady = gate();
+  const checkedIn = gate();
+  const cancelCheckIn = new AbortController();
+  let checkInReason: string | undefined;
   f.setResponse(async (req) => {
+    if (req.lane === "user") return { text: "NO_REPLY" };
     if (req.prompt === "blocking worker") {
       workerReady.release();
       await finishWorker.done;
@@ -587,8 +815,14 @@ test("parked controllers share one extra resumption permit while workers occupy 
     const side = req.prompt.includes("left") ? 0 : 1;
     if (side === 0) await startFirst.done;
     const id = spawnedId(await f.engine.executeTool("sessions_spawn", { task: "blocking worker" }, req));
-    const wait = () => f.subagents.waitMany({ requesterSessionId: req.sessionId, runIds: [id], checkInSec: 0, signal: req.signal });
+    const wait = (checkInSec = 0, signal = req.signal) => f.subagents.waitMany({
+      requesterSessionId: req.sessionId, runIds: [id], checkInSec, signal,
+    });
     const pending = wait();
+    const overlapping = side === 1 ? wait(1, cancelCheckIn.signal).then((wake) => {
+      checkInReason = wake.wakeReason;
+      checkedIn.release();
+    }) : undefined;
     parked[side].release();
     const wake = await pending;
     assert.deepEqual(wake.parentMessages, ["Update the plan"]);
@@ -597,6 +831,7 @@ test("parked controllers share one extra resumption permit while workers occupy 
       await parkAgain.done;
       assert.equal((await wait()).wakeReason, "completed");
     }
+    await overlapping;
     return { text: "resumed" };
   });
   const ids = [];
@@ -605,16 +840,20 @@ test("parked controllers share one extra resumption permit while workers occupy 
   }
   startFirst.release();
   await Promise.all([...parked.map(({ done }) => done), workerReady.done]);
-  for (const runId of ids) {
-    const receipt = await f.call("message_orchestrator", { runId, message: "Update the plan" });
-    assert.equal(receipt.structuredContent?.mode, "woke_wait");
-  }
+  const message = (runId: string) => f.call("message_orchestrator", { runId, message: "Update the plan" });
+  assert.equal((await message(ids[0])).structuredContent?.mode, "woke_wait");
   await resumed[0].done;
-  let secondResumed = false;
-  void resumed[1].done.then(() => { secondResumed = true; });
+  monotonicNow += 1001;
+  t.mock.timers.tick(1000);
   await nextTick();
-  assert.equal(secondResumed, false, "the sole worker and first controller already fill both permits");
+  assert.equal(checkInReason, undefined, "the sole worker and first controller already fill both permits");
+  cancelCheckIn.abort();
+  await nextTick();
+  assert.equal(checkInReason, undefined, "one wait's cancellation cannot bypass the still-active turn's permit");
   parkAgain.release();
+  await checkedIn.done;
+  assert.equal(checkInReason, "check_in");
+  assert.equal((await message(ids[1])).structuredContent?.mode, "woke_wait");
   await resumed[1].done;
   finishWorker.release();
   assert.deepEqual((await Promise.all(ids.map((id) => f.subagents.wait(id)))).map((child) => child?.resultText),
@@ -1153,7 +1392,7 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   f.setResponse(async () => ({ text: " HEARTBEAT_OK\n" }));
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
   assert.equal(f.requests[0].prompt, "Check the queue");
-  assert.equal(f.requests[0].sessionKey, `cron:${job.id}:main`);
+  assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${job.instanceId}:main`);
   assert.equal(f.requests[0].thinkingLevel, "medium");
   assert.deepEqual(f.deliveries, []);
 
@@ -1237,13 +1476,54 @@ test("restricted cron lists and history expose only jobs the caller can get", { 
   await f.scheduler.runNow("mine");
   t.mock.timers.tick(1);
   await f.scheduler.runNow("other");
-  assert.deepEqual((await f.call("cron", { action: "list" })).details?.jobs, [{ ...f.scheduler.getJob("mine"), deliveryThreadId: null }]);
+  const { instanceId: _instanceId, ...mine } = f.scheduler.getJob("mine")!;
+  assert.deepEqual((await f.call("cron", { action: "list" })).details?.jobs, [{ ...mine, deliveryThreadId: null }]);
   assert.deepEqual((await f.call("cron", { action: "runs", jobId: " ", limit: 1 })).details?.runs, f.scheduler.listRuns("mine"));
   for (const id of ["other", "plugin", "command"]) {
     assert.equal((await f.call("cron", { action: "get", id })).isError, true);
     assert.equal((await f.call("cron", { action: "test", id, persistState: true })).isError, true);
     assert.equal((await f.call("cron", { action: "runs", id })).isError, true);
   }
+});
+
+test("a recreated main cron job runs independently without exposing its predecessor's transcript or run", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  f.cfg.permissions.cron.manageAll = [];
+  const id = "reusable";
+  const add = { action: "add", id, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Check status", sessionTarget: "main" };
+  assert.equal((await f.call("cron", add)).isError, false);
+  const started = gate();
+  const finish = gate();
+  f.setResponse(async ({ prompt }) => {
+    if (prompt === "new task") return { text: "Current owner's output" };
+    started.release();
+    await finish.done;
+    return { text: "Former owner's output", aborted: true };
+  });
+  const pending = f.scheduler.runNow(id);
+  let current;
+  try {
+    await started.done;
+    assert.equal((await f.call("cron", { action: "remove", id })).details?.removed, true);
+    assert.equal((await f.call("cron", { ...add, payloadText: "new task" }, "bob")).isError, false);
+    assert.deepEqual((await f.call("cron", { action: "runs", id }, "bob")).details?.runs, []);
+    assert.equal(f.scheduler.getJob(id)?.lastRunAt, null);
+    current = await f.scheduler.runNow(id);
+  } finally {
+    finish.release();
+    await pending;
+  }
+  const old = await pending;
+  assert.equal(old.summary, "Former owner's output");
+  assert.ok(old.error);
+  assert.ok(old.sessionId);
+  assert.equal(current.summary, "Current owner's output");
+  assert.notEqual(current.sessionId, old.sessionId);
+  assert.deepEqual((await f.call("cron", { action: "runs", id }, "bob")).details?.runs, [current]);
+  assert.deepEqual((await f.call("cron", { action: "runs" }, "bob")).details?.runs, [current]);
+  assert.deepEqual(f.scheduler.listRuns(), [current]);
 });
 
 test("child tools queue at capacity, forward progress, steer active runs and persist terminal state", { timeout: 5000 }, async (t) => {

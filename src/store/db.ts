@@ -10,11 +10,12 @@ import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
+import { HEARTBEAT_CRON_ID, queryCronRuns, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
 import * as ledger from "./ledger.ts";
-import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
-import { childLedgerColumns, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
+import { childLedgerColumns, cronOwnershipColumns, cronOwnershipIndexes, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
@@ -271,11 +272,12 @@ export class StateDb {
     const pending = needsMigration();
     this.db.exec("PRAGMA journal_mode = WAL;");
     if (!pending) {
-      this.db.exec(outboundIntentIndexes);
+      this.write(() => this.applyAdditiveV1Schema());
       return;
     }
     const applySchema = () => {
       this.applySchema();
+      this.applyAdditiveV1Schema();
       this.db.exec(`PRAGMA user_version = ${CURRENT_SCHEMA_VERSION}`);
     };
     // SQLite cannot drop an auto-index created for a column-level UNIQUE.
@@ -305,6 +307,22 @@ export class StateDb {
     } finally {
       this.db.exec("PRAGMA foreign_keys = ON");
     }
+  }
+
+  private applyAdditiveV1Schema(): void {
+    this.db.exec(outboundIntentIndexes);
+    this.migrateOutboundOrder();
+    this.migrateIngressOwnership();
+    for (const [table, column] of Object.entries(cronOwnershipColumns)) {
+      if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column)) {
+        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
+      }
+    }
+    // Older run rows have no provable owner, even when their timestamp overlaps a current job.
+    this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
+    this.db.prepare("UPDATE cron_runs SET job_instance_id = ? WHERE job_id = ? AND job_instance_id IS NULL")
+      .run(HEARTBEAT_CRON_ID, HEARTBEAT_CRON_ID);
+    this.db.exec(cronOwnershipIndexes);
   }
 
   private applySchema(): void {
@@ -385,6 +403,29 @@ export class StateDb {
     return this.getSessionById(sessionId)!;
   }
 
+  private migrateIngressOwnership(): void {
+    this.db.exec(`CREATE INDEX IF NOT EXISTS idx_ingress_queued_session ON ingress_dispatches(session_id, seq) WHERE status = 'queued';
+      CREATE TRIGGER IF NOT EXISTS retire_archived_ingress AFTER UPDATE OF status ON sessions
+      WHEN NEW.status = 'archived' AND OLD.status <> 'archived' BEGIN
+        UPDATE ingress_dispatches SET status = 'interrupted', updated_at = CAST(unixepoch('subsec') * 1000 AS INTEGER)
+          WHERE session_id = NEW.session_id AND status = 'queued';
+      END;`);
+    const now = Date.now();
+    // A rolled-back writer can detach queued rows even after the trigger was installed.
+    for (const row of this.db.prepare(`SELECT DISTINCT s.session_id, s.status, s.active_leaf_event_id
+      FROM ingress_dispatches d JOIN sessions s USING (session_id) WHERE d.status = 'queued'`).all()) {
+      this.retireDetachedIngress(String(row.session_id), row.status === "archived" ? null : textOrNull(row.active_leaf_event_id), now);
+    }
+  }
+
+  private migrateOutboundOrder(): void {
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_intents') WHERE name = 'committed_at'").get()) {
+      this.db.exec(`ALTER TABLE outbound_intents ADD COLUMN committed_at INTEGER;
+        CREATE INDEX idx_outbound_intents_committed_at ON outbound_intents(committed_at);`);
+    }
+    // Older v1 writers omit the commit clock. updated_at can be a metadata write.
+  }
+
   commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"] },
     parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
     if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
@@ -436,6 +477,11 @@ export class StateDb {
       WHERE event_id = ? AND status = 'queued'`).run(runId, Date.now(), eventId).changes > 0;
   }
 
+  settleDeniedIngress(eventId: string): boolean {
+    return this.db.prepare("UPDATE ingress_dispatches SET status = 'settled', updated_at = ? WHERE event_id = ? AND status = 'queued'")
+      .run(Date.now(), eventId).changes > 0;
+  }
+
   settleIngressDispatch(eventId: string, status: "settled" | "interrupted"): void {
     this.db.prepare("UPDATE ingress_dispatches SET status = ?, updated_at = ? WHERE event_id = ? AND status = 'dispatched'")
       .run(status, Date.now(), eventId);
@@ -470,7 +516,7 @@ export class StateDb {
     this.write(() => {
       const now = Date.now();
       this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
-      this.db.prepare("UPDATE cron_runs SET status = 'interrupted', ended_at = ? WHERE status = 'running'").run(now);
+      this.interruptCronRunsOnBoot(now);
       ledger.interruptChildRuns(this.db, now);
       this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
     });
@@ -539,6 +585,16 @@ export class StateDb {
     this.db.prepare("UPDATE sessions SET active_leaf_event_id = ?, updated_at = ?, rewrite_generation = rewrite_generation + ? WHERE session_id = ?")
       .run(eventId, now, Number(rewritten), sessionId);
     this.db.prepare("UPDATE conversations SET updated_at = ? WHERE conversation_id = ?").run(now, conversationId);
+    if (rewritten) this.retireDetachedIngress(sessionId, eventId, now);
+  }
+
+  private retireDetachedIngress(sessionId: string, leaf: string | null, now: number): void {
+    const first = this.db.prepare("SELECT MIN(seq) AS seq FROM ingress_dispatches WHERE session_id = ? AND status = 'queued'").get(sessionId);
+    if (first?.seq == null) return;
+    this.db.prepare(`${ACTIVE_BRANCH_CTE}
+      UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ?
+      WHERE session_id = ? AND status = 'queued' AND event_id NOT IN (SELECT event_id FROM branch)`)
+      .run(sessionId, leaf, first.seq, now, sessionId);
   }
 
   getBackendHandle(sessionId: string, backend: string): BackendHandle | null {
@@ -769,20 +825,48 @@ export class StateDb {
 
   recordOutboundIntent(intent: OutboundIntent): void {
     const at = Date.now();
+    // A logical commit clock also orders two pre-existing intents committed in the same millisecond.
+    // After commitment, patch metadata without allowing it to replace effect identity.
     const updated = this.db.prepare(`INSERT INTO outbound_intents
-      (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(operation_id) DO UPDATE SET status = excluded.status, updated_at = excluded.updated_at,
-        run_id = COALESCE(outbound_intents.run_id, excluded.run_id),
-        platform_receipt_json = COALESCE(excluded.platform_receipt_json, outbound_intents.platform_receipt_json)
-      WHERE outbound_intents.session_id = excluded.session_id AND outbound_intents.medium = excluded.medium`)
-      .run(intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target),
-        intent.status, intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt), at, at);
-    if (!updated.changes) throw new Error(`Outbound operation ID already belongs to another session or medium: ${intent.operationId}`);
+      (operation_id, session_id, run_id, medium, target_json, status, platform_receipt_json, created_at, updated_at, committed_at)
+      VALUES (?, ?, ?, ?, ?, $status, $receipt, $at, $at, CASE WHEN $status = 'committed'
+        THEN MAX($at, COALESCE((SELECT MAX(committed_at) FROM outbound_intents) + 1, $at)) END)
+      ON CONFLICT(operation_id) DO UPDATE SET
+        status = CASE WHEN outbound_intents.status = 'committed' THEN outbound_intents.status ELSE excluded.status END,
+        updated_at = excluded.updated_at,
+        committed_at = CASE WHEN outbound_intents.status = 'committed' THEN outbound_intents.committed_at ELSE excluded.committed_at END,
+        run_id = COALESCE(outbound_intents.run_id, CASE WHEN excluded.status = 'committed' THEN excluded.run_id END),
+        platform_receipt_json = CASE
+          WHEN outbound_intents.status <> 'committed' AND excluded.status = 'committed'
+            THEN COALESCE(excluded.platform_receipt_json, json_remove(outbound_intents.platform_receipt_json, '$.action', '$.externalId', '$.messageId'))
+          WHEN outbound_intents.status <> 'committed' THEN COALESCE(excluded.platform_receipt_json, outbound_intents.platform_receipt_json)
+          WHEN excluded.status <> 'committed' OR excluded.platform_receipt_json IS NULL THEN outbound_intents.platform_receipt_json
+          WHEN outbound_intents.platform_receipt_json IS NULL THEN excluded.platform_receipt_json
+          WHEN json_extract(outbound_intents.platform_receipt_json, '$.action') IS NULL
+            AND COALESCE(json_extract(outbound_intents.platform_receipt_json, '$.externalId'),
+                         json_extract(outbound_intents.platform_receipt_json, '$.messageId')) IS NULL
+            THEN json_patch(outbound_intents.platform_receipt_json, excluded.platform_receipt_json)
+          WHEN json_extract(outbound_intents.platform_receipt_json, '$.action') IS NULL
+            THEN json_patch(outbound_intents.platform_receipt_json,
+                            json_remove(excluded.platform_receipt_json, '$.externalId', '$.messageId'))
+          WHEN COALESCE(json_extract(outbound_intents.platform_receipt_json, '$.externalId'),
+                        json_extract(outbound_intents.platform_receipt_json, '$.messageId')) IS NULL
+            THEN json_patch(outbound_intents.platform_receipt_json,
+                            json_remove(excluded.platform_receipt_json, '$.action'))
+          ELSE json_patch(outbound_intents.platform_receipt_json,
+                          json_remove(excluded.platform_receipt_json, '$.action', '$.externalId', '$.messageId')) END
+      WHERE outbound_intents.session_id = excluded.session_id AND outbound_intents.medium = excluded.medium
+        AND json_extract(outbound_intents.target_json, '$.channelId') IS json_extract(excluded.target_json, '$.channelId')
+        AND json_extract(outbound_intents.target_json, '$.threadId') IS json_extract(excluded.target_json, '$.threadId')
+        AND json_extract(outbound_intents.target_json, '$.accountId') IS json_extract(excluded.target_json, '$.accountId')
+        AND (outbound_intents.run_id IS NULL OR excluded.run_id IS NULL OR outbound_intents.run_id = excluded.run_id)`)
+      .run({ status: intent.status, at, receipt: intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt) },
+        intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target));
+    if (!updated.changes) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
   }
 
   hasSurvivingOutboundDelivery(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
-    // Deletes can be issued by any session and need not include the thread of the message.
+    // A matching delete wins unless both commit clocks prove that the post came later.
     return !!this.db.prepare(`SELECT 1 FROM outbound_intents AS post
       WHERE post.session_id = ? AND post.run_id = ? AND post.medium = ? AND post.status = 'committed'
         AND (json_extract(post.platform_receipt_json, '$.action') IS NULL
@@ -793,7 +877,7 @@ export class StateDb {
         AND NOT EXISTS (
           SELECT 1 FROM outbound_intents AS deleted
           WHERE deleted.medium = post.medium AND deleted.status = 'committed'
-            AND (deleted.updated_at, deleted.rowid) > (post.updated_at, post.rowid)
+            AND (post.committed_at IS NULL OR deleted.committed_at IS NULL OR deleted.committed_at >= post.committed_at)
             AND json_extract(deleted.platform_receipt_json, '$.action') = 'delete'
             AND COALESCE(json_extract(deleted.platform_receipt_json, '$.externalId'), json_extract(deleted.platform_receipt_json, '$.messageId'))
               = COALESCE(json_extract(post.platform_receipt_json, '$.externalId'), json_extract(post.platform_receipt_json, '$.messageId'))
@@ -806,16 +890,16 @@ export class StateDb {
   }
 
   // --- Cron Jobs ---
-  upsertCronJob(job: CronJobRecord): void {
-    this.db
+  upsertCronJob(job: CronJobRecord): CronJobInstance {
+    const row = this.db
       .prepare(
         `INSERT INTO cron_jobs (
           id, name, enabled, schedule_kind, schedule_expr, timezone,
           payload_kind, payload_text, session_target, delivery_mode,
           delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
           created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
-          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking, instance_id
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -840,9 +924,10 @@ export class StateDb {
           trigger_on_error = excluded.trigger_on_error,
           trigger_state_json = excluded.trigger_state_json,
           timeout_sec = excluded.timeout_sec,
-          thinking = excluded.thinking`,
+          thinking = excluded.thinking
+        RETURNING *`,
       )
-      .run(
+      .get(
         job.id,
         job.name,
         job.enabled ? 1 : 0,
@@ -871,24 +956,26 @@ export class StateDb {
         job.triggerState == null ? null : JSON.stringify(job.triggerState),
         job.timeoutSec ?? null,
         job.thinking,
-      );
+        randomUUID(),
+      )!;
+    return this.mapCronJobRecord(row);
   }
 
-  getCronJob(id: string): CronJobRecord | null {
+  getCronJob(id: string): CronJobInstance | null {
     const row = this.db.prepare("SELECT * FROM cron_jobs WHERE id = ?").get(id);
     return row ? this.mapCronJobRecord(row) : null;
   }
 
-  updateCronTriggerState(job: CronJobRecord, stateJson: string): boolean {
+  updateCronTriggerState(job: CronJobInstance, stateJson: string): boolean {
     // A trigger finishing after an edit must not restore old script state.
     const result = this.db.prepare(`UPDATE cron_jobs SET trigger_state_json = ?
-      WHERE id = ? AND created_at = ? AND trigger_script IS ? AND trigger_state_json IS ?`)
-      .run(stateJson, job.id, job.createdAt, job.triggerScript ?? null,
+      WHERE id = ? AND instance_id = ? AND trigger_script IS ? AND trigger_state_json IS ?`)
+      .run(stateJson, job.id, job.instanceId, job.triggerScript ?? null,
         job.triggerState == null ? null : JSON.stringify(job.triggerState));
     return result.changes !== 0;
   }
 
-  listCronJobs(includeDisabled = true): CronJobRecord[] {
+  listCronJobs(includeDisabled = true): CronJobInstance[] {
     const rows = includeDisabled
       ? (this.db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all())
       : (this.db
@@ -902,46 +989,48 @@ export class StateDb {
     return Number(res.changes) > 0;
   }
 
-  claimCronSlot(job: CronJobRecord, run: CronRunRecord, nextRunAt: number | null): boolean {
+  claimCronSlot(job: CronJobInstance, run: CronRunRecord, nextRunAt: number | null): boolean {
     return this.write(() => {
       const claimed = this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?, enabled = ?, updated_at = ?
-        WHERE id = ? AND created_at = ? AND enabled = 1 AND next_run_at = ? AND next_run_at <= ?
+        WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND next_run_at <= ?
           AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
-        .run(nextRunAt, job.scheduleKind === "at" ? 0 : 1, run.startedAt, job.id, job.createdAt, job.nextRunAt, run.startedAt,
+        .run(nextRunAt, job.scheduleKind === "at" ? 0 : 1, run.startedAt, job.id, job.instanceId, job.nextRunAt, run.startedAt,
           job.scheduleKind, job.scheduleExpr, job.timezone);
       if (!claimed.changes) return false;
-      this.recordCronRun(run);
+      this.recordCronRun(run, job.instanceId);
       return true;
     });
   }
 
-  finishCronRun(run: CronRunRecord, job: CronJobRecord, skip?: { from: number; to: number | null }): void {
+  finishCronRun(run: CronRunRecord, job: CronJobInstance, skip?: { from: number; to: number | null }): void {
     this.write(() => {
-      this.recordCronRun(run);
-      this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND created_at = ?")
-        .run(run.startedAt, run.status, run.error, job.id, job.createdAt);
+      this.recordCronRun(run, job.instanceId);
+      this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND instance_id = ?")
+        .run(run.startedAt, run.status, run.error, job.id, job.instanceId);
       if (skip) this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?
-        WHERE id = ? AND created_at = ? AND enabled = 1 AND next_run_at = ?
+        WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ?
           AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
-        .run(skip.to, job.id, job.createdAt, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
+        .run(skip.to, job.id, job.instanceId, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
     });
   }
 
-  recordCronRun(run: CronRunRecord): void {
-    this.db
+  recordCronRun(run: CronRunRecord, jobInstanceId: string): void {
+    const result = this.db
       .prepare(
-        `INSERT INTO cron_runs (id, job_id, started_at, ended_at, status, summary, error, session_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO cron_runs (id, job_id, job_instance_id, started_at, ended_at, status, summary, error, session_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET
            ended_at = excluded.ended_at,
            status = excluded.status,
            summary = excluded.summary,
            error = excluded.error,
-           session_id = excluded.session_id`,
+           session_id = excluded.session_id
+         WHERE cron_runs.job_id = excluded.job_id AND cron_runs.job_instance_id = excluded.job_instance_id`,
       )
       .run(
         run.id,
         run.jobId,
+        jobInstanceId,
         run.startedAt,
         run.endedAt,
         run.status,
@@ -949,35 +1038,29 @@ export class StateDb {
         run.error,
         run.sessionId,
       );
+    if (!result.changes) throw new Error(`Run ${run.id} belongs to a different cron incarnation`);
   }
 
-  listCronRuns(jobIds?: string | string[], limit = 50): CronRunRecord[] {
-    return StateDb.queryCronRuns(this.db, jobIds, limit);
+  private interruptCronRunsOnBoot(now: number): void {
+    const error = "Interrupted by daemon restart";
+    this.db.prepare(`WITH interrupted AS (
+        SELECT job_id, job_instance_id, MAX(started_at) AS started_at
+        FROM cron_runs WHERE status = 'running' GROUP BY job_id, job_instance_id
+      ) UPDATE cron_jobs AS j SET last_run_at = i.started_at, last_status = 'interrupted', last_error = ?
+      FROM interrupted AS i WHERE j.id = i.job_id AND j.instance_id = i.job_instance_id
+        AND (j.last_run_at IS NULL OR j.last_run_at <= i.started_at)`).run(error);
+    this.db.prepare("UPDATE cron_runs SET status = 'interrupted', ended_at = ?, error = ? WHERE status = 'running'")
+      .run(now, error);
   }
 
-  private static queryCronRuns(db: DatabaseSync, jobIds: string | string[] | undefined, limit: number): CronRunRecord[] {
-    const max = sqlLimit(limit);
-    const rows = typeof jobIds === "string"
-      ? db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobIds, max)
-      : jobIds
-        ? db.prepare("SELECT * FROM cron_runs WHERE job_id IN (SELECT value FROM json_each(?)) ORDER BY started_at DESC LIMIT ?")
-          .all(JSON.stringify(jobIds), max)
-        : db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(max);
-    return rows.map((r) => ({
-      id: String(r.id),
-      jobId: String(r.job_id),
-      startedAt: Number(r.started_at),
-      endedAt: r.ended_at != null ? Number(r.ended_at) : null,
-      status: String(r.status) as CronRunRecord["status"],
-      summary: r.summary ? String(r.summary) : null,
-      error: r.error ? String(r.error) : null,
-      sessionId: r.session_id ? String(r.session_id) : null,
-    }));
+  listCronRuns(scope?: CronRunScope, limit = 50): CronRunRecord[] {
+    return queryCronRuns(this.db, scope, limit);
   }
 
-  private mapCronJobRecord(row: Row): CronJobRecord {
+  private mapCronJobRecord(row: Row): CronJobInstance {
     return {
       id: String(row.id),
+      instanceId: String(row.instance_id),
       name: String(row.name),
       enabled: Number(row.enabled) === 1,
       scheduleKind: String(row.schedule_kind) as CronJobRecord["scheduleKind"],
@@ -1010,7 +1093,10 @@ export class StateDb {
 
   // --- Child Runs (Subagents) ---
   listDescendantSessionIds(sessionId: string) { return ledger.listDescendantSessionIds(this.db, sessionId); }
-  upsertChildRun(run: ChildRunRecord) { ledger.upsertChildRun(this.db, run); }
+  upsertChildRun(run: ChildRunRecord) { return ledger.upsertChildRun(this.db, run); }
+  markChildReceiptsReturned(parentSessionId: string, runIds: readonly string[]) {
+    ledger.markChildReceiptsReturned(this.db, parentSessionId, runIds);
+  }
   getChildRun(runId: string) { return ledger.getChildRun(this.db, runId); }
   getChildRunBySession(sessionId: string) { return ledger.getChildRunBySession(this.db, sessionId); }
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }

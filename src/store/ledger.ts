@@ -36,8 +36,8 @@ export function interruptChildRuns(db: DatabaseSync, now: number): void {
     .run(now, CHILD_RESTART_ERROR);
 }
 
-export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): void {
-  db.prepare(`INSERT INTO child_runs (
+export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunRecord {
+  const row = db.prepare(`INSERT INTO child_runs (
     run_id, child_session_id, parent_session_id, label, task, runner, model,
     status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
     result_text, error, telemetry_json, resolution, resolved_at
@@ -50,10 +50,19 @@ export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): void {
     error = excluded.error,
     telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json),
     resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
-    resolution = COALESCE(child_runs.resolution, excluded.resolution)`)
-    .run(run.runId, run.childSessionId, run.parentSessionId, run.label, run.task, run.runner, run.model,
+    resolution = COALESCE(child_runs.resolution, excluded.resolution)
+  RETURNING *`)
+    .get(run.runId, run.childSessionId, run.parentSessionId, run.label, run.task, run.runner, run.model,
       run.status, run.medium, run.channelId, run.threadId, run.cardMessageId, run.startedAt, run.endedAt,
       run.resultText, run.error, run.telemetry ? JSON.stringify(run.telemetry) : null, run.resolution ?? null, run.resolvedAt ?? null);
+  return mapChildRun(row!);
+}
+
+export function markChildReceiptsReturned(db: DatabaseSync, parentSessionId: string, runIds: readonly string[]): void {
+  db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolved_at = ?
+    WHERE parent_session_id = ? AND run_id IN (SELECT value FROM json_each(?))
+      AND status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`)
+    .run(Date.now(), parentSessionId, JSON.stringify(runIds));
 }
 
 export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | null {

@@ -152,7 +152,7 @@ function installedDaemon(dir: string) {
 const doctorReport = { ok: true, supportedSchemaVersion: 1,
   checks: ["node-engine", "config-valid", "config-unknown-keys", "plugins-preflight", "sqlite-schema"].map((id) => ({ id, status: "pass" })) };
 
-async function resident(t: TestContext, socket: string, runtime: string, initial: string) {
+async function resident(t: TestContext, socket: string, runtime: string, initial: string, ownedQuiesce = false) {
   let version = initial;
   let pid = 100;
   let turn = true;
@@ -173,6 +173,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   let quiesceTimeouts = 0;
   const leases: unknown[] = [];
   let quiesced = false;
+  let leaseToken: string | undefined;
   let statusTimeouts = 0;
   let stopCount = 0;
   let startCount = 0;
@@ -187,14 +188,22 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     if (req.method === "POST" && req.url === "/v1/quiesce" && !/^0\.0\.[012]$/.test(version)) {
       let body = "";
       for await (const chunk of req) body += chunk;
-      leases.push(JSON.parse(body).leaseMs);
+      const lease = JSON.parse(body);
+      leases.push(lease.leaseMs);
       if (quiesceTimeouts > 0) { quiesceTimeouts--; return; }
       if (races > 0) { races--; res.writeHead(409).end(JSON.stringify({ busy: true, activeTurns: ["racing"] })); return; }
+      if (ownedQuiesce) {
+        if (typeof lease.leaseToken !== "string") { res.writeHead(400).end(); return; }
+        leaseToken = lease.leaseToken;
+      }
       quiesced = true;
-      res.end(JSON.stringify({ ok: true, quiesced: true }));
+      res.end(JSON.stringify({ ok: true, quiesced: true, leaseToken }));
       return;
     }
     if (req.method === "POST" && req.url === "/v1/unquiesce") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      if (ownedQuiesce && quiesced && JSON.parse(body).leaseToken !== leaseToken) { res.writeHead(409).end(); return; }
       quiesced = false;
       res.end(JSON.stringify({ ok: true, quiesced: false }));
       return;
@@ -243,6 +252,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
       afterStop = undefined;
       hook?.();
       running = quiesced = false;
+      leaseToken = undefined;
       omitted = undefined;
     },
     restart: async () => {
@@ -1040,7 +1050,7 @@ test("restart --wait retries busy ingress and quiesce races; --force requires a 
   fs.writeFileSync(path.join(config.agent.stateDir, "ooda.lock"), "");
   host.pendingIngress();
   await assert.rejects(manager.restart({}), { code: "DAEMON_BUSY", details: { activeTurns: [], activeConversations: [],
-    runningChildRuns: 0, runningCronRuns: 0, pendingIngress: 1 } });
+    runningChildRuns: 0, runningCronRuns: 0, pendingIngress: 1, activeReloads: 0 } });
   assert.deepEqual(host.leases(), []);
   host.idleAfterPoll();
   host.timeouts(1);
@@ -1095,7 +1105,7 @@ test("a failed stop reopens quiesced admission; candidate health requires identi
   const { root, configPath, config, socket } = home(t);
   const runtime = path.join(root, "runtime");
   installed(runtime, "0.0.3");
-  const host = await resident(t, socket, runtime, "0.0.3");
+  const host = await resident(t, socket, runtime, "0.0.3", true);
   host.idle();
   const broken = new Releases(configPath, config, { ...host, service: {
     ...host.service,
@@ -1482,22 +1492,31 @@ test("restore shares the release lock and reconciles interrupted swaps without t
   try { assert.ok(!current.getSessionByKey("not in snapshot")); } finally { current.close(); }
 });
 
-test("cron run history applies the requested limit online and offline", async (t) => {
+test("cron run history applies the same owner and limit filters online and offline", async (t) => {
   const { config, configPath, run } = home(t);
   const daemon = new OodaDaemon(config, { configPath });
   t.after(() => daemon.stop());
   await daemon.start();
   const job = JSON.parse((await run("cron", "add", "--name", "limit fixture", "--disabled", "--kind", "every", "--expr", "1h",
     "--payload-kind", "command", "--payload", "true")).stdout);
+  const instance = daemon.cron.getJob(job.id);
+  assert.ok(instance);
+  daemon.db.recordCronRun({
+    id: "old-run", jobId: job.id, startedAt: 100, endedAt: 101, status: "ok", summary: "Former owner", error: null, sessionId: null,
+  }, instance.instanceId);
+  daemon.cron.removeJob(job.id);
+  const current = daemon.cron.upsertJob({ id: job.id, enabled: false, scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "command", payloadText: "true" });
   for (let i = 0; i < 52; i++) daemon.db.recordCronRun({
     id: `run-${i}`, jobId: job.id, startedAt: i, endedAt: i + 1, status: "ok", summary: null, error: null, sessionId: null,
-  });
+  }, current.instanceId);
   const args = ["cron", "runs", job.id];
   const online = JSON.parse((await run(...args, "--limit", "0")).stdout);
   assert.equal(online.length, 52);
   assert.equal(online[0].id, "run-51");
   assert.deepEqual(JSON.parse((await run(...args, "--limit", "2")).stdout), online.slice(0, 2));
   assert.equal(JSON.parse((await run(...args)).stdout).length, 50);
+  assert.deepEqual(JSON.parse((await run(...args, "--offline", "--limit", "0")).stdout), online);
   await daemon.stop();
   assert.deepEqual(JSON.parse((await run(...args, "--limit", "0")).stdout), online);
   await assert.rejects(run("--json", "cron", "update", job.id, "--timeout", "nope"), envelope(EXIT.USAGE, "USAGE"));

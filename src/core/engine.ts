@@ -277,8 +277,7 @@ export class OodaEngine {
     });
     const claim = () => this.db.claimIngressDispatch(ingress.eventId, runId);
     if (matchesPrincipalList(cfg.permissions.deny, principal)) {
-      if (!claim()) return duplicate();
-      this.db.settleIngressDispatch(ingress.eventId, "settled");
+      if (!this.db.settleDeniedIngress(ingress.eventId)) return duplicate();
       throw new Error("Turn denied by permissions.deny");
     }
     // Runner configuration can be repaired; leave ingress queued until it can run.
@@ -286,43 +285,15 @@ export class OodaEngine {
     if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
       throw new Error(`Runner ${runner.id} does not support situated context`);
     }
-    if (!claim()) return duplicate();
-    const completionSink = mainTurn && this.hasCompletionSink(principal);
-    const lifecycleAllowed = (name: string): boolean => {
-      if (!orchestratorLifecycleTools.has(name)) return true;
-      if (!cfg.subagents.enabled) return false;
-      if (lane === "subagent") return name !== "resolve_orchestrator" && !!input.allowedToolNames?.includes(name);
-      if (name === "spawn_orchestrator" && principal.medium === "cli") return completionSink;
-      return true;
-    };
-    const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
-      (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
-      !input.deniedToolNames?.includes(name) && lifecycleAllowed(name));
-    const codemodeOverride = mainTurn && cfg.subagents.enabled ? {
-      ...input.codemodeOverride,
-      directTools: [...new Set([
-        ...(input.codemodeOverride?.directTools ?? cfg.runtime.codemode.directTools ?? []),
-        ...orchestratorLifecycleTools,
-      ])],
-    } : input.codemodeOverride;
     const { commitsOwnTranscript, detectsSilentReply } = runner.capabilities;
     const started = Date.now();
     const abort = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
     const timeoutSec = input.timeoutSec ?? cfg.runtime.timeoutSec;
     const timeoutError = new Error(`Agent turn timed out after ${timeoutSec}s`);
-    const stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
-    const context: ToolCallContext = {
-      agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
-      ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
-    };
-    const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
-      : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
-    const active: ActiveRun = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
-      allowedToolNames, toolCalled: false, internalWake, cleanUserText };
-    this.active.set(sessionId, active);
-    this.activeByRunId.set(runId, active);
-    const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
+    let stopTimeout: (() => void) | undefined;
+    let unScope: (() => void) | undefined;
+    let active: ActiveRun | undefined;
     const turn = { agentId, runId, sessionId, lane, runner: runner.id };
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
@@ -333,6 +304,7 @@ export class OodaEngine {
     let afterTool = false;
     let terminalText = "";
     const publish = (event: TurnEvent) => {
+      if (!active) return;
       active.lastActivityAt = Date.now();
       if (event.type === "delta" || event.type === "thinking") outputStarted = true;
       if (event.type === "tool_start" || event.type === "tool_end") {
@@ -358,7 +330,38 @@ export class OodaEngine {
       }
       try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
     };
+    if (!claim()) return duplicate();
     try {
+      const completionSink = mainTurn && this.hasCompletionSink(principal);
+      const lifecycleAllowed = (name: string): boolean => {
+        if (!orchestratorLifecycleTools.has(name)) return true;
+        if (!cfg.subagents.enabled) return false;
+        if (lane === "subagent") return name !== "resolve_orchestrator" && !!input.allowedToolNames?.includes(name);
+        if (name === "spawn_orchestrator" && principal.medium === "cli") return completionSink;
+        return true;
+      };
+      const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
+        (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
+        !input.deniedToolNames?.includes(name) && lifecycleAllowed(name));
+      const codemodeOverride = mainTurn && cfg.subagents.enabled ? {
+        ...input.codemodeOverride,
+        directTools: [...new Set([
+          ...(input.codemodeOverride?.directTools ?? cfg.runtime.codemode.directTools ?? []),
+          ...orchestratorLifecycleTools,
+        ])],
+      } : input.codemodeOverride;
+      stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
+      const context: ToolCallContext = {
+        agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
+        ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
+      };
+      const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
+        : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
+      active = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
+        allowedToolNames, toolCalled: false, internalWake, cleanUserText };
+      this.active.set(sessionId, active);
+      this.activeByRunId.set(runId, active);
+      unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
       signal.throwIfAborted();
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
 
@@ -453,10 +456,9 @@ export class OodaEngine {
         cacheReadIncludedInInput: result.usage?.cacheReadIncludedInInput,
         durationMs: result.durationMs, timestampMs: Date.now(),
       });
-      if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) throw timeoutError;
+      if (input.timeoutSec !== undefined && signal.reason === timeoutError) throw timeoutError;
       return result;
     } catch (err) {
-      if (input.timeoutSec !== undefined && abort.signal.reason === timeoutError) err = timeoutError;
       error = errorMessage(err);
       console.error("[turn failed]", { sessionId, runId, runner: runner.id, error });
       throw err;
@@ -505,6 +507,10 @@ export class OodaEngine {
     return this.active.has(sessionId);
   }
 
+  activeTurnSignal(sessionId: string): AbortSignal | undefined {
+    return this.active.get(sessionId)?.context.signal;
+  }
+
   onParkedSteer(sessionId: string, wake: (correction?: string) => boolean): () => void {
     let waiters = this.parkedSteering.get(sessionId);
     if (!waiters) this.parkedSteering.set(sessionId, waiters = new Set());
@@ -512,7 +518,7 @@ export class OodaEngine {
     registered.add(wake);
     return () => {
       registered.delete(wake);
-      if (!registered.size) this.parkedSteering.delete(sessionId);
+      if (!registered.size && this.parkedSteering.get(sessionId) === registered) this.parkedSteering.delete(sessionId);
     };
   }
 

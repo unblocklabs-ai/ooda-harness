@@ -1,32 +1,14 @@
 import fs from "node:fs";
 import { stateDbPath, thinkingLevels } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
-import { readCronJobs } from "../../cron/read.ts";
+import { readCronJobs, readCronRuns } from "../../cron/read.ts";
 import { parseCronJobPatch, serializeCronJob, type CronJobPatch } from "../../cron/schema.ts";
 import { isDuration } from "../../core/timer.ts";
 import { OodaDaemon } from "../../daemon.ts";
-import { openReadOnly, sqlLimit } from "../../store/records.ts";
 import type { CronRunRecord } from "../../types.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes } from "../../types.ts";
 import { cliChoice, count, parseArgs, printJson, unixRequest, usage, type CommandContext } from "../context.ts";
 import { CliError } from "../errors.ts";
-
-function readCronRuns(dbPath: string, jobId: string | undefined, limit: number): CronRunRecord[] {
-  if (!fs.existsSync(dbPath)) return [];
-  const db = openReadOnly(dbPath);
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cron_runs'").get()) return [];
-    const rows = jobId === undefined
-      ? db.prepare("SELECT * FROM cron_runs ORDER BY started_at DESC LIMIT ?").all(sqlLimit(limit))
-      : db.prepare("SELECT * FROM cron_runs WHERE job_id = ? ORDER BY started_at DESC LIMIT ?").all(jobId, sqlLimit(limit));
-    return rows.map((row) => ({
-      id: String(row.id), jobId: String(row.job_id), startedAt: Number(row.started_at),
-      endedAt: row.ended_at == null ? null : Number(row.ended_at), status: String(row.status) as CronRunRecord["status"],
-      summary: row.summary ? String(row.summary) : null, error: row.error ? String(row.error) : null,
-      sessionId: row.session_id ? String(row.session_id) : null,
-    }));
-  } finally { db.close(); }
-}
 
 export async function cron(args: string[], { configPath: configPathArg }: CommandContext): Promise<void> {
   const sub = args[0] ?? "list";

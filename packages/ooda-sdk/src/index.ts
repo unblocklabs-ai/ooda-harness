@@ -558,9 +558,9 @@ export interface OodaMedium {
   start(): Promise<void>;
   stop(): Promise<void>;
   /** runId, when present, identifies the turn that produced this reply. */
-  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string }): Promise<{ messageId?: string }>;
+  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string; signal?: AbortSignal }): Promise<{ messageId?: string }>;
   /** Resolve delivery aliases without posting or creating outbound intents. */
-  previewDelivery?(target: MediumDeliveryTarget): Promise<MediumDeliveryTarget>;
+  previewDelivery?(target: MediumDeliveryTarget, opts?: { signal?: AbortSignal }): Promise<MediumDeliveryTarget>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
 }
 

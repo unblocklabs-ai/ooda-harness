@@ -352,9 +352,10 @@ test("plugin RPC blocks quiesce while active and receives shutdown abort before 
     return { status: response.status, body: await response.json() };
   };
   const rpc = (method: string) => post("/v1/plugins/lifecycle/rpc/" + method, { params: null });
-  assert.equal((await post("/v1/quiesce", { leaseMs: 0 })).status, 200);
+  const quiesced = await post("/v1/quiesce", { leaseMs: 0, leaseToken: "sdk-maintenance" });
+  assert.equal(quiesced.status, 200);
   const draining = await rpc("ping");
-  await post("/v1/unquiesce", {});
+  assert.equal((await post("/v1/unquiesce", { leaseToken: quiesced.body.leaseToken })).status, 200);
   const active = rpc("blocked");
   assert.equal((await rpc("ready")).body.result, true);
   const busy = await post("/v1/quiesce", {});

@@ -70,8 +70,8 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         case "get": return job ? result({ job: serializeCronJob(job) }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
         case "runs": {
           if (id && !job) return denied(`Cron job not found: ${id}`);
-          const scope = id ?? visibleJobs().map(({ id }) => id);
-          return result({ runs: scheduler.listRuns(scope, limit) });
+          // Bind the history read to the same incarnation as the permission check.
+          return result({ runs: scheduler.listRuns(job ? [job] : visibleJobs(), limit) });
         }
         case "status": {
           const jobs = visibleJobs();

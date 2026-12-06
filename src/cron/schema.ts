@@ -2,6 +2,7 @@ import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { thinkingLevelSchema } from "../config.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob } from "../types.ts";
+import type { CronJobInstance } from "./read.ts";
 
 const text = Type.String({ minLength: 1 });
 const nullableText = Type.Union([text, Type.Null()]);
@@ -62,10 +63,10 @@ export const cronTestInput = Type.Object({
 
 export type CronTestOptions = Static<typeof cronTestInput>;
 
-export function cronSessionKey({ id, sessionTarget }: Pick<CronJob, "id" | "sessionTarget">): string {
-  return sessionTarget === "main" ? `cron:${id}:main` : sessionTarget;
+export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobInstance, "id" | "instanceId" | "sessionTarget">): string {
+  return sessionTarget === "main" ? `cron:${id}:${instanceId}:main` : sessionTarget;
 }
 
-export function serializeCronJob(job: CronJob) {
+export function serializeCronJob({ instanceId: _instanceId, ...job }: CronJob & { instanceId?: string }) {
   return { ...job, deliveryThreadId: job.deliveryThreadTs };
 }

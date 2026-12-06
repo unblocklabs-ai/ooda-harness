@@ -26,6 +26,11 @@ export const outboundIntentIndexes = `
   CREATE INDEX IF NOT EXISTS idx_outbound_intents_updated_at ON outbound_intents(updated_at);
 `;
 
+// Additive v1 DDL stays outside the baseline used to inspect older snapshots.
+export const cronOwnershipColumns = { cron_jobs: "instance_id", cron_runs: "job_instance_id" } as const;
+export const cronOwnershipIndexes = `CREATE INDEX IF NOT EXISTS idx_cron_runs_job_instance
+  ON cron_runs(job_id, job_instance_id, started_at DESC)`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,
