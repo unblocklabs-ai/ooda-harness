@@ -5,6 +5,7 @@ import { constants } from "node:fs";
 import { access, mkdir, mkdtemp, open, rm, rmdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import { MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
@@ -172,7 +173,7 @@ export async function installLinuxDesktopLauncher(input: Record<string, unknown>
   return file;
 }
 
-async function endpointReady(url: string, signal?: AbortSignal): Promise<boolean> {
+async function endpointReady(url: string, signal?: AbortSignal): Promise<string | undefined> {
   try {
     const endpoint = new URL(url);
     if (endpoint.protocol === "ws:" || endpoint.protocol === "wss:") {
@@ -183,16 +184,16 @@ async function endpointReady(url: string, signal?: AbortSignal): Promise<boolean
     // A listening devtools endpoint is sufficient; never launch in response to an attach failure.
     const timeout = AbortSignal.timeout(800);
     const res = await fetch(endpoint, { signal: signal ? AbortSignal.any([timeout, signal]) : timeout });
-    if (!res.ok) return false;
+    if (!res.ok) { await res.body?.cancel(); return; }
     const version: { webSocketDebuggerUrl?: unknown } | null = await res.json();
-    return typeof version?.webSocketDebuggerUrl === "string";
+    return typeof version?.webSocketDebuggerUrl === "string" ? version.webSocketDebuggerUrl : undefined;
   } catch {
     signal?.throwIfAborted();
-    return false;
+    return undefined;
   }
 }
 
-async function attachWithoutDeadline(url: string, artifactsDir: string | undefined, signal: AbortSignal): Promise<Browser> {
+async function attachCDP(url: string, artifactsDir: string | undefined, signal: AbortSignal): Promise<Browser> {
   const endpoint = new URL(url);
   let websocketUrl = endpoint.href;
   if (endpoint.protocol === "http:" || endpoint.protocol === "https:") {
@@ -208,8 +209,8 @@ async function attachWithoutDeadline(url: string, artifactsDir: string | undefin
   }
   signal.throwIfAborted();
   // Playwright's URL overload has no abort signal; own the socket so we can
-  // interrupt the upgrade or unanswered CDP commands with no deadline.
-  const socket = new WebSocket(websocketUrl, { followRedirects: true });
+  // interrupt both the upgrade and unanswered CDP commands.
+  const socket = new WebSocket(websocketUrl, { followRedirects: !artifactsDir });
   let closed = false;
   let onclose: ConnectOverCDPTransport["onclose"];
   const notifyClose = () => {
@@ -256,11 +257,18 @@ interface Launch {
   exited: Promise<void>;
   done: boolean;
   error?: Error;
+  endpoint?: string;
 }
 
 function launchChrome(executable: string, args: string[]): Launch {
-  const child = spawn(executable, [...args, "about:blank"], { stdio: "ignore" });
+  const child = spawn(executable, [...args, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
   const launch: Launch = { child, exited: Promise.resolve(), done: false };
+  createInterface({ input: child.stderr }).on("line", (line) => {
+    // Chrome emits this only after binding its own DevTools socket. A PID or a
+    // successful port probe alone cannot distinguish a child from an incumbent.
+    const endpoint = /^DevTools listening on (ws:\/\/\S+)$/.exec(line)?.[1];
+    if (endpoint) launch.endpoint = endpoint;
+  });
   launch.exited = new Promise((resolve) => {
     child.once("error", (error) => { launch.error = error; });
     child.once("close", () => { launch.done = true; resolve(); });
@@ -290,6 +298,7 @@ interface SavedDownload {
 }
 
 interface BrowserTab {
+  kind: "live" | "closing" | "closeFailed" | "retired";
   id: string;
   owner: string;
   page: Page;
@@ -304,16 +313,30 @@ interface BrowserTab {
   downloads: SavedDownload[];
 }
 
-interface TabRecord { id: string; owner: string; active: boolean }
+interface TabRecord { id: string; owner: string; active: boolean; close?: true }
+type Tab = BrowserTab | { kind: "unresolved"; id: string; owner: string; close: boolean };
+type OpenOwner = { kind: "open"; activeId?: string };
+type TerminalOwner = { kind: "ending"; drain: Promise<void> } | { kind: "ended" };
+type Ownership = { kind: "external" } | { kind: "provenChild"; child: Launch };
+type ProfileState =
+  | { kind: "idle" }
+  | { kind: "starting"; spawned?: Launch }
+  | { kind: "attached"; connection: Connection; ownership: Ownership }
+  | { kind: "stopping" };
+interface ProfileSlot {
+  state: ProfileState;
+  // Process lifetime is independent of the CDP connection lifetime.
+  child?: Launch;
+}
 
 interface Connection {
   browser: Browser;
   context: BrowserContext;
   epoch: number;
-  tabs: Map<string, BrowserTab>;
+  tabs: Map<string, Tab>;
   tabsByPage: WeakMap<Page, BrowserTab>;
-  active: Map<string, string>;
-  unresolved: Map<string, TabRecord>;
+  owners: Map<string, OpenOwner>;
+  closing: boolean;
   downloads: Set<Promise<void>>;
   artifactsDir?: string;
 }
@@ -375,8 +398,8 @@ export class BrowserManager {
   private readonly configured: Map<string, BrowserProfile>;
   private readonly profilesQueue = new Queue();
   private readonly tabsQueue = new Queue();
-  private readonly connections = new Map<string, Connection>();
-  private readonly launches = new Map<string, Launch>();
+  private readonly slots = new Map<string, ProfileSlot>();
+  private readonly terminalOwners = new Map<string, TerminalOwner>();
   private nextEpoch = 1;
   private nextTab = 1;
   private readonly refNamespace = randomUUID().slice(0, 18);
@@ -387,6 +410,7 @@ export class BrowserManager {
     this.cfg = parseConfig(input);
     this.dbPath = dbPath;
     this.configured = resolveProfiles(this.cfg);
+    for (const name of this.configured.keys()) this.slots.set(name, { state: { kind: "idle" } });
   }
 
   get actionTimeoutMs(): number { return this.cfg.actionTimeoutMs; }
@@ -419,6 +443,7 @@ export class BrowserManager {
             owned_tabs_json TEXT NOT NULL DEFAULT '[]',
             updated_at INTEGER NOT NULL
           );
+          CREATE TABLE IF NOT EXISTS browser_ended_owner (owner TEXT PRIMARY KEY NOT NULL);
         `);
       } catch (error) {
         db.close();
@@ -441,14 +466,27 @@ export class BrowserManager {
     }));
   }
 
-  async status(name?: string) {
+  private slot(profile: BrowserProfile): ProfileSlot { return this.slots.get(profile.name)!; }
+
+  private attached(profile: BrowserProfile): Connection | undefined {
+    const { state } = this.slot(profile);
+    return state.kind === "attached" && state.connection.browser.isConnected() ? state.connection : undefined;
+  }
+
+  private signal(caller?: AbortSignal): AbortSignal {
+    return caller ? AbortSignal.any([this.lifetime.signal, caller]) : this.lifetime.signal;
+  }
+
+  async status(name?: string, caller?: AbortSignal) {
     const profile = this.profile(name);
-    const connected = this.connections.get(profile.name)?.browser.isConnected() ?? false;
+    const signal = this.signal(caller);
+    signal.throwIfAborted();
+    const connected = this.attached(profile) !== undefined;
     return {
       mode: this.cfg.mode, profile: profile.name, userDataDir: profile.userDataDir,
       cdpPort: profile.cdpPort, cdpUrl: profile.cdpUrl, connected,
-      running: connected || await endpointReady(profile.cdpUrl),
-      pid: this.launches.get(profile.name)?.child.pid ?? null,
+      running: connected || !!await endpointReady(profile.cdpUrl, signal),
+      pid: this.slot(profile).child?.child.pid ?? null,
     };
   }
 
@@ -458,30 +496,39 @@ export class BrowserManager {
       VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT(profile) DO UPDATE SET pid = excluded.pid, cdp_url = excluded.cdp_url,
         user_data_dir = excluded.user_data_dir, owned_tabs_json = excluded.owned_tabs_json, updated_at = excluded.updated_at
-    `).run(profile.name, this.launches.get(profile.name)?.child.pid ?? null, profile.cdpUrl,
+    `).run(profile.name, this.slot(profile).child?.child.pid ?? null, profile.cdpUrl,
       profile.userDataDir, JSON.stringify(tabs), Date.now());
   }
 
   private async connect(profile: BrowserProfile, caller?: AbortSignal): Promise<Connection> {
-    const signal = caller ? AbortSignal.any([this.lifetime.signal, caller]) : this.lifetime.signal;
-    signal.throwIfAborted();
-    const current = this.connections.get(profile.name);
-    if (current?.browser.isConnected()) return current;
+    const lifetime = this.signal(caller);
+    lifetime.throwIfAborted();
+    const current = this.attached(profile);
+    if (current) return current;
+    const slot = this.slot(profile);
+    const attempt: Extract<ProfileState, { kind: "starting" }> = { kind: "starting" };
+    slot.state = attempt;
+    const deadline = new AbortController();
+    const cancel = this.cfg.startupTimeoutMs
+      ? startTimer(this.cfg.startupTimeoutMs, () => deadline.abort(new Error(`Browser startup timed out for ${profile.name}`)))
+      : undefined;
+    const signal = cancel ? AbortSignal.any([lifetime, deadline.signal]) : lifetime;
     let artifactsDir: string | undefined;
     let browser: Browser | undefined;
     try {
-      if (profile.launchLocal) {
+      const { url, ownership } = await this.endpointFor(profile, slot, attempt, signal);
+      if (ownership.kind === "provenChild") {
         const downloadsDir = path.join(path.dirname(this.dbPath), "browser-downloads");
         await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
         artifactsDir = await mkdtemp(path.join(downloadsDir, ".staging-"));
       }
-      browser = await this.connectBrowser(profile, signal, artifactsDir);
+      browser = await attachCDP(url, artifactsDir, signal);
       signal.throwIfAborted();
       const context = browser.contexts()[0];
       if (!context) throw new Error(`Browser profile ${profile.name} has no persistent context`);
       const connection: Connection = {
-        browser, context, artifactsDir, epoch: this.nextEpoch++, tabs: new Map(), tabsByPage: new WeakMap(), active: new Map(),
-        unresolved: new Map(), downloads: new Set(),
+        browser, context, artifactsDir, epoch: this.nextEpoch++, tabs: new Map(), tabsByPage: new WeakMap(),
+        owners: new Map(), closing: false, downloads: new Set(),
       };
       context.on("page", (page) => {
         // Playwright's opener() returns null after the parent closes, even if it opened this page.
@@ -491,19 +538,12 @@ export class BrowserManager {
           const opener = await openerPromise;
           const parent = opener && connection.tabsByPage.get(opener);
           if (!parent || page.isClosed()) return;
-          if (parent.lifetime.signal.aborted) {
-            await page.close();
-            return;
-          }
           const id = await targetId(context, page);
           if (!this.isCurrent(profile, connection) || page.isClosed() || connection.tabs.has(id)) return;
-          if (parent.lifetime.signal.aborted) {
-            await page.close();
-            return;
-          }
-          this.track(profile, connection, id, page, parent.owner);
-          if (!connection.active.has(parent.owner)) connection.active.set(parent.owner, id);
-          this.saveTabs(profile, connection);
+          const tab = this.track(profile, connection, id, page, parent.owner);
+          const owner = this.owner(connection, parent.owner);
+          if (owner.kind !== "open" || parent.lifetime.signal.aborted) await this.closeTab(profile, connection, tab);
+          else this.saveTabs(profile, connection);
         }).catch((error) => {
           if (!page.isClosed() && this.isCurrent(profile, connection)) console.warn("[browser] could not track popup:", error);
         });
@@ -515,100 +555,105 @@ export class BrowserManager {
           // The pilot stored unscoped IDs. Never assign an unknown owner's tab to a session.
           for (const record of records) {
             if (record && typeof record.id === "string" && typeof record.owner === "string") {
-              connection.unresolved.set(record.id, { id: record.id, owner: record.owner, active: record.active === true });
+              connection.tabs.set(record.id, { kind: "unresolved", id: record.id, owner: record.owner, close: record.close === true });
+              const owner = this.owner(connection, record.owner);
+              if (owner.kind === "open" && !record.close && record.active === true) owner.activeId = record.id;
             }
           }
         }
-        await raceAbort(this.restoreTabs(profile, connection), signal, () => signal.reason);
+        await this.restoreTabs(profile, connection, signal);
       }
+      signal.throwIfAborted();
       if (!browser.isConnected()) throw new Error(`Lost CDP connection for profile ${profile.name}`);
       this.saveTabs(profile, connection);
-      this.connections.set(profile.name, connection);
+      slot.state = { kind: "attached", connection, ownership };
       browser.once("disconnected", () => {
-        if (this.connections.get(profile.name) !== connection) return;
-        this.connections.delete(profile.name);
+        if (slot.state.kind !== "attached" || slot.state.connection !== connection) return;
+        slot.state = { kind: "idle" };
         this.stopTabWork(connection);
         void this.cleanArtifacts(connection).catch((error) => console.warn("[browser] artifact cleanup failed:", error));
       });
       return connection;
     } catch (error) {
-      if (!signal.aborted && artifactsDir && browser?.isConnected()) await this.restoreDownloadBehavior(browser).catch(() => undefined);
-      await browser?.close().catch(() => undefined);
-      if (artifactsDir) await this.removeEmptyArtifacts(artifactsDir);
-      throw error;
+      try {
+        if (artifactsDir && browser?.isConnected() && !attempt.spawned) {
+          await raceAbort(this.restoreDownloadBehavior(browser), AbortSignal.timeout(2000)).catch(() => undefined);
+        }
+        await browser?.close().catch(() => undefined);
+      } finally {
+        slot.state = { kind: "idle" };
+        if (attempt.spawned) await stopChrome(attempt.spawned);
+        if (artifactsDir) await this.removeEmptyArtifacts(artifactsDir);
+      }
+      throw signal.aborted ? signal.reason : error;
+    } finally {
+      cancel?.();
     }
   }
 
   private isCurrent(profile: BrowserProfile, connection: Connection): boolean {
-    return this.connections.get(profile.name) === connection && connection.browser.isConnected();
+    return this.attached(profile) === connection;
   }
 
-  private async restoreTabs(profile: BrowserProfile, connection: Connection): Promise<void> {
-    if (!connection.unresolved.size) return;
+  private async restoreTabs(profile: BrowserProfile, connection: Connection, signal: AbortSignal): Promise<void> {
+    const pending = [...connection.tabs.values()].filter((tab) => tab.kind === "unresolved");
+    const reap = [...connection.tabs.values()].filter((tab): tab is BrowserTab => tab.kind === "closeFailed");
     const { context } = connection;
     let incomplete = false;
-    await Promise.all(context.pages().map(async (page) => {
-      if ([...connection.tabs.values()].some((tab) => tab.page === page)) return;
+    if (pending.length) await raceAbort(Promise.all(context.pages().map(async (page) => {
+      if (connection.tabsByPage.has(page)) return;
       const id = await targetId(context, page).catch(() => undefined);
+      if (signal.aborted) return;
       if (page.isClosed()) return;
       if (!id) { incomplete = true; return; }
-      const record = connection.unresolved.get(id);
-      if (!record) return;
-      this.track(profile, connection, id, page, record.owner);
-      if (record.active || !connection.active.has(record.owner)) connection.active.set(record.owner, id);
-    }));
-    if (!incomplete && connection.browser.isConnected()) connection.unresolved.clear();
+      const record = connection.tabs.get(id);
+      if (record?.kind !== "unresolved") return;
+      const tab = this.track(profile, connection, id, page, record.owner);
+      if (record.close || this.owner(connection, record.owner).kind !== "open") {
+        tab.kind = "closeFailed";
+        reap.push(tab);
+      }
+    })), signal, () => signal.reason);
+    signal.throwIfAborted();
+    for (const record of pending) {
+      if (!incomplete && connection.browser.isConnected() && connection.tabs.get(record.id) === record &&
+          !record.close && this.owner(connection, record.owner).kind === "open") connection.tabs.delete(record.id);
+    }
+    await Promise.allSettled(reap.map((tab) => this.closeTab(profile, connection, tab, signal)));
+    signal.throwIfAborted();
   }
 
-  private async connectBrowser(profile: BrowserProfile, signal: AbortSignal, artifactsDir?: string): Promise<Browser> {
-    const attach = () => this.cfg.startupTimeoutMs === 0
-      ? attachWithoutDeadline(profile.cdpUrl, artifactsDir, signal)
-      : this.attach(profile, artifactsDir);
+  private async endpointFor(profile: BrowserProfile, slot: ProfileSlot, attempt: Extract<ProfileState, { kind: "starting" }>,
+    signal: AbortSignal): Promise<{ url: string; ownership: Ownership }> {
+    const external = { url: profile.cdpUrl, ownership: { kind: "external" } as const };
     signal.throwIfAborted();
-    if (!profile.launchLocal || await endpointReady(profile.cdpUrl, signal)) {
-      return attach();
-    }
-    const existing = this.launches.get(profile.name);
-    let launch = existing?.done ? undefined : existing;
+    if (!profile.launchLocal) return external;
+    let launch = slot.child;
+    const attachment = (url: string): { url: string; ownership: Ownership } =>
+      launch && !launch.done && launch.endpoint === url ? { url, ownership: { kind: "provenChild", child: launch } } : external;
+    const incumbent = await endpointReady(profile.cdpUrl, signal);
+    if (incumbent) return attachment(incumbent);
     if (!launch) {
       const executable = await chromeExecutable(this.cfg);
       await mkdir(profile.userDataDir, { recursive: true });
-      if (await endpointReady(profile.cdpUrl, signal)) {
-        return attach();
-      }
+      if (await endpointReady(profile.cdpUrl, signal)) return external;
       signal.throwIfAborted();
       launch = launchChrome(executable, [...chromeArgs(profile), ...(this.cfg.headless ? ["--headless=new"] : [])]);
-      this.launches.set(profile.name, launch);
+      slot.child = attempt.spawned = launch;
       const owned = launch;
       void owned.exited.then(() => {
-        if (this.launches.get(profile.name) === owned) this.launches.delete(profile.name);
+        if (slot.child === owned) slot.child = undefined;
       });
     }
-    try {
-      const { startupTimeoutMs } = this.cfg;
-      const deadline = startupTimeoutMs ? performance.now() + startupTimeoutMs : Infinity;
-      while (performance.now() < deadline) {
-        if (await endpointReady(profile.cdpUrl, signal)) {
-          return await attach();
-        }
-        if (launch.done) {
-          const reason = launch.child.signalCode ?? `exit ${launch.child.exitCode}`;
-          throw launch.error ?? new Error(`Chrome exited before CDP was ready for ${profile.name} (${reason})`);
-        }
-        await delay(100, undefined, { signal });
+    while (true) {
+      const endpoint = await endpointReady(profile.cdpUrl, signal);
+      if (endpoint) return attachment(endpoint);
+      if (launch.done) {
+        const reason = launch.child.signalCode ?? `exit ${launch.child.exitCode}`;
+        throw launch.error ?? new Error(`Chrome exited before CDP was ready for ${profile.name} (${reason})`);
       }
-      throw new Error(`Chrome CDP did not become ready at ${profile.cdpUrl}`);
-    } catch (error) {
-      await stopChrome(launch);
-      throw error;
+      await delay(100, undefined, { signal });
     }
-  }
-
-  private attach(profile: BrowserProfile, artifactsDir?: string): Promise<Browser> {
-    // Download behavior is browser-wide. Leave it untouched on external profiles.
-    return chromium.connectOverCDP(profile.cdpUrl, {
-      timeout: this.cfg.startupTimeoutMs, ...(artifactsDir ? { artifactsDir } : { noDefaults: true }),
-    });
   }
 
   private async restoreDownloadBehavior(browser: Browser): Promise<void> {
@@ -620,19 +665,66 @@ export class BrowserManager {
     }
   }
 
+  private terminalOwner(id: string): TerminalOwner | undefined {
+    const terminal = this.terminalOwners.get(id);
+    if (terminal) return terminal;
+    if (this.db.prepare("SELECT 1 FROM browser_ended_owner WHERE owner = ?").get(id)) {
+      const ended = { kind: "ended" } as const;
+      this.terminalOwners.set(id, ended);
+      return ended;
+    }
+  }
+
+  private requireOpenOwner(id: string): void {
+    this.lifetime.signal.throwIfAborted();
+    if (this.terminalOwner(id)) throw new Error(`Browser session already ended: ${id}`);
+  }
+
+  private owner(connection: Connection, id: string): OpenOwner | TerminalOwner {
+    const terminal = this.terminalOwner(id);
+    if (terminal) return terminal;
+    let owner = connection.owners.get(id);
+    if (!owner) connection.owners.set(id, owner = { kind: "open" });
+    return owner;
+  }
+
+  private activeTab(connection: Connection, id: string): BrowserTab | undefined {
+    const owner = this.owner(connection, id);
+    if (owner.kind !== "open") return;
+    const active = owner.activeId === undefined ? undefined : connection.tabs.get(owner.activeId);
+    if (active?.kind === "live" && !active.page.isClosed()) return active;
+    const fallback = [...connection.tabs.values()].find((tab) => tab.owner === id && tab.kind === "live" && !tab.page.isClosed());
+    if (fallback?.kind === "live") {
+      owner.activeId = fallback.id;
+      return fallback;
+    }
+    if (active?.kind !== "unresolved") owner.activeId = undefined;
+  }
+
+  private setActive(connection: Connection, tab: BrowserTab): void {
+    const owner = this.owner(connection, tab.owner);
+    if (owner.kind === "open") owner.activeId = tab.id;
+  }
+
   private saveTabs(profile: BrowserProfile, connection: Connection): void {
-    this.persist(profile, [...connection.unresolved.values(), ...[...connection.tabs.values()].map(({ id, owner }) => ({
-      id, owner, active: connection.active.get(owner) === id,
-    }))]);
+    if (!connection.browser.isConnected()) return;
+    for (const id of connection.owners.keys()) this.activeTab(connection, id);
+    this.persist(profile, [...connection.tabs.values()].flatMap((tab): TabRecord[] => {
+      if (tab.kind === "retired") return [];
+      const owner = this.owner(connection, tab.owner);
+      const close = owner.kind !== "open" || tab.kind === "closing" || tab.kind === "closeFailed" ||
+        (tab.kind === "unresolved" && tab.close);
+      return [{ id: tab.id, owner: tab.owner, active: !close && owner.kind === "open" && owner.activeId === tab.id,
+        ...(close && { close: true }) }];
+    }));
   }
 
   private track(profile: BrowserProfile, connection: Connection, id: string, page: Page, owner: string): BrowserTab {
     const tab: BrowserTab = {
-      id, page, owner, revision: 0, lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
+      kind: "live", id, page, owner, revision: 0, lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
       messages: [], downloads: [],
       refKey: `t${this.refNamespace}.${connection.epoch}.${this.nextTab++}`,
     };
-    connection.unresolved.delete(id);
     connection.tabs.set(id, tab);
     // Keep ownership available to already-captured popups even after the parent is retired.
     connection.tabsByPage.set(page, tab);
@@ -675,21 +767,17 @@ export class BrowserManager {
       if (this.disposed || tab.lifetime.signal.aborted) return;
       const saved = this.saveDownload(tab, download);
       connection.downloads.add(saved);
-      void saved.finally(() => connection.downloads.delete(saved));
+      void saved.finally(async () => {
+        connection.downloads.delete(saved);
+        if (connection.closing && !connection.downloads.size) await this.cleanArtifacts(connection);
+      }).catch((error) => console.warn("[browser] artifact cleanup failed:", error));
     });
     const retireTab = () => {
       tab.lifetime.abort(new Error(`Browser tab ${id} closed or disconnected`));
-      if (connection.tabs.get(id) !== tab) return;
-      if (!connection.tabs.delete(id)) return;
-      if (connection.active.get(owner) === id) {
-        const next = [...connection.tabs.values()].find((candidate) => candidate.owner === owner);
-        if (next) connection.active.set(owner, next.id);
-        else connection.active.delete(owner);
-      }
       // Playwright emits page close events on disconnect too; only persist a real target close/crash.
       setImmediate(() => {
-        if (this.connections.get(profile.name) === connection && connection.browser.isConnected()) {
-          try { this.saveTabs(profile, connection); }
+        if (this.isCurrent(profile, connection)) {
+          try { this.retire(connection, tab); this.saveTabs(profile, connection); }
           catch (error) { console.warn("[browser] could not save tab close:", error); }
         }
       });
@@ -697,6 +785,11 @@ export class BrowserManager {
     page.once("close", retireTab);
     page.once("crash", retireTab);
     return tab;
+  }
+
+  private retire(connection: Connection, tab: BrowserTab): void {
+    tab.kind = "retired";
+    if (connection.tabs.get(tab.id) === tab) connection.tabs.delete(tab.id);
   }
 
   private async saveDownload(tab: BrowserTab, download: Download): Promise<void> {
@@ -719,7 +812,10 @@ export class BrowserManager {
   }
 
   private stopTabWork(connection: Connection): void {
-    for (const tab of connection.tabs.values()) tab.lifetime.abort(new Error("Browser disconnected"));
+    connection.closing = true;
+    for (const tab of connection.tabs.values()) {
+      if (tab.kind !== "unresolved") tab.lifetime.abort(new Error("Browser disconnected"));
+    }
   }
 
   private async cleanArtifacts(connection: Connection): Promise<void> {
@@ -739,37 +835,36 @@ export class BrowserManager {
     const profile = this.profile(name);
     return this.profilesQueue.enqueue(profile.name, async () => {
       await this.connect(profile, signal);
-      return this.status(profile.name);
+      return this.status(profile.name, signal);
     }, signal);
   }
 
   private disconnect(name: string): Promise<void> {
     const profile = this.profile(name);
     return this.profilesQueue.enqueue(profile.name, async () => {
-      const owned = this.launches.get(profile.name);
-      const connection = this.connections.get(profile.name);
-      if (connection) this.connections.delete(profile.name);
+      const slot = this.slot(profile);
+      const { state, child } = slot;
+      const connection = state.kind === "attached" ? state.connection : undefined;
+      slot.state = { kind: "stopping" };
       try {
         if (connection) {
           this.stopTabWork(connection);
-          await Promise.all([...connection.tabs.values()].map((tab) => this.dismiss(tab)));
+          await Promise.all([...connection.tabs.values()].flatMap((tab) => tab.kind === "unresolved" ? [] : [this.dismiss(tab)]));
         }
-        if (owned && connection?.browser.isConnected()) {
+        if (state.kind === "attached" && state.ownership.kind === "provenChild" && state.connection.browser.isConnected()) {
           // Ask Chrome to exit cleanly via CDP first so Cookies/LocalStorage flush to disk before SIGTERM.
           try {
-            const cdp = await connection.browser.newBrowserCDPSession();
-            await this.settle(cdp.send("Browser.close"));
-            await Promise.race([owned.exited, delay(2000, undefined, { ref: false })]);
+            const deadline = AbortSignal.timeout(2000);
+            const browser = state.connection.browser;
+            const cdp = await raceAbort(browser.newBrowserCDPSession(), deadline);
+            await cdp.send("Browser.close", {}, { signal: deadline });
+            await raceAbort(state.ownership.child.exited, deadline);
           } catch { /* fall through to stopChrome */ }
         }
-        if (owned) await stopChrome(owned);
+        if (child) await stopChrome(child);
       } finally {
-        if (!owned && connection?.artifactsDir && connection.browser.isConnected()) {
-          await this.restoreDownloadBehavior(connection.browser).catch(() => undefined);
-        }
         await connection?.browser.close().catch(() => undefined);
         if (connection) await this.cleanArtifacts(connection);
-        if (owned) this.persist(profile, []);
       }
     });
   }
@@ -778,11 +873,13 @@ export class BrowserManager {
     const profile = this.profile(name);
     const state = await this.profilesQueue.enqueue(profile.name, async () => {
       const connection = await this.connect(profile, signal);
-      if (connection.unresolved.size) {
-        await this.restoreTabs(profile, connection);
-        this.saveTabs(profile, connection);
-      }
-      return { tabs: [...connection.tabs.values()].filter((tab) => tab.owner === owner), active: connection.active.get(owner) };
+      await this.restoreTabs(profile, connection, this.signal(signal));
+      this.saveTabs(profile, connection);
+      return {
+        tabs: [...connection.tabs.values()].filter((tab): tab is BrowserTab => tab.kind === "live" && tab.owner === owner &&
+          !tab.page.isClosed() && this.owner(connection, owner).kind === "open"),
+        active: this.activeTab(connection, owner)?.id,
+      };
     }, signal);
     return Promise.all(state.tabs.map(async ({ id, page, dialog }) => ({
       targetId: id, url: page.url(), active: id === state.active,
@@ -796,6 +893,7 @@ export class BrowserManager {
   async open(owner: string, url = "about:blank", name?: string, signal?: AbortSignal) {
     const profile = this.profile(name);
     const tab = await this.profilesQueue.enqueue(profile.name, async () => {
+      this.requireOpenOwner(owner);
       const connection = await this.connect(profile, signal);
       signal?.throwIfAborted();
       return this.openTab(profile, connection, owner, signal);
@@ -804,28 +902,33 @@ export class BrowserManager {
   }
 
   private async openTab(profile: BrowserProfile, connection: Connection, owner: string, signal?: AbortSignal) {
+    this.requireOpenOwner(owner);
     const page = await connection.context.newPage();
+    let tab: BrowserTab | undefined;
     try {
       const id = await targetId(connection.context, page);
-      signal?.throwIfAborted();
-      const tab = this.track(profile, connection, id, page, owner);
-      connection.active.set(owner, id);
+      tab = this.track(profile, connection, id, page, owner);
+      this.requireOpenOwner(owner);
+      this.signal(signal).throwIfAborted();
+      this.setActive(connection, tab);
       this.saveTabs(profile, connection);
       return tab;
     } catch (error) {
-      await page.close().catch(() => undefined);
+      if (tab) await this.closeTab(profile, connection, tab).catch(() => undefined);
+      else await page.close().catch(() => undefined);
       throw error;
     }
   }
 
   async navigate(owner: string, url: string, id?: string, name?: string, signal?: AbortSignal) {
+    this.requireOpenOwner(owner);
     const profile = this.profile(name);
     const connection = await this.connectionFor(profile, signal);
-    if (id || connection.active.has(owner)) return this.navigateTab(this.select(connection, owner, id), url, signal);
+    if (id || this.activeTab(connection, owner)) return this.navigateTab(this.select(connection, owner, id), url, signal);
     const tab = await this.profilesQueue.enqueue(profile.name, async () => {
       const current = await this.connect(profile, signal);
       signal?.throwIfAborted();
-      return current.active.has(owner) ? this.select(current, owner, undefined) : this.openTab(profile, current, owner, signal);
+      return this.activeTab(current, owner) ?? this.openTab(profile, current, owner, signal);
     }, signal);
     return this.navigateTab(tab, url, signal);
   }
@@ -838,17 +941,19 @@ export class BrowserManager {
   }
 
   private select(connection: Connection, owner: string, id: string | undefined): BrowserTab {
-    const selected = id ?? connection.active.get(owner);
-    const tab = selected ? connection.tabs.get(selected) : undefined;
-    if (tab?.owner !== owner || tab.page.isClosed()) throw new Error(id ? `Unknown browser tab: ${id}` : "No browser tab; use open first");
+    this.requireOpenOwner(owner);
+    const tab = id ? connection.tabs.get(id) : this.activeTab(connection, owner);
+    if (tab?.kind !== "live" || tab.owner !== owner || tab.page.isClosed()) {
+      throw new Error(id ? `Unknown browser tab: ${id}` : "No browser tab; use open first");
+    }
     return tab;
   }
 
   private connectionFor(profile: BrowserProfile, signal?: AbortSignal): Promise<Connection> {
     signal?.throwIfAborted();
     this.lifetime.signal.throwIfAborted();
-    const connection = this.connections.get(profile.name);
-    return connection?.browser.isConnected() ? Promise.resolve(connection)
+    const connection = this.attached(profile);
+    return connection ? Promise.resolve(connection)
       : this.profilesQueue.enqueue(profile.name, () => this.connect(profile, signal), signal);
   }
 
@@ -876,8 +981,9 @@ export class BrowserManager {
     const connection = await this.connectionFor(this.profile(name), signal);
     const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
     const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
-    const tab = match && [...connection.tabs.values()].find((candidate) => candidate.refKey === match[1]);
-    if (!tab || !match) throw stale(); // refKey includes the connection epoch and is never reused.
+    this.requireOpenOwner(owner);
+    const tab = match && [...connection.tabs.values()].find((candidate) => candidate.kind === "live" && candidate.refKey === match[1]);
+    if (tab?.kind !== "live" || !match) throw stale(); // refKey includes the connection epoch and is never reused.
     if (tab.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
     if (id !== undefined && tab.id !== id) throw new Error(`Browser ref ${ref} belongs to a different tab than ${id}`);
     const pwRef = match[3];
@@ -894,7 +1000,7 @@ export class BrowserManager {
     return this.runTab(tab, signal, async (actionSignal) => {
       await tab.page.bringToFront();
       actionSignal.throwIfAborted();
-      connection.active.set(owner, tab.id);
+      this.setActive(connection, tab);
       this.saveTabs(profile, connection);
       return { targetId: tab.id, url: tab.page.url() };
     });
@@ -927,39 +1033,68 @@ export class BrowserManager {
     return this.profilesQueue.enqueue(profile.name, async () => {
       const connection = await this.connect(profile, signal);
       signal?.throwIfAborted();
-      const tab = this.select(connection, owner, id);
-      await this.closeTab(tab);
-      this.saveTabs(profile, connection);
+      const failed = id ? connection.tabs.get(id) : undefined;
+      const tab = failed?.kind === "closeFailed" && failed.owner === owner ? failed : this.select(connection, owner, id);
+      await this.closeTab(profile, connection, tab, this.signal(signal));
       return { targetId: tab.id };
     }, signal);
   }
 
-  private async closeTab(tab: BrowserTab): Promise<void> {
+  private async closeTab(profile: BrowserProfile, connection: Connection, tab: BrowserTab, signal = this.lifetime.signal): Promise<void> {
+    tab.kind = "closing";
     tab.lifetime.abort(new Error(`Browser tab ${tab.id} closing`));
-    await this.dismiss(tab);
-    if (!tab.page.isClosed()) await tab.page.close();
+    try {
+      this.saveTabs(profile, connection);
+      await raceAbort(this.dismiss(tab), signal, () => signal.reason);
+      if (!tab.page.isClosed()) {
+        await raceAbort(this.settle(tab.page.close()), signal, () => signal.reason);
+      }
+      if (!connection.browser.isConnected() || !tab.page.isClosed()) throw new Error(`Browser tab ${tab.id} did not close`);
+      this.retire(connection, tab);
+    } finally {
+      if (tab.kind === "closing") tab.kind = "closeFailed";
+      this.saveTabs(profile, connection);
+    }
   }
 
   closeSession(owner: string, name?: string, signal?: AbortSignal): Promise<void> {
     const profile = this.profile(name);
+    const lifecycle = this.signal(signal);
     return this.profilesQueue.enqueue(profile.name, async () => {
-      if (!this.connections.has(profile.name) && !await endpointReady(profile.cdpUrl)) return;
-      const connection = await this.connect(profile, signal);
-      await this.restoreTabs(profile, connection);
-      signal?.throwIfAborted();
-      const tabs = [...connection.tabs.values()].filter((tab) => tab.owner === owner);
-      const outcomes = await Promise.allSettled(tabs.map((tab) => this.closeTab(tab)));
+      if (!this.attached(profile) && !await endpointReady(profile.cdpUrl, lifecycle)) return;
+      const connection = await this.connect(profile, lifecycle);
+      const tabs = [...connection.tabs.values()].flatMap((tab) => {
+        if (tab.owner !== owner) return [];
+        if (tab.kind === "unresolved") { tab.close = true; return []; }
+        return [tab];
+      });
       this.saveTabs(profile, connection);
+      const outcomes = await Promise.allSettled(tabs.map((tab) => this.closeTab(profile, connection, tab, lifecycle)));
+      await this.restoreTabs(profile, connection, lifecycle);
       const failure = outcomes.find((outcome) => outcome.status === "rejected");
       if (failure) throw failure.reason;
-    }, signal);
+    }, lifecycle);
   }
 
-  async closeSessionAllProfiles(owner: string): Promise<void> {
+  async endSession(owner: string): Promise<void> {
     if (this.disposed) return;
-    const outcomes = await Promise.allSettled([...this.configured.keys()].map((name) => this.closeSession(owner, name)));
-    const failures = outcomes.flatMap((outcome) => outcome.status === "rejected" ? [outcome.reason] : []);
-    if (failures.length) throw new AggregateError(failures, `Could not close all browser tabs for ${owner}`);
+    const existing = this.terminalOwner(owner);
+    if (existing) return existing.kind === "ending" ? existing.drain : undefined;
+    this.db.prepare("INSERT OR IGNORE INTO browser_ended_owner (owner) VALUES (?)").run(owner);
+    const drain = Promise.resolve().then(async () => {
+      const outcomes = await Promise.allSettled([...this.configured.keys()].map((name) => this.closeSession(owner, name)));
+      const failures = outcomes.flatMap((outcome) => outcome.status === "rejected" ? [outcome.reason] : []);
+      if (failures.length) throw new AggregateError(failures, `Could not close all browser tabs for ${owner}`);
+    }).finally(() => this.terminalOwners.set(owner, { kind: "ended" }));
+    this.terminalOwners.set(owner, { kind: "ending", drain });
+    for (const profile of this.configured.values()) {
+      const connection = this.attached(profile);
+      if (!connection) continue;
+      for (const tab of connection.tabs.values()) {
+        if (tab.owner === owner && tab.kind !== "unresolved") tab.lifetime.abort(new Error(`Browser session ended: ${owner}`));
+      }
+    }
+    return drain;
   }
 
   snapshot(owner: string, id: string | undefined, name: string | undefined,

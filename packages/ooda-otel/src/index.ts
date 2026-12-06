@@ -40,11 +40,43 @@ interface SpanRef {
   startedAt: number;
 }
 
-interface SessionSpan {
+interface Run {
   ref: SpanRef;
   sessionId: string;
   route: Route;
   tools?: Map<string, SpanRef>;
+}
+
+class Runs {
+  private readonly byRun = new Map<string, Run>();
+  private readonly bySession = new Map<string, Run>();
+
+  get size(): number { return this.byRun.size; }
+  get(id: string): Run | undefined { return this.byRun.get(id); }
+  getForSession(id: string): Run | undefined { return this.bySession.get(id); }
+
+  track(id: string, run: Run): void {
+    this.byRun.set(id, run);
+    this.bySession.set(run.sessionId, run);
+  }
+
+  retire(id: string): void {
+    const run = this.byRun.get(id);
+    if (!run) return;
+    this.byRun.delete(id);
+    if (this.bySession.get(run.sessionId) === run) this.bySession.delete(run.sessionId);
+  }
+
+  evict(cutoff: number): number {
+    const before = this.size;
+    for (const [id, run] of this.byRun) if (run.ref.startedAt <= cutoff) this.retire(id);
+    return before - this.size;
+  }
+
+  clear(): void {
+    this.byRun.clear();
+    this.bySession.clear();
+  }
 }
 
 function spanRef(startedAt: number, parent?: SpanRef): SpanRef {
@@ -70,6 +102,8 @@ interface ExportConfig {
 }
 
 const defaultExportTimeoutMs = 3000;
+const rejections = { traces: "rejectedSpans", metrics: "rejectedDataPoints", logs: "rejectedLogRecords" } as const;
+type PartialSuccess = Partial<Record<(typeof rejections)[Pillar] | "errorMessage", unknown>>;
 
 function exportConfig(host: OodaHostContext): ExportConfig {
   const config = host.pluginConfig;
@@ -221,11 +255,8 @@ class OtelExporter implements ObservationSink {
   readonly id = "ooda-otel";
   private readonly cfg: ExportConfig;
   private readonly logger: OodaLogger;
-  private readonly activeTurns = new Set<string>();
-  private readonly turns = new Map<string, SessionSpan>();
-  private readonly turnBySession = new Map<string, SessionSpan>();
-  private readonly children = new Map<string, SessionSpan>();
-  private readonly childBySession = new Map<string, SessionSpan>();
+  private readonly turns = new Runs();
+  private readonly children = new Runs();
   private readonly spans: ReturnType<typeof finish>[] = [];
   private readonly logs: ReturnType<typeof logRecord>[] = [];
   private readonly metrics = new Metrics();
@@ -238,6 +269,8 @@ class OtelExporter implements ObservationSink {
   private exportDrops = 0;
   private droppedLogs = 0;
   private failedExports = 0;
+  private partialExports = 0;
+  private rejectedDataPoints = 0;
   private exportError?: string;
   private nextWarningAt = 0;
 
@@ -246,7 +279,7 @@ class OtelExporter implements ObservationSink {
     this.logger = logger;
     this.timer = setInterval(() => {
       this.evictExpired();
-      void this.flush(this.lifetime.signal).then(() => this.warnLoss());
+      this.flush(this.lifetime.signal);
     }, cfg.flushIntervalMs);
     this.timer.unref();
   }
@@ -270,7 +303,7 @@ class OtelExporter implements ObservationSink {
     const sessionId = kind === "child_run" ? signal.childSessionId : signal.sessionId;
     const turn = this.turns.get(runId);
     const phase = kind === "turn" || kind === "child_run" ? signal.phase : undefined;
-    let entry: SessionSpan;
+    let entry: Run;
     let status: Status;
     let name: string;
     let terminal = true;
@@ -281,21 +314,14 @@ class OtelExporter implements ObservationSink {
       case "turn": {
         if (phase !== "start" && phase !== "end") return;
         terminal = phase === "end";
-        const parent = this.childBySession.get(sessionId);
+        const parent = this.children.getForSession(sessionId);
         entry = turn ?? { ref: spanRef(at - (terminal ? durationMs ?? 0 : 0), parent?.ref), sessionId, route: {} };
         entry.route = { lane: signal.lane, runner: signal.runner ?? entry.route.runner, model: signal.model ?? entry.route.model };
         name = "ooda.turn";
         status = signal.aborted ? "aborted" : signal.isError ? "error" : "ok";
-        if (terminal) {
-          this.turns.delete(runId);
-          if (this.turnBySession.get(sessionId) === entry) this.turnBySession.delete(sessionId);
-        } else {
-          this.turns.set(runId, entry);
-          this.turnBySession.set(sessionId, entry);
-        }
+        if (terminal) this.turns.retire(runId);
+        else this.turns.track(runId, entry);
         if (this.cfg.enabled.metrics) {
-          if (terminal) this.activeTurns.delete(runId);
-          else this.activeTurns.add(runId);
           this.metrics.dirty = true;
           if (terminal) {
             const fields = {
@@ -312,7 +338,7 @@ class OtelExporter implements ObservationSink {
         if (phase !== "spawned" && phase !== "progress" && phase !== "completed" && phase !== "failed" &&
           phase !== "killed" && phase !== "interrupted") return;
         terminal = phase !== "spawned" && phase !== "progress";
-        const parent = this.turnBySession.get(signal.parentSessionId);
+        const parent = this.turns.getForSession(signal.parentSessionId);
         entry = this.children.get(runId) ?? {
           ref: spanRef(at - (phase === "spawned" ? 0 : durationMs ?? 0), parent?.ref),
           sessionId, route: parent?.route ?? {},
@@ -321,11 +347,9 @@ class OtelExporter implements ObservationSink {
         toolName = signal.toolName;
         status = phase === "killed" || phase === "interrupted" ? "aborted" : phase === "failed" || signal.isError ? "error" : "ok";
         if (phase === "spawned") {
-          this.children.set(runId, entry);
-          this.childBySession.set(sessionId, entry);
+          this.children.track(runId, entry);
         } else if (terminal) {
-          this.children.delete(runId);
-          if (this.childBySession.get(sessionId) === entry) this.childBySession.delete(sessionId);
+          this.children.retire(runId);
           if (this.cfg.enabled.metrics) this.metrics.record("ooda_child_runs_total", { ...base, status }, 1);
         }
         break;
@@ -405,33 +429,52 @@ class OtelExporter implements ObservationSink {
   private evictExpired(): void {
     if (this.cfg.activeSpanTtlMs === 0) return;
     const cutoff = Date.now() - this.cfg.activeSpanTtlMs;
-    for (const [byRun, bySession] of [[this.turns, this.turnBySession], [this.children, this.childBySession]]) {
-      for (const [runId, span] of byRun) {
-        if (span.ref.startedAt > cutoff) continue;
-        byRun.delete(runId);
-        if (bySession.get(span.sessionId) === span) bySession.delete(span.sessionId);
-        if (this.cfg.enabled.traces) this.orphanedSpans++;
-      }
-    }
+    const expiredTurns = this.turns.evict(cutoff);
+    const expiredChildren = this.children.evict(cutoff);
+    if (expiredTurns) this.metrics.dirty = true;
+    if (this.cfg.enabled.traces) this.orphanedSpans += expiredTurns + expiredChildren;
   }
 
   private warnLoss(): void {
     const now = Date.now();
     const droppedSpans = this.queueDrops + this.orphanedSpans + this.exportDrops;
-    const { failedExports, droppedLogs, queueDrops, orphanedSpans, exportError: error } = this;
-    if (!(droppedSpans || droppedLogs || failedExports) || now < this.nextWarningAt) return;
+    const { failedExports, partialExports, droppedLogs, rejectedDataPoints, queueDrops, orphanedSpans, exportError: error } = this;
+    if (!(droppedSpans || droppedLogs || failedExports || partialExports) || now < this.nextWarningAt) return;
     this.nextWarningAt = now + this.cfg.lossWarnCooldownMs;
     this.queueDrops = this.orphanedSpans = this.exportDrops = this.droppedLogs = this.failedExports = 0;
+    this.partialExports = this.rejectedDataPoints = 0;
     this.exportError = undefined;
     try {
-      this.logger.warn(failedExports ? "OTLP export failed" : "OTLP telemetry dropped", {
+      this.logger.warn(failedExports ? "OTLP export failed" : partialExports ? "OTLP partial success" : "OTLP telemetry dropped", {
         ...(droppedSpans && { droppedSpans }),
         ...(failedExports && { failedExports, error }),
+        ...(partialExports && { partialExports }),
+        ...(rejectedDataPoints && { rejectedDataPoints }),
         ...(queueDrops && { queueDrops }),
         ...(orphanedSpans && { orphanedSpans }),
         ...(droppedLogs && { droppedLogs }),
       });
     } catch { /* Telemetry and its diagnostics are best-effort. */ }
+  }
+
+  private recordPartialSuccess(pillar: Pillar, body: string): void {
+    let partial: PartialSuccess | undefined;
+    try {
+      const response = JSON.parse(body) as { partialSuccess?: PartialSuccess } | null;
+      partial = response?.partialSuccess;
+    } catch {
+      return; // Some HTTP collectors acknowledge with an empty or non-JSON body.
+    }
+    if (!partial) return;
+    const raw = partial[rejections[pillar]];
+    const count = typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : raw;
+    const rejected = typeof count === "number" && Number.isSafeInteger(count) && count >= 0 ? count : 0;
+    if (!rejected && !(typeof partial.errorMessage === "string" && partial.errorMessage)) return;
+    // The collector has accepted the rest of the batch. Do not replay it or log arbitrary collector text.
+    this.partialExports++;
+    if (pillar === "traces") this.exportDrops += rejected;
+    if (pillar === "logs") this.droppedLogs += rejected;
+    if (pillar === "metrics") this.rejectedDataPoints += rejected;
   }
 
   private async post(pillar: Pillar, body: object, size: number, signal: AbortSignal): Promise<void> {
@@ -448,11 +491,15 @@ class OtelExporter implements ObservationSink {
         method: "POST", headers, signal: fetchSignal, redirect: "error",
         body: JSON.stringify(body),
       });
+      if (response.ok) {
+        this.recordPartialSuccess(pillar, await response.text());
+        return;
+      }
       await response.body?.cancel().catch(() => undefined);
-      if (response.ok) return;
       error = `HTTP ${response.status}`;
     } catch (cause) {
-      error = cause instanceof Error && cause.name === "TimeoutError" ? "Timeout" : "Transport error";
+      const reason: unknown = fetchSignal.aborted ? fetchSignal.reason : cause;
+      error = reason instanceof Error && reason.name === "TimeoutError" ? "Timeout" : "Transport error";
     } finally {
       cancel?.();
     }
@@ -464,7 +511,7 @@ class OtelExporter implements ObservationSink {
     if (pillar === "metrics") this.metrics.dirty = true;
   }
 
-  private flush(signal: AbortSignal): Promise<void> {
+  private flush(signal: AbortSignal): Promise<void> | undefined {
     if (this.inFlight) return this.inFlight;
     const { resource } = this.cfg;
     const scope = { name: this.id };
@@ -477,12 +524,18 @@ class OtelExporter implements ObservationSink {
       const logRecords = this.logs.splice(0);
       posts.push(this.post("logs", { resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }, logRecords.length, signal));
     }
-    if (this.cfg.enabled.metrics && (this.metrics.dirty || this.activeTurns.size)) {
-      const metrics = this.metrics.snapshot(this.cfg.agentId, this.activeTurns.size);
+    if (this.cfg.enabled.metrics && (this.metrics.dirty || this.turns.size)) {
+      const metrics = this.metrics.snapshot(this.cfg.agentId, this.turns.size);
       posts.push(this.post("metrics", { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }, metrics.length, signal));
     }
-    if (!posts.length) return Promise.resolve();
-    this.inFlight = Promise.all(posts).then(() => {}).finally(() => { this.inFlight = undefined; });
+    if (!posts.length) {
+      this.warnLoss();
+      return;
+    }
+    this.inFlight = Promise.all(posts).then(() => {
+      this.inFlight = undefined;
+      this.warnLoss();
+    });
     return this.inFlight;
   }
 
@@ -495,26 +548,18 @@ class OtelExporter implements ObservationSink {
     const { signal } = this.lifetime;
     const unbounded = this.cfg.exportTimeoutMs === 0;
     const active = this.inFlight;
-    // Preserve bounded graceful exports. Cancel a deadline-free POST rather than
-    // letting it hold shutdown open, and do not retry it during disposal.
+    // A periodic POST without a deadline cannot hold shutdown open. Drain
+    // unsent data and the zero-active gauge in a separate, bounded final batch.
     if (unbounded && active) this.lifetime.abort();
+    if (this.turns.size) this.metrics.dirty = true;
+    this.turns.clear();
+    this.children.clear();
     try {
       await active;
-      if (!signal.aborted) {
-        await this.flush(unbounded ? AbortSignal.any([signal, AbortSignal.timeout(defaultExportTimeoutMs)]) : signal);
-      }
+      await this.flush(unbounded ? AbortSignal.timeout(defaultExportTimeoutMs) : signal);
     } finally {
       this.lifetime.abort();
     }
-    this.exportDrops += this.spans.length;
-    this.droppedLogs += this.logs.length;
-    this.spans.length = this.logs.length = 0;
-    this.warnLoss();
-    this.activeTurns.clear();
-    this.turns.clear();
-    this.turnBySession.clear();
-    this.children.clear();
-    this.childBySession.clear();
   }
 }
 

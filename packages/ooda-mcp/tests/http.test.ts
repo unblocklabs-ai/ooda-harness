@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createCodemodeExtension, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -17,14 +21,14 @@ const ctx: ToolCallContext = {
   isCodemodeNested: true,
 };
 
-async function registerMcp(t: TestContext, servers: Record<string, unknown>) {
+async function setupMcp(servers: Record<string, unknown>, listTools?: () => OodaTool[]) {
   const tools = new Map<string, OodaTool>();
   const warnings: string[] = [];
   let service: OodaService | undefined;
   await plugin.register({
     host: {
       pluginConfig: { servers },
-      listTools: () => [...tools.values()],
+      listTools: listTools ?? (() => [...tools.values()]),
       logger: { warn: (message: string) => warnings.push(message) },
     } as OodaPluginApi["host"],
     registerTool: tool => {
@@ -35,10 +39,14 @@ async function registerMcp(t: TestContext, servers: Record<string, unknown>) {
     registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
   });
   assert(service);
-  const running = service;
-  t.after(() => running.stop());
-  await running.start();
-  return { tools, warnings, stop: () => running.stop() };
+  return { tools, warnings, service };
+}
+
+async function registerMcp(t: TestContext, servers: Record<string, unknown>) {
+  const { tools, warnings, service } = await setupMcp(servers);
+  t.after(() => service.stop());
+  await service.start();
+  return { tools, warnings, stop: () => service.stop() };
 }
 
 async function listen(t: TestContext, handle: RequestListener) {
@@ -153,4 +161,127 @@ test("HTTP MCP aliases preserve colliding raw tools across discovery orders", as
   const aliases = await discover(servers);
   reverse = true;
   assert.deepEqual(await discover({ same_name: servers.same_name, "same.name": servers["same.name"] }), aliases);
+});
+
+function stdioFixture(t: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "ooda-mcp-lifecycle-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const replacement = join(dir, "replacement");
+  const block = join(dir, "block");
+  const pidFile = join(dir, "pid");
+  const source = `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    import { Server } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"))};
+    import { StdioServerTransport } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"))};
+    import { ListToolsRequestSchema, CallToolRequestSchema } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"))};
+    const { REPLACEMENT, BLOCK, PID_FILE } = process.env;
+    const replaced = existsSync(REPLACEMENT);
+    writeFileSync(replaced ? REPLACEMENT : PID_FILE, String(process.pid));
+    while (replaced && existsSync(BLOCK)) await delay(5);
+    const server = new Server({ name: "lifecycle", version: "1" }, { capabilities: { tools: {} } });
+    const empty = { type: "object" };
+    const schema = type => ({ type: "object", properties: { value: { type } } });
+    const inputSchema = schema(replaced ? "number" : "string");
+    const stable = { type: "object", properties: { a: { type: "string" }, b: { type: "number" } } };
+    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: "disconnect", inputSchema: empty },
+      { name: "stable", inputSchema: replaced ? { properties: { b: stable.properties.b, a: stable.properties.a }, type: "object" } : stable },
+      { name: "input_changed", inputSchema },
+      { name: "output_changed", inputSchema: empty, outputSchema: inputSchema },
+      ...(!replaced ? [{ name: "removed", inputSchema: empty }] : []),
+    ] }));
+    server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      if (params.name === "disconnect") process.exit(0);
+      return { content: [{ type: "text", text: String(process.pid) }], structuredContent: { value: 9 } };
+    });
+    await server.connect(new StdioServerTransport());
+  `;
+  return {
+    config: { command: process.execPath, args: ["--input-type=module", "-e", source],
+      env: { REPLACEMENT: replacement, BLOCK: block, PID_FILE: pidFile } },
+    pid: () => Number(readFileSync(pidFile, "utf8")),
+    replacementPid: () => Number(readFileSync(replacement, "utf8")),
+    replace: () => writeFileSync(replacement, ""),
+    block: () => writeFileSync(block, ""),
+    release: () => rmSync(block, { force: true }),
+  };
+}
+
+test("MCP stops every client after host-side startup failure even if a close rejects", async t => {
+  const first = stdioFixture(t);
+  const second = stdioFixture(t);
+  const startupFailure = new Error("host catalog unavailable");
+  const clients = new Set<Client>();
+  const { connect, close } = Client.prototype;
+  t.mock.method(Client.prototype, "connect", function (this: Client, ...args: Parameters<Client["connect"]>) {
+    clients.add(this);
+    return connect.apply(this, args);
+  });
+  let failedClose = false;
+  t.mock.method(Client.prototype, "close", async function (this: Client) {
+    const fail = !failedClose;
+    failedClose = true;
+    await close.call(this);
+    if (fail) throw new Error("fixture close failure");
+  });
+  const { service, warnings } = await setupMcp({ first: first.config, second: second.config }, () => {
+    throw startupFailure;
+  });
+  try {
+    await assert.rejects(Promise.resolve(service.start()), error => error === startupFailure);
+    await service.stop();
+    assert(warnings.some(message => message.includes("shutdown failed")));
+    for (const pid of [first.pid(), second.pid()]) {
+      assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+    }
+  } finally {
+    // Also reap the fixture if the service regresses and stop leaks it.
+    await Promise.allSettled([...clients].map(client => close.call(client)));
+  }
+});
+
+test("MCP reconnect permits unchanged contracts and rejects changed or missing tools", async t => {
+  const fixture = stdioFixture(t);
+  const { tools } = await registerMcp(t, { local: fixture.config });
+  fixture.replace();
+  const disconnect = tools.get("local__disconnect");
+  const stable = tools.get("local__stable");
+  assert(disconnect && stable);
+  await assert.rejects(disconnect.execute({}, ctx), /connection closed/i);
+  const replacementResult = await stable.execute({}, ctx);
+  assert.notEqual(fixture.replacementPid(), fixture.pid());
+  assert.deepEqual(replacementResult.content, [{ type: "text", text: String(fixture.replacementPid()) }]);
+  for (const name of ["input_changed", "output_changed", "removed"]) {
+    const tool = tools.get(`local__${name}`);
+    assert(tool);
+    await assert.rejects(tool.execute({}, ctx), /MCP tool .* changed or is unavailable/);
+  }
+});
+
+test("MCP caller cancellation detaches without aborting shared reconnect", async t => {
+  const fixture = stdioFixture(t);
+  const { tools } = await registerMcp(t, { local: fixture.config });
+  fixture.replace();
+  fixture.block();
+  const disconnect = tools.get("local__disconnect");
+  const stable = tools.get("local__stable");
+  assert(disconnect && stable);
+  try {
+    await assert.rejects(disconnect.execute({}, ctx), /connection closed/i);
+    const controller = new AbortController();
+    const reason = new Error("caller left");
+    const cancelled = stable.execute({}, { ...ctx, signal: controller.signal });
+    const outcome = cancelled.then(() => "completed", error => error);
+    const live = stable.execute({}, ctx);
+    void live.catch(() => {});
+    // Wait for the replacement process to enter its deliberate handshake block.
+    const deadline = AbortSignal.timeout(5_000);
+    while (!fixture.replacementPid()) await delay(10, undefined, { signal: deadline });
+    controller.abort(reason);
+    assert.equal(await Promise.race([outcome, delay(1_000, "still waiting", { ref: false })]), reason);
+    fixture.release();
+    const result = await live;
+    assert.deepEqual(result.content, [{ type: "text", text: String(fixture.replacementPid()) }]);
+  } finally { fixture.release(); }
 });

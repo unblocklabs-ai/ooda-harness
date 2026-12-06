@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import fs, { mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import type { EphemeralSessionEndedEvent, OodaPluginApi, OodaService, OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
 import { shieldToolOutput, type ShieldResult } from "../dist/shield.js";
@@ -347,10 +348,11 @@ async function registerShield(t: TestContext, stateDir: string, config: OodaDeci
     registerService(service) { services.push(service); },
     registerToolResultTransform(fn) { transform = fn; return () => {}; },
   });
-  t.after(async () => { for (const service of services) await service.stop(); });
+  const stop = async () => { for (const service of services) await service.stop(); };
+  t.after(stop);
   for (const service of services) await service.start();
   assert(transform);
-  return { transform, endSession: (event: EphemeralSessionEndedEvent) => {
+  return { transform, stop, endSession: (event: EphemeralSessionEndedEvent) => {
     assert(ended, "ephemeral session cleanup is registered");
     return ended(event);
   } };
@@ -360,6 +362,96 @@ const textOf = (item: ToolExecutionResult["content"][number] | undefined) => {
   assert(item?.type === "text");
   return item.text;
 };
+
+const spillCall = (sessionId: string) => ({
+  toolName: "web_fetch", params: {}, ctx: { ...runContext, sessionId },
+  result: { content: [{ type: "text" as const, text: filler(180) }] },
+});
+const endedEvent = (sessionId: string): EphemeralSessionEndedEvent => ({ sessionId, sessionKey: sessionId, lane: "subagent" });
+
+test("spills are published only after writing, and an ending session cannot return or strand a late pointer", { timeout: 5_000 }, async t => {
+  const stateDir = await testDir(t);
+  const { transform, endSession } = await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } });
+  const call = spillCall("ending");
+  const dir = join(stateDir, "spills", call.ctx.sessionId);
+  const opened = Promise.withResolvers<void>();
+  const write = Promise.withResolvers<void>();
+  const open = fs.open;
+  let first = true;
+  const mock = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (first && dirname(String(args[0])) === dir) {
+      first = false;
+      opened.resolve();
+      await write.promise;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  const initial = Promise.resolve(transform(call));
+  let cleanup: Promise<void> | undefined;
+  try {
+    await opened.promise;
+    const publishedDuringWrite = (await readdir(dir)).filter(name => name.endsWith(".txt"));
+    let ended = false;
+    cleanup = Promise.resolve(endSession(endedEvent(call.ctx.sessionId))).then(() => { ended = true; });
+    const late = await transform(call);
+    const endedDuringWrite = ended;
+    write.resolve();
+    const original = await initial;
+    await cleanup;
+    const afterEnd = await transform(call);
+    const residual = await readdir(dir).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return [];
+    });
+    assert.deepEqual({ publishedDuringWrite, endedDuringWrite, residual, pointers: [original, late, afterEnd].map(r => r.details?.spillPath) }, {
+      publishedDuringWrite: [], endedDuringWrite: false, residual: [], pointers: [undefined, undefined, undefined],
+    });
+    assert.deepEqual([original, late, afterEnd], [call.result, call.result, call.result]);
+  } finally {
+    write.resolve();
+    await Promise.allSettled([initial, cleanup]);
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("stop drains in-flight session cleanup with periodic retention disabled", { timeout: 5_000 }, async t => {
+  const stateDir = await testDir(t);
+  const { transform, endSession, stop } = await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } });
+  const call = spillCall("cleanup");
+  const path = (await transform(call)).details?.spillPath;
+  assert(typeof path === "string");
+  const unlink = fs.unlink;
+  const entered = Promise.withResolvers<void>();
+  const remove = Promise.withResolvers<void>();
+  const mock = t.mock.method(fs, "unlink", async (...args: Parameters<typeof unlink>) => {
+    if (args[0] === path) {
+      entered.resolve();
+      await remove.promise;
+    }
+    return unlink(...args);
+  });
+  syncBuiltinESMExports();
+  const cleanup = Promise.resolve(endSession(endedEvent(call.ctx.sessionId)));
+  let stopping: Promise<void> | undefined;
+  try {
+    await entered.promise;
+    let stopped = false;
+    stopping = stop().then(() => { stopped = true; });
+    await nextTurn();
+    assert.equal(stopped, false, "shutdown must wait for the admitted cleanup");
+    remove.resolve();
+    await stopping;
+    await assert.rejects(stat(path), { code: "ENOENT" });
+  } finally {
+    remove.resolve();
+    await Promise.allSettled([cleanup, stopping]);
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
 
 test("plugin rewrites process JSON in place and mirrors output through all result channels", async t => {
   const stateDir = await testDir(t);

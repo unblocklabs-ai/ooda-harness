@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -53,6 +54,18 @@ function transportFor(server: Record<string, unknown>) {
 
 type RemoteTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
 type RemoteResult = Awaited<ReturnType<Client["callTool"]>>;
+interface ReadyConnection {
+  client: Client;
+  generation: number;
+  catalog: ReadonlyMap<string, RemoteTool>;
+}
+
+type Service =
+  | { kind: "idle" }
+  | { kind: "starting"; ready: Promise<void> }
+  | { kind: "running" }
+  | { kind: "stopping"; drain: Promise<void> }
+  | { kind: "stopped" };
 
 function convertResult(response: RemoteResult): ToolExecutionResult {
   if (!Array.isArray(response.content)) {
@@ -83,7 +96,7 @@ function wireName(namespace: string, remote: string): string {
   return prefix ? `${prefix}__${tool.slice(0, 62 - prefix.length)}` : tool.slice(0, 64);
 }
 
-function wrapTool(getClient: () => Promise<Client>, name: string, remote: RemoteTool): OodaTool {
+function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, name: string, remote: RemoteTool): OodaTool {
   return {
     name,
     label: remote.title || name,
@@ -94,8 +107,17 @@ function wrapTool(getClient: () => Promise<Client>, name: string, remote: Remote
     ...(remote.outputSchema && { outputSchema: remote.outputSchema as JsonSchemaObject }),
     async execute(params, ctx) {
       ctx.signal?.throwIfAborted();
-      const client = await getClient();
-      const response = await client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
+      const connection = await raceAbort(ready(), ctx.signal, () => ctx.signal?.reason);
+      ctx.signal?.throwIfAborted();
+      if (connection.generation !== generation) {
+        // The daemon has already published this descriptor; don't dispatch against a different contract.
+        const current = connection.catalog.get(remote.name);
+        if (!current || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
+          || !isDeepStrictEqual(current.outputSchema, remote.outputSchema)) {
+          throw new Error(`MCP tool ${name} changed or is unavailable after reconnect`);
+        }
+      }
+      const response = await connection.client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
       return convertResult(response);
     },
   };
@@ -105,11 +127,11 @@ class McpManager {
   private readonly api: OodaPluginApi;
   private readonly servers: Record<string, unknown>;
   private readonly startupTimeoutMs: number;
-  private readonly connections = new Map<string, { client: Client; ready: Promise<Client> }>();
+  private readonly connections = new Map<string, { client: Client; ready: Promise<ReadyConnection> }>();
+  private generation = 0;
   private readonly closing = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
-  private starting?: Promise<void>;
-  private disposing?: Promise<void>;
+  private service: Service = { kind: "idle" };
 
   constructor(api: OodaPluginApi) {
     this.api = api;
@@ -122,21 +144,28 @@ class McpManager {
   }
 
   start(): Promise<void> {
-    if (this.shutdown.signal.aborted) return Promise.resolve();
-    return this.starting ??= this.discoverAndRegister();
+    if (this.service.kind === "starting") return this.service.ready;
+    if (this.service.kind !== "idle") return Promise.resolve();
+    const ready = Promise.resolve().then(() => this.discoverAndRegister()).then(() => {
+      if (this.service.kind === "starting") this.service = { kind: "running" };
+    }, async (error: unknown) => {
+      // If stop already owns the drain, it is waiting for this promise to settle.
+      if (this.service.kind === "starting") await this.beginStop();
+      throw error;
+    });
+    this.service = { kind: "starting", ready };
+    return ready;
   }
 
   private async discoverAndRegister(): Promise<void> {
     const discovered = await Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
-      let tools: RemoteTool[] = [];
       try {
-        if (configObject(input).enabled !== false) {
-          await this.connect(namespace, found => { tools = found; });
-        }
-      } catch (err) { this.warn(namespace, err); }
-      return tools.map(remote => ({
-        namespace, remote, base: wireName(namespace, remote.name), identity: JSON.stringify([namespace, remote.name]),
-      }));
+        if (configObject(input).enabled === false) return [];
+        const { generation, catalog } = await this.connect(namespace);
+        return Array.from(catalog.values(), remote => ({
+          namespace, generation, remote, base: wireName(namespace, remote.name), identity: JSON.stringify([namespace, remote.name]),
+        }));
+      } catch (err) { this.warn(namespace, err); return []; }
     }));
     if (this.shutdown.signal.aborted) return;
     const occupied = new Set(this.api.host.listTools().map(tool => tool.name));
@@ -145,9 +174,9 @@ class McpManager {
     for (const { base } of tools) counts.set(base, (counts.get(base) ?? 0) + 1);
     // Reserve natural names before assigning aliases, independent of network, config or page order.
     const aliases = tools.filter(({ base }) => counts.get(base) !== 1 || occupied.has(base));
-    const publish = (name: string, { namespace, remote }: typeof tools[number]) => {
+    const publish = (name: string, { namespace, generation, remote }: typeof tools[number]) => {
       occupied.add(name);
-      try { this.api.registerTool(wrapTool(() => this.connect(namespace), name, remote)); }
+      try { this.api.registerTool(wrapTool(() => this.connect(namespace), generation, name, remote)); }
       catch (error) { this.warn(namespace, error); }
     };
     for (const tool of tools) {
@@ -171,17 +200,19 @@ class McpManager {
 
   private close(namespace: string, client: Client): void {
     if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
-    const closing = client.close().catch((error: unknown) => {
+    const closing = Promise.resolve().then(() => client.close()).catch((error: unknown) => {
       this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] shutdown failed`, { error: String(error) });
-    }).finally(() => { this.closing.delete(closing); });
+    });
     this.closing.add(closing);
+    const forget = () => this.closing.delete(closing);
+    void closing.then(forget, forget);
   }
 
-  private async discover(client: Client, filter: ToolFilter, signal: AbortSignal): Promise<RemoteTool[]> {
+  private async discover(client: Client, filter: ToolFilter, signal: AbortSignal): Promise<ReadonlyMap<string, RemoteTool>> {
     // Zero disables our total deadline; the MCP SDK still has its own per-request timeout.
     const options = { timeout: this.startupTimeoutMs || undefined, signal };
-    if (!client.getServerCapabilities()?.tools) return [];
     const tools = new Map<string, RemoteTool>();
+    if (!client.getServerCapabilities()?.tools) return tools;
     const seen = new Set<string>();
     let cursor: string | undefined;
     do {
@@ -198,10 +229,10 @@ class McpManager {
         seen.add(cursor);
       }
     } while (cursor !== undefined);
-    return [...tools.values()];
+    return tools;
   }
 
-  private connect(namespace: string, onDiscovered?: (tools: RemoteTool[]) => void): Promise<Client> {
+  private connect(namespace: string): Promise<ReadyConnection> {
     this.shutdown.signal.throwIfAborted();
     const existing = this.connections.get(namespace);
     if (existing) return existing.ready;
@@ -209,12 +240,13 @@ class McpManager {
     client.onclose = () => {
       if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
     };
-    const ready = Promise.resolve().then(() => this.open(client, namespace, onDiscovered));
+    const generation = ++this.generation;
+    const ready = Promise.resolve().then(() => this.open(client, namespace, generation));
     this.connections.set(namespace, { client, ready });
     return ready;
   }
 
-  private async open(client: Client, namespace: string, onDiscovered?: (tools: RemoteTool[]) => void): Promise<Client> {
+  private async open(client: Client, namespace: string, generation: number): Promise<ReadyConnection> {
     const timeout = this.startupTimeoutMs;
     const deadline = new AbortController();
     const signal = AbortSignal.any([this.shutdown.signal, deadline.signal]);
@@ -225,16 +257,15 @@ class McpManager {
       const filter = parseToolFilter(server.toolFilter);
       const transport = transportFor(server);
       // The transport startup and initialized notification are not covered by MCP request timeouts.
-      const tools = await raceAbort((async () => {
+      const catalog = await raceAbort((async () => {
         await client.connect(transport, { timeout: timeout || undefined });
         signal.throwIfAborted();
-        return onDiscovered ? this.discover(client, filter, signal) : [];
+        return this.discover(client, filter, signal);
       })(), signal, () => signal.reason);
       signal.throwIfAborted();
       if (this.connections.get(namespace)?.client !== client) throw new Error("MCP connection closed during startup");
       client.onerror = (error) => this.warn(namespace, error);
-      onDiscovered?.(tools);
-      return client;
+      return { client, generation, catalog };
     } catch (error) {
       this.close(namespace, client);
       throw error;
@@ -244,16 +275,31 @@ class McpManager {
     }
   }
 
-  dispose(): Promise<void> {
-    return this.disposing ??= this.shutdownClients();
+  stop(): Promise<void> {
+    if (this.service.kind === "stopping") return this.service.drain;
+    if (this.service.kind === "stopped") return Promise.resolve();
+    return this.beginStop(this.service.kind === "starting" ? this.service.ready : undefined);
   }
 
-  private async shutdownClients(): Promise<void> {
+  private beginStop(starting?: Promise<void>): Promise<void> {
+    const drain = Promise.resolve().then(() => this.shutdownClients(starting)).finally(() => {
+      this.service = { kind: "stopped" };
+    });
+    this.service = { kind: "stopping", drain };
     this.shutdown.abort();
-    await this.starting;
-    await Promise.allSettled([...this.connections.values()].map(({ ready }) => ready));
-    for (const [namespace, { client }] of this.connections) this.close(namespace, client);
-    await Promise.all(this.closing);
+    return drain;
+  }
+
+  private async shutdownClients(starting?: Promise<void>): Promise<void> {
+    try {
+      await Promise.allSettled([
+        ...(starting ? [starting] : []),
+        ...Array.from(this.connections.values(), ({ ready }) => ready),
+      ]);
+    } finally {
+      for (const [namespace, { client }] of this.connections) this.close(namespace, client);
+      await Promise.allSettled(this.closing);
+    }
   }
 }
 
@@ -261,6 +307,6 @@ export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
     const manager = new McpManager(api);
-    api.registerService({ id: "ooda-mcp", start: () => manager.start(), stop: () => manager.dispose() });
+    api.registerService({ id: "ooda-mcp", start: () => manager.start(), stop: () => manager.stop() });
   },
 });

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, readdir, rmdir, unlink } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
@@ -242,7 +242,8 @@ async function spill(input: ShieldInput, override?: string): Promise<string> {
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = input.toolName.replace(/[^\p{L}\p{N}_.-]/gu, "_");
   const path = join(dir, `${name}-${Date.now()}-${randomUUID()}.txt`);
-  const file = await open(path, "wx", 0o600);
+  const temporary = `${path}.part`;
+  const file = await open(temporary, "wx", 0o600);
   try {
     try {
       await file.chmod(0o600);
@@ -250,8 +251,9 @@ async function spill(input: ShieldInput, override?: string): Promise<string> {
     } finally {
       await file.close();
     }
+    await rename(temporary, path);
   } catch (error) {
-    await unlink(path).catch(() => {});
+    await unlink(temporary).catch(() => {});
     throw error;
   }
   return path;

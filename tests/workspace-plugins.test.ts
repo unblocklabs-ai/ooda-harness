@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -10,7 +10,8 @@ import type { Duplex } from "node:stream";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { chromium, type Browser } from "playwright-core";
+import { chromium, type Browser, type ConnectOverCDPTransport } from "playwright-core";
+import { WebSocketServer } from "ws";
 import type { ChildLifecycleEvent, EphemeralSessionEndedEvent, OodaHostContext, OodaRunner, OodaService, OodaTool, ToolCallContext, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import browserPlugin from "@unblocklabs/ooda-browser";
 import { BrowserManager, installLinuxDesktopLauncher } from "../packages/ooda-browser/src/manager.ts";
@@ -64,7 +65,8 @@ test("browser's named-profile setting leaves the desktop launcher on the dedicat
   }
 });
 
-test("caller and shutdown abort browser startup with no deadline", { timeout: 5000 }, async (t) => {
+for (const startupTimeoutMs of [0, 30_000]) test(
+  `caller and shutdown abort browser startup with timeout ${startupTimeoutMs}`, { timeout: 5000 }, async (t) => {
   const { dir } = await fixture(t);
   const server = createServer().listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -72,7 +74,7 @@ test("caller and shutdown abort browser startup with no deadline", { timeout: 50
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const manager = new BrowserManager({
-    mode: "attach", startupTimeoutMs: 0, profiles: {
+    mode: "attach", startupTimeoutMs, profiles: {
       main: { cdpUrl: `http://127.0.0.1:${address.port}` }, cdp: { cdpUrl: `ws://127.0.0.1:${address.port}` },
     },
   }, path.join(dir, "browser.db"));
@@ -85,6 +87,11 @@ test("caller and shutdown abort browser startup with no deadline", { timeout: 50
     const disconnected = once(response, "close", { signal: t.signal });
     caller.abort(new Error("cancel startup"));
     await Promise.all([rejected, disconnected]);
+    const retried = once(server, "request", { signal: t.signal });
+    const retry = assert.rejects(manager.start(), /HTTP 503/);
+    const [, retryResponse] = await retried;
+    retryResponse.writeHead(503).end();
+    await retry;
 
     const upgraded = once(server, "upgrade", { signal: t.signal });
     const stopping = assert.rejects(manager.start("cdp"), /shutting down/);
@@ -105,8 +112,10 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   const { cfg, dir, context } = await fixture(t);
   // The CDP surrogate represents one shared profile and has no concept of OODA ownership.
   const pages = new Map<string, CdpPage>();
+  let nextId = 1;
+  let rejectClose: string | undefined;
   class CdpPage extends EventEmitter {
-    readonly id = String(pages.size + 1);
+    readonly id = String(nextId++);
     parent?: CdpPage;
     private currentUrl = "about:blank";
     url = () => this.currentUrl;
@@ -117,12 +126,13 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     isClosed = () => !pages.has(this.id);
     opener = async () => this.parent?.isClosed() ? null : this.parent ?? null;
     close = async () => {
+      if (rejectClose === this.id) throw new Error("CDP rejected close");
       this.emit("closing");
       pages.delete(this.id);
       this.emit("close");
     };
   }
-  let missTarget = false;
+  let missTarget: string | undefined;
   const chrome = Object.assign(new EventEmitter(), {
     pages: () => [...pages.values()],
     newPage: async () => {
@@ -132,24 +142,32 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     },
     newCDPSession: async (page: CdpPage) => ({
       send: async () => {
-        if (missTarget && page.id === "1") throw new Error("Transient CDP target lookup failure");
+        if (missTarget === page.id) throw new Error("Transient CDP target lookup failure");
         return { targetInfo: { targetId: page.id } };
       },
       detach: async () => {},
     }),
   });
-  t.mock.method(chromium, "connectOverCDP", async () => {
+  const cdp = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(cdp, "listening");
+  t.after(() => {
+    for (const socket of cdp.clients) socket.terminate();
+    return new Promise<void>((resolve) => cdp.close(() => resolve()));
+  });
+  t.mock.method(chromium, "connectOverCDP", async (transport: ConnectOverCDPTransport) => {
     const connection = new EventEmitter();
     let connected = true;
     return Object.assign(connection, {
       contexts: () => [chrome],
       isConnected: () => connected,
       newBrowserCDPSession: async () => ({ send: async () => {}, detach: async () => {} }),
-      close: async () => { connected = false; connection.emit("disconnected"); },
+      close: async () => { connected = false; transport.close?.(); connection.emit("disconnected"); },
     }) as unknown as Browser;
   });
 
-  const browserConfig = { mode: "attach", profiles: { main: { cdpUrl: "http://127.0.0.1:1", userDataDir: dir } } };
+  const address = cdp.address();
+  assert.ok(typeof address === "object" && address);
+  const browserConfig = { mode: "attach", profiles: { main: { cdpUrl: `ws://127.0.0.1:${address.port}`, userDataDir: dir } } };
   cfg.plugins = [{ id: "ooda-browser", package: "@unblocklabs/ooda-browser", config: browserConfig }];
   let daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
@@ -188,10 +206,10 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   }
   daemon = new OodaDaemon(cfg);
   await daemon.start();
-  missTarget = true;
+  missTarget = first.targetId;
   await exec("session-a", { action: "start" });
   assert.deepEqual(await exec("session-a", { action: "tabs" }), []);
-  missTarget = false;
+  missTarget = undefined;
   assert.deepEqual(await exec("session-a", { action: "tabs" }), [
     { targetId: first.targetId, url: "data:text/plain,A2", title: "data:text/plain,A2", active: true },
   ]);
@@ -209,6 +227,51 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
   ]);
   assert.deepEqual(await exec("session-a", { action: "tabs" }), []);
   assert.ok(popup.isClosed(), "a popup arriving during session teardown must not be orphaned");
+
+  const dbPath = path.join(dir, "browser-state.db");
+  const ownedTabs = () => {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const row = db.prepare("SELECT owned_tabs_json FROM browser_state WHERE profile = 'main'").get();
+      assert.ok(typeof row?.owned_tabs_json === "string");
+      return JSON.parse(row.owned_tabs_json) as Array<{ owner: string; id: string; active: boolean; close?: true }>;
+    } finally { db.close(); }
+  };
+  const owner = "terminal-session";
+  const fallback = await exec(owner, { action: "open" });
+  const unresolved = await exec(owner, { action: "open" });
+  await daemon.stop();
+  const reaper = new BrowserManager(browserConfig, dbPath);
+  try {
+    missTarget = unresolved.targetId;
+    assert.deepEqual((await reaper.tabs(owner)).map(({ targetId, active }) => ({ targetId, active })), [
+      { targetId: fallback.targetId, active: true },
+    ]);
+    assert.deepEqual(ownedTabs().filter((tab) => tab.owner === owner && tab.active).map((tab) => tab.id), [fallback.targetId]);
+    await reaper.endSession(owner);
+    assert.ok(!pages.has(fallback.targetId));
+    assert.ok(pages.has(unresolved.targetId), "the failed lookup has not made the target disappear");
+    assert.ok(ownedTabs().some((tab) => tab.id === unresolved.targetId && tab.close && !tab.active));
+    await assert.rejects(reaper.open(owner), /session already ended/);
+  } finally { await reaper.dispose(); }
+  const restored = new BrowserManager(browserConfig, dbPath);
+  try {
+    missTarget = undefined;
+    assert.deepEqual(await restored.tabs(owner), []);
+    assert.ok(!pages.has(unresolved.targetId), "an unresolved ended tab must be closed, not restored");
+    await assert.rejects(restored.navigate(owner, "about:blank"), /session already ended/);
+
+    const failed = await restored.open("close-retry");
+    rejectClose = failed.targetId;
+    await assert.rejects(restored.close("close-retry", failed.targetId), /CDP rejected close/);
+    await assert.rejects(restored.focus("close-retry", failed.targetId), /Unknown browser tab/);
+    assert.ok(ownedTabs().some((tab) => tab.id === failed.targetId && tab.close && !tab.active));
+    assert.deepEqual(await restored.tabs("close-retry"), []);
+    assert.ok(pages.has(failed.targetId));
+    rejectClose = undefined;
+    assert.deepEqual(await restored.tabs("close-retry"), []);
+    assert.ok(!pages.has(failed.targetId));
+  } finally { await restored.dispose(); }
 });
 
 test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async (t) => {
@@ -289,6 +352,132 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
         return await Promise.race([operation, delay(3000, undefined, { signal: timer.signal }).then(() => assert.fail(message))]);
       } finally { timer.abort(); }
     };
+
+    await t.test("an incumbent that appears after spawn keeps its browser and download routing", async () => {
+      const incumbent = await fetch(`http://127.0.0.1:${port}/json/version`).then((response) => response.text());
+      let probes = 0;
+      const bridge = createServer((_req, res) => {
+        if (++probes <= 2) res.writeHead(503).end();
+        else res.writeHead(200, { "content-type": "application/json" }).end(incumbent);
+      }).listen(0, "127.0.0.1");
+      await once(bridge, "listening");
+      const address = bridge.address();
+      assert.ok(address && typeof address !== "string");
+      const executablePath = path.join(dir, "incumbent-race.sh");
+      await writeFile(executablePath, "#!/bin/sh\nexec /bin/sleep 30\n", { mode: 0o700 });
+      const manager = new BrowserManager({ executablePath, profiles: {
+        main: { cdpPort: address.port, userDataDir: path.join(dir, "incumbent-race") },
+      } }, path.join(dir, "incumbent-race.db"));
+      try {
+        assert.ok((await manager.start()).pid, "a local child must exist without proving this attachment");
+        const human = await chrome.newPage();
+        await human.goto(`${base}/incumbent-download`);
+        const [download] = await Promise.all([
+          human.waitForEvent("download", { timeout: 3000 }), human.getByRole("link", { name: "Download" }).click(),
+        ]);
+        assert.equal(await readFile(await download.path(), "utf8"), "download contents");
+        await manager.dispose();
+        assert.equal(await human.title(), "");
+        await human.close();
+      } finally {
+        await manager.dispose();
+        bridge.closeAllConnections();
+        await new Promise<void>((resolve) => bridge.close(() => resolve()));
+      }
+    });
+
+    await t.test("a proven child survives a cancelled reattach and staging is retried after the last transfer", async (t) => {
+      function gate() {
+        let resolve!: () => void;
+        const promise = new Promise<void>((done) => { resolve = done; });
+        return { promise, resolve };
+      }
+      const reservation = createServer().listen(0, "127.0.0.1");
+      await once(reservation, "listening");
+      const address = reservation.address();
+      assert.ok(address && typeof address !== "string");
+      await new Promise<void>((resolve) => reservation.close(() => resolve()));
+      const cdpPort = address.port;
+      // Match the isolated Playwright fixture's process flags, while letting the
+      // manager itself spawn Chrome and read the child's DevTools announcement.
+      let executable = systemChrome;
+      if (!executable) {
+        const headless = await chromium.launchServer(launchOpts);
+        try { executable = headless.process().spawnfile; }
+        finally { await headless.close(); }
+      }
+      const chromeBin = executable.replaceAll("'", "'\\''");
+      const executablePath = path.join(dir, "test-chrome.sh");
+      await writeFile(executablePath,
+        `#!/bin/sh\nexec '${chromeBin}' --disable-breakpad --no-sandbox --single-process --no-zygote "$@"\n`, { mode: 0o700 });
+      const stateDir = path.join(dir, "owned-browser");
+      await mkdir(stateDir);
+      const manager = new BrowserManager({ executablePath, headless: true, settleTimeoutMs: 75, profiles: {
+        main: { cdpPort, userDataDir: path.join(stateDir, "profile") },
+      } }, path.join(stateDir, "browser.db"));
+      let attached: Browser | undefined;
+      const connect = chromium.connectOverCDP.bind(chromium);
+      t.mock.method(chromium, "connectOverCDP", async (...args: Parameters<typeof connect>) => {
+        return attached = await connect(...args);
+      });
+      const transfer = gate();
+      try {
+        const { pid } = await manager.start();
+        assert.ok(pid && attached);
+        const owner = "managed-download";
+        const { targetId } = await manager.open(owner, `${base}/managed-download`);
+        await manager.withTab(owner, undefined, targetId, undefined, ({ page }, signal) =>
+          page.getByRole("link", { name: "Download" }).click({ signal }));
+        const saved = await poll(() => manager.withTab(owner, undefined, targetId, undefined, async ({ downloads }) => downloads[0]));
+        assert.equal(saved.path, path.join(stateDir, "browser-downloads", owner, "report.txt"));
+        assert.equal(await readFile(saved.path, "utf8"), "download contents");
+        const downloadDir = path.join(stateDir, "browser-downloads");
+        const oldStaging = new Set(await readdir(downloadDir));
+        await attached.close();
+
+        const abort = new AbortController();
+        const observed = gate();
+        let unavailable = true;
+        let probes = 0;
+        const fetchReal = globalThis.fetch;
+        t.mock.method(globalThis, "fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+          if (unavailable && String(input) === `http://127.0.0.1:${cdpPort}/json/version`) {
+            if (++probes === 2) observed.resolve();
+            return Promise.resolve(new Response(null, { status: 503 }));
+          }
+          return fetchReal(input, init);
+        });
+        const cancelled = assert.rejects(manager.start(undefined, abort.signal), /cancel reattach/);
+        await deadline(observed.promise, "the second port probe did not start");
+        abort.abort(new Error("cancel reattach"));
+        await cancelled;
+        unavailable = false;
+        assert.equal((await manager.start()).pid, pid, "failed reattach must not kill and relaunch the existing child");
+
+        const stagingName = (await readdir(downloadDir)).find((entry) => entry.startsWith(".staging-") && !oldStaging.has(entry));
+        assert.ok(stagingName);
+        const staging = path.join(downloadDir, stagingName);
+        const pending = path.join(staging, "pending-download");
+        const saving = gate();
+        await writeFile(pending, "pending");
+        await manager.withTab(owner, undefined, targetId, undefined, async ({ page }) => {
+          assert.ok("emit" in page && typeof page.emit === "function");
+          page.emit("download", {
+            suggestedFilename: () => "pending.txt", url: () => `${base}/file`,
+            saveAs: async () => { saving.resolve(); await transfer.promise; },
+            delete: () => unlink(pending),
+          });
+        });
+        await deadline(saving.promise, "the pending transfer did not start");
+        await manager.dispose();
+        assert.ok(existsSync(staging), "shutdown cannot remove a non-empty staging directory");
+        transfer.resolve();
+        await poll(async () => !existsSync(staging) || undefined);
+      } finally {
+        transfer.resolve();
+        await manager.dispose();
+      }
+    });
 
     await t.test("only the latest scope authorizes refs, while diffs keep separate baselines", async () => {
       const owner = "latest-snapshot";
@@ -390,7 +579,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       assert.deepEqual(JSON.parse(await exec("other", { action: "tabs" })), []);
     });
 
-    await t.test("an owned modal can be resolved; downloads and request failures are observable", async () => {
+    await t.test("an owned modal can be resolved and request failures are observable", async () => {
       const owner = "diagnostics";
       const targetId = await open(owner, "/diagnostics");
       const call = (action: string, extra: Record<string, unknown> = {}) => exec(owner, { action, targetId, ...extra });
@@ -399,10 +588,6 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       assert.deepEqual(info.dialog, { type: "prompt", message: "Name?", defaultValue: "default" });
       await call("dialog", { accept: true, promptText: "answered" });
       assert.match(await call("text"), /answered/);
-      await call("act", { request: { kind: "click", selector: 'a[href="/file"]' } });
-      const downloaded = await poll(async () => JSON.parse(await call("downloads"))[0]);
-      assert.equal(downloaded.path, path.join(dir, "browser-downloads", owner, "report.txt"), JSON.stringify(downloaded));
-      assert.equal(await readFile(downloaded.path, "utf8"), "download contents");
       const since = Date.now() - 1;
       await call("act", { request: { kind: "evaluate", fn: "() => Promise.allSettled([fetch('/missing?token=secret'), fetch('/failed')])" } });
       const logs = JSON.parse(await call("console", { since })) as Array<{ type: string; url: string; method: string; status: number | null; failure: string | null; timestamp: number }>;
@@ -782,7 +967,7 @@ interface OtlpMetric {
 const otlpLabels = ({ attributes }: OtlpAttributes) =>
   Object.fromEntries(attributes.map(({ key, value }) => [key, value.stringValue]));
 
-async function otlpReceiver(t: TestContext, rejectTraces = false) {
+async function otlpReceiver(t: TestContext, reply: (url?: string) => [status: number, body: string] = () => [200, "{}"]) {
   const packets: Array<{ body: string; url?: string; method?: string; token?: string | string[]; contentType?: string }> = [];
   const received = new EventEmitter();
   const server = createServer(async (req, res) => {
@@ -792,7 +977,8 @@ async function otlpReceiver(t: TestContext, rejectTraces = false) {
       body: Buffer.concat(chunks).toString("utf8"), url: req.url, method: req.method,
       token: req.headers["x-test-token"], contentType: req.headers["content-type"],
     });
-    res.writeHead(rejectTraces && req.url?.includes("/v1/traces") ? 503 : 200, { "content-type": "application/json" }).end("{}");
+    const [status, body] = reply(req.url);
+    res.writeHead(status, { "content-type": "application/json" }).end(body);
     received.emit("packet");
   }).listen(0, "127.0.0.1");
   t.after(() => new Promise<void>((resolve, reject) => {
@@ -813,7 +999,7 @@ async function otlpReceiver(t: TestContext, rejectTraces = false) {
 
 test("compiled OTLP observer exports correlated, content-free traces, metrics, and logs despite collector rejection", async (t) => {
   const { cfg, context } = await fixture(t);
-  const { endpoint, packets } = await otlpReceiver(t, true);
+  const { endpoint, packets } = await otlpReceiver(t, (url) => [url?.includes("/v1/traces") ? 503 : 200, "{}"]);
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
     endpoint: `${endpoint}/otlp/v1/traces/?tenant=fixture`, serviceName: "test-harness", node: "test-node",
     headers: { "x-test-token": "token", "Content-Type": "text/plain" }, flushIntervalMs: 60_000, queueMaxSize: 0,
@@ -993,15 +1179,14 @@ test("OTLP periodically exports cumulative metrics while active or dirty and sta
   const { endpoint, packets, waitFor } = await otlpReceiver(t);
   const interval = 40;
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
-    endpoint, flushIntervalMs: interval, activeSpanTtlMs: 1,
+    endpoint, flushIntervalMs: interval, activeSpanTtlMs: 0,
     exportTimeoutMs: 0, traces: false, logs: false,
   } }];
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
   const turn = { kind: "turn", agentId: cfg.agent.id, sessionId: "test-session", lane: "cli", runner: "pi", model: "test-model" } as const;
-  // The first periodic flush evicts this span, but the turn is still running.
-  const start = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "start", timestampMs: Date.now() - 1000 });
+  const start = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "start", timestampMs: Date.now() });
   const end = (runId: string) => daemon.engine.observe({ ...turn, runId, phase: "end", durationMs: 100, timestampMs: Date.now() });
   const snapshot = (index: number): OtlpMetric[] => {
     assert.equal(packets[index].url, "/v1/metrics");
@@ -1031,9 +1216,47 @@ test("OTLP periodically exports cumulative metrics while active or dirty and sta
   assert.equal(count(3)?.startTimeUnixNano, count(2)?.startTimeUnixNano);
 });
 
-test("OTLP shutdown cancels an in-flight export with no deadline", { timeout: 5000 }, async (t) => {
+test("OTLP drops stale turns from the active gauge and stops exporting unchanged metrics", async (t) => {
   const { cfg } = await fixture(t);
-  const server = createServer().listen(0, "127.0.0.1");
+  const { endpoint, packets, waitFor } = await otlpReceiver(t);
+  const interval = 40;
+  // Control span age independently of HTTP and scheduling latency.
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
+    endpoint, flushIntervalMs: interval, activeSpanTtlMs: 100, traces: false, logs: false,
+  } }];
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  daemon.engine.observe({
+    kind: "turn", phase: "start", agentId: cfg.agent.id, runId: "stale", sessionId: "otel",
+    lane: "cli", runner: "pi", timestampMs: Date.now(),
+  });
+  await waitFor(1);
+  assert.equal(otlpActiveTurns(packets[0].body), "1");
+  t.mock.timers.setTime(1100);
+  await waitFor(2);
+  assert.equal(otlpActiveTurns(packets[1].body), "0");
+  await delay(3 * interval);
+  assert.equal(packets.length, 2);
+});
+
+function otlpActiveTurns(body: string): string | undefined {
+  const metrics: OtlpMetric[] = JSON.parse(body).resourceMetrics[0].scopeMetrics[0].metrics;
+  return metrics.find(({ name }) => name === "ooda_active_turns")?.gauge?.dataPoints[0].asInt;
+}
+
+test("OTLP does not accumulate work during a stalled export and shuts down with a zero gauge", { timeout: 5000 }, async (t) => {
+  const { cfg } = await fixture(t);
+  const gauges: Array<string | undefined> = [];
+  const requests = new EventEmitter();
+  const server = createServer(async (req, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    gauges.push(otlpActiveTurns(Buffer.concat(chunks).toString()));
+    if (gauges.length === 1) requests.emit("stalled", response);
+    else response.end("{}");
+  }).listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
   const address = server.address();
@@ -1041,18 +1264,27 @@ test("OTLP shutdown cancels an in-flight export with no deadline", { timeout: 50
   cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: {
     endpoint: `http://127.0.0.1:${address.port}`, flushIntervalMs: 20, exportTimeoutMs: 0, traces: false, logs: false,
   } }];
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
-  const arrived = once(server, "request", { signal: t.signal });
+  const arrived = once(requests, "stalled", { signal: t.signal });
   daemon.engine.observe({
     kind: "turn", phase: "start", agentId: cfg.agent.id, runId: "waiting", sessionId: "otel",
     lane: "cli", runner: "pi", timestampMs: Date.now(),
   });
-  const [req, response] = await arrived;
-  assert.equal(req.url, "/v1/metrics");
-  req.resume();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(20);
+  const [response] = await arrived;
+  // Count promise allocations during repeated polls while the HTTP response remains pending.
+  const { createHook } = await import("node:async_hooks");
+  let queuedPromises = 0;
+  const hook = createHook({ init(_id, type) { if (type === "PROMISE") queuedPromises++; } });
+  hook.enable();
+  try { t.mock.timers.tick(20_000); }
+  finally { hook.disable(); }
   await Promise.all([once(response, "close", { signal: t.signal }), daemon.stop()]);
+  assert.deepEqual({ queuedPromises, gauges }, { queuedPromises: 0, gauges: ["1", "0"] });
 });
 
 test("OTLP cache-hit percentages use the usage hint before the legacy runner fallback", async (t) => {
@@ -1091,4 +1323,32 @@ test("invalid OTLP config warns instead of preventing daemon startup", async (t)
   await daemon.start();
   assert.ok(warn.mock.calls.some(({ arguments: [message] }) => /invalid config/i.test(String(message))));
   await daemon.stop();
+});
+
+test("OTLP reports partial collector rejections without replaying accepted telemetry", async (t) => {
+  const { cfg } = await fixture(t);
+  const interval = 30;
+  const { endpoint, packets, waitFor } = await otlpReceiver(t, (url) => {
+    const partialSuccess = url === "/v1/traces" ? { rejectedSpans: "1" }
+      : url === "/v1/logs" ? { rejectedLogRecords: 1 }
+      : { rejectedDataPoints: "1", errorMessage: "do not echo collector text" };
+    return [200, JSON.stringify({ partialSuccess })];
+  });
+  cfg.plugins = [{ id: "ooda-otel", package: "@unblocklabs/ooda-otel", config: { endpoint, flushIntervalMs: interval } }];
+  const warn = t.mock.method(console, "warn", () => {});
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  daemon.engine.observe({
+    kind: "turn", phase: "end", agentId: cfg.agent.id, runId: "rejected", sessionId: "otel",
+    lane: "cli", runner: "pi", timestampMs: Date.now(),
+  });
+  await waitFor(3);
+  await delay(3 * interval);
+  await daemon.stop();
+  assert.deepEqual(packets.map(({ url }) => url).sort(), ["/v1/logs", "/v1/metrics", "/v1/traces"]);
+  const partial = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP partial success"));
+  assert.deepEqual(partial?.arguments[1], {
+    partialExports: 3, droppedSpans: 1, droppedLogs: 1, rejectedDataPoints: 1,
+  });
 });

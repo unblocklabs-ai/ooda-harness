@@ -12,7 +12,7 @@ export default defineOodaPlugin({
     const manager = new BrowserManager(host.pluginConfig, path.join(host.stateDir, "browser-state.db"));
     let unsubscribe: (() => void) | undefined;
     const reapTabs = (sessionId: string) =>
-      manager.closeSessionAllProfiles(sessionId).catch((error) => {
+      manager.endSession(sessionId).catch((error) => {
         host.logger.warn("Could not close browser tabs for ended session", { sessionId, error });
       });
     registerService({
