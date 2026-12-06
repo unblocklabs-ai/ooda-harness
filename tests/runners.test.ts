@@ -196,6 +196,33 @@ test("aborting the first fleet prompt caller leaves the shared fetch alive for a
   assert.equal((await live).text, "Live turn completed");
 });
 
+test("the last fleet prompt cancellation disconnects the fetch and a later turn can retry", { timeout: 5000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  const server = createServer().listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  cfg.agent.fleetPromptUrl = `http://127.0.0.1:${address.port}/fleet`;
+  cfg.prompt.fleetFetchTimeoutMs = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+    assert.match(JSON.stringify(input), /Recovered fleet instructions/);
+    return "Retried turn completed";
+  }));
+  await start();
+  const accepted = once(server, "request", { signal: t.signal });
+  const controller = new AbortController();
+  const reason = new Error("Last caller canceled");
+  const rejected = assert.rejects(engine.runTurn({ principal, sessionKey: "fleet-lost", prompt: "Hold", signal: controller.signal }), reason);
+  const [, response] = await accepted;
+  const disconnected = once(response, "close", { signal: t.signal });
+  controller.abort(reason);
+  await rejected;
+  await disconnected;
+  server.once("request", (_, response) => response.end("Recovered fleet instructions"));
+  assert.equal((await engine.runTurn({ principal, sessionKey: "fleet-retry", prompt: "Try again" })).text, "Retried turn completed");
+});
+
 test("duplicate ingress and failed turn observations use the selected runner model default", async (t) => {
   const { engine, start } = await fixture(t, "pi");
   const model = "runner-specific-model";
@@ -1178,7 +1205,7 @@ type PiFixtureRequest = {
 };
 type PiFixtureCall = { name: string; args: Record<string, unknown> };
 type PiFixtureReply = string | PiFixtureCall | { calls: PiFixtureCall[]; truncated?: boolean; narration?: string } |
-  { text: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
+  { text: string; commentary?: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
 
 async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest, headers: import("node:http").IncomingHttpHeaders) =>
   PiFixtureReply | Promise<PiFixtureReply>) {
@@ -1193,7 +1220,8 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       const truncated = typeof response !== "string" && "truncated" in response && response.truncated;
       const calls = typeof response === "string" ? undefined : "calls" in response ? response.calls : "name" in response ? [response] : undefined;
       const narration = typeof response !== "string" && "narration" in response ? response.narration : undefined;
-      const message = (text: string) => ({ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+      const message = (text: string, phase?: "commentary" | "final_answer") => ({
+        type: "message", id: `msg_${id}_${phase ?? "untagged"}`, role: "assistant", status: "completed", phase,
         content: [{ type: "output_text", text, annotations: [] }] });
       const callItems = calls?.map(({ name, args }, i) => {
         const key = i ? `${id}_${i}` : id;
@@ -1201,6 +1229,8 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
           arguments: JSON.stringify(args), status: "completed" };
       });
       const output = callItems ? [...(narration ? [message(narration)] : []), ...callItems]
+        : typeof response === "object" && "text" in response && response.commentary !== undefined
+          ? [message(response.commentary, "commentary"), message(response.text, "final_answer")]
         : [message(typeof response === "string" ? response : "text" in response ? response.text : "")];
       res.writeHead(200, { "content-type": "text/event-stream" });
       const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
@@ -1212,7 +1242,10 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       if (typeof response === "string") emitDelta(response);
       else if (narration) emitDelta(narration);
       else if ("text" in response) {
-        if (response.stream) await response.stream(res, emitDelta);
+        if (response.commentary !== undefined) {
+          emitDelta(response.commentary);
+          emit("response.output_text.delta", { output_index: 1, delta: response.text });
+        } else if (response.stream) await response.stream(res, emitDelta);
         else emitDelta(response.text);
       }
       if (res.destroyed) return;
@@ -1276,16 +1309,31 @@ test("Pi delivers only terminal text, keeping pre-tool narration in the stream a
     return user.includes("Empty") ? "" : user.includes("Silent") ? "NO_REPLY" : "The answer";
   }));
   await start();
-  for (const [prompt, expected, silent] of [["Answer", "The answer", false], ["Empty", "", false], ["Silent", "NO_REPLY", true]] as const) {
+  for (const [prompt, expected, silent] of [["Answer", "The answer", false], ["Empty", "", false], ["Silent", "", true]] as const) {
     const deltas: string[] = [];
     const result = await engine.runTurn({ principal, lane: "user", sessionKey: `terminal:${prompt}`, prompt,
       onEvent: (event) => { if (event.type === "delta") deltas.push(event.text); } });
     assert.equal(result.text, expected);
     assert.equal(result.noReply, silent);
     assert.match(deltas.join(""), new RegExp(narration));
-    const audit = transcripts.readActiveBranch(result.sessionId)?.events.find(({ kind, payload }) => kind === "assistant" && payload.text === narration);
+    const audit = transcripts.readActiveBranch(result.sessionId)?.events.find(({ kind, payload }) =>
+      kind === "assistant" && JSON.stringify(payload.message).includes(narration));
     assert.equal(audit?.visibility.isHidden, true);
   }
+});
+
+test("Pi treats a tagged Responses NO_REPLY as silent even after commentary", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, transcripts, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({ commentary: "Checking…", text: "NO_REPLY" })));
+  await start();
+  const result = await engine.runTurn({ principal, lane: "user", sessionKey: "commentary:silent", prompt: "Check, without posting" });
+  assert.deepEqual({ noReply: result.noReply, text: result.text }, { noReply: true, text: "" });
+  const audit = transcripts.readActiveBranch(result.sessionId)?.events.find(({ kind }) => kind === "assistant");
+  assert.equal(audit?.visibility.isHidden, true);
+  assert.doesNotMatch(audit?.visibility.display ?? "", /Checking/);
+  assert.match(JSON.stringify(audit?.payload.message), /Checking…/);
+  assert.match(JSON.stringify(db.loadPiSession(result.sessionId)), /Checking…/);
 });
 
 test("Pi codemode forks retain the current request after recovery and omit internal wake payloads", { timeout: 10_000 }, async (t) => {
@@ -1342,14 +1390,20 @@ test("Pi codemode forks retain the current request after recovery and omit inter
 });
 
 test("internal wakes verify completion and need an explicit objective to fork", { timeout: 10_000 }, async (t) => {
-  const { cfg, engine, start, subagents } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
+  const { cfg, db, engine, start, subagents, tools, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
   cfg.runtime.codemode.mode = "off";
   const parent = { sessionKey: "wake-fork", lane: "cli", principal: { ...principal, medium: "cli" } } as const;
   const prompts: Record<string, string> = {};
   const toolErrors: (string | undefined)[] = [];
+  let completionUser: string | undefined;
   configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
     const user = JSON.stringify(input.findLast(({ role }) => role === "user"));
-    if (user.includes("Internal child completion:")) return "NO_REPLY";
+    const system = JSON.stringify(input.filter(({ role }) => role === "system" || role === "developer"));
+    if (user.includes("Internal child completion:")) {
+      completionUser = user;
+      prompts.scheduledCompletion = system;
+      return "NO_REPLY";
+    }
     if (user.includes("forked background orchestrator")) {
       assert.match(user, /Do the distinct follow-up/);
       assert.doesNotMatch(JSON.stringify(input), /Original reminder payload/);
@@ -1362,7 +1416,6 @@ test("internal wakes verify completion and need an explicit objective to fork", 
       return user.includes("Original reminder payload")
         ? { name: "spawn_orchestrator", args: { objective: "Do the distinct follow-up" } } : "Verified result";
     }
-    const system = JSON.stringify(input.filter(({ role }) => role === "system" || role === "developer"));
     if (user.includes("Regular ingress")) { prompts.regular = system; return "Ready"; }
     if (user.includes("Restricted ingress")) { prompts.restricted = system; return "Handled inline"; }
     const completion = user.includes("Original completion payload");
@@ -1376,11 +1429,24 @@ test("internal wakes verify completion and need an explicit objective to fork", 
   assert.equal((await engine.runTurn({ ...parent, prompt: "Original reminder payload", internalWake: "orchestrator_reminder" })).text, "Follow-up queued");
   await subagents.settleSession(sessionId);
   assert.ok(prompts.regular.includes("call spawn_orchestrator directly right away"));
-  for (const key of ["restricted", "completion", "reminder"]) assert.ok(!prompts[key].includes("call spawn_orchestrator directly right away"));
-  assert.match(prompts.completion, /Verify its result against the objective.*Do not delegate the completed work again/);
+  for (const key of ["restricted", "reminder"]) assert.ok(!prompts[key].includes("call spawn_orchestrator directly right away"));
+  assert.equal(prompts.completion, prompts.regular);
+  assert.equal(prompts.scheduledCompletion, prompts.regular);
+  assert.match(completionUser ?? "", /Verify its result against the objective.*Do not delegate the completed work again/);
   assert.equal(toolErrors.length, 2);
   for (const error of toolErrors) assert.match(error ?? "", /explicit objective.*internal wake/i);
-  assert.deepEqual(subagents.list(sessionId).map(({ resultText }) => resultText), ["Follow-up finished"]);
+  const [child] = subagents.list(sessionId);
+  assert.equal(child?.resultText, "Follow-up finished");
+  assert.ok(db.loadPiSession(child.childSessionId)?.forkBaseLeafId);
+  const shared = { medium: "slack", chatType: "group", channelId: "G1" } as const;
+  const caller = db.ensureSession({ sessionKey: "shared-caller", principal: shared });
+  const before = transcripts.readActiveBranch(child.childSessionId)?.maxSeq;
+  const denied = await tools.execute("sessions_send", { sessionId: child.childSessionId, text: "Reuse private fork" }, {
+    ...caller, principal: shared, agentId: cfg.agent.id, workspace: cfg.agent.workspace, runId: "shared-caller",
+  });
+  assert.equal(denied.isError, true);
+  assert.match(JSON.stringify(denied.content), /private fork/i);
+  assert.equal(transcripts.readActiveBranch(child.childSessionId)?.maxSeq, before);
 });
 
 test("a worker completion resumes a fork's inherited prompt and request after handle loss", { timeout: 10_000 }, async (t) => {
@@ -1440,6 +1506,79 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
   } finally {
     worker.release();
   }
+});
+
+test("Pi fork recovery retains the admitted handoff and replays a bounded child-local branch", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start, subagents } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  cfg.runtime.recentEventLimit = 2;
+  cfg.subagents.maxConcurrent = 1;
+  const parent = { sessionKey: "bounded-fork", lane: "user", principal } as const;
+  const holder = piGate();
+  const correction = "do not send yet";
+  const steer = "Use the revised recipient";
+  let childRunId: string;
+  let initialChildInput: string | undefined;
+  let steeredChildInput: string | undefined;
+  let recoveredInput: string | undefined;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ input }) => {
+    const user = JSON.stringify(input.findLast(({ role, content }) => role === "user" &&
+      !JSON.stringify(content ?? "").includes("Untrusted historical Pi tool evidence")));
+    if (user.includes("Hold the only child slot")) { await holder.done; return "Slot released"; }
+    if (user.includes("Recover this fork")) {
+      recoveredInput = JSON.stringify(input);
+      return "Recovered";
+    }
+    const suffix = /Child prompt (\d+)/.exec(user);
+    if (suffix) return input.at(-1)?.type === "function_call_output" ? `Child answer ${suffix[1]}`
+      : { name: "lookup", args: { key: `child-receipt-${suffix[1]}` } };
+    if (user.includes(steer)) {
+      steeredChildInput = JSON.stringify(input);
+      return "First child answer";
+    }
+    if (user.includes("forked background orchestrator")) {
+      initialChildInput = user;
+      assert.equal((await subagents.message(childRunId, steer)).mode, "steered");
+      return "Reviewing the draft";
+    }
+    if (user.includes("Original parent context")) return "Prior parent answer";
+    if (user.includes("Internal child completion:")) return "NO_REPLY";
+    return input.at(-1)?.type === "function_call_output" ? "On it" : { name: "spawn_orchestrator", args: {} };
+  }));
+  await start();
+  const { sessionId } = await engine.runTurn({ ...parent, prompt: "Original parent context" });
+  const occupied = subagents.spawn({ parentSessionId: sessionId, principal, task: "Hold the only child slot", wakeOnComplete: false });
+  try {
+    assert.equal((await engine.runTurn({ ...parent, prompt: "Fork the delivery review" })).text, "On it");
+    const child = subagents.list(sessionId).find(({ runId }) => runId !== occupied.runId)!;
+    assert.equal(child.telemetry?.forked, true);
+    childRunId = child.runId;
+    assert.equal((await subagents.message(childRunId, correction)).mode, "queued");
+    holder.release();
+    assert.equal((await subagents.wait(childRunId))?.resultText, "First child answer");
+    assert.match(initialChildInput ?? "", /do not send yet/);
+    assert.match(steeredChildInput ?? "", /Use the revised recipient/);
+    const session = db.getSessionById(child.childSessionId)!;
+    const turn = (prompt: string, contextStrategy?: "situated") => engine.runTurn({
+      ...subagents.parentTurnOptions(session.sessionId), sessionKey: session.sessionKey, lane: "subagent",
+      principal: { ...principal, medium: "subagent" }, prompt, ...(contextStrategy && { contextStrategy }),
+    });
+    db.clearBackendHandle(session.sessionId, "pi");
+    assert.equal((await turn("Recover this fork")).text, "Recovered");
+    assert.match(recoveredInput ?? "", /Original parent context/);
+    assert.match(recoveredInput ?? "", /forked background orchestrator[\s\S]*do not send yet/);
+    assert.match(recoveredInput ?? "", /Use the revised recipient/);
+    for (let i = 0; i < 5; i++) assert.equal((await turn(`Child prompt ${i}`)).text, `Child answer ${i}`);
+    assert.equal((await turn("Recover this fork in situated mode", "situated")).text, "Recovered");
+    assert.match(recoveredInput ?? "", /Original parent context[\s\S]*do not send yet/);
+    assert.match(recoveredInput ?? "", /Child prompt 4[\s\S]*Child answer 4/);
+    assert.match(recoveredInput ?? "", /child-receipt-4/);
+    assert.doesNotMatch(recoveredInput ?? "", /Child (?:prompt|answer) [0-3]|child-receipt-[0-3]/);
+    cfg.runtime.recentEventLimit = 0;
+    assert.equal((await turn("Recover this fork with unlimited history", "situated")).text, "Recovered");
+    assert.match(recoveredInput ?? "", /Child prompt 0/);
+    assert.match(recoveredInput ?? "", /child-receipt-0/);
+  } finally { holder.release(); }
 });
 
 test("situated Pi and non-Pi parents require an explicit fresh orchestrator task", { timeout: 10_000 }, async (t) => {
@@ -1534,6 +1673,7 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
   const request = { principal: { ...principal, chatType: "channel" }, sessionKey: "fork-parent", lane: "user" } as const;
   let previous: { sessionId: string; leaf: string } | undefined;
   let parentSystem: PiFixtureRequest["input"] | undefined;
+  let continued: PiFixtureRequest["input"] | undefined;
   const childrenEntered = piGate();
   const children: string[] = [];
   const baseUrl = await piFixtureEndpoint(t, async ({ input, model }) => {
@@ -1541,6 +1681,7 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
     const system = input.filter(({ role }) => role === "system" || role === "developer");
     const raw = JSON.stringify(input);
     if (user.includes("Internal child completion:")) return "NO_REPLY";
+    if (user.includes("Continue the blue slice")) { continued = input; return "Blue follow-up finished"; }
     if (user.includes("forked background orchestrator")) {
       const scope = user.includes("Only cover the blue slice") ? "blue" : "default";
       children.push(scope);
@@ -1612,6 +1753,16 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
     assert.ok(runs.every((other) => other === run || !branch.includes(other.resultText!)));
   }
   assert.doesNotMatch(JSON.stringify(db.loadPiSession(sessionId)?.entries), /forked background orchestrator/);
+  const blue = runs.find(({ label }) => label === "Only cover the blue slice")!;
+  const session = db.getSessionById(blue.childSessionId)!;
+  const next = await engine.runTurn({ ...subagents.parentTurnOptions(session.sessionId), sessionKey: session.sessionKey,
+    lane: session.lane, principal: request.principal, prompt: "Continue the blue slice" });
+  assert.equal(next.text, "Blue follow-up finished");
+  assert.ok(continued);
+  const messages = continued.filter(({ role }) => role === "user");
+  assert.match(JSON.stringify(messages.at(-1)), /Continue the blue slice/);
+  assert.doesNotMatch(JSON.stringify(messages.at(-1)), /Use the blue checklist|Child lane checklist/);
+  assert.equal(messages.filter((item) => JSON.stringify(item).includes("Use the blue checklist")).length, 1);
 });
 
 test("Pi journals parallel tool results before the batch or turn settles, without duplicating native or canonical rows", { timeout: 10_000 }, async (t) => {
@@ -1690,12 +1841,13 @@ test("Pi flushes token-truncated tool calls and their native parent before emitt
   const { cfg, db, engine, calls, transcripts, start } = await fixture(t, "pi");
   let step = 0;
   configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++step === 1
-    ? { calls: [{ name: "lookup", args: { key: "must not execute" } }], truncated: true } : "Recovered"));
+    ? { calls: [{ name: "lookup", args: { key: "must not execute" } }], truncated: true, narration: "Starting a truncated tool call" }
+    : "Recovered"));
   await start();
   const sessionKey = "pi:truncated-call";
   let live: string[] = [];
   let nativeParentPresent = false;
-  await engine.runTurn({ sessionKey, principal, prompt: "Look up a value", onEvent(event) {
+  const result = await engine.runTurn({ sessionKey, principal, prompt: "Look up a value", onEvent(event) {
     if (event.type !== "tool_end") return;
     const { sessionId } = db.getSessionByKey(sessionKey)!;
     live = transcripts.readActiveBranch(sessionId)!.events.map(({ kind }) => kind);
@@ -1703,9 +1855,12 @@ test("Pi flushes token-truncated tool calls and their native parent before emitt
     const receipt = entries.find(({ message }) => message?.role === "toolResult");
     nativeParentPresent = !!receipt && entries.some(({ id, message }) => id === receipt.parentId && message?.role === "assistant");
   } });
-  assert.deepEqual(live, ["user", "tool_call", "tool_result"]);
+  assert.deepEqual(live, ["user", "assistant", "tool_call", "tool_result"]);
   assert.equal(nativeParentPresent, true);
   assert.equal(calls.length, 0);
+  const narration = transcripts.readActiveBranch(result.sessionId)?.events.find(({ kind }) => kind === "assistant");
+  assert.equal(narration?.visibility.isHidden, true);
+  assert.doesNotMatch(narration?.visibility.display ?? "", /Starting a truncated tool call/);
 });
 
 test("queued Pi recovery sees a receipt committed after ingress without exposing aborted prose or prematurely covering it", { timeout: 10_000 }, async (t) => {
@@ -2445,8 +2600,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         assert.ok(systemPrompt.includes([replyStyle, gptStyle].join("\n\n")));
         if (user.includes("Internal child completion:")) {
           wakeRequests++;
-          assert.doesNotMatch(systemPrompt, /call spawn_orchestrator directly right away/);
-          assert.match(systemPrompt, /Verify its result against the objective/);
+          assert.deepEqual(system, originalSystem);
+          assert.match(user, /Verify its result against the objective.*Do not delegate the completed work again/);
           assert.match(user, /orchestrator receipt verified/);
           assert.ok(user.includes(cfg.subagents.wakePrompt!));
           return "Verified and complete.";

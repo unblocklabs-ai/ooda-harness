@@ -39,6 +39,9 @@ export interface SubagentProfileConfig {
 export interface ChildRunTelemetry {
   depth: number;
   profile: string | null;
+  provider?: string;
+  thinkingLevel?: ThinkingLevel;
+  forked?: boolean;
   isOrchestrator: boolean;
   phase: string | null;
   progressNote: string | null;
@@ -48,6 +51,7 @@ export interface ChildRunTelemetry {
   parentAccountId?: string | null;
   originPrincipal?: Principal;
   wakeOnComplete?: boolean;
+  turnRunId?: string;
   unconsumedParentMessages?: string[];
 }
 

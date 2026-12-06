@@ -7,7 +7,7 @@ import type {
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
+import { isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
@@ -110,7 +110,7 @@ export class OodaEngine {
   private readonly db: StateDb;
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
-  private readonly hasCompletionSink: (principal: Principal) => boolean;
+  readonly hasCompletionSink: (principal: Principal) => boolean;
   private stopping = false;
   private admitting = 0;
 
@@ -378,21 +378,19 @@ export class OodaEngine {
         .map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
       const inherited = input.inheritedSystemPrompt;
+      // The sender authorizes the turn; the conversation limits what it can see.
+      const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
-      const base = inherited ?? await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles);
-      const delegate = !inherited && completionSink && !internalWake && !principal.isBot && !ingress.visibility.isSynthetic
-        && allowedToolNames.includes("spawn_orchestrator");
-      const completionDirective = internalWake === "child_completion"
-        ? "A child completed. Verify its result against the objective and deliver the answer, or finish any remaining work. Do not delegate the completed work again."
-        : undefined;
+      const base = inherited ?? await buildSystemPrompt(cfg, bootstrapPrincipal, undefined, lane, signal, input.bootstrapFiles);
+      const delegate = !inherited && completionSink && allowedToolNames.includes("spawn_orchestrator")
+        && (internalWake === "child_completion" || (!internalWake && !principal.isBot && !ingress.visibility.isSynthetic));
       const additions = [
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
-        completionDirective,
         ...styleDirectives(cfg, model),
       ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
       const systemPrompt = [base.text, delegate ? mainDelegation : undefined, ...additions].filter(Boolean).join("\n\n");
-      const taskBootstrap = inherited && await readBootstrapPrompt(cfg.agent.workspace, principal,
+      const taskBootstrap = inherited && ingressSeq === 1 && await readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
         [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths);
       signal.throwIfAborted();
       active.systemPrompt = { text: systemPrompt, bootstrapPaths: base.bootstrapPaths,

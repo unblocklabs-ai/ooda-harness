@@ -1,7 +1,7 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
-import { defaultBootstrapLanes } from "../config.ts";
+import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
 import { startTimer } from "./timer.ts";
 
@@ -28,12 +28,14 @@ async function existing<T>(read: Promise<T>): Promise<T | undefined> {
 }
 
 const fleetCache = new WeakMap<OodaConfig, {
-  url: string; text: string; lastAttempt?: { at: number; failed: boolean }; pending?: Promise<string>;
+  url: string; text: string; lastAttempt?: { at: number; failed: boolean };
+  pending?: { controller: AbortController; waiters: number; result: Promise<string> };
 }>();
 
-export const mainDelegation = 'On main-session user and CLI turns, when spawn_orchestrator is available, handle quick checks, lookups, skill or file inspection, status queries, and edits that take one or two tool calls inline. For multi-step work, builds, coding beyond a quick edit, CAD/slicing, web research, or anything likely to take over 20 seconds, call spawn_orchestrator directly right away, not sessions_spawn. After a successful spawn, acknowledge in 2–6 casual words ("on it", "yup, give me a few") and end the turn without waiting. Don’t echo the spec, list dimensions or plans, or repeat what the user told you not to do. Ask only to resolve genuine ambiguity. Use orchestrator_status for progress, message_orchestrator for corrections, terminate_orchestrator to cancel, and resolve_orchestrator to clear the ledger.';
+export const mainDelegation = 'On main-session turns prompted by a new user request, when spawn_orchestrator is available, handle quick checks, lookups, skill or file inspection, status queries, and edits that take one or two tool calls inline. For multi-step work, builds, coding beyond a quick edit, CAD/slicing, web research, or anything likely to take over 20 seconds, call spawn_orchestrator directly right away, not sessions_spawn. After a successful spawn, acknowledge in 2–6 casual words ("on it", "yup, give me a few") and end the turn without waiting. Don’t echo the spec, list dimensions or plans, or repeat what the user told you not to do. Ask only to resolve genuine ambiguity. Use orchestrator_status for progress, message_orchestrator for corrections, terminate_orchestrator to cancel, and resolve_orchestrator to clear the ledger.';
 
-function fleetPrompt(cfg: OodaConfig): Promise<string> | string {
+async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> {
+  signal?.throwIfAborted();
   const url = cfg.agent.fleetPromptUrl;
   if (!url) return "";
   let cache = fleetCache.get(cfg);
@@ -45,25 +47,41 @@ function fleetPrompt(cfg: OodaConfig): Promise<string> | string {
   const attempt = cache.lastAttempt;
   if (attempt && attempt.at + (attempt.failed ? fleetErrorBackoffMs : fleetCacheTtlMs) > Date.now()) return cache.text;
   const entry = cache;
-  return entry.pending ??= (async () => {
-    const deadline = fleetFetchTimeoutMs > 0 ? new AbortController() : undefined;
-    const cancel = deadline && startTimer(fleetFetchTimeoutMs, () => deadline.abort());
-    try {
-      const response = await fetch(url, { signal: deadline?.signal });
-      if (!response.ok) {
-        await response.body?.cancel();
-        throw new Error(`Fleet prompt returned HTTP ${response.status}`);
+  const pending = entry.pending ??= (() => {
+    const controller = new AbortController();
+    const cancel = fleetFetchTimeoutMs > 0 ? startTimer(fleetFetchTimeoutMs, () => controller.abort()) : undefined;
+    const current = () => entry.pending?.controller === controller;
+    const result = (async () => {
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) {
+          await response.body?.cancel();
+          throw new Error(`Fleet prompt returned HTTP ${response.status}`);
+        }
+        const text = await response.text();
+        if (current()) {
+          entry.text = text;
+          entry.lastAttempt = { at: Date.now(), failed: false };
+        }
+      } catch {
+        if (current()) entry.lastAttempt = { at: Date.now(), failed: true };
+      } finally {
+        cancel?.();
+        if (current()) entry.pending = undefined;
       }
-      entry.text = await response.text();
-      entry.lastAttempt = { at: Date.now(), failed: false };
-    } catch {
-      entry.lastAttempt = { at: Date.now(), failed: true };
-    } finally {
-      cancel?.();
-      entry.pending = undefined;
-    }
-    return entry.text;
+      return entry.text;
+    })();
+    return { controller, result, waiters: 0 };
   })();
+  pending.waiters++;
+  try {
+    return await raceAbort(pending.result, signal, () => signal?.reason);
+  } finally {
+    if (--pending.waiters === 0 && entry.pending === pending) {
+      entry.pending = undefined;
+      pending.controller.abort();
+    }
+  }
 }
 
 export async function buildSystemPrompt(
@@ -74,7 +92,7 @@ export async function buildSystemPrompt(
   signal?.throwIfAborted();
   const [bootstrap, fleetText] = await raceAbort(Promise.all([
     readBootstrapPrompt(workspace, principal, [...bootstrapForLane(cfg, lane), ...(extraBootstrapFiles ?? [])]),
-    fleetPrompt(cfg),
+    fleetPrompt(cfg, signal),
   ]), signal, () => signal?.reason);
   return { text: [override ?? systemPrompt, bootstrap.text, fleetText].filter(Boolean).join("\n\n"), bootstrapPaths: bootstrap.bootstrapPaths };
 }
@@ -85,7 +103,7 @@ export function bootstrapForLane(cfg: OodaConfig, lane: TurnLane) {
 
 export async function readBootstrapPrompt(workspace: string, principal: Principal, bootstrapFiles: readonly ProfileBootstrapFile[],
   inheritedPaths: readonly string[] = []) {
-  const shared = principal.chatType === "channel" || principal.chatType === "group";
+  const shared = isSharedAudience(principal.chatType);
   const seen = new Set(inheritedPaths);
   const files: string[] = [];
   for (const entry of bootstrapFiles) {

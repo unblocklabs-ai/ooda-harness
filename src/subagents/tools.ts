@@ -1,5 +1,5 @@
 import { Type, type Static, type TObject } from "typebox";
-import { thinkingLevelSchema } from "../config.ts";
+import { isSharedAudience, thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
@@ -36,6 +36,8 @@ const childTelemetry = Type.Object({
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
   parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()),
   parentAccountId: Type.Optional(nullableText),
+  provider: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
+  forked: Type.Optional(Type.Boolean()), turnRunId: Type.Optional(text),
   unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
 const childRecord = Type.Object({
@@ -195,6 +197,15 @@ export function createSubagentAndSessionTools(
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
       if (session.status === "archived") return fail("Target session is archived");
+      const child = session.parentSessionId ? db.getChildRunBySession(session.sessionId) : null;
+      if (child?.telemetry?.forked) {
+        const audience = db.getConversation(session.conversationId);
+        const senderAudience = db.getConversation(ctx.conversationId);
+        if (!isSharedAudience(audience?.chatType)
+          && [ctx.principal.chatType, ctx.originPrincipal?.chatType, senderAudience?.chatType].some(isSharedAudience)) {
+          return fail("A shared sender cannot prompt a private fork");
+        }
+      }
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.parentTurnOptions(session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,

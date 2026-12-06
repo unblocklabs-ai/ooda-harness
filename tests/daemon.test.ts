@@ -207,6 +207,17 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
               if (spawned.isError) throw Error(JSON.stringify(spawned.content));
               return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text: 'Checking.'};
             }
+            if (req.prompt === 'Try CLI workers') {
+              const spawn = (task, wakeOnComplete) => host.executeTool('sessions_spawn', {task, wakeOnComplete}, {runId: req.runId});
+              const background = await spawn('Must not be admitted', true);
+              const inline = await spawn('Verify inline', false);
+              if (!background.isError || !JSON.stringify(background.content).includes('completion sink') || inline.isError) {
+                throw Error(JSON.stringify({background, inline}));
+              }
+              const waited = await host.executeTool('subagents', {action: 'wait', runId: inline.structuredContent.runId}, {runId: req.runId});
+              return reply(waited.details.child.resultText);
+            }
+            if (req.lane === 'subagent' && req.prompt === 'Verify inline') return reply('Inline worker finished.');
             if (req.lane === 'subagent' && req.prompt.includes('Verify the standalone receipt')) {
               await new Promise(resolve => setTimeout(resolve, 100));
               req.signal.throwIfAborted();
@@ -218,17 +229,37 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             if (req.lane === 'subagent' && req.prompt.startsWith('Direct delivery proof: ')) {
               const proof = req.prompt.slice('Direct delivery proof: '.length);
               const origin = req.originPrincipal;
-              if (proof !== 'missing') host.recordOutboundIntent({
+              if (proof.includes('parent')) return reply('The parent must post the complete answer: ' + proof);
+              const intent = {
                 operationId: 'direct:' + req.runId, sessionId: req.sessionId,
                 runId: proof === 'wrong run' ? 'unrelated' : req.runId, medium: origin.medium,
                 target: { channelId: origin.channelId, threadId: proof === 'wrong thread' ? 'elsewhere' : origin.threadId,
                   accountId: proof === 'wrong account' ? 'another-account' : origin.accountId },
                 status: proof === 'unconfirmed' ? 'in_flight' : 'committed',
-                platformReceipt: { action: proof === 'deleted' ? 'delete' : 'post', messageId: 'native-answer' },
-              });
+                platformReceipt: { action: proof === 'edited' ? 'update' : 'post', messageId: 'native-answer:' + req.runId },
+              };
+              if (proof !== 'missing') host.recordOutboundIntent(intent);
+              if (proof === 'deleted' || proof === 'unconfirmed delete' || proof === 'different account delete') {
+                host.recordOutboundIntent({
+                  ...intent, operationId: 'delete:' + req.runId,
+                  runId: 'cleanup:' + req.runId,
+                  target: { channelId: origin.channelId, accountId: proof === 'different account delete' ? 'elsewhere' : origin.accountId },
+                  status: proof === 'unconfirmed delete' ? 'unknown' : 'committed',
+                  platformReceipt: { action: 'delete', messageId: intent.platformReceipt.messageId },
+                });
+              }
               return reply('The complete answer was posted directly.');
             }
-            if (req.prompt.includes('Internal child completion:') && req.prompt.includes('posted directly')) return reply('NO_REPLY');
+            if (req.prompt.includes('Internal child completion:')) {
+              if (req.prompt.includes('The complete answer was posted directly.')) return reply('NO_REPLY');
+              if (req.prompt.includes('The parent must post the complete answer')) {
+                const posted = await host.executeTool('fixture_post_answer', {
+                  wrongThread: req.prompt.includes('wrong parent thread'),
+                }, { runId: req.runId });
+                if (posted.isError) throw Error(JSON.stringify(posted.content));
+                return reply('NO_REPLY');
+              }
+            }
             if (req.prompt === 'Start restart probe') {
               state.restartPrompts.push({ system: req.systemPrompt });
               const spawned = await host.executeTool('spawn_orchestrator', {
@@ -257,7 +288,9 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
               state.restartPrompts.push({ system: req.systemPrompt, prompt: req.prompt, sessionId: req.sessionId });
               return reply('The restart interrupted my check. Want me to retry?');
             }
-            if (req.prompt.startsWith('Internal orchestrator ledger reminder.')) return reply('Work needs follow-up.');
+            if (req.prompt.startsWith('Internal orchestrator ledger reminder.')) {
+              return reply(req.prompt.includes('Restart receipt check') ? 'NO_REPLY' : 'Work needs follow-up.');
+            }
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
               ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
@@ -292,6 +325,17 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         registerTool({name: 'fixture_closed_run', label: 'Closed run', description: 'Attempt a call after a run ends',
           parameters: {type: 'object'},
           async execute({runId}) { return host.executeTool('fixture_tool_context', {}, { runId }); }});
+        registerTool({name: 'fixture_post_answer', label: 'Post answer', description: 'Post the complete answer directly',
+          parameters: {type: 'object', properties: { wrongThread: { type: 'boolean' } }},
+          async execute({ wrongThread }, {sessionId, runId, principal}) {
+            const { medium, channelId, threadId, accountId } = principal;
+            host.recordOutboundIntent({
+              operationId: 'tool-post:' + runId, sessionId, runId, medium, status: 'committed',
+              target: { channelId, threadId: wrongThread ? 'elsewhere' : threadId, accountId },
+              platformReceipt: { action: 'post', messageId: 'tool-answer:' + runId },
+            });
+            return {content: []};
+          }});
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
           async execute({ releaseDelivery }) {
             if (releaseDelivery) finishDelivery?.();
@@ -468,6 +512,10 @@ test("daemon-connected chat returns the inline answer without a completion sink"
   assert.equal(reply.text, "Verified the receipt inline.");
   assert.ok(daemon.db.getSessionById(reply.sessionId), "the CLI used the resident daemon");
   assert.deepEqual(daemon.db.listDescendantSessionIds(reply.sessionId), []);
+  const workers: RunnerTurnResult = JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, "chat",
+    "Try CLI workers", "--new", "--json"])).stdout);
+  assert.equal(workers.text, "Inline worker finished.");
+  assert.deepEqual(daemon.subagents.list(workers.sessionId).map(({ task, status }) => [task, status]), [["Verify inline", "completed"]]);
 });
 
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
@@ -562,6 +610,8 @@ test("config display hides nested credentials, URL userinfo and CLI secrets", ()
       "https://api.example/Products('abc')?access_key=CANARY",
       "https://api.example/Products('North West')?access_key=CANARY",
       "https://api.example/Products('See https://docs.example')?access_key=CANARY",
+      "https://host/?next=https%3A//user:cleartext@inner.example/&cb=%2Fpath%3Faccess_token%3Dcleartext",
+      'https://host/?next=https%3a%2f%2f${USERINFO}@inner.example/&cb=%2fpath%3faccess_token%3d%24%7BTOKEN%7D',
     ] } }],
     args: ["serve", "--api-key", "cleartext", "--token=${CLI_TOKEN}", "--password=cleartext", "--secret", "",
       "-H", "Authorization: Bearer cleartext", "--header=X-API-Key: cleartext", "--header", "Accept: application/json"],
@@ -577,6 +627,8 @@ test("config display hides nested credentials, URL userinfo and CLI secrets", ()
       "https://api.example/Products('abc')?access_key=[REDACTED]",
       "https://api.example/Products('North West')?access_key=[REDACTED]",
       "https://api.example/Products('See https://docs.example')?access_key=[REDACTED]",
+      "https://host/?next=https%3A%2F%2F%5BREDACTED%5D%40inner.example%2F&cb=%2Fpath%3Faccess_token%3D%5BREDACTED%5D",
+      'https://host/?next=https%3a%2f%2f${USERINFO}@inner.example/&cb=%2fpath%3faccess_token%3d%24%7BTOKEN%7D',
     ] } }],
     args: ["serve", "--api-key", redact, "--token=${CLI_TOKEN}", "--password=[REDACTED]", "--secret", "",
       "-H", "Authorization: [REDACTED]", "--header=X-API-Key: [REDACTED]", "--header", "Accept: application/json"],
@@ -1381,7 +1433,7 @@ test("a ledger sweep during maintenance preserves the only durable reminder", as
   assert.equal(daemon.db.getChildRun(runId)?.remindCount, 1);
 });
 
-test("a silent completion resolves only with a committed child receipt for the exact origin", async (t) => {
+test("a silent completion resolves only with a surviving delivery receipt for the exact origin", async (t) => {
   const { cfg } = await fixture(t);
   cfg.subagents.ledger.sweepIntervalSec = 0;
   const daemon = new OodaDaemon(cfg);
@@ -1389,16 +1441,54 @@ test("a silent completion resolves only with a committed child receipt for the e
   await daemon.start();
   const origin = { ...principal, accountId: "origin-account", threadId: "origin-thread" };
   const parent = await daemon.engine.runTurn({ sessionKey: "direct-delivery", principal: origin, prompt: "Send the complete result" });
-  for (const proof of ["match", "wrong run", "wrong account", "wrong thread", "unconfirmed", "missing", "deleted"]) {
-    const { runId, childSessionId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
-      task: `Direct delivery proof: ${proof}`, isOrchestrator: true, wakeOnComplete: true });
-    await daemon.subagents.settleSession(parent.sessionId);
-    assert.equal(daemon.db.getChildRun(runId)?.status, "completed", proof);
-    assert.equal(daemon.db.getChildRun(runId)?.resolution, proof === "match" ? "resolved" : null, proof);
-    const intents = daemon.transcripts.listOutboundIntents({ sessionId: childSessionId });
-    assert.equal(intents.length, proof === "missing" ? 0 : 1, proof);
+  const cases = [
+    ["match", true], ["wrong run", false], ["wrong account", false], ["wrong thread", false],
+    ["unconfirmed", false], ["missing", false], ["edited", false], ["deleted", false],
+    ["unconfirmed delete", true], ["different account delete", true],
+    ["parent posted", true], ["wrong parent thread", false],
+  ] as const;
+  for (const [proof, resolves] of cases) {
+    await t.test(proof, async () => {
+      const parentReceiptIds = new Set(daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId, limit: 0 })
+        .map(({ intentId }) => intentId));
+      const { runId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
+        task: `Direct delivery proof: ${proof}`, isOrchestrator: true, wakeOnComplete: true });
+      await daemon.subagents.settleSession(parent.sessionId);
+      const child = daemon.db.getChildRun(runId);
+      assert.equal(child?.status, "completed");
+      const parentReceipts = daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId, limit: 0 })
+        .filter(({ intentId }) => !parentReceiptIds.has(intentId));
+      assert.equal(parentReceipts.length, proof.includes("parent") ? 1 : 0, "silent wake only posts through the tool");
+      assert.ok(parentReceipts.every(({ externalId }) => externalId?.startsWith("tool-answer:")));
+      assert.equal(child?.resolution, resolves ? "resolved" : null);
+    });
   }
-  assert.deepEqual(daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId }), [], "parent must not send NO_REPLY");
+});
+
+test("a restarted daemon reconciles a completed child's surviving post on a silent reminder", async (t) => {
+  const { cfg } = await fixture(t);
+  cfg.subagents.ledger.sweepIntervalSec = 0;
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const origin = { ...principal, accountId: "origin-account", threadId: "origin-thread" };
+  const parent = await daemon.engine.runTurn({ sessionKey: "recovered-delivery", principal: origin, prompt: "Send the complete result" });
+  const { runId, childSessionId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
+    task: "Direct delivery proof: match", label: "Restart receipt check", isOrchestrator: true });
+  await daemon.subagents.settleSession(parent.sessionId);
+  assert.equal(daemon.db.getChildRun(runId)?.status, "completed");
+  assert.equal(daemon.db.getChildRun(runId)?.resolution, null);
+  const [post] = daemon.transcripts.listOutboundIntents({ sessionId: childSessionId, limit: 0 });
+  assert.equal(post?.status, "committed");
+  await daemon.stop();
+
+  const restarted = new OodaDaemon(cfg);
+  t.after(() => restarted.stop());
+  await restarted.start();
+  assert.equal((await restarted.subagents.sweepLedger([runId])).notifiedRuns, 1);
+  assert.equal(restarted.db.getChildRun(runId)?.resolution, "resolved");
+  assert.equal(restarted.db.getChildRun(runId)?.telemetry?.turnRunId, post.runId);
+  assert.deepEqual(restarted.transcripts.listOutboundIntents({ sessionId: parent.sessionId }), []);
 });
 
 test("Unix API creates a private socket directory and closes on socket chmod failure", {
@@ -1743,7 +1833,7 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
     daemon.engine.runTurn({ sessionKey, principal, prompt, contextStrategy, runner: "pi", model: "fixture-pi" });
   const first = await pi("Return to Pi");
   assert.equal(first.noReply, true);
-  assert.equal(first.text, "`NO_REPLY`");
+  assert.equal(first.text, "");
   assert.ok(queued);
   const call = daemon.transcripts.readActiveBranch(first.sessionId)?.events.find(({ kind }) => kind === "tool_call");
   assert.ok(call && queued.seq !== undefined && call.seq < queued.seq, "the completed call precedes ingress received inside the tool");

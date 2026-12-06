@@ -129,6 +129,7 @@ export interface PiSessionDelta {
   activeLeafId: string | null;
   events?: CanonicalEventInput[];
   rewriteGeneration?: string;
+  forkRecoveryFloor?: { messages?: number; tools?: number };
 }
 
 type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
@@ -626,16 +627,32 @@ export class StateDb {
     });
   }
 
-  readUncoveredPiTools(sessionId: string, branchLeafEventId: string | null, fromSeq: number): CanonicalEvent[] {
+  readUncoveredPiTools(sessionId: string, branchLeafEventId: string | null, fromSeq: number, limit = 0): CanonicalEvent[] {
     return this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?
-      AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*' ORDER BY b.seq`)
-      .all(sessionId, branchLeafEventId, fromSeq, fromSeq).map((row) => mapEvent(row));
+      AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*' ORDER BY b.seq DESC LIMIT ?`)
+      .all(sessionId, branchLeafEventId, fromSeq, fromSeq, sqlLimit(limit)).reverse().map(mapEvent);
   }
 
-  readForkRecoveryMessages(sessionId: string, branchLeafEventId: string | null, ingressEventId?: string): CanonicalEvent[] {
-    return this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind IN ('user', 'assistant')${VISIBLE}
-      AND (e.kind != 'user' OR ? IS NULL OR b.seq < (SELECT seq FROM events WHERE event_id = ?)) ORDER BY b.seq`)
-      .all(sessionId, branchLeafEventId, 0, ingressEventId ?? null, ingressEventId ?? null).map(mapEvent);
+  readForkRecoveryMessages(sessionId: string, branchLeafEventId: string | null, limit: number, ingressEventId?: string) {
+    const ingressSeq = ingressEventId === undefined ? null
+      : Number(this.db.prepare("SELECT seq FROM events WHERE session_id = ? AND event_id = ?").get(sessionId, ingressEventId)?.seq ?? 0);
+    const beforeIngress = "(? IS NULL OR b.seq < ?)";
+    const branchArgs = [sessionId, branchLeafEventId, 0, ingressSeq, ingressSeq];
+    const suffix = this.db.prepare(`${ACTIVE_BRANCH} WHERE (
+      (e.kind IN ('user', 'assistant')${VISIBLE}) OR
+      (e.kind = 'user' AND e.idempotency_key GLOB 'pi:*' AND json_extract(e.payload_json, '$.message.role') = 'user'))
+      AND (e.kind != 'user' OR ${beforeIngress}) ORDER BY b.seq DESC LIMIT ?`)
+      .all(...branchArgs, sqlLimit(limit)).reverse().map(mapEvent);
+    if (limit <= 0 || suffix.length < limit) return { events: suffix };
+
+    // The inherited native ancestry does not include the child's original handoff.
+    const handoff = this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind = 'user'${VISIBLE}
+      AND ${beforeIngress} ORDER BY b.seq LIMIT 1`).get(...branchArgs);
+    // The current ingress and any later queued ingress were never candidates
+    // for replay, so they are not part of the intentionally omitted prefix.
+    const messagesFromSeq = Math.min(suffix[0].seq, ingressSeq ?? Infinity);
+    return { messagesFromSeq, events: handoff && Number(handoff.seq) < suffix[0].seq
+      ? [mapEvent(handoff), ...suffix] : suffix };
   }
 
   private assertTurnBranch(sessionId: string, rewriteGeneration?: string): void {
@@ -702,11 +719,14 @@ export class StateDb {
         const baseSeq = stored && stored.nativeHandleId === req.nativeHandleId &&
           stored.coveredThroughSeq === req.coveredThroughSeq ? stored.coveredThroughSeq : 0;
         const session = this.getSessionById(req.sessionId)!;
-        const gap = this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ? AND (
-          (e.kind IN ('user', 'assistant') AND json_type(e.payload_json, '$.text') = 'text'${VISIBLE})
-          OR (? AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*'))
+        // A bounded fork projection intentionally replaces older history. Still fence
+        // uncovered events inside or newer than the selected recovery windows.
+        const gap = this.db.prepare(`${ACTIVE_BRANCH} WHERE (
+          (b.seq >= ? AND e.kind IN ('user', 'assistant') AND json_type(e.payload_json, '$.text') = 'text'${VISIBLE})
+          OR (? AND b.seq >= ? AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*'))
           AND e.event_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
-          .get(req.sessionId, session.activeLeafEventId, baseSeq + 1, baseSeq + 1, Number(!!pi), JSON.stringify([...represented]));
+          .get(req.sessionId, session.activeLeafEventId, baseSeq + 1, pi?.forkRecoveryFloor?.messages ?? baseSeq + 1,
+            Number(!!pi), pi?.forkRecoveryFloor?.tools ?? baseSeq + 1, JSON.stringify([...represented]));
         this.updateBackendHandle(req.sessionId, result.runner, gap ? null : result.nativeHandleId);
       }
       if (commitContext) this.settleIngressDispatch(commitContext.ingressEventId, aborted ? "interrupted" : "settled");
@@ -761,13 +781,27 @@ export class StateDb {
     if (!updated.changes) throw new Error(`Outbound operation ID already belongs to another session or medium: ${intent.operationId}`);
   }
 
-  hasCommittedOutboundIntent(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM outbound_intents
-      WHERE session_id = ? AND run_id = ? AND medium = ? AND status = 'committed'
-        AND json_extract(platform_receipt_json, '$.action') IS NOT 'delete'
-        AND json_extract(target_json, '$.channelId') = ?
-        AND json_extract(target_json, '$.threadId') IS ?
-        AND json_extract(target_json, '$.accountId') IS ? LIMIT 1`)
+  hasSurvivingOutboundDelivery(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
+    // Deletes can be issued by any session and need not include the thread of the message.
+    return !!this.db.prepare(`SELECT 1 FROM outbound_intents AS post
+      WHERE post.session_id = ? AND post.run_id = ? AND post.medium = ? AND post.status = 'committed'
+        AND (json_extract(post.platform_receipt_json, '$.action') IS NULL
+          OR json_extract(post.platform_receipt_json, '$.action') IN ('post', 'send', 'upload'))
+        AND json_extract(post.target_json, '$.channelId') = ?
+        AND json_extract(post.target_json, '$.threadId') IS ?
+        AND json_extract(post.target_json, '$.accountId') IS ?
+        AND NOT EXISTS (
+          SELECT 1 FROM outbound_intents AS deleted
+          WHERE deleted.medium = post.medium AND deleted.status = 'committed'
+            AND (deleted.updated_at, deleted.rowid) > (post.updated_at, post.rowid)
+            AND json_extract(deleted.platform_receipt_json, '$.action') = 'delete'
+            AND COALESCE(json_extract(deleted.platform_receipt_json, '$.externalId'), json_extract(deleted.platform_receipt_json, '$.messageId'))
+              = COALESCE(json_extract(post.platform_receipt_json, '$.externalId'), json_extract(post.platform_receipt_json, '$.messageId'))
+            AND json_extract(deleted.target_json, '$.channelId') = json_extract(post.target_json, '$.channelId')
+            AND json_extract(deleted.target_json, '$.accountId') IS json_extract(post.target_json, '$.accountId')
+            AND (json_extract(deleted.target_json, '$.threadId') IS NULL
+              OR json_extract(deleted.target_json, '$.threadId') IS json_extract(post.target_json, '$.threadId'))
+        ) LIMIT 1`)
       .get(sessionId, runId, medium, target.channelId, target.threadId ?? null, target.accountId ?? null);
   }
 

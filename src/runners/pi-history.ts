@@ -1,6 +1,6 @@
 import { createCodemodeExtension, type AgentToolResult, type ExtensionFactory, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import type { CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
 import { defaultCodemodeMaxResultChars } from "../config.ts";
@@ -12,6 +12,22 @@ import { savePiSpill } from "./pi-spills.ts";
 
 export function contentText(parts: readonly { type: string }[]): string {
   return parts.flatMap((part) => part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("");
+}
+
+function isCommentary(signature?: string): boolean {
+  if (!signature?.startsWith("{")) return false;
+  // The Responses adapter stores item.phase in its versioned text signature.
+  try {
+    const parsed: unknown = JSON.parse(signature);
+    return !!parsed && typeof parsed === "object" && "v" in parsed && parsed.v === 1 &&
+      "id" in parsed && typeof parsed.id === "string" && "phase" in parsed && parsed.phase === "commentary";
+  } catch { return false; } // Legacy provider signatures are opaque.
+}
+
+export function terminalAssistantText({ content, stopReason }: AssistantMessage): string {
+  if (stopReason === "error" || stopReason === "aborted" || stopReason === "toolUse" ||
+    content.some(({ type }) => type === "toolCall")) return "";
+  return content.flatMap((part) => part.type === "text" && !isCommentary(part.textSignature) ? [part.text] : []).join("");
 }
 
 type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
@@ -258,13 +274,11 @@ export function mapPiEntryToCanonicalEvents(
       payload: { text, message: omitImageBlocks(message) } }];
   } else if (message.role === "assistant") {
     const events: CanonicalEventInput[] = [];
-    const text = contentText(message.content);
-    if (text || !message.content.some((part) => part.type === "toolCall")) {
+    const text = terminalAssistantText(message);
+    if (contentText(message.content) || !message.content.some((part) => part.type === "toolCall")) {
+      const isHidden = !text || isSilentReply(text, req.lane);
       events.push({ ...changed, kind: "assistant", role: "assistant", trustTier: "internal",
-        // Tool-use narration is available in the raw transcript, not a terminal reply.
-        visibility: { display: text,
-          isHidden: !text || message.stopReason === "toolUse" || message.stopReason === "error" ||
-            message.stopReason === "aborted" || isSilentReply(text, req.lane) },
+        visibility: { display: isHidden ? "" : text, isHidden },
         payload: { text, message: omitImageBlocks(message) } });
     }
     for (const [index, part] of message.content.entries()) if (part.type === "toolCall") {

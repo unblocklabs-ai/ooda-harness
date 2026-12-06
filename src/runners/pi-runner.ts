@@ -15,7 +15,7 @@ import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
 import { codemodeExtension, contentText, foreignToolContext, mapPiEntryToCanonicalEvents, piToolResultEvent, projectImages,
-  recoveredPiToolContext, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
+  recoveredPiToolContext, terminalAssistantText, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
 const WAKE_CONTEXT = "ooda-context";
@@ -230,16 +230,20 @@ export class PiRunner implements OodaRunner {
       const appendHistory = !situated || forkRecovery;
       const branchLeaf = req.commitContext ? req.commitContext.branchLeafEventId : record.activeLeafEventId;
       // The cloned request exists only in the fork base; replay the child-local branch on top of it.
-      const history = forkRecovery
-        ? this.db.readForkRecoveryMessages(req.sessionId, branchLeaf, req.commitContext?.ingressEventId) : catchUp;
+      const childHistory = forkRecovery
+        ? this.db.readForkRecoveryMessages(req.sessionId, branchLeaf, settings.recentEventLimit, req.commitContext?.ingressEventId) : undefined;
+      const history = childHistory?.events ?? catchUp;
       const recoveryFromSeq = resume ? coveredThrough + 1 : forkRecovery ? 0 : catchUp[0]?.seq;
+      const toolLimit = forkRecovery ? settings.recentEventLimit : 0;
       const recoveredTools = appendHistory && recoveryFromSeq !== undefined
-        ? this.db.readUncoveredPiTools(req.sessionId, branchLeaf, recoveryFromSeq) : [];
+        ? this.db.readUncoveredPiTools(req.sessionId, branchLeaf, recoveryFromSeq, toolLimit) : [];
       const recoveredContext = recoveredPiToolContext(recoveredTools);
-      const missedHistory = history.flatMap((event) =>
-        (event.kind === "user" || event.kind === "assistant") && typeof event.payload.text === "string"
-          ? [{ eventId: event.eventId, role: event.kind, text: event.payload.text, timestamp: event.occurredAt,
-            internalWake: isInternalWake(event.payload.internalWake) }] : []);
+      const missedHistory = history.flatMap((event) => {
+        if (event.kind !== "user" && event.kind !== "assistant") return [];
+        const text = forkRecovery && event.kind === "user" ? event.payload.prompt ?? event.payload.text : event.payload.text;
+        return typeof text === "string" ? [{ eventId: event.eventId, role: event.kind, text, timestamp: event.occurredAt,
+          internalWake: isInternalWake(event.payload.internalWake) }] : [];
+      });
       const wakeEntryIds = new Set<string>();
       if (appendHistory) {
         for (const { role, text, timestamp, internalWake } of missedHistory) {
@@ -511,8 +515,7 @@ export class PiRunner implements OodaRunner {
             if (message.role !== "assistant") break;
             providerError = message.stopReason === "error" ? message.errorMessage ?? "Pi model request failed" : undefined;
             providerAborted = message.stopReason === "aborted";
-            const text = contentText(message.content);
-            terminalText = providerError || providerAborted || message.stopReason === "toolUse" ? "" : text;
+            terminalText = terminalAssistantText(message);
             usage.inputTokens += message.usage.input;
             usage.outputTokens += message.usage.output;
             usage.cacheReadTokens += message.usage.cacheRead;
@@ -578,7 +581,7 @@ export class PiRunner implements OodaRunner {
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
       const noReply = isSilentReply(terminalText, req.lane);
-      const final = { ...result(terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
+      const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted || terminalCause === "stall") {
         const turnEntries = entries.slice(beforePrompt).map(withoutNestedRecords);
@@ -587,6 +590,9 @@ export class PiRunner implements OodaRunner {
           : [...missedHistory, ...(representedRecovery ? recoveredTools : [])].map(({ eventId }) => eventId) };
         this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, {
           header, entries: entries.slice(journaledThrough).map(nativeEntry), rewriteGeneration: generation,
+          ...(childHistory && { forkRecoveryFloor: {
+            messages: childHistory.messagesFromSeq, tools: toolLimit ? recoveredTools[0]?.seq : undefined,
+          } }),
           activeLeafId: sessionManager.getLeafId(),
           events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys)),
         });

@@ -517,17 +517,6 @@ test("restart opt-out suppresses interrupted runs at boot and in the periodic le
   assert.ok(f.requests.filter(({ lane }) => lane === "user").every(({ prompt }) => !prompt.includes(interrupted)));
 });
 
-test("a live CLI completion without a delivery handler remains pending", async (t) => {
-  const f = await fixture(t);
-  const principal = { medium: "cli", chatType: "internal" } as const;
-  const parent = f.db.ensureSession({ sessionKey: "cli", lane: "cli", principal });
-  const { runId } = f.subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Complete",
-    isOrchestrator: true, wakeOnComplete: true });
-  await f.subagents.settleSession(parent.sessionId);
-  assert.equal(f.requests.find(({ lane }) => lane === "cli")?.sessionId, parent.sessionId);
-  assert.deepEqual(f.db.listOrchestratorLedger({ unresolvedOnly: true }).map((entry) => [entry.runId, entry.wakeDelivered]), [[runId, false]]);
-});
-
 test("interrupted-run recovery wakes the parent with its saved origin and no user text", async (t) => {
   const f = await fixture(t);
   const originPrincipal = { ...f.ctx.principal, userId: "original-user", messageId: "102.0" };
@@ -1370,9 +1359,11 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
   await writeFile(join(f.cfg.agent.workspace, "SUBAGENTS.md"), "subagent worker rules");
   await writeFile(join(f.cfg.agent.workspace, "PRIVATE.md"), "private dm notes");
 
+  const dmPrincipal = { ...f.ctx.principal, chatType: "direct" } as const;
+  const dm = f.db.ensureSession({ sessionKey: "slack:dm", principal: dmPrincipal });
   const orchDm = f.subagents.spawn({
-    parentSessionId: f.parent.sessionId,
-    principal: { ...f.ctx.principal, chatType: "direct" },
+    parentSessionId: dm.sessionId,
+    principal: dmPrincipal,
     task: "Run dm plan",
     profile: "orchestrator",
     isOrchestrator: true,
@@ -1398,8 +1389,8 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
   });
   await f.subagents.wait(worker.runId);
   const orchReloaded = f.subagents.spawn({
-    parentSessionId: f.parent.sessionId,
-    principal: { ...f.ctx.principal, chatType: "direct" },
+    parentSessionId: dm.sessionId,
+    principal: dmPrincipal,
     task: "Run reloaded plan",
     profile: "orchestrator",
     isOrchestrator: true,
@@ -1475,19 +1466,31 @@ test("session tools read the canonical branch, find old messages, and queue foll
   }
 });
 
-test("sessions_send runs a managed child follow-up with its stored runner and profile restrictions", async (t) => {
+test("sessions_send preserves managed overrides and the target audience for bootstrap", async (t) => {
   const f = await fixture(t);
+  await writeFile(join(f.cfg.agent.workspace, "PRIVATE.md"), "Private follow-up marker");
   f.cfg.subagents.profiles.restricted = { runner: "fixture", model: "restricted-model", systemPrompt: "Read-only follow-up policy",
+    provider: "profile-provider", thinkingLevel: "low", bootstrapFiles: [{ path: "PRIVATE.md", privateOnly: true }],
     toolsAllow: ["report_progress", "sessions_list"], toolsDeny: ["sessions_list"] };
-  const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check", profile: "restricted" });
+  const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check", profile: "restricted",
+    provider: "explicit-provider", thinkingLevel: "high" });
   await f.subagents.settleSession(f.parent.sessionId);
   f.cfg.runtime.backend = "another-default";
-  assert.equal((await f.call("sessions_send", { sessionId: child.childSessionId, text: "Check again" })).details?.status, "queued");
+  const direct = { medium: "cli", chatType: "direct", userId: "operator" } as const;
+  const sender = f.db.ensureSession({ sessionKey: "cli:operator", principal: direct });
+  const sent = await f.registry.execute("sessions_send", { sessionId: child.childSessionId, text: "Check again" }, {
+    ...f.ctx, ...sender, principal: direct,
+  });
+  assert.equal(sent.details?.status, "queued");
   await nextTick();
   const followup = f.requests.find(({ prompt }) => prompt === "Check again");
   assert.equal(followup?.sessionId, child.childSessionId);
+  assert.equal(followup.principal.userId, "operator");
   assert.equal(followup.model, "restricted-model");
+  assert.equal(followup.provider, "explicit-provider");
+  assert.equal(followup.thinkingLevel, "high");
   assert.match(followup.systemPrompt, /Read-only follow-up policy/);
+  assert.doesNotMatch(followup.systemPrompt, /Private follow-up marker/);
   assert.deepEqual(followup.allowedToolNames, ["report_progress"]);
 });
 

@@ -243,23 +243,27 @@ const redactString = (value: string) => !value || isPlaceholder(value) ? value :
 const secretUrlParam = /(?:token|secret|apikey|accesskey|signature|password|credential|privatekey)$|^(?:key|passwd|pwd|auth|authorization|sig|jwt|bearer|credentials|sas)$/;
 
 function redactUrlParamValue(value: string): string {
-  if (!/^[a-z][a-z\d+.-]*%3a%2f%2f/i.test(value)) return redactUrls(value);
   const decoded = new URLSearchParams(`url=${value}`).get("url") ?? value;
-  const redacted = redactUrls(decoded);
-  return redacted === decoded ? value : encodeURIComponent(redacted);
+  const absolute = /^[a-z][a-z\d+.-]*:\/\//i.test(decoded);
+  if (!absolute && !/^(?:\.{1,2})?\/|^[^\s?#]+\?/u.test(decoded)) return redactUrls(value);
+  const redacted = absolute ? redactUrls(decoded) : redactUrl(decoded);
+  if (redacted === decoded) return value;
+  return decoded === value ? redacted : encodeURIComponent(redacted);
 }
 
 function redactUrlParams(params: string): string {
   return params.replace(/(^|&)([^&=]+)=([^&]*)/g, (_part, prefix: string, key: string, value: string) => {
     const decodedKey = new URLSearchParams(key + "=").keys().next().value;
     const normalized = decodedKey?.toLowerCase().replace(/[-_]/g, "");
-    const redacted = normalized && secretUrlParam.test(normalized) ? redactString(value) : redactUrlParamValue(value);
+    const redacted = normalized && secretUrlParam.test(normalized)
+      ? isPlaceholder(new URLSearchParams(`value=${value}`).get("value") ?? value) ? value : redactString(value)
+      : redactUrlParamValue(value);
     return `${prefix}${key}=${redacted}`;
   });
 }
 
 function redactUrl(url: string): string {
-  return url.replace(/(^https?:[/\\]+|^[a-z][a-z\d+.-]*:\/\/)([^/?#\\]+)@/i,
+  return url.replace(/(^https?:[/\\]+|^(?:[a-z][a-z\d+.-]*:)?\/\/)([^/?#\\]+)@/i,
     (_match, scheme: string, userinfo: string) => scheme +
       (userinfo.split(":").every((part) => !part || isPlaceholder(part)) ? userinfo : "[REDACTED]") + "@",
   ).replace(/(?:\?([^#]*))?(?:#(.*))?$/, (_match, query?: string, fragment?: string) =>
@@ -662,6 +666,10 @@ export function ensureHarnessDirs(cfg: OodaConfig): void {
   for (const d of dirs) {
     fs.mkdirSync(d, { recursive: true });
   }
+}
+
+export function isSharedAudience(chatType?: Principal["chatType"]): boolean {
+  return chatType === "channel" || chatType === "group";
 }
 
 export function matchesPrincipalList(list: string[], principal: Principal): boolean {

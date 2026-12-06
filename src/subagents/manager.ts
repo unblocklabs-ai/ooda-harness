@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { startTimer, type MailboxSteer, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { isSharedAudience } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
@@ -137,10 +138,11 @@ export class SubagentManager {
     const { profile, isOrchestrator, originPrincipal } = telemetry ?? {};
     const name = profile ?? undefined;
     const options = this.profileTurnOptions(this.profile(name), name, isOrchestrator);
-    const forked = telemetry && "forked" in telemetry && telemetry.forked === true;
     return {
       ...options,
-      ...(forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
+      ...(telemetry?.forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
+      provider: telemetry?.provider ?? options.provider,
+      thinkingLevel: telemetry?.thinkingLevel ?? options.thinkingLevel,
       runner: child.runner, model: child.model ?? undefined, originPrincipal,
     };
   }
@@ -168,6 +170,12 @@ export class SubagentManager {
     if (this.stopping || !settings.enabled) throw new Error("Subagents are disabled");
     const parent = this.bySession.get(input.parentSessionId);
     if (parent?.termination) throw new Error("Parent subagent is terminating");
+    const parentSession = this.db.getSessionById(input.parentSessionId);
+    const parentConversation = parentSession && this.db.getConversation(parentSession.conversationId);
+    if (input.wakeOnComplete && (parentConversation?.medium ?? input.principal.medium) === "cli"
+      && !this.engine.hasCompletionSink({ ...input.principal, medium: "cli" })) {
+      throw new Error("This CLI session has no completion sink. Spawn with wakeOnComplete: false and wait inline.");
+    }
     const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(input.parentSessionId)?.telemetry;
     const depth = (parentTelemetry?.depth ?? 0) + 1;
     if (settings.maxDepth > 0 && depth > settings.maxDepth) {
@@ -193,10 +201,11 @@ export class SubagentManager {
     const derivedLabel = words.slice(0, settings.labelMaxWords || undefined).join(" ")
       .slice(0, settings.labelMaxChars || undefined).replace(/[^\p{L}\p{N})\]]+$/u, "");
     const label = input.label ?? (isOrchestrator ? derivedLabel || "orchestrator" : "subagent");
-    const { medium, channelId, threadId, chatType } = input.principal;
+    const { medium, channelId, threadId } = input.principal;
+    const chatType = parentConversation && isSharedAudience(parentConversation.chatType) ? parentConversation.chatType : input.principal.chatType;
     const principal: Principal = {
       ...input.principal, medium: "subagent",
-      chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
+      chatType: isSharedAudience(chatType) ? chatType : "internal",
     };
     const sessionInput = { sessionKey: `subagent:${runId}`, lane: "subagent" as const, principal, title: label };
     const prompt = forkPoint ? this.engine.captureSystemPrompt(input.parentSessionId) : undefined;
@@ -208,6 +217,8 @@ export class SubagentManager {
       ...(isOrchestrator && input.principal.userId && { parentUserId: input.principal.userId }),
       parentAccountId: input.principal.accountId ?? null,
       originPrincipal,
+      ...(input.provider !== undefined && { provider: input.provider }),
+      ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
       ...(input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
     const { child, session, forked } = this.db.createChildRun(sessionInput, {
@@ -625,6 +636,7 @@ export class SubagentManager {
     const endedAt = Date.now();
     const child = { ...work.child, ...outcome, endedAt, telemetry: {
       ...work.telemetry, lastActivityAt: endedAt,
+      ...(turnRunId && { turnRunId }),
       ...(work.inbox.length && { unconsumedParentMessages: work.inbox.map(({ text }) => text) }),
     } };
     const waiters = this.activeWaiters.get(child.runId);
@@ -639,7 +651,7 @@ export class SubagentManager {
       }
       const stored = this.get(child.runId) ?? child; // Preserve a delivery card set while the child ran.
       if (work.telemetry.wakeOnComplete && !work.termination && !parentWaiting && !this.stopping) {
-        this.ledger.scheduleCompletion(stored, work.parentPrincipal, turnRunId);
+        this.ledger.scheduleCompletion(stored, work.parentPrincipal);
       }
       work.resolve(stored);
       this.bus.emit("child.lifecycle", { type: "ended", child: stored });
