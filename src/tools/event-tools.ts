@@ -114,14 +114,25 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
       }),
     tool("events_search", "Search events", "Run a full-text FTS5 query over canonical events with ranked snippets.",
       { query: string, sessionId: string, limit }, ["query"], (params) => {
+        const query = stringParam(params, "query");
         const sessionId = optionalString(params, "sessionId") ?? null;
-        const rows = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
+        const maxRows = intParam(params, "limit", 0, 30) || -1;
+        const search = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
           snippet(events_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(events_fts) AS rank
           FROM events_fts JOIN events e USING (event_id)
           WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?)
-          ORDER BY rank, e.observed_at DESC LIMIT ?`)
-          .all(stringParam(params, "query"), sessionId, sessionId, intParam(params, "limit", 0, 30) || -1).map((row) => ({ ...row }));
-        return { matches: rows };
+          ORDER BY rank, e.observed_at DESC LIMIT ?`);
+        let rows;
+        try {
+          rows = search.all(query, sessionId, sessionId, maxRows);
+        } catch (error) {
+          if (!(error instanceof Error) || !("errcode" in error) || error.errcode !== 1 ||
+            !/^(?:fts5: syntax error\b|no such column:|unterminated string$|expected integer, got |unknown special query:)/.test(error.message)) {
+            throw error;
+          }
+          rows = search.all(`"${query.replaceAll('"', '""')}"`, sessionId, sessionId, maxRows);
+        }
+        return { matches: rows.map((row) => ({ ...row })) };
       }),
     tool("events_read", "Read events", "Read canonical events verbatim within an inclusive session sequence range.",
       { sessionId: string, fromSeq: seq, toSeq: seq }, ["sessionId", "fromSeq", "toSeq"], (params) => {

@@ -62,6 +62,7 @@ type ActiveRun = {
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
   const started = performance.now();
   let outcome = "empty";
+  let chars = 0;
   const deadlineMs = contributor.deadlineMs ?? 1_500;
   const controller = new AbortController();
   const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
@@ -84,6 +85,13 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
       })),
     ]);
     outcome = ctx.signal?.aborted ? "aborted" : controller.signal.aborted ? "deadline" : result ? "contributed" : "empty";
+    if (result && outcome === "contributed") {
+      for (const blocks of [result.systemPromptAdditions, result.contextBlocks]) {
+        for (const block of blocks ?? []) {
+          if (typeof block === "string") chars += block.length;
+        }
+      }
+    }
     return result;
   } catch (err) {
     outcome = "error";
@@ -92,8 +100,8 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
   } finally {
     stopTimeout?.();
     if (cancel) signal.removeEventListener("abort", cancel);
-    process.stderr.write(JSON.stringify({ kind: "wake_contributor", runId: ctx.runId, contributorId: contributor.id,
-      internalWake: ctx.internalWake, outcome, durationMs: Math.round(performance.now() - started) }) + "\n");
+    process.stderr.write(JSON.stringify({ kind: "wake_contributor", ts: new Date().toISOString(), runId: ctx.runId,
+      contributorId: contributor.id, internalWake: ctx.internalWake, outcome, chars, durationMs: Math.round(performance.now() - started) }) + "\n");
   }
 }
 

@@ -87,9 +87,9 @@ that database before starting `0.0.3` and migrating it.
   `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, `OODA_CODEMODE_MODELS`, and `OODA_CODEMODE_DIRECT_TOOLS`.
   `OODA_CODEMODE_DIRECT_TOOLS` accepts comma-separated tool names or an empty value to clear the list.
   Zero means unlimited for the inline and output budgets; zero runtime workers uses Pi's default.
-  `runtime.codemode.maxResultChars` compacts script text above 12,000 characters by default
-  and points to the original under `agent.stateDir`. Set `0` to disable compaction, or use
-  `OODA_CODEMODE_MAX_RESULT_CHARS` to override it.
+  `runtime.codemode.maxResultChars` defaults to `0` (disabled — Pi's `maxOutputTokens` remains the
+  output bound). Set a positive integer (or `OODA_CODEMODE_MAX_RESULT_CHARS`) to compact script text
+  above that character threshold and point to the original under `agent.stateDir`.
   `runtime.codemode.spillRetentionSec` (or `OODA_CODEMODE_SPILL_RETENTION_SEC`) prunes session-owned
   spills after 86,400 seconds by default; `0` disables pruning.
   An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence for the process-wide pool.

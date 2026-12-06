@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import path from "node:path";
+import { inspect } from "node:util";
 import { loadConfig, loadEnvFileIfExists, resolveConfigPath } from "./config.ts";
 import { startTimer } from "./core/timer.ts";
 import { OodaDaemon } from "./daemon.ts";
@@ -20,7 +21,7 @@ async function main(): Promise<void> {
   const shutdown = (signal: string) => {
     if (shuttingDown) fatal("second shutdown signal", signal);
     shuttingDown = true;
-    console.log(JSON.stringify({ event: "ooda_daemon_stopping", signal }));
+    console.log(JSON.stringify({ event: "ooda_daemon_stopping", ts: new Date().toISOString(), pid: process.pid, signal }));
     const { shutdownTimeoutMs } = daemon.cfg.runtime;
     const cancel = shutdownTimeoutMs > 0
       ? startTimer(shutdownTimeoutMs, () => fatal("shutdown timed out", signal)) : undefined;
@@ -38,9 +39,9 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     try {
       const result = await daemon.reloadConfig();
-      console.log(JSON.stringify({ event: "ooda_config_reloaded", ...result }));
+      console.log(JSON.stringify({ event: "ooda_config_reloaded", ts: new Date().toISOString(), pid: process.pid, ...result }));
     } catch (err) {
-      console.error("[config] reload failed:", err);
+      console.error(JSON.stringify({ event: "ooda_config_reload_failed", ts: new Date().toISOString(), pid: process.pid, error: formatError(err) }));
     }
   });
 
@@ -51,21 +52,33 @@ async function main(): Promise<void> {
     throw error;
   }
   if (shuttingDown) return;
+  const { version, pluginVersions, toolsRegistered } = daemon.startupSummary();
   console.log(JSON.stringify({
     event: "ooda_daemon_started",
+    ts: new Date().toISOString(),
+    version,
+    pluginVersions,
     agent: config.agent.id,
     backend: config.runtime.backend,
     model: config.runtime.model,
     configPath,
-    tools: daemon.tools.list().length,
+    tools: toolsRegistered,
     apiPort: bound.apiPort,
     apiSocket: bound.apiSocket,
     pid: process.pid,
   }));
 }
 
+function formatError(error: unknown): string {
+  const raw = typeof error === "string" ? error : inspect(error, { depth: 4, breakLength: Infinity });
+  return raw
+    .replace(/\b(Bearer\s+)[^\s"',;]+/gi, "$1[REDACTED]")
+    .replace(/\b(xox[a-z]-[A-Za-z0-9-]+|sk-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]");
+}
+
 function fatal(reason: string, error: unknown): never {
-  console.error(`[ooda-harness] fatal: ${reason}:`, error);
+  console.error(JSON.stringify({ event: "ooda_daemon_fatal", ts: new Date().toISOString(), pid: process.pid,
+    reason, error: formatError(error) }));
   process.exit(1);
 }
 

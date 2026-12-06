@@ -153,6 +153,14 @@ export class OodaDaemon {
     this.wireChildObservations();
   }
 
+  startupSummary() {
+    return {
+      version: getPackageVersion(),
+      pluginVersions: Object.fromEntries(this.loadedPlugins.filter((plugin) => plugin.loaded).map((plugin) => [plugin.id, plugin.version])),
+      toolsRegistered: this.tools.list().length,
+    };
+  }
+
   status() {
     const { cfg } = this;
     return {

@@ -2004,7 +2004,7 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
     }
     if (user.includes("forked background orchestrator")) {
       initialChildInput = user;
-      assert.equal((await subagents.message(childRunId, steer)).mode, "steered");
+      assert.equal((await subagents.message(childRunId, steer, sessionId)).mode, "steered");
       return "Reviewing the draft";
     }
     if (user.includes("Original parent context")) return "Prior parent answer";
@@ -2019,7 +2019,7 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
     const child = subagents.list(sessionId).find(({ runId }) => runId !== occupied.runId)!;
     assert.equal(child.telemetry?.forked, true);
     childRunId = child.runId;
-    assert.equal((await subagents.message(childRunId, correction)).mode, "queued");
+    assert.equal((await subagents.message(childRunId, correction, sessionId)).mode, "queued");
     holder.release();
     assert.equal((await subagents.wait(childRunId))?.resultText, "First child answer");
     assert.match(initialChildInput ?? "", /do not send yet/);
@@ -2510,7 +2510,35 @@ test("codemode-only retains nested image-only screenshots on the outer native en
   assert.ok(!JSON.stringify(wire[1]).includes(png), "audit-only images must not be injected into script output");
 });
 
-test("Pi pins process and literal file tools under a tight budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {
+test("codemode-only offers direct file and skill tools and keeps large output by default", { timeout: 10_000 }, async (t) => {
+  const { cfg, dir, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "only";
+  cfg.runtime.codemode.inlineBudget = 1;
+  const wire: PiFixtureRequest[] = [];
+  const file = "keep `backticks` and ${interpolation} literally";
+  const output = "output-line\n".repeat(1_100) + "unique tail";
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    wire.push(request);
+    switch (wire.length) {
+      case 1: return { name: "write_file", args: { path: "direct.txt", content: file } };
+      case 2: return { name: "edit_file", args: { path: "direct.txt", oldText: "keep", newText: "preserve" } };
+      case 3: return { name: "codemode", args: { code: `return ${JSON.stringify(output)};` } };
+      default: return "Done";
+    }
+  }));
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:direct-files", principal, prompt: "Write and edit a file" });
+  for (const name of ["write_file", "edit_file", "skills_read"]) {
+    assert.ok(wire[0].tools.some((tool) => tool.name === name), name);
+  }
+  const description = wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "";
+  assert.match(description, /Pinned: tools\.process/);
+  assert.doesNotMatch(description, /tools\.(?:write_file|edit_file|skills_read)\(/);
+  assert.equal(await readFile(join(dir, "direct.txt"), "utf8"), file.replace("keep", "preserve"));
+  assert.ok(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText.trimEnd().endsWith(output));
+});
+
+test("Pi pins nested process and file tools under a tight budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {
   const { cfg, dir, engine, start } = await fixture(t, "pi");
   const wire: PiFixtureRequest[] = [];
   const body = "output-line\n".repeat(200);
@@ -2524,7 +2552,7 @@ test("Pi pins process and literal file tools under a tight budget and spills ove
       return ${JSON.stringify(body)};
     ` } } : "Done";
   }));
-  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1, maxResultChars: 400 };
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1, maxResultChars: 400, directTools: [] };
   await start();
   const run = (sessionKey: string) => engine.runTurn({ sessionKey, principal, prompt: "Inspect the result" });
   const compact = await run("pi:compact");
@@ -3145,10 +3173,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       // Pi adds cwd metadata after the harness-authored prompt.
       const systemPrompt = system.map(({ content }) => content).join("\n\n").replace(/\n+<cwd>[\s\S]*?<\/cwd>$/, "");
       if (model === mainModel) {
-        assert.deepEqual(declared, ["codemode", "lookup", "message_orchestrator", "orchestrator_status", "report_progress",
-          "resolve_orchestrator", "sessions_spawn", "spawn_orchestrator", "subagents", "terminate_orchestrator"]);
-        const codemode = tools.find(({ name }) => name === "codemode")?.description ?? "";
-        assert.match(codemode, /tools\.write_file\(/);
+        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "report_progress",
+          "resolve_orchestrator", "sessions_spawn", "skills_read", "spawn_orchestrator", "subagents", "terminate_orchestrator", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
         assert.ok(systemPrompt.includes([replyStyle, gptStyle].join("\n\n")));
@@ -3200,8 +3226,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       }
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, replyStyle, gptStyle].join("\n\n")));
-      assert.deepEqual(declared, ["codemode", "lookup", "report_progress", "sessions_spawn", "subagents"]);
-      assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.edit_file\(/);
+      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "report_progress", "sessions_spawn", "skills_read", "subagents", "write_file"]);
       if (output) {
         assert.match(output, /worker script completed/);
         assert.ok(parentSessionId);

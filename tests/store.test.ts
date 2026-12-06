@@ -545,6 +545,39 @@ test("queued ingress preserves existing prefixes, but a new handle cannot cover 
   assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), [ingress.prompt, "claude output", "queued"]);
 });
 
+test("events_search retries FTS5 grammar errors as phrases without changing valid queries", async (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const { tools, close } = createEventTools(db.dbPath);
+  t.after(close);
+  const context: ToolCallContext = {
+    agentId: "test-agent", sessionId, sessionKey: ingress.sessionKey, conversationId,
+    runId: "run", principal: ingress.principal, lane: "user", workspace: dir,
+  };
+  const search = async (query: string) => {
+    const result = await tools.find(({ name }) => name === "events_search")!.execute({ query, sessionId }, context);
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    return (result.details?.matches as { seq: number }[]).map(({ seq }) => seq).sort((a, b) => a - b);
+  };
+  const append = (text: string) => db.appendEvent(sessionId, {
+    kind: "assistant", role: "assistant", payload: { text }, occurredAt: 200,
+  }).seq;
+  const cases = [
+    "dip-cup-rev-b-blender", "550e8400-e29b-41d4-a716-446655440000", "newton.py", "foo:bar",
+    "don't", "wait,Newton", '"unclosed quote',
+  ];
+  const expected = cases.map((query) => append(`Found ${query} in an event.`));
+  const isaac = append("AI Isaac");
+  const newton = append("Newton head");
+  const reordered = append("Isaac studied AI");
+  append("quartz not zircon");
+  assert.deepEqual(await search('"AI Isaac" OR "Newton head"'), [isaac, newton]);
+  assert.deepEqual(await search("blen*"), [expected[0]]);
+  assert.deepEqual(await search("AI Isaac"), [isaac, reordered]);
+  assert.deepEqual(await search("quartz NOT zircon"), []);
+  for (const [i, query] of cases.entries()) assert.deepEqual(await search(query), [expected[i]], query);
+});
+
 test("L2 tools read canonical metadata, ranked FTS and verbatim ranges without accepting writes", async (t) => {
   const { db, dir } = fixture(t);
   const { sessionId, conversationId } = db.commitIngress(ingress);

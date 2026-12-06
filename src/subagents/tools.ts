@@ -100,7 +100,7 @@ export function createSubagentAndSessionTools(
     })),
     tool("message_orchestrator", "Accept a correction or follow-up into the orchestrator mailbox. Queued does not mean the model has read it.", Type.Object({
       runId: text, message: text,
-    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId)), Type.Object(delivery)),
+    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true)), Type.Object(delivery)),
     tool("terminate_orchestrator", "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
       runId: text, reason: Type.Optional(text),
     }), ({ runId, reason }, ctx) => result({
@@ -150,15 +150,15 @@ export function createSubagentAndSessionTools(
         });
       }
       if (!runId) return fail("runId is required");
+      if (action === "steer") {
+        if (!text?.trim()) return fail("Steering requires nonempty text");
+        const receipt = await subagents.message(runId, text, ctx.sessionId);
+        return result({ steered: receipt.delivered, ...receipt });
+      }
       const child = subagents.get(runId);
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
       switch (action) {
         case "status": return result({ child });
-        case "steer": {
-          if (!text?.trim()) return fail("Steering requires nonempty text");
-          const receipt = await subagents.message(runId, text);
-          return result({ steered: receipt.delivered, ...receipt });
-        }
         case "kill": return subagents.kill(runId) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({

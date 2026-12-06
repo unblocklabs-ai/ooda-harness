@@ -146,6 +146,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         });
         registerWakeContributor({id: 'slow', lanes: ['user'], deadlineMs: 5,
           contribute: () => new Promise(() => {}) });
+        registerWakeContributor({id: 'empty', lanes: ['cli'], contribute: () => null });
         host.transcripts.onCommitted(({sessionId, eventId, kind, seq, conversationId, rewriteGeneration}) => {
           const branch = host.transcripts.readActiveBranch(sessionId);
           state.committed.push([kind, branch.conversation.conversationId === conversationId &&
@@ -571,10 +572,15 @@ test("standalone ask stays alive through its child completion reply", { timeout:
   const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
   const { stdout, stderr } = await exec(process.execPath, input);
   assert.equal(stdout, "Checking.\nVerified the receipt.\n");
-  const timingLine = stderr.split("\n").find((line) => line.startsWith('{"kind":"wake_contributor"'));
-  assert.ok(timingLine);
-  const timing = JSON.parse(timingLine);
+  const timings = stderr.split("\n").filter((line) => line.startsWith('{"kind":"wake_contributor"')).map((line) => JSON.parse(line));
+  const timing = timings.find(({ contributorId }) => contributorId === "fixture");
+  assert.ok(timing);
   assert.ok(typeof timing.runId === "string" && timing.runId.length && timing.durationMs >= 0);
+  assert.equal(timing.ts, new Date(timing.ts).toISOString());
+  assert.equal(timing.chars, "wake-subagent".length + "wake-system".length);
+  const empty = timings.find(({ contributorId }) => contributorId === "empty");
+  assert.equal(empty?.outcome, "empty");
+  assert.equal(empty?.chars, 0);
   const json: RunnerTurnResult = JSON.parse((await exec(process.execPath, [...input, "--json"])).stdout);
   assert.equal(json.text, "Verified the receipt.");
 });
@@ -608,9 +614,9 @@ test("codemode config merges partial JSON and environment overrides without drop
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
-  const directTools = ["sessions_spawn", "subagents", "report_progress"];
+  const directTools = ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"];
   assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
-    defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 12_000, spillRetentionSec: 86_400, models: false, directTools });
+    defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 0, spillRetentionSec: 86_400, models: false, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
   await writeFile(configPath, JSON.stringify({ runtime: { maxRetainedImages: 3,
     codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, defaultTimeoutMs: 250, maxTimeoutMs: 500,
@@ -1963,10 +1969,10 @@ test("offline ledger and cron writes leave pre-ledger schema and child rows unch
 
 test("daemon handles fatal errors and a second signal even during startup", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
-  for (const [boot, error] of [
-    ["reject", /fatal: unhandled rejection:.*fixture unhandled/],
-    ["throw", /fatal: uncaught exception:.*fixture uncaught/],
-    ["stall", /fatal: second shutdown signal/],
+  for (const [boot, reason, error] of [
+    ["reject", "unhandled rejection", /fixture unhandled/],
+    ["throw", "uncaught exception", /fixture uncaught/],
+    ["stall", "second shutdown signal", /SIGTERM/],
   ] as const) {
     cfg.plugins[0].config = { boot };
     cfg.agent.stateDir = join(cfg.agent.workspace, boot);
@@ -1980,7 +1986,10 @@ test("daemon handles fatal errors and a second signal even during startup", { ti
     if (boot === "stall") {
       assert.deepEqual(await once(lines, "line", { signal: t.signal }), ["fixture startup entered"]);
       child.kill("SIGTERM");
-      assert.match(String((await once(lines, "line", { signal: t.signal }))[0]), /ooda_daemon_stopping/);
+      const stopping = JSON.parse(String((await once(lines, "line", { signal: t.signal }))[0]));
+      assert.equal(stopping.event, "ooda_daemon_stopping");
+      assert.equal(stopping.ts, new Date(stopping.ts).toISOString());
+      assert.equal(stopping.pid, child.pid);
       child.kill("SIGTERM");
     }
     const [code, signal] = await exit;
@@ -1988,7 +1997,13 @@ test("daemon handles fatal errors and a second signal even during startup", { ti
     if (child.stderr.readable) await once(child.stderr, "end");
     assert.equal(code, 1);
     assert.equal(signal, null);
-    assert.match(stderr, error);
+    const fatalLine = stderr.split("\n").find((line) => line.startsWith('{"event":"ooda_daemon_fatal"'));
+    assert.ok(fatalLine, stderr);
+    const fatal = JSON.parse(fatalLine);
+    assert.equal(fatal.reason, reason);
+    assert.match(fatal.error, error);
+    assert.equal(fatal.ts, new Date(fatal.ts).toISOString());
+    assert.equal(fatal.pid, child.pid);
     lines.close();
   }
 });
@@ -2272,7 +2287,7 @@ test("plugin preflight matches daemon loading from config-local and hoisted inst
 test("daemon reloads on SIGHUP and doctor reports effective permissions", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   cfg.config.hotReload = false;
-  cfg.plugins = [];
+  cfg.plugins.push({ id: "disabled", package: "disabled", enabled: false });
   cfg.runtime.backend = "pi";
   cfg.runtime.model = "${OODA_TEST_DAEMON_STARTUP_MODEL}";
   await writeFile(join(dirname(configPath), ".env"), 'OODA_TEST_DAEMON_STARTUP_MODEL="from-adjacent-env"\n');
@@ -2296,6 +2311,9 @@ test("daemon reloads on SIGHUP and doctor reports effective permissions", { time
   const boot = JSON.parse(started.value ?? "{}");
   assert.equal(boot.event, "ooda_daemon_started");
   assert.equal(boot.model, "from-adjacent-env");
+  assert.equal(boot.ts, new Date(boot.ts).toISOString());
+  assert.equal(boot.version, JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version);
+  assert.deepEqual(boot.pluginVersions, { [pluginId]: "0.1.0" });
   cfg.runtime.model = "reloaded-model";
   await save();
   assert.equal(child.kill("SIGHUP"), true);

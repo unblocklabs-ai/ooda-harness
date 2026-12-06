@@ -53,7 +53,8 @@ export function codemodeExtension(
         prepareLoadout(loadout) {
           const changes = tool.prepareLoadout?.(loadout);
           const descriptions = changes?.descriptions;
-          const pinned = pinnedTools.filter(([name]) => loadout.callable.some((entry) => entry.name === name)).map(([, signature]) => signature);
+          const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && loadout.callable.some((entry) => entry.name === name))
+            .map(([, signature]) => signature);
           return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)),
             descriptions: pinned.length && descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
               "\n\nPinned: " + pinned.join("\n") } : descriptions,

@@ -16,10 +16,10 @@
       "inlineBudget": 3000,
       "maxWorkers": 4,
       "maxOutputTokens": 10000,
-      "maxResultChars": 12000,
+      "maxResultChars": 0,
       "spillRetentionSec": 86400,
       "models": false,
-      "directTools": ["sessions_spawn", "subagents", "report_progress"]
+      "directTools": ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"]
     }
   },
   "prompt": {

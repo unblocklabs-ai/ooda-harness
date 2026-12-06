@@ -484,15 +484,18 @@ export class SubagentManager {
     }
   }
 
-  async message(runId: string, text: string, parentSessionId?: string): Promise<{
+  async message(runId: string, text: string, parentSessionId: string, orchestratorOnly = false): Promise<{
     accepted: true; delivery: "queued" | "immediate";
     delivered: boolean; mode: "woke_wait" | "steered" | "queued";
   }> {
     const work = this.work.get(runId);
-    if (!work || !acceptsWork(work) || (parentSessionId !== undefined &&
-      (work.child.parentSessionId !== parentSessionId || !isLedgerOrchestrator(work.child)))) {
-      throw new Error(`Active orchestrator not found: ${runId}`);
+    const child = work?.child ?? this.get(runId);
+    const notFound = () => new Error(`${orchestratorOnly ? "Active orchestrator" : "Child run"} not found: ${runId}`);
+    if (!child || child.parentSessionId !== parentSessionId) throw notFound();
+    if (!work && child.status !== "running") {
+      throw new Error(`Run ${runId} already ${child.status}; it cannot accept messages. Read its result or start a new run.`);
     }
+    if (!work || !acceptsWork(work) || (orchestratorOnly && !isLedgerOrchestrator(child))) throw notFound();
     if (!text.trim()) throw new Error("message is required");
     const entry: ChildWork["inbox"][number] = { text };
     work.inbox.push(entry);
@@ -735,6 +738,7 @@ export class SubagentManager {
     const endedAt = Date.now();
     const child = { ...work.child, ...outcome, endedAt, telemetry: {
       ...work.telemetry, lastActivityAt: endedAt,
+      ...(outcome.status === "completed" && { phase: null, progressNote: null }),
       ...(turnRunId && { turnRunId }),
       ...(work.inbox.length && { unconsumedParentMessages: work.inbox.map(({ text }) => text) }),
     } };

@@ -340,6 +340,48 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
   assert.equal(waitResults[4].wakeReason, "any");
 });
 
+test("terminal child messaging reports owned outcomes and terminal progress describes failures only", async (t) => {
+  const f = await fixture(t);
+  f.setResponse(async (req) => {
+    if (req.lane !== "subagent") return { text: "Acknowledged" };
+    const progress = await f.engine.executeTool("report_progress", { phase: "verify", summary: "Waiting on CAD" }, req);
+    assert.ok(!progress.isError, JSON.stringify(progress.content));
+    if (req.prompt === "fail") throw new Error("CAD unavailable");
+    return { text: "Verified" };
+  });
+  const worker = spawnedId(await f.call("sessions_spawn", { task: "finish", wakeOnComplete: false }));
+  const orchestrator = spawnedId(await f.call("spawn_orchestrator", { objective: "Verify", context: "" }));
+  const failed = spawnedId(await f.call("sessions_spawn", { task: "fail", wakeOnComplete: false }));
+  await Promise.all([worker, orchestrator, failed].map((runId) => f.subagents.wait(runId)));
+
+  const steer = (runId: string) => ({ action: "steer", runId, text: "Update" });
+  const message = (runId: string) => ({ runId, message: "Update" });
+  for (const [name, params, status] of [
+    ["subagents", steer(worker), "completed"],
+    ["message_orchestrator", message(worker), "completed"],
+    ["message_orchestrator", message(orchestrator), "completed"],
+    ["subagents", steer(failed), "failed"],
+  ] as const) {
+    const response = await f.call(name, params);
+    assert.equal(response.isError, true);
+    assert.match(response.content.find((item) => item.type === "text")?.text ?? "",
+      new RegExp(`Run ${params.runId} already ${status}; it cannot accept messages\\. Read its result or start a new run\\.`));
+  }
+  for (const [name, args, runId] of [["subagents", steer, worker], ["message_orchestrator", message, orchestrator]] as const) {
+    for (const id of [runId, "missing"]) {
+      const response = await f.registry.execute(name, args(id), { ...f.ctx, sessionId: "outsider" });
+      assert.equal(response.isError, true);
+      assert.match(response.content.find((item) => item.type === "text")?.text ?? "", /not found/);
+      assert.doesNotMatch(JSON.stringify(response.content), /completed|cannot accept messages/);
+    }
+  }
+  for (const [runId, expected] of [[worker, [null, null]], [orchestrator, [null, null]], [failed, ["verify", "Waiting on CAD"]]] as const) {
+    const telemetry = f.db.getChildRun(runId)?.telemetry;
+    assert.ok(telemetry);
+    assert.deepEqual([telemetry.phase, telemetry.progressNote], expected);
+  }
+});
+
 test("terminating an orchestrator aborts active workers, kills queued workers, and never wakes the parent", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.maxConcurrent = 2;
@@ -778,7 +820,7 @@ test("a partially resumed parent leaves the ordinary permit available for its qu
   start.release();
   try {
     await parked.done;
-    await f.subagents.message(first.runId, "Check in");
+    await f.subagents.message(first.runId, "Check in", f.parent.sessionId);
     await occupying.done;
     interrupt.abort();
     await nextTick();

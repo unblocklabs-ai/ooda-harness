@@ -14,9 +14,9 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
-export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress"] as const;
+export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
-export const defaultCodemodeMaxResultChars = 12_000;
+export const defaultCodemodeMaxResultChars = 0;
 
 export function expandHome(input: string): string {
   if (!input) return input;
