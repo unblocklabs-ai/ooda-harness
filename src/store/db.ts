@@ -4,7 +4,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
-  OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane,
+  OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane, WakeContext,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
@@ -128,7 +128,7 @@ export interface PiSessionDelta {
   entries: Array<{ id: string }>;
   activeLeafId: string | null;
   events?: CanonicalEventInput[];
-  reset?: boolean;
+  rewriteGeneration?: string;
 }
 
 function omittedImage({ mimeType, data }: { mimeType: string; data: string }) {
@@ -148,8 +148,16 @@ export function omitImageBlocks(value: unknown): unknown {
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
 export type TurnCommitRequest = RunnerTurnRequest & {
-  parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & { appendToPrompt(prompt: string): string };
-  commitContext?: { rewriteGeneration: string; ingressEventId: string; representedEventIds: readonly string[] };
+  parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & {
+    appendToPrompt(prompt: string): string;
+    revision(): number;
+  };
+  commitContext?: {
+    rewriteGeneration: string;
+    ingressEventId: string;
+    branchLeafEventId: string | null;
+    representedEventIds: readonly string[];
+  };
 };
 type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
 const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
@@ -363,7 +371,8 @@ export class StateDb {
     return this.getSessionById(sessionId)!;
   }
 
-  commitIngress(input: IngestMessageInput, parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
+  commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"] },
+    parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
     if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
     return this.write((committed) => {
       const now = Date.now();
@@ -395,7 +404,8 @@ export class StateDb {
         trustTier: principal.trustTier,
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
         visibility: { display, attachments: input.attachments, isBot },
-        payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane },
+        payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane,
+          internalWake: input.internalWake },
       }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
       this.db.prepare(`INSERT INTO ingress_dispatches
@@ -530,37 +540,82 @@ export class StateDb {
     this.updateBackendHandle(sessionId, backend, null);
   }
 
-  loadPiSession(sessionId: string): { header: unknown; entries: unknown[]; activeLeafId: string | null } | null {
-    // One statement keeps the header/leaf and entries under the same read snapshot.
-    const rows = this.db.prepare(`SELECT m.header_json, m.active_leaf_id, e.entry_json
+  loadPiSession(sessionId: string, mode: "audit" | "resume" | "ids" = "audit"): { header: unknown; entries: unknown[]; activeLeafId: string | null } | null {
+    // Walk only indexed parent lookups from the active leaf. Detached rows contribute IDs, not payloads.
+    const chain = mode === "resume" ? `WITH RECURSIVE active(id) AS (
+      SELECT active_leaf_id FROM pi_session_meta WHERE session_id = ?
+      UNION
+      SELECT json_extract(e.entry_json, '$.parentId') FROM active a
+        JOIN pi_entries e ON e.session_id = ? AND e.entry_id = a.id
+    )` : "";
+    const payload = mode === "audit" ? "e.entry_json" : mode === "ids" ? "NULL"
+      : "CASE WHEN e.entry_id IN active THEN e.entry_json END";
+    const rows = this.db.prepare(`${chain} SELECT m.header_json, m.active_leaf_id, e.entry_id, ${payload} AS entry
       FROM pi_session_meta m LEFT JOIN pi_entries e USING (session_id)
-      WHERE m.session_id = ? ORDER BY e.entry_seq`).all(sessionId);
+      WHERE m.session_id = ? ORDER BY e.entry_seq`).all(...(chain ? [sessionId, sessionId, sessionId] : [sessionId]));
     if (!rows.length) return null;
     return {
       header: JSON.parse(String(rows[0].header_json)) as unknown,
       activeLeafId: textOrNull(rows[0].active_leaf_id),
-      entries: rows.flatMap((row) => row.entry_json === null ? [] : [JSON.parse(String(row.entry_json)) as unknown]),
+      entries: rows.flatMap(({ entry, entry_id }) => entry_id === null ? [] : [entry === null
+        ? { type: "custom", id: String(entry_id), parentId: null, timestamp: "", customType: "ooda-audit-id" }
+        : JSON.parse(String(entry)) as unknown]),
     };
+  }
+
+  readUncoveredPiTools(sessionId: string, branchLeafEventId: string | null, fromSeq: number): CanonicalEvent[] {
+    return this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?
+      AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*' ORDER BY b.seq`)
+      .all(sessionId, branchLeafEventId, fromSeq, fromSeq).map((row) => mapEvent(row));
+  }
+
+  private assertTurnBranch(sessionId: string, rewriteGeneration?: string): void {
+    if (rewriteGeneration !== undefined && this.getSessionById(sessionId)?.rewriteGeneration !== rewriteGeneration) {
+      throw new Error("Session branch changed during the turn");
+    }
+  }
+
+  private appendPiEntries(sessionId: string, { header, entries }: Pick<PiSessionDelta, "header" | "entries">): void {
+    if (!entries.length) return;
+    this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
+      VALUES (?, ?, NULL, ?) ON CONFLICT(session_id) DO NOTHING`).run(sessionId, JSON.stringify(header), Date.now());
+    let nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(sessionId)?.seq ?? 0) + 1;
+    const insert = this.db.prepare(`INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)
+      ON CONFLICT(session_id, entry_id) DO NOTHING`);
+    for (const entry of entries) {
+      if (insert.run(sessionId, nextSeq, entry.id, JSON.stringify(entry)).changes) nextSeq++;
+    }
+  }
+
+  journalPiStep(req: TurnCommitRequest, generation: string,
+    pi: Pick<PiSessionDelta, "header" | "entries" | "events">, replacedResultIds: readonly string[] = [],
+  ): void {
+    this.write((committed) => {
+      this.assertTurnBranch(req.sessionId, generation);
+      this.appendPiEntries(req.sessionId, pi);
+      if (replacedResultIds.length) {
+        const remove = this.db.prepare("DELETE FROM pi_entries WHERE session_id = ? AND entry_id = ?");
+        for (const id of replacedResultIds) remove.run(req.sessionId, id);
+      }
+      for (const event of pi.events ?? []) {
+        if (!event.idempotencyKey) throw new Error("Pi journal event requires a stable key");
+        this.insertEvent(req.sessionId, event, committed);
+      }
+    });
   }
 
   finishTurn(req: TurnCommitRequest, result: RunnerTurnResult, pi?: PiSessionDelta): void {
     if (req.sessionId !== result.sessionId || req.runId !== result.runId) throw new Error("Runner result does not match turn");
     this.write((committed) => {
       const { commitContext } = req;
-      if (commitContext && this.getSessionById(req.sessionId)?.rewriteGeneration !== commitContext.rewriteGeneration) {
-        throw new Error("Session branch changed during the turn");
-      }
-      if (pi && req.contextStrategy === "append") {
-        if (pi.reset) {
-          this.db.prepare("DELETE FROM pi_session_meta WHERE session_id = ?").run(req.sessionId);
-          this.db.prepare("DELETE FROM pi_entries WHERE session_id = ?").run(req.sessionId);
+      this.assertTurnBranch(req.sessionId, commitContext?.rewriteGeneration ?? pi?.rewriteGeneration);
+      const aborted = result.aborted || req.signal?.aborted;
+      if (pi) {
+        this.appendPiEntries(req.sessionId, pi);
+        if (req.contextStrategy === "append" && !aborted && result.nativeHandleId) {
+          this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ?, updated_at = ? WHERE session_id = ?")
+            .run(pi.activeLeafId, Date.now(), req.sessionId);
         }
-        const nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(req.sessionId)?.seq ?? 0) + 1;
-        const insert = this.db.prepare("INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)");
-        pi.entries.forEach((entry, index) => insert.run(req.sessionId, nextSeq + index, entry.id, JSON.stringify(entry)));
-        this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at) VALUES (?, ?, ?, ?)
-          ON CONFLICT(session_id) DO UPDATE SET header_json = excluded.header_json, active_leaf_id = excluded.active_leaf_id, updated_at = excluded.updated_at`)
-          .run(req.sessionId, JSON.stringify(pi.header), pi.activeLeafId, Date.now());
       }
 
       const events = pi?.events ?? this.turnEvents(result);
@@ -568,21 +623,21 @@ export class StateDb {
       if (commitContext) represented.add(commitContext.ingressEventId);
       for (const [index, event] of events.entries()) {
         represented.add(this.insertEvent(req.sessionId, {
-          ...event, runId: result.runId, idempotencyKey: `turn:${result.runId}:${index}`,
+          ...event, runId: result.runId, idempotencyKey: event.idempotencyKey ?? `turn:${result.runId}:${index}`,
         }, committed).eventId);
       }
-      const aborted = result.aborted || req.signal?.aborted;
       if (req.contextStrategy === "situated" || result.nativeHandleId === null) {
         this.clearBackendHandle(req.sessionId, result.runner);
-      } else if (result.nativeHandleId) {
+      } else if (result.nativeHandleId && (!pi || !aborted)) {
         const stored = req.nativeHandleId ? this.getBackendHandle(req.sessionId, result.runner) : null;
         const baseSeq = stored && stored.nativeHandleId === req.nativeHandleId &&
           stored.coveredThroughSeq === req.coveredThroughSeq ? stored.coveredThroughSeq : 0;
         const session = this.getSessionById(req.sessionId)!;
-        const gap = this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?${VISIBLE}
-          AND e.kind IN ('user', 'assistant') AND json_type(e.payload_json, '$.text') = 'text'
+        const gap = this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ? AND (
+          (e.kind IN ('user', 'assistant') AND json_type(e.payload_json, '$.text') = 'text'${VISIBLE})
+          OR (? AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*'))
           AND e.event_id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`)
-          .get(req.sessionId, session.activeLeafEventId, baseSeq + 1, baseSeq + 1, JSON.stringify([...represented]));
+          .get(req.sessionId, session.activeLeafEventId, baseSeq + 1, baseSeq + 1, Number(!!pi), JSON.stringify([...represented]));
         this.updateBackendHandle(req.sessionId, result.runner, gap ? null : result.nativeHandleId);
       }
       if (commitContext) this.settleIngressDispatch(commitContext.ingressEventId, aborted ? "interrupted" : "settled");

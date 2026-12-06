@@ -7,13 +7,14 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
-import { ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
+import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { createCronTools } from "./cron/tools.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
+import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
 import { SubagentManager } from "./subagents/manager.ts";
@@ -105,6 +106,7 @@ export class OodaDaemon {
   private quiescedUntil: number | null = null;
   private configWatcher?: FSWatcher;
   private reloadTimer?: ReturnType<typeof setTimeout>;
+  private piSpillCleanup?: ReturnType<typeof startPiSpillCleanup>;
 
   constructor(cfg: OodaConfig, options: OodaDaemonOptions = {}) {
     this.cfg = cfg;
@@ -422,7 +424,9 @@ export class OodaDaemon {
     const afterReload = { ...applied, api: bootConfig.api, cron: bootConfig.cron, subagents: bootConfig.subagents };
     const restartRequired = (Object.keys(afterReload) as (keyof OodaConfig)[]).filter((section) =>
       (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section]));
+    const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
     Object.assign(cfg, applied);
+    if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
     this.restartRequired = restartRequired;
     this.failedPlugins = failedPlugins;
     this.configFingerprint = configFingerprint;
@@ -461,6 +465,13 @@ export class OodaDaemon {
     this.configWatcher = undefined;
   }
 
+  private async configurePiSpillCleanup(): Promise<void> {
+    await this.piSpillCleanup?.stop();
+    this.piSpillCleanup = startPiSpillCleanup(this.cfg.agent.stateDir,
+      this.cfg.runtime.codemode.spillRetentionSec ?? defaultCodemodeSpillRetentionSec);
+    await this.piSpillCleanup.ready;
+  }
+
   async start(): Promise<Bound> {
     if (this.stopPromise) throw new Error("Daemon closed");
     this.startPromise ??= this.boot();
@@ -476,6 +487,7 @@ export class OodaDaemon {
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
     this.db.sweepInterruptedOnBoot();
+    await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
       const enabled = plugin.enabled !== false;
@@ -515,6 +527,7 @@ export class OodaDaemon {
     this.started = false;
     this.closeConfigWatcher();
     await this.reloadTail;
+    await this.piSpillCleanup?.stop();
     this.cron.stop();
     await Promise.allSettled([this.api.stop(), this.subagents.dispose(), this.engine.dispose(), this.cron.drain(), this.processes.stop()]);
     for (const stop of this.cleanups.reverse()) {

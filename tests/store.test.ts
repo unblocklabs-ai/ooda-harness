@@ -269,7 +269,7 @@ test("a failure committing canonical output rolls back the Pi entry delta", (t) 
     sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
     agentId: "test-agent", runId: "atomic-test", lane: "user", contextStrategy: "append",
     systemPrompt: "", wakeContextBlocks: [],
-    commitContext: { rewriteGeneration: "0", ingressEventId: eventId, representedEventIds: [] },
+    commitContext: { rewriteGeneration: "0", ingressEventId: eventId, branchLeafEventId: eventId, representedEventIds: [] },
   };
   assert.throws(() => db.finishTurn(req, {
     runId: req.runId, sessionId, text: "not committed", model: "test-model", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
@@ -306,7 +306,8 @@ test("queued ingress preserves existing prefixes, but a new handle cannot cover 
     const req: TurnCommitRequest = {
       sessionId, conversationId, runId, sessionKey: ingress.sessionKey, prompt: ingress.prompt,
       principal: ingress.principal, agentId: "test-agent", lane: "user", contextStrategy: "append",
-      systemPrompt: "", wakeContextBlocks: [], commitContext: { rewriteGeneration: "0", ingressEventId: eventId, representedEventIds: [] },
+      systemPrompt: "", wakeContextBlocks: [],
+      commitContext: { rewriteGeneration: "0", ingressEventId: eventId, branchLeafEventId: eventId, representedEventIds: [] },
     };
     db.finishTurn(req, { runId, sessionId, runner, text: runId, nativeHandleId: runner, model: "test-model", durationMs: 0 });
   };

@@ -1,5 +1,5 @@
 import { readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
@@ -17,6 +17,8 @@ async function existing<T>(read: Promise<T>): Promise<T | undefined> {
 const fleetCache = new WeakMap<OodaConfig, {
   url: string; text: string; lastAttempt?: { at: number; failed: boolean }; pending?: Promise<string>;
 }>();
+
+const mouthDirective = "Mouth role: Answer conversation and recall directly. Delegate work with spawn_orchestrator and acknowledge without waiting. Use orchestrator_status for progress, message_orchestrator for corrections, terminate_orchestrator to cancel, and resolve_orchestrator to clear the ledger.";
 
 function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> | string {
   const url = cfg.agent.fleetPromptUrl;
@@ -56,18 +58,18 @@ function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> | s
 
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
-  extraBootstrapFiles?: readonly ProfileBootstrapFile[],
+  extraBootstrapFiles?: readonly ProfileBootstrapFile[], role: "full" | "mouth" = "full",
 ): Promise<string> {
   const { workspace, bootstrapFiles, systemPrompt } = cfg.agent;
-  const base = override ?? systemPrompt;
+  const base = override ?? (role === "mouth" ? cfg.runtime.mouthPrompt ?? mouthDirective : systemPrompt);
   const shared = principal.chatType === "channel" || principal.chatType === "group";
   const selected = bootstrapFiles.filter((file) => (file.lanes ?? defaultBootstrapLanes).includes(lane) && (!shared || !file.privateOnly));
   const seen = new Set(selected.map(({ path: file }) => file));
   const extras = (extraBootstrapFiles ?? [])
     .map((entry) => typeof entry === "string" ? { path: entry } : entry)
     .filter((file) => (!shared || !file.privateOnly) && !seen.has(file.path) && (seen.add(file.path), true));
-  const files = [...selected, ...extras];
-  const fleet = fleetPrompt(cfg, signal);
+  const files = [...selected, ...extras].filter(({ path }) => role !== "mouth" || !["AGENTS.md", "TOOLS.md"].includes(basename(path)));
+  const fleet = role === "mouth" ? "" : fleetPrompt(cfg, signal);
   const root = files.length ? await existing(realpath(workspace)) : undefined;
 
   const sections = root ? await Promise.all(files.map(async ({ path: file }) => {

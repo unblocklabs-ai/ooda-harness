@@ -447,6 +447,8 @@ export interface WakeContext {
   principal: Principal;
   ingressEventId?: string;
   cleanUserText?: string;
+  /** A harness wake, not fresh human ingress. */
+  internalWake?: "child_completion" | "orchestrator_reminder";
   allowedToolNames?: string[];
   /** Root ancestor for attribution, not permission checks. */
   originPrincipal?: Principal;
@@ -462,6 +464,8 @@ export interface WakeContribution {
 
 export interface WakeContributor {
   readonly id: string;
+  /** Optional retrieval is skipped for internal wakes. Unmarked contributors still run. */
+  readonly kind?: "retrieval";
   /** Which lanes this contributor participates in (omit = all lanes). */
   readonly lanes?: TurnLane[];
   /** Soft deadline in ms (0 = unlimited). */
@@ -655,6 +659,8 @@ export type ChildLifecycleEvent =
       childSessionId: string;
       parentSessionId: string;
       label: string;
+      /** Absent on older harnesses; consume by kind when present, rather than parsing statusText. */
+      activityKind?: "tool_start" | "tool_end" | "routine" | "milestone";
       toolName?: string;
       isError?: boolean;
       durationMs?: number;

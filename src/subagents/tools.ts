@@ -8,7 +8,7 @@ import type { SubagentManager } from "./manager.ts";
 
 function tool<T extends TObject>(
   name: string, description: string, parameters: T,
-  execute: (params: Static<T>, ctx: ToolCallContext) => Promise<ToolExecutionResult> | ToolExecutionResult,
+  execute: (params: Static<T>, ctx: ToolCallContext, raw: Record<string, unknown>) => Promise<ToolExecutionResult> | ToolExecutionResult,
   output?: TObject,
 ): HarnessTool {
   return {
@@ -16,7 +16,7 @@ function tool<T extends TObject>(
     ...(output && { outputSchema: JSON.parse(JSON.stringify(output)) }),
     async execute(raw, ctx) {
       const params = omitBlankOptionalStrings(raw, parameters.required) as Static<T>;
-      const value = await execute(params, ctx);
+      const value = await execute(params, ctx, raw);
       return output && !value.isError ? { ...value, structuredContent: value.details } : value;
     },
   };
@@ -54,7 +54,12 @@ const summaryFields = {
   unconsumedParentMessageCount: count,
 };
 const childSummary = Type.Object(summaryFields);
-const delivery = { delivered: Type.Boolean(), mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]) };
+const delivery = {
+  accepted: Type.Literal(true),
+  delivery: Type.Union([Type.Literal("immediate"), Type.Literal("queued")]),
+  delivered: Type.Boolean(),
+  mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]),
+};
 const wakeOn = Type.Union([Type.Literal("all"), Type.Literal("any"), Type.Literal("first_error")]);
 const wakeReason = Type.Union(["completed", "any", "first_error", "parent_message", "check_in", "aborted"].map((value) => Type.Literal(value)));
 
@@ -89,7 +94,7 @@ export function createSubagentAndSessionTools(
         workers: Type.Array(childSummary),
       })),
     })),
-    tool("message_orchestrator", "Send a correction or follow-up to a running orchestrator.", Type.Object({
+    tool("message_orchestrator", "Accept a correction or follow-up into the orchestrator mailbox. Queued does not mean the model has read it.", Type.Object({
       runId: text, message: text,
     }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId)), Type.Object(delivery)),
     tool("terminate_orchestrator", "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
@@ -118,16 +123,20 @@ export function createSubagentAndSessionTools(
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
-    tool("subagents", "List, inspect, wait for, steer, or kill your child agents. Call wait directly, not in codemode. Omit runIds to wait for all active children.", Type.Object({
+    tool("subagents", "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Completion, steering, or cancellation wakes you. Omit runIds to wait for all active children. Steer accepts messages into a mailbox; queued does not mean read.", Type.Object({
       action: Type.Union([Type.Literal("list"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("steer"), Type.Literal("kill")]),
       runId: Type.Optional(text), text: Type.Optional(text),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
-      checkInSec: Type.Optional(Type.Number({ minimum: 0 })), timeoutMs: Type.Optional(count),
-    }), async ({ action, runId, runIds, wakeOn, checkInSec, text, timeoutMs }, ctx) => {
+      checkInSec: Type.Optional(Type.Number({ minimum: 0, description: "Optional check-in in seconds. Omit to use the configured default; 0 parks without a timer. Never poll in 1–2s loops." })),
+    }), async ({ action, runId, runIds, wakeOn, checkInSec, text }, ctx, raw) => {
       if (action === "list") return result({ children: subagents.list(ctx.sessionId) });
       if (action === "wait") {
         if (ctx.isCodemodeNested) return fail("Call subagents wait directly so it does not hold a codemode worker");
         if (runId && runIds?.length) return fail("Use runId or runIds, not both");
+        const timeoutMs = checkInSec === undefined ? raw.timeoutMs : undefined;
+        if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0)) {
+          return fail("timeoutMs must be a non-negative integer");
+        }
         const waited = await subagents.waitMany({
           requesterSessionId: ctx.sessionId, runIds: runId ? [runId] : runIds, wakeOn, checkInSec, timeoutMs, signal: ctx.signal,
         });
@@ -151,6 +160,7 @@ export function createSubagentAndSessionTools(
     }, Type.Object({
       child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childRecord)),
       steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
+      accepted: Type.Optional(delivery.accepted), delivery: Type.Optional(delivery.delivery),
       delivered: Type.Optional(delivery.delivered), mode: Type.Optional(delivery.mode),
       wakeReason: Type.Optional(wakeReason), interruptedByParent: Type.Optional(Type.Boolean()),
       parentMessages: Type.Optional(Type.Array(text)),

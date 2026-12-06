@@ -132,6 +132,7 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
           let text = req.prompt;
           if (req.lane === "user") {
             const search = await call("skills_search", {});
+            const ranked = await call("skills_search", { query: "3D print Bambu CAD" });
             const shared = await call("skills_read", { name: "shared" });
             const bundled = await call("skills_read", { name: "bundled" });
             const badSkills = await Promise.all(["escaped", "directory"].map(async (name) => {
@@ -143,7 +144,7 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
             host.recordOutboundIntent({ operationId: "plugin:1", sessionId: req.sessionId, runId: req.runId,
               medium: "fixture", target: { channelId: "room" }, status: "committed", platformReceipt: { messageId: "sent" } });
             const spawned = await child("child", "scoped");
-            text = JSON.stringify({ search: JSON.parse(search.content[0].text), shared: shared.content[0].text,
+            text = JSON.stringify({ search: JSON.parse(search.content[0].text), ranked: JSON.parse(ranked.content[0].text), shared: shared.content[0].text,
               bundled: bundled.content[0].text, badSkills, tools: req.allowedToolNames, childId: spawned.structuredContent.runId });
           }
           if (req.prompt === "child") {
@@ -169,9 +170,11 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
     await writeFile(path, text);
     return realpath(path);
   };
-  const text = { configured: "description: workspace version\n", bundled: "description: bundled text\n" };
+  const text = { configured: "---\ndescription: |\n  workspace\n  version\n---\n",
+    bundled: "---\ndescription: >\n  bundled 3D print\n  CAD tools\n---\n" };
   const shared = await skill(configuredSkills, "shared", text.configured);
   const bundled = await skill(join(provider.pkg, "skills"), "bundled", text.bundled);
+  await skill(configuredSkills, "bambu", `---\ndescription: Prepare 3D models\n---\n${" ".repeat(1300)}Printing from CAD.\n`);
   await skill(join(provider.pkg, "skills"), "shared", "description: shadowed plugin version\n");
   const escaped = join(provider.pkg, "skills", "escaped", "SKILL.md");
   await mkdir(dirname(escaped), { recursive: true });
@@ -223,9 +226,12 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
   assert.equal(admitted.status, 200, JSON.stringify(admitted.body));
   const { receipt, turn } = admitted.body.result as { receipt: { eventId: string }; turn: { runId: string; text: string } };
   const reply = JSON.parse(turn.text);
-  assert.deepEqual(reply.search.map(({ name, file }: { name: string; file: string }) => [name, file]), [
-    ["shared", join(configuredSkills, "shared", "SKILL.md")], ["bundled", bundled],
+  assert.deepEqual(reply.search, [
+    { name: "bambu", description: "Prepare 3D models" },
+    { name: "shared", description: "workspace\nversion" },
+    { name: "bundled", description: "bundled 3D print CAD tools" },
   ]);
+  assert.deepEqual(reply.ranked.map(({ name }: { name: string }) => name), ["bambu", "bundled"]);
   assert.equal(reply.shared, text.configured);
   assert.equal(reply.bundled, text.bundled);
   assert.deepEqual(reply.badSkills, [[true, "Skill not found: escaped"], [true, "Skill not found: directory"]]);
@@ -241,6 +247,11 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
     assert.equal(result.status, 200, JSON.stringify(result.body));
     probes.push((result.body.result as { turn: { runId: string; text: string } }).turn);
   }
+  const bot = await rpc(rpcPath("ingress"), JSON.stringify({ params: {
+    principal: { ...principal, medium: "slack", userId: "admitted-bot", isBot: true }, probe: "bot", cleanUserText: "Admitted bot input",
+  } }));
+  assert.equal(bot.status, 200, JSON.stringify(bot.body));
+  const botRunId = (bot.body.result as { turn: { runId: string } }).turn.runId;
   const capture = await rpc(rpcPath("capture"));
   assert.equal(capture.status, 200, JSON.stringify(capture.body));
   const observed = capture.body.result as { wakes: WakeContext[]; results: unknown; events: Array<{ eventId: string }>;
@@ -255,6 +266,9 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
   assert.equal(parentWake.ingressEventId, receipt.eventId);
   assert.equal(parentWake.prompt, "hydrated history\nSDK14 task");
   assert.equal(parentWake.cleanUserText, "SDK14 task");
+  const botWake = observed.wakes.find(({ runId }) => runId === botRunId);
+  assert.equal(botWake?.cleanUserText, "Admitted bot input");
+  assert.equal(botWake?.principal.isBot, true);
   assert.equal(parentWake.originPrincipal, undefined);
   assert.deepEqual(parentWake.allowedToolNames, reply.tools);
   assert.ok(reply.tools.includes("events_list") && reply.tools.includes("sessions_list") && reply.tools.includes("web_search"));

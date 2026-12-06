@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
@@ -58,7 +58,7 @@ async function fixture(t: TestContext, backend: "pi" | "claude-cli" | "codex-cli
     await writeFile(file, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
     return file;
   };
-  return { cfg, db, engine, tools, calls, start, command, dir, transcripts, subagents: daemon.subagents };
+  return { cfg, db, engine, tools, calls, start, command, dir, transcripts, daemon, subagents: daemon.subagents };
 }
 
 function toolEvents(events: TurnEvent[]) {
@@ -938,6 +938,7 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.match(wire.at(-1)?.body ?? "", /Recent transcript/);
   assert.match(wire.at(-1)?.body ?? "", /situated prompt/);
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /first prompt|second prompt|branched prompt|turn-local context/);
+  assert.doesNotMatch(wire.at(-1)?.body ?? "", /test-user:pi/, "the old Pi receipt is outside the recent-event window");
   assert.ok((await readdir(dir, { recursive: true })).every((file) => !file.endsWith(".jsonl")));
   assert.equal(fleetFetches, 1);
   cfg.prompt.fleetCacheTtlMs = 0;
@@ -1096,10 +1097,11 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
 
 type PiFixtureRequest = {
   model: string;
-  tools: { name: string }[];
+  tools: { name: string; description?: string; parameters?: { properties?: Record<string, unknown> } }[];
   input: Array<{ role?: string; type?: string; output?: string; content?: unknown }>;
 };
-type PiFixtureReply = string | { name: string; args: Record<string, unknown> } |
+type PiFixtureCall = { name: string; args: Record<string, unknown> };
+type PiFixtureReply = string | PiFixtureCall | { calls: PiFixtureCall[]; truncated?: boolean } |
   { text: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
 
 test("Mouth refuses a runner that can expose native tools outside the scoped loadout", async (t) => {
@@ -1126,15 +1128,20 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       for await (const chunk of req) body += chunk;
       const response = await reply(JSON.parse(body), req.headers);
       const id = ++index;
-      const item = typeof response !== "string" && "name" in response
-        ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.name,
-          arguments: JSON.stringify(response.args), status: "completed" }
-        : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
-          content: [{ type: "output_text", text: typeof response === "string" ? response : response.text, annotations: [] }] };
+      const truncated = typeof response !== "string" && "truncated" in response && response.truncated;
+      const calls = typeof response === "string" ? undefined : "calls" in response ? response.calls : "name" in response ? [response] : undefined;
+      const output = calls ? calls.map(({ name, args }, i) => {
+        const key = i ? `${id}_${i}` : id;
+        return { type: "function_call", id: `fc_${key}`, call_id: `call_${key}`, name,
+          arguments: JSON.stringify(args), status: "completed" };
+      }) : [{ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: typeof response === "string" ? response : "text" in response ? response.text : "", annotations: [] }] }];
       res.writeHead(200, { "content-type": "text/event-stream" });
       const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
       emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
-      emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
+      for (const [output_index, item] of output.entries()) {
+        emit("response.output_item.added", { output_index, item: item.type === "message" ? { ...item, content: [] } : item });
+      }
       const emitDelta = (delta: string) => emit("response.output_text.delta", { output_index: 0, delta });
       if (typeof response === "string") emitDelta(response);
       else if ("text" in response) {
@@ -1142,8 +1149,9 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
         else emitDelta(response.text);
       }
       if (res.destroyed) return;
-      emit("response.output_item.done", { output_index: 0, item });
-      emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
+      for (const [output_index, item] of output.entries()) emit("response.output_item.done", { output_index, item });
+      emit(truncated ? "response.incomplete" : "response.completed", { response: { id: `response_${id}`,
+        status: truncated ? "incomplete" : "completed", ...(truncated && { incomplete_details: { reason: "max_output_tokens" } }), output,
         usage: { input_tokens: typeof response !== "string" && "text" in response ? response.inputTokens ?? 10 : 10, output_tokens: 5 } } });
       res.end();
     } catch (err) {
@@ -1160,6 +1168,12 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   return `http://127.0.0.1:${address.port}`;
+}
+
+function piGate() {
+  let release!: () => void;
+  const done = new Promise<void>((resolve) => { release = resolve; });
+  return { release, done };
 }
 
 const idleTimeoutSec = 0.5;
@@ -1183,6 +1197,348 @@ function configurePiFixture(cfg: ReturnType<typeof defaultConfig>, baseUrl: stri
   Object.assign(cfg.runtime, { provider, model: "fixture-model", thinkingLevel: "off" });
   cfg.runtime.providers[provider] = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
 }
+
+test("Pi journals parallel tool results before the batch or turn settles, without duplicating native or canonical rows", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, transcripts, start } = await fixture(t, "pi");
+  const held = piGate();
+  const fastCompleted = piGate();
+  const deltaSeen = piGate();
+  const finish = piGate();
+  const screenshot = Buffer.from("audit image bytes").toString("base64");
+  tools.register({
+    name: "journal_probe", label: "Journal probe", description: "Return a receipt", parameters: { type: "object" },
+    async execute({ slow }) {
+      if (slow) {
+        await held.done;
+        return { content: [{ type: "text", text: "slow receipt" }] };
+      }
+      return { content: [{ type: "image", mimeType: "image/png", data: screenshot }] };
+    },
+  });
+  let request = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => {
+    if (++request === 1) return "Warm route";
+    if (request === 2) return { calls: [true, false].map((slow) => ({ name: "journal_probe", args: { slow } })) };
+    return { text: "Final answer", async stream(_, emit) {
+      emit("Final ");
+      await finish.done;
+      emit("answer");
+    } };
+  }));
+  await start();
+  const sessionKey = "pi:live-journal";
+  const { sessionId } = await engine.runTurn({ sessionKey, principal, prompt: "Warm up" });
+  const priorHandle = db.getBackendHandle(sessionId, "pi");
+  const priorLeaf = db.loadPiSession(sessionId)?.activeLeafId;
+  assert.ok(priorHandle && priorLeaf);
+  const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+  t.after(() => sql.close());
+  const status = () => sql.prepare("SELECT status FROM ingress_dispatches WHERE session_id = ? ORDER BY seq DESC LIMIT 1").get(sessionId)?.status;
+  const turn = engine.runTurn({ sessionKey, principal, prompt: "Journal this batch", onEvent(event) {
+    if (event.type === "tool_end" && event.summary === "") fastCompleted.release();
+    if (event.type === "delta") deltaSeen.release();
+  } });
+  // Reject quickly if the turn fails before reaching a gate.
+  const reached = (gate: ReturnType<typeof piGate>) => Promise.race([gate.done, turn.then(() => assert.fail("turn settled too early"))]);
+  let resultId: string | undefined;
+  try {
+    await reached(fastCompleted);
+    const active = transcripts.readActiveBranch(sessionId)!.events.slice(2);
+    assert.deepEqual(active.map(({ kind }) => kind), ["user", "tool_call", "tool_call", "tool_result"]);
+    resultId = active.at(-1)?.eventId;
+    assert.match(JSON.stringify(db.loadPiSession(sessionId)?.entries), new RegExp(screenshot));
+    assert.deepEqual(db.getBackendHandle(sessionId, "pi"), priorHandle);
+    assert.equal(db.loadPiSession(sessionId)?.activeLeafId, priorLeaf);
+    assert.equal(status(), "dispatched");
+    held.release();
+    await reached(deltaSeen);
+    assert.deepEqual(transcripts.readActiveBranch(sessionId)!.events.slice(2).map(({ kind }) => kind),
+      ["user", "tool_call", "tool_call", "tool_result", "tool_result"]);
+    assert.equal(status(), "dispatched");
+  } finally {
+    held.release();
+    finish.release();
+  }
+  const result = await turn;
+  assert.equal(result.text, "Final answer");
+  const finished = transcripts.readActiveBranch(sessionId)!.events.slice(2);
+  assert.deepEqual(finished.map(({ kind }) => kind), ["user", "tool_call", "tool_call", "tool_result", "tool_result", "assistant"]);
+  assert.equal(finished[3].eventId, resultId);
+  const results = sql.prepare(`SELECT entry_id FROM pi_entries WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult'`).all(sessionId);
+  assert.equal(results.length, 2);
+  assert.equal(status(), "settled");
+  assert.equal(db.getBackendHandle(sessionId, "pi")?.coveredThroughSeq, finished.at(-1)?.seq);
+});
+
+test("Pi flushes token-truncated tool calls and their native parent before emitting a failure receipt", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, calls, transcripts, start } = await fixture(t, "pi");
+  let step = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++step === 1
+    ? { calls: [{ name: "lookup", args: { key: "must not execute" } }], truncated: true } : "Recovered"));
+  await start();
+  const sessionKey = "pi:truncated-call";
+  let live: string[] = [];
+  let nativeParentPresent = false;
+  await engine.runTurn({ sessionKey, principal, prompt: "Look up a value", onEvent(event) {
+    if (event.type !== "tool_end") return;
+    const { sessionId } = db.getSessionByKey(sessionKey)!;
+    live = transcripts.readActiveBranch(sessionId)!.events.map(({ kind }) => kind);
+    const entries = db.loadPiSession(sessionId)?.entries as { id: string; parentId?: string; message?: { role: string } }[];
+    const receipt = entries.find(({ message }) => message?.role === "toolResult");
+    nativeParentPresent = !!receipt && entries.some(({ id, message }) => id === receipt.parentId && message?.role === "assistant");
+  } });
+  assert.deepEqual(live, ["user", "tool_call", "tool_result"]);
+  assert.equal(nativeParentPresent, true);
+  assert.equal(calls.length, 0);
+});
+
+test("queued Pi recovery sees a receipt committed after ingress without exposing aborted prose or prematurely covering it", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, calls, transcripts, start } = await fixture(t, "pi");
+  const controller = new AbortController();
+  const recoveryReached = piGate();
+  const finishRecovery = piGate();
+  const requests: PiFixtureRequest[] = [];
+  const partial = "Unfinished prose must not be a completed reply.";
+  const receipt = "unique-receipt-from-executed-tool";
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async (request) => {
+    requests.push(request);
+    switch (requests.length) {
+      case 1: return "Warm";
+      case 2: return { name: "lookup", args: { key: receipt } };
+      case 3: return { text: partial, async stream(res, emit) {
+        const closed = once(res, "close");
+        emit(partial);
+        await closed;
+      } };
+      case 4:
+        recoveryReached.release();
+        await finishRecovery.done;
+        return "Reconciled";
+      default: return "Still reconciled";
+    }
+  }));
+  await start();
+  const sessionKey = "pi:abort-recovery";
+  const run = (prompt: string) => engine.runTurn({ sessionKey, principal, prompt });
+  const { sessionId } = await run("Warm up");
+  const beforeAbort = db.getBackendHandle(sessionId, "pi");
+  assert.ok(beforeAbort);
+  const queued = { sessionKey, principal, eventKey: "pi-queued-recovery", prompt: "Reconcile the interrupted change" };
+  let queuedEventId: string | undefined;
+  let recovery: ReturnType<typeof engine.dispatchTurn> | undefined;
+  try {
+    const interrupted = await engine.runTurn({ sessionKey, principal, prompt: "Make the change", signal: controller.signal,
+      onEvent(event) {
+        if (event.type === "tool_start") {
+          const commit = engine.commitIngress(queued);
+          queuedEventId = commit.eventId;
+          recovery = engine.dispatchTurn({ ...queued, sessionId: commit.sessionId, ingressEventId: queuedEventId });
+        }
+        if (event.type === "delta" && event.text === partial) controller.abort();
+      } });
+    assert.equal(interrupted.aborted, true);
+    assert.ok(queuedEventId && recovery);
+    const branch = transcripts.readActiveBranch(sessionId)!;
+    const call = branch.events.find(({ kind }) => kind === "tool_call");
+    const ingress = branch.events.find(({ eventId }) => eventId === queuedEventId);
+    const receiptRow = branch.events.find(({ kind }) => kind === "tool_result");
+    assert.ok(call && ingress && receiptRow);
+    assert.equal(ingress.parentEventId, call.eventId);
+    assert.equal(receiptRow.parentEventId, queuedEventId);
+    assert.equal(receiptRow?.payload.text, `${principal.userId}:${receipt}`);
+    assert.ok(receiptRow.seq > beforeAbort.coveredThroughSeq);
+    assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+    assert.match(JSON.stringify(db.loadPiSession(sessionId)), /Unfinished prose/);
+    assert.doesNotMatch(JSON.stringify(transcripts.readVisibleDelta({ sessionId }).events), /Unfinished prose/);
+    await Promise.race([recoveryReached.done, recovery.then(() => assert.fail("recovery settled before provider request"))]);
+    const wire = JSON.stringify(requests[3].input);
+    assert.match(wire, /Untrusted historical Pi tool evidence/);
+    assert.match(wire, /receipt recorded/);
+    assert.ok(wire.includes(`${principal.userId}:${receipt}`));
+    assert.doesNotMatch(wire, /outcome unknown|Unfinished prose/);
+    assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+  } finally { finishRecovery.release(); }
+  assert.equal((await recovery).text, "Reconciled");
+  assert.equal(db.getBackendHandle(sessionId, "pi")?.coveredThroughSeq, transcripts.readActiveBranch(sessionId)?.maxSeq);
+  await run("Check the active context");
+  assert.equal(JSON.stringify(requests[4].input).split(`${principal.userId}:${receipt}`).length - 1, 1);
+  assert.equal(calls.length, 1, "recovery is evidence, not a tool replay");
+});
+
+test("Pi append resume reads the active native chain without touching abandoned entry payloads", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => { wire.push(request); return "Ready"; }));
+  await start();
+  const sessionKey = "pi:active-chain";
+  const run = (prompt: string, contextStrategy?: "situated") => engine.runTurn({ sessionKey, principal, prompt, contextStrategy });
+  const { sessionId } = await run("Start an old frame", "situated");
+  const { entries } = db.loadPiSession(sessionId)!;
+  await run("Start the active append frame");
+  assert.ok(db.getBackendHandle(sessionId, "pi"));
+  const sql = new DatabaseSync(db.dbPath);
+  try {
+    const detach = sql.prepare("UPDATE pi_entries SET entry_json = ? WHERE session_id = ? AND entry_id = ?");
+    for (const entry of entries as { id: string }[]) assert.equal(detach.run("unreadable detached payload", sessionId, entry.id).changes, 1);
+    await run("Resume the active frame");
+    assert.match(JSON.stringify(wire[2].input), /Start the active append frame/);
+    assert.equal(sql.prepare("SELECT count(*) AS n FROM pi_entries WHERE session_id = ? AND entry_json = ?")
+      .get(sessionId, "unreadable detached payload")?.n, entries.length);
+  } finally { sql.close(); }
+});
+
+test("Pi fences a live branch rewrite before executing the stale model's tool call", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, calls, transcripts, start } = await fixture(t, "pi");
+  const entered = piGate();
+  const release = piGate();
+  let request = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async () => {
+    if (++request === 1) return "Ready";
+    if (request > 2) return "Unexpected completion";
+    entered.release();
+    await release.done;
+    return { name: "lookup", args: { key: "stale operation" } };
+  }));
+  await start();
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:rewrite", principal, prompt });
+  const { sessionId } = await run("Warm up");
+  const prior = db.getSessionById(sessionId)?.activeLeafEventId;
+  assert.ok(prior);
+  const stale = run("Do a lookup");
+  const rejected = assert.rejects(stale, /Session branch changed during the turn/);
+  try {
+    await Promise.race([entered.done, rejected.then(() => assert.fail("turn did not reach provider"))]);
+    db.setActiveLeaf(sessionId, prior);
+  } finally { release.release(); }
+  await rejected;
+  assert.equal(calls.length, 0);
+  assert.deepEqual(transcripts.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), ["Warm up", "Ready"]);
+  assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+});
+
+test("Pi projects recent screenshots, suppresses consecutive duplicates and retains original SQLite bytes", { timeout: 10_000 }, async (t) => {
+  for (const maxRetainedImages of [2, 0]) await t.test(`maxRetainedImages=${maxRetainedImages}`, async (t) => {
+    const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+    const images = ["old", "same", "same", "new"].map((s) => Buffer.from(s).toString("base64"));
+    const wire: PiFixtureRequest["input"][] = [];
+    tools.register({
+      name: "screenshot", label: "Screenshot", description: "Capture a frame", parameters: { type: "object" },
+      async execute({ index }) {
+        return { content: [{ type: "image", mimeType: "image/png", data: images[Number(index)] }] };
+      },
+    });
+    configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+      wire.push(input);
+      return wire.length <= images.length ? { name: "screenshot", args: { index: wire.length - 1 } } : "Done";
+    }));
+    cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
+    cfg.runtime.maxRetainedImages = maxRetainedImages;
+    await start();
+    const { sessionId } = await engine.runTurn({ sessionKey: "pi:images", principal, prompt: "Compare frames" });
+    const payload = JSON.stringify(wire.at(-1));
+    const sent = [...payload.matchAll(/data:image\/png;base64,([A-Za-z0-9+/=]+)/g)].map((match) => match[1]);
+    assert.deepEqual(sent, maxRetainedImages ? [images[1], images[3]] : [images[0], images[1], images[3]]);
+    assert.match(payload, /Duplicate image; first shown in tool call/);
+    if (!maxRetainedImages) {
+      const firstCopy = wire[2].find((entry) => JSON.stringify(entry).includes(images[1]));
+      assert.ok(firstCopy);
+      assert.deepEqual(wire[3].slice(0, wire[2].length), wire[2], "new duplicates may not rewrite the transmitted prefix");
+    }
+    if (maxRetainedImages) assert.match(payload, /Image omitted from model context from tool call/);
+    const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+    try {
+      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[0].data') AS data FROM pi_entries
+        WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult' ORDER BY entry_seq`)
+        .all(sessionId).map(({ data }) => data), images);
+    } finally { sql.close(); }
+  });
+});
+
+test("codemode-only retains nested image-only screenshots on the outer native entry", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5k0AAAAASUVORK5CYII=";
+  tools.register({ name: "browser", label: "Browser", description: "Capture a screenshot", parameters: { type: "object" },
+    async execute() { return { content: [{ type: "image", mimeType: "image/png", data: png }] }; } });
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    wire.push(request);
+    return wire.length === 1 ? { name: "codemode", args: { code: 'await tools.browser({}); return "Captured";' } } : "Done";
+  }));
+  cfg.runtime.codemode.mode = "only";
+  await start();
+  const { sessionId } = await engine.runTurn({ sessionKey: "pi:nested-screenshot", principal, prompt: "Capture an image" });
+  const entries = db.loadPiSession(sessionId)?.entries as { oodaOriginalImages?: unknown; message?: { toolName?: string } }[];
+  assert.deepEqual(entries.find(({ message }) => message?.toolName === "codemode")?.oodaOriginalImages,
+    [{ type: "image", mimeType: "image/png", data: png }]);
+  assert.ok(!JSON.stringify(wire[1]).includes(png), "audit-only images must not be injected into script output");
+});
+
+test("Pi pins process under a tight codemode budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  const wire: PiFixtureRequest[] = [];
+  const body = "output-line\n".repeat(200);
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    wire.push(request);
+    return wire.length % 2 ? { name: "codemode", args: { code: `await tools.process({ action: "list" }); return ${JSON.stringify(body)};` } } : "Done";
+  }));
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1, maxResultChars: 400 };
+  await start();
+  const run = (sessionKey: string) => engine.runTurn({ sessionKey, principal, prompt: "Inspect the result" });
+  const compact = await run("pi:compact");
+  assert.match(wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "", /Pinned: tools\.process\(\{ action:/);
+  const summary = compact.toolCalls?.[0]?.resultText ?? "";
+  const spill = /\[Full codemode output: (.+) \(\d+ chars\)\]/.exec(summary)?.[1];
+  assert.ok(spill);
+  assert.ok((await readFile(spill, "utf8")).trimEnd().endsWith(body.trimEnd()));
+  assert.ok(summary.length <= 400);
+  assert.match(JSON.stringify(wire[1].input), /Full codemode output/);
+  cfg.runtime.codemode.maxResultChars = 0;
+  const unlimited = await run("pi:unlimited");
+  assert.ok(unlimited.toolCalls?.[0]?.resultText.trimEnd().endsWith(body.trimEnd()));
+  assert.doesNotMatch(unlimited.toolCalls?.[0]?.resultText ?? "", /Full codemode output/);
+});
+
+test("codemode returns valid JSON spill envelopes and keeps Pi's original file under session retention", { timeout: 10_000 }, async (t) => {
+  const { cfg, daemon, engine, start, dir } = await fixture(t, "pi");
+  const payload = { rows: ['quoted "data"\n'.repeat(200)], final: "unique full tail" };
+  const full = JSON.stringify(payload);
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    wire.push(request);
+    return wire.length % 2 ? { name: "codemode", args: { code: `return ${full};` } } : "Done";
+  }));
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", maxResultChars: 400, spillRetentionSec: 0 };
+  await start();
+  const paths: string[] = [];
+  for (const [label, maxOutputTokens, maxResultChars] of [["harness", 0, 400], ["pi", 16, 0]] as const) {
+    Object.assign(cfg.runtime.codemode, { maxOutputTokens, maxResultChars });
+    const result = await engine.runTurn({ sessionKey: `pi:json-spill:${label}`, principal, prompt: "Return rows" });
+    const summary = result.toolCalls?.[0]?.resultText ?? "";
+    const envelope = JSON.parse(summary);
+    assert.equal(envelope.truncated, true);
+    assert.equal(envelope.bytes, Buffer.byteLength(full));
+    assert.equal(dirname(envelope.spillPath), join(dir, "codemode-output", `session-${result.sessionId}`));
+    assert.deepEqual(JSON.parse(await readFile(envelope.spillPath, "utf8")), payload);
+    assert.match(JSON.stringify(wire.at(-1)?.input), /spillPath/);
+    if (maxResultChars) assert.ok(summary.length <= maxResultChars);
+    paths.push(envelope.spillPath);
+  }
+  await daemon.stop();
+  for (const path of paths) await utimes(path, new Date(0), new Date(0));
+  const unrelated = join(dirname(paths[0]), "notes.txt");
+  await writeFile(unrelated, "keep");
+  await utimes(unrelated, new Date(0), new Date(0));
+  const restart = async (spillRetentionSec: number) => {
+    cfg.runtime.codemode.spillRetentionSec = spillRetentionSec;
+    const daemon = new OodaDaemon(cfg, { localOnly: true });
+    try { await daemon.start(); } finally { await daemon.stop(); }
+  };
+  await restart(0);
+  for (const path of paths) await access(path);
+  await restart(60);
+  for (const path of paths) await assert.rejects(access(path), { code: "ENOENT" });
+  assert.equal(await readFile(unrelated, "utf8"), "keep");
+});
 
 test("Pi rejects silent and keepalive-only streams, even during a late abort", { timeout: 10_000 }, async (t) => {
   for (const scenario of ["silent", "comment", "parsed", "late abort"] as const) await t.test(scenario, async (t) => {
@@ -1404,6 +1760,11 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   const nativeSteer = "Also report the source.";
   const duringWake = "Wake preparation correction.";
   const duringInit = "Pi session initialization correction.";
+  let effects = 0;
+  tools.register({
+    name: "apply_change", label: "Apply change", description: "Record a simulated change", parameters: { type: "object" },
+    async execute() { effects++; return { content: [{ type: "text", text: "changed" }] }; },
+  });
   let runId: string;
   let workerId: string;
   let step = 0;
@@ -1417,7 +1778,7 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
     const output = input.findLast(({ type }) => type === "function_call_output")?.output;
     const send = async (message: string) => {
       assert.deepEqual((await tools.execute("message_orchestrator", { runId, message }, ctx)).structuredContent,
-        { delivered: true, mode: "steered" });
+        { accepted: true, delivery: "queued", delivered: true, mode: "steered" });
     };
     switch (step++) {
       case 0:
@@ -1434,10 +1795,11 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
         assert.deepEqual(waited.parentMessages, beforeWait);
         for (const message of beforeWait) assert.ok(!userMessages.includes(message), "Pi must not replay corrections returned by wait");
         await send(nativeSteer);
-        return { name: "report_progress", args: { phase: "verify", summary: "Measuring" } };
+        return { name: "apply_change", args: {} };
       }
       case 3:
         assert.equal(userMessages.split(nativeSteer).length, 2);
+        assert.match(output ?? "", /Tool deferred for pending steering/);
         firstSteerConsumed();
         return { name: "subagents", args: { action: "wait", runIds: [workerId], checkInSec: 0 } };
       default:
@@ -1462,7 +1824,7 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   const sendBeforeAdmission = async (message: string) => {
     await spawnedIdReady;
     assert.deepEqual((await tools.execute("message_orchestrator", { runId, message }, ctx)).structuredContent,
-      { delivered: false, mode: "queued" });
+      { accepted: true, delivery: "queued", delivered: false, mode: "queued" });
   };
   engine.registerWakeContributor({ id: "wake-mailbox", lanes: ["subagent"], async contribute({ prompt }) {
     if (prompt.includes("Verify readings")) await sendBeforeAdmission(duringWake);
@@ -1484,15 +1846,66 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   await Promise.race([steerObserved, finished.then(() => { throw new Error(JSON.stringify(subagents.get(runId))); })]);
   releaseWorker();
   assert.equal((await finished)?.resultText, "Verified.");
+  assert.equal(effects, 0);
   assert.equal(subagents.get(runId)?.telemetry?.unconsumedParentMessages, undefined);
   assert.equal(postedWait?.wakeReason, "completed");
   assert.deepEqual(postedWait?.parentMessages, []);
+});
+
+test("sessions_send wakes a parked root Pi wait and the next provider request sees the correction once", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+  const parked = piGate();
+  const worker = piGate();
+  const correction = "Use the corrected measurement.";
+  const sessionKey = "pi:session-steer";
+  let nextInput: PiFixtureRequest["input"] | undefined;
+  tools.register({ name: "park_probe", label: "Park probe", description: "Signal that the parallel wait started", parameters: { type: "object" },
+    async execute() { parked.release(); return { content: [{ type: "text", text: "probe complete" }] }; } });
+  let step = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ model, input }) => {
+    if (model === "parked-worker") { await worker.done; return "Worker done"; }
+    if (++step === 1) return { name: "sessions_spawn", args: { task: "Remain active", profile: "worker", wakeOnComplete: false } };
+    if (step === 2) {
+      const result = input.findLast(({ type }) => type === "function_call_output");
+      const { runId } = JSON.parse(String(result?.output));
+      return { calls: [{ name: "subagents", args: { action: "wait", runIds: [runId], checkInSec: 0 } },
+        { name: "park_probe", args: {} }] };
+    }
+    nextInput = input;
+    return "Correction accepted";
+  }));
+  cfg.runtime.providers[cfg.runtime.provider].models.push({ id: "parked-worker" });
+  cfg.subagents.profiles.worker = { model: "parked-worker" };
+  await start();
+  const turn = engine.runTurn({ sessionKey, principal, prompt: "Wait for work" });
+  try {
+    await Promise.race([parked.done, turn.then(() => assert.fail("turn did not park"))]);
+    const target = db.getSessionByKey(sessionKey)!;
+    const sent = await tools.execute("sessions_send", { sessionId: target.sessionId, text: correction, mode: "steer" }, {
+      agentId: cfg.agent.id, sessionId: target.sessionId, sessionKey, conversationId: target.conversationId,
+      runId: "steering-source", toolCallId: "correction", lane: "api", principal, workspace: cfg.agent.workspace,
+    });
+    assert.deepEqual(sent.details, { sessionId: target.sessionId, status: "steered" }, JSON.stringify(sent.content));
+    const result = await Promise.race([turn, delay(2000, undefined, { ref: false }).then(() => assert.fail("parked wait did not wake"))]);
+    assert.equal(result.text, "Correction accepted");
+    const waited = nextInput?.find(({ output }) => typeof output === "string" && output.includes('"wakeReason"'));
+    const { wakeReason, parentMessages } = JSON.parse(String(waited?.output));
+    assert.deepEqual({ wakeReason, parentMessages }, { wakeReason: "parent_message", parentMessages: [correction] });
+    assert.equal(JSON.stringify(nextInput).split(correction).length - 1, 1);
+  } finally { worker.release(); await turn.catch(() => {}); }
 });
 
 test("Pi Mouth roles delegate without blocking and only the orchestrator completion replies in the originating thread", { timeout: 12000 }, async (t) => {
   for (const [mainRole, lane] of [["mouth", "cli"], ["mouth+recall", "user"]] as const) await t.test(mainRole, async (t) => {
     const { cfg, dir, engine, start, subagents, tools } = await fixture(t, "pi");
     cfg.runtime.mainRole = mainRole;
+    cfg.agent.systemPrompt = "Full execution bootstrap marker";
+    await writeFile(join(dir, "AGENTS.md"), "Heavy execution policy marker");
+    await writeFile(join(dir, "TOOLS.md"), "Heavy tool documentation marker");
+    await mkdir(join(dir, "nested"));
+    await writeFile(join(dir, "nested", "AGENTS.md"), "Nested execution policy marker");
+    cfg.agent.bootstrapFiles.push({ path: "nested/AGENTS.md" });
+    await writeFile(join(dir, "SOUL.md"), "Routing persona marker");
     cfg.runtime.codemode.mode = "only";
     cfg.runtime.codemode.maxWorkers = 1;
     cfg.runtime.mouthTools.push("lookup");
@@ -1529,6 +1942,12 @@ test("Pi Mouth roles delegate without blocking and only the orchestrator complet
     const abortTest = AbortSignal.timeout(6000);
     let parentSessionId: string | undefined;
     let wakeRequests = 0;
+    const retrieval: string[] = [];
+    const wakeKinds: Array<[string | undefined, boolean | undefined, string | undefined]> = [];
+    engine.registerWakeContributor({ id: "optional-recall", kind: "retrieval", lanes: [lane],
+      async contribute(ctx) { retrieval.push(ctx.cleanUserText ?? "missing"); return null; } });
+    engine.registerWakeContributor({ id: "unmarked-policy", lanes: [lane],
+      async contribute(ctx) { wakeKinds.push([ctx.internalWake, ctx.principal.isBot, ctx.cleanUserText]); return null; } });
     let originalSystem: unknown;
     let workerRanWhileWaiting = false;
     let releaseWorker!: () => void;
@@ -1541,7 +1960,8 @@ test("Pi Mouth roles delegate without blocking and only the orchestrator complet
       if (model === "mouth-model") {
         assert.deepEqual(declared, [...cfg.runtime.mouthTools, ...(mainRole === "mouth+recall" ? ["memory_search", "memory_get"] : [])].sort());
         assert.match(raw, /Mouth role/);
-        assert.doesNotMatch(raw, /Prefer codemode/);
+        assert.doesNotMatch(raw, /Prefer codemode|Full execution bootstrap marker|Heavy execution policy marker|Heavy tool documentation marker|Nested execution policy marker/);
+        assert.match(raw, /Routing persona marker/);
         const system = input.filter(({ role }) => role === "system" || role === "developer");
         assert.ok(system.length);
         originalSystem ??= system;
@@ -1561,6 +1981,9 @@ test("Pi Mouth roles delegate without blocking and only the orchestrator complet
       }
       if (model === "orchestrator-model") {
         assert.deepEqual(declared, ["codemode", "lookup", "sessions_spawn", "subagents"]);
+        const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
+        assert.ok(wait?.checkInSec);
+        assert.ok(!("timeoutMs" in wait));
         if (!output) return { name: "sessions_spawn", args: { task: "Return a receipt", profile: "worker" } };
         const data = JSON.parse(output);
         if (data.runId) return { name: "subagents", args: { action: "wait", runIds: [data.runId], checkInSec: 0 } };
@@ -1610,6 +2033,8 @@ test("Pi Mouth roles delegate without blocking and only the orchestrator complet
     while (!(deliveryText = await readFile(delivered, "utf8")).endsWith("\n")) await delay(5, undefined, { signal: abortTest });
     assert.equal(workerRanWhileWaiting, true, "worker codemode must finish while the orchestrator's direct wait is still parked");
     assert.equal(wakeRequests, 1);
+    assert.deepEqual(retrieval, ["Please delegate the work.", "Can you still respond?"]);
+    assert.deepEqual(wakeKinds.at(-1), ["child_completion", true, ""]);
     assert.deepEqual(deliveryText.trim().split("\n").map((line) => JSON.parse(line)), [
       { target: { channelId: "C-fixture", threadId: "1.23", accountId: "fixture-account" }, text: "Verified and complete." },
     ]);

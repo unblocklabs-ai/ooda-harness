@@ -427,15 +427,20 @@ test("standalone ask keeps Mouth alive through its child completion reply", { ti
   cfg.runtime.mainRole = "mouth";
   await writeFile(configPath, JSON.stringify(cfg));
   const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
-  assert.equal((await exec(process.execPath, input)).stdout, "Checking.\nVerified the receipt.\n");
+  const { stdout, stderr } = await exec(process.execPath, input);
+  assert.equal(stdout, "Checking.\nVerified the receipt.\n");
+  const timingLine = stderr.split("\n").find((line) => line.startsWith('{"kind":"wake_contributor"'));
+  assert.ok(timingLine);
+  const timing = JSON.parse(timingLine);
+  assert.ok(typeof timing.runId === "string" && timing.runId.length && timing.durationMs >= 0);
   const json: RunnerTurnResult = JSON.parse((await exec(process.execPath, [...input, "--json"])).stdout);
   assert.equal(json.text, "Verified the receipt.");
 });
 
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
   for (const name of ["OODA_CODEMODE_MODE", "OODA_CODEMODE_INLINE_BUDGET", "OODA_CODEMODE_MAX_WORKERS",
-    "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS",
-    "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "PI_CODEMODE_MAX_WORKERS"]) {
+    "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS", "OODA_CODEMODE_MAX_RESULT_CHARS", "OODA_MAX_RETAINED_IMAGES",
+    "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "OODA_CODEMODE_SPILL_RETENTION_SEC", "PI_CODEMODE_MAX_WORKERS"]) {
     const saved = process.env[name];
     t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
     delete process.env[name];
@@ -446,17 +451,23 @@ test("codemode config merges partial JSON and environment overrides without drop
   const read = () => loadConfig(configPath).config.runtime.codemode;
   const directTools = ["sessions_spawn", "subagents", "report_progress"];
   assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
-    defaultTimeoutMs: 0, maxTimeoutMs: 0, models: false, directTools });
-  await writeFile(configPath, JSON.stringify({ runtime: { codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, defaultTimeoutMs: 250, maxTimeoutMs: 500 } } }));
+    defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 12_000, spillRetentionSec: 86_400, models: false, directTools });
+  assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
+  await writeFile(configPath, JSON.stringify({ runtime: { maxRetainedImages: 3,
+    codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, defaultTimeoutMs: 250, maxTimeoutMs: 500,
+      maxResultChars: 900, spillRetentionSec: 60 } } }));
   assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000,
-    defaultTimeoutMs: 250, maxTimeoutMs: 500, models: false, directTools });
+    defaultTimeoutMs: 250, maxTimeoutMs: 500, maxResultChars: 900, spillRetentionSec: 60, models: false, directTools });
+  assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 3);
   Object.assign(process.env, {
     OODA_CODEMODE_MODE: "only", OODA_CODEMODE_INLINE_BUDGET: "160", OODA_CODEMODE_MAX_WORKERS: "8",
     OODA_CODEMODE_MAX_OUTPUT_TOKENS: "0", OODA_CODEMODE_MODELS: "true",
-    OODA_CODEMODE_DEFAULT_TIMEOUT_MS: "0",
+    OODA_CODEMODE_DEFAULT_TIMEOUT_MS: "0", OODA_CODEMODE_MAX_RESULT_CHARS: "0", OODA_MAX_RETAINED_IMAGES: "0",
+    OODA_CODEMODE_SPILL_RETENTION_SEC: "0",
   });
   assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0,
-    defaultTimeoutMs: 0, maxTimeoutMs: 500, models: true, directTools });
+    defaultTimeoutMs: 0, maxTimeoutMs: 500, maxResultChars: 0, spillRetentionSec: 0, models: true, directTools });
+  assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 0);
   process.env.PI_CODEMODE_MAX_WORKERS = "0";
   assert.equal(read().maxWorkers, 0);
   process.env.OODA_CODEMODE_MODELS = "maybe";
@@ -1617,7 +1628,8 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   assert.equal(first.noReply, true);
   assert.match(first.text, /Checking the result/);
   assert.ok(queued);
-  assert.equal(queued.seq, 2);
+  const call = daemon.transcripts.readActiveBranch(first.sessionId)?.events.find(({ kind }) => kind === "tool_call");
+  assert.ok(call && queued.seq !== undefined && call.seq < queued.seq, "the completed call precedes ingress received inside the tool");
   assert.ok(first.nativeHandleId);
   assert.equal(daemon.db.getBackendHandle(first.sessionId, "pi"), null);
   const second = await daemon.engine.dispatchTurn({ sessionId: first.sessionId, sessionKey,
@@ -1647,11 +1659,14 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   await pi("Continue C");
   assert.doesNotMatch(JSON.stringify(requests[3]), /foreign-result|Untrusted tool-result excerpts/);
   const previous = daemon.db.loadPiSession(first.sessionId);
+  assert.ok(previous);
   await pi("Situated probe", "situated");
-  assert.deepEqual(daemon.db.loadPiSession(first.sessionId), previous);
+  assert.equal(daemon.db.loadPiSession(first.sessionId)?.activeLeafId, previous.activeLeafId);
   assert.equal(daemon.db.getBackendHandle(first.sessionId, "pi"), null);
   await pi("Fresh append root");
-  assert.notDeepEqual(daemon.db.loadPiSession(first.sessionId)?.entries.slice(0, previous?.entries.length), previous?.entries);
+  const fresh = daemon.db.loadPiSession(first.sessionId);
+  assert.notEqual(fresh?.activeLeafId, previous.activeLeafId);
+  assert.deepEqual(fresh?.entries.slice(0, previous.entries.length), previous.entries, "fresh frames must preserve audit bytes");
 });
 
 test("an incompatible manifest is rejected before loading its entry", async (t) => {

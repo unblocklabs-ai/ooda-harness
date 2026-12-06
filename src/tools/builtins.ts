@@ -1,6 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { expandHome } from "../config.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
@@ -340,16 +341,35 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
     description: "List or search installed SKILL.md files across configured skill directories.",
     parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
-      const q = String(params.query ?? "").toLowerCase().trim();
-      const all = Array.from(skillFiles(), ({ name, file, resolved }) => {
-        const head = fs.readFileSync(resolved, "utf8").slice(0, 1200);
-        return { name, file, description: head.match(/^description:\s*(.+)$/m)?.[1].trim() ?? "" };
+      const tokenize = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+      const tokens = [...new Set(tokenize(String(params.query ?? "")))];
+      const ranked = Array.from(skillFiles(), ({ name, file, resolved }) => {
+        const source = fs.readFileSync(resolved, "utf8");
+        let body = source;
+        let description = "";
+        try {
+          const parsed = parseFrontmatter(source);
+          body = parsed.body;
+          if (typeof parsed.frontmatter.description === "string") description = parsed.frontmatter.description.trim();
+          else if (!source.startsWith("---")) description = source.match(/^description:[ \t]*(.+)$/m)?.[1].trim() ?? "";
+        } catch { /* A malformed skill should not prevent discovery of other skills. */ }
+        if (!tokens.length) return { summary: { name, description }, coverage: 0, specificity: 0 };
+        const fields = [name, description, body]
+          .map((field) => new Set(tokenize(field)));
+        let coverage = 0;
+        let specificity = 0;
+        for (const token of tokens) {
+          const index = fields.findIndex((words) => words.has(token) || [...words].some((word) => word.startsWith(token)));
+          if (index === -1) continue;
+          coverage++;
+          specificity += fields.length - index;
+        }
+        return { summary: { name, file, description }, coverage, specificity };
       });
-      const filtered = q
-        ? all.filter((s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q))
-        : all;
+      const filtered = tokens.length ? ranked.filter(({ coverage }) => coverage > 0)
+        .sort((a, b) => b.coverage - a.coverage || b.specificity - a.specificity) : ranked;
       return {
-        content: [{ type: "text", text: JSON.stringify(filtered, null, 2) }],
+        content: [{ type: "text", text: JSON.stringify(filtered.map(({ summary }) => summary)) }],
       };
     },
   };

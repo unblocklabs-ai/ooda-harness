@@ -11,6 +11,7 @@
     "responder": null,
     "contextStrategy": "append",
     "streamIdleTimeoutSec": 600,
+    "maxRetainedImages": 2,
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
     "codemode": {
@@ -18,6 +19,8 @@
       "inlineBudget": 3000,
       "maxWorkers": 4,
       "maxOutputTokens": 10000,
+      "maxResultChars": 12000,
+      "spillRetentionSec": 86400,
       "models": false,
       "directTools": ["sessions_spawn", "subagents", "report_progress"]
     }

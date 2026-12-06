@@ -27,6 +27,7 @@ type TurnOverrides = {
   timeoutSec?: number;
   parentMailbox?: TurnCommitRequest["parentMailbox"];
   bootstrapFiles?: ProfileBootstrapFile[];
+  internalWake?: WakeContext["internalWake"];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent" | "cleanUserText"> & TurnOverrides & {
@@ -34,8 +35,6 @@ export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   expectedSessionId?: string;
   jobId?: string;
 };
-
-const mouthDirective = "Mouth role: Answer conversational or memory questions directly. Delegate work, research, coding, and file, shell, browser, or API tasks to spawn_orchestrator({ objective, context, label?, constraints? }); acknowledge immediately without waiting. Use orchestrator_status for progress, message_orchestrator for corrections or follow-ups, and terminate_orchestrator to cancel. Use resolve_orchestrator to clear failed or interrupted runs that no longer need to run.";
 
 type ActiveRun = {
   runner: OodaRunner;
@@ -48,6 +47,8 @@ type ActiveRun = {
 };
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
+  const started = performance.now();
+  let outcome = "empty";
   const deadlineMs = contributor.deadlineMs ?? 1_500;
   const controller = new AbortController();
   const signal = ctx.signal ? AbortSignal.any([controller.signal, ctx.signal]) : controller.signal;
@@ -60,7 +61,7 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
       else signal.addEventListener("abort", cancel, { once: true });
       if (deadlineMs > 0) stopTimeout = startTimer(deadlineMs, () => controller.abort());
     });
-    return await Promise.race([
+    const result = await Promise.race([
       cancelled,
       Promise.resolve().then(() => signal.aborted ? null : contributor.contribute({
         ...ctx, deadlineMs, signal, principal: { ...ctx.principal },
@@ -69,12 +70,17 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
         allowedToolNames: ctx.allowedToolNames && [...ctx.allowedToolNames],
       })),
     ]);
+    outcome = ctx.signal?.aborted ? "aborted" : controller.signal.aborted ? "deadline" : result ? "contributed" : "empty";
+    return result;
   } catch (err) {
+    outcome = "error";
     console.warn(`[wake:${contributor.id}]`, err);
     return null;
   } finally {
     stopTimeout?.();
     if (cancel) signal.removeEventListener("abort", cancel);
+    process.stderr.write(JSON.stringify({ kind: "wake_contributor", runId: ctx.runId, contributorId: contributor.id,
+      internalWake: ctx.internalWake, outcome, durationMs: Math.round(performance.now() - started) }) + "\n");
   }
 }
 
@@ -84,6 +90,7 @@ export class OodaEngine {
   private readonly contributors = new Map<string, WakeContributor>();
   private readonly observers = new Map<string, ObservationSink>();
   private readonly active = new Map<string, ActiveRun>();
+  private readonly parkedSteering = new Map<string, Set<(correction?: string) => boolean>>();
   private readonly activeByRunId = new Map<string, ActiveRun>();
   private readonly pending = new Set<Promise<RunnerTurnResult>>();
   private readonly cfg: OodaConfig;
@@ -306,21 +313,24 @@ export class OodaEngine {
       const handle = candidate?.nativeHandleId && candidate.rewriteGeneration === snapshot.rewriteGeneration
         && candidate.coveredThroughSeq < ingressSeq ? candidate : null;
       const recentEvents = snapshot.events;
+      const internalWake = ingress.payload.internalWake === "child_completion" || ingress.payload.internalWake === "orchestrator_reminder"
+        ? ingress.payload.internalWake : undefined;
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt, principal, recentEvents, deadlineMs: 0, signal,
-        ingressEventId: ingress.eventId, cleanUserText: input.cleanUserText ?? (ingress.visibility.isSynthetic ? ""
-          : ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "")),
+        ingressEventId: ingress.eventId, internalWake,
+        cleanUserText: internalWake || ingress.visibility.isSynthetic ? ""
+          : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : ""),
         allowedToolNames, originPrincipal: input.originPrincipal,
       };
       const contributions = await Promise.all([...this.contributors.values()]
-        .filter((item) => !item.lanes || item.lanes.includes(lane)).map((item) => wake(item, wakeContext)));
+        .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
+        .map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
       const systemPrompt = [
-        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles),
+        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles, mouth ? "mouth" : "full"),
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
-        mouth ? cfg.runtime.mouthPrompt ?? mouthDirective : undefined,
       ].filter(Boolean).join("\n\n");
       signal.throwIfAborted();
       const req: TurnCommitRequest = {
@@ -338,6 +348,7 @@ export class OodaEngine {
         ...request,
         commitContext: {
           rewriteGeneration: snapshot.rewriteGeneration, ingressEventId: ingress.eventId,
+          branchLeafEventId: session.activeLeafEventId,
           representedEventIds: recentEvents.filter((event) => event.seq > (request.coveredThroughSeq ?? 0) &&
             (event.kind === "user" || event.kind === "assistant") && typeof event.payload.text === "string")
             .map((event) => event.eventId),
@@ -434,9 +445,29 @@ export class OodaEngine {
     return this.active.has(sessionId);
   }
 
+  onParkedSteer(sessionId: string, wake: (correction?: string) => boolean): () => void {
+    let waiters = this.parkedSteering.get(sessionId);
+    if (!waiters) this.parkedSteering.set(sessionId, waiters = new Set());
+    const registered = waiters;
+    registered.add(wake);
+    return () => {
+      registered.delete(wake);
+      if (!registered.size) this.parkedSteering.delete(sessionId);
+    };
+  }
+
   async steer(sessionId: string, text: string, mailbox?: MailboxSteer): Promise<boolean> {
-    const runner = this.active.get(sessionId)?.runner;
-    if (!runner) return false;
+    const active = this.active.get(sessionId);
+    if (!active || active.context.signal?.aborted) return false;
+    const { runner } = active;
+    if (!mailbox) {
+      // Wake parallel waits, but only the first live waiter owns the correction.
+      let claimed = false;
+      for (const wake of [...this.parkedSteering.get(sessionId) ?? []]) {
+        if (wake(claimed ? undefined : text)) claimed = true;
+      }
+      if (claimed) return true;
+    }
     if (mailbox && runner.steerMailbox) {
       return runner.steerMailbox(sessionId, mailbox);
     }

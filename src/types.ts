@@ -8,6 +8,7 @@ export interface CodemodeConfig {
   inlineBudget: number; // 0 = unlimited
   maxWorkers: number; // 0 = Pi default
   maxOutputTokens: number; // 0 = unlimited
+  maxResultChars?: number; // 0 = do not compact script output
   defaultTimeoutMs?: number; // 0 = no script deadline
   maxTimeoutMs?: number; // 0 = unlimited
   models: boolean;
@@ -199,11 +200,12 @@ export interface OodaConfig {
     contextStrategy: ContextStrategy;
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
+    maxRetainedImages: number; // 0 = unlimited
     timeoutSec: number; // 0 = unlimited
     streamIdleTimeoutSec: number; // 0 = off
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
-    codemode: CodemodeConfig;
+    codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely
     providers: Record<string, CustomProviderConfig>;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;

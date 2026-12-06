@@ -213,22 +213,24 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
 test("wait check-in reports live telemetry and a parent correction wakes a parked orchestrator exactly once", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.maxConcurrent = 1;
+  f.cfg.subagents.defaultWaitCheckInSec = 0.03;
   const workerReady = gate();
   const workerRelease = gate();
   const parked = gate();
   const checkedIn = gate();
   const afterMessage = gate();
   const finish = gate();
-  const progress: string[] = [];
+  const progress: Array<[string | undefined, string | undefined, string | undefined]> = [];
   const waitResults: Array<Record<string, unknown>> = [];
   f.bus.on("child.lifecycle", (event) => {
-    if (event.type === "progress" && event.statusText) progress.push(event.statusText);
+    if (event.type === "progress") progress.push([event.activityKind, event.toolName, event.statusText]);
   });
   const call = (req: TurnRequest, name: string, args: Record<string, unknown>) => f.engine.executeTool(name, args, req);
   f.setResponse(async (req) => {
     if (req.prompt === "measure worker") {
+      req.onEvent?.({ type: "status", text: "[runner] Waiting for input" });
       await call(req, "report_progress", { phase: "observe", summary: "Receipt pending" });
-      req.onEvent?.({ type: "tool_start", toolName: "read", toolCallId: "read-fixture", args: {} });
+      req.onEvent?.({ type: "tool_start", toolName: "read", toolCallId: "read-fixture", args: { path: "not for the status bus" } });
       workerReady.release();
       await workerRelease.done;
       return { text: "measured" };
@@ -241,8 +243,9 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
       waitResults.push(structuredContent);
     };
     await wait({ checkInSec: 0.08 });
+    await wait({});
     checkedIn.release();
-    const pending = wait({ checkInSec: 0 });
+    const pending = wait({ checkInSec: 0, timeoutMs: 0 });
     parked.release();
     await pending;
     afterMessage.release();
@@ -258,7 +261,11 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
   await parked.done;
   const [status] = f.subagents.getStatus(f.parent.sessionId, runId);
   assert.deepEqual([status.phase, status.progressNote], ["orient", "Measuring"]);
-  assert.deepEqual(progress.sort(), ["[observe] Receipt pending", "[orient] Measuring"]);
+  assert.ok(progress.some(([kind, tool, status]) => kind === "tool_start" && tool === "read" && status === undefined));
+  assert.deepEqual(progress.find(([, , status]) => status === "[runner] Waiting for input"),
+    ["routine", undefined, "[runner] Waiting for input"]);
+  assert.deepEqual(progress.filter(([kind]) => kind === "milestone").map(([, , status]) => status).sort(),
+    ["[observe] Receipt pending", "[orient] Measuring"]);
   assert.equal(waitResults[0].wakeReason, "check_in");
   assert.deepEqual(waitResults[0].completed, []);
   const [checkIn] = waitResults[0].stillRunning as typeof status.workers;
@@ -267,24 +274,26 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
   const outsider = await f.registry.execute("message_orchestrator", { runId, message: "ignored" }, { ...f.ctx, sessionId: "outsider" });
   assert.equal(outsider.isError, true);
   assert.deepEqual((await f.call("message_orchestrator", { runId, message: "Use metric units." })).structuredContent,
-    { delivered: true, mode: "woke_wait" });
+    { accepted: true, delivery: "immediate", delivered: true, mode: "woke_wait" });
   await afterMessage.done;
-  assert.equal(waitResults[1].wakeReason, "parent_message");
-  assert.deepEqual(waitResults[1].parentMessages, ["Use metric units."]);
-  assert.equal(waitResults[1].interruptedByParent, true);
+  assert.equal(waitResults[1].wakeReason, "check_in");
+  assert.equal(waitResults[2].wakeReason, "parent_message");
+  assert.deepEqual(waitResults[2].parentMessages, ["Use metric units."]);
+  assert.equal(waitResults[2].interruptedByParent, true);
   assert.equal(f.steering.length, 0);
   assert.equal((await f.call("message_orchestrator", { runId, message: "Steer once" })).structuredContent?.mode, "steered");
   f.setSteering(false);
   for (const message of ["Queue this", "Queue that"]) {
-    assert.deepEqual((await f.call("message_orchestrator", { runId, message })).structuredContent, { delivered: false, mode: "queued" });
+    assert.deepEqual((await f.call("message_orchestrator", { runId, message })).structuredContent,
+      { accepted: true, delivery: "queued", delivered: false, mode: "queued" });
   }
   assert.deepEqual(f.steering.map(([, text]) => text), ["Steer once", "Queue this", "Queue this\n\nQueue that"]);
   finish.release();
   await nextTick();
   workerRelease.release();
   assert.equal((await rootWait)?.resultText, "verified");
-  assert.deepEqual(waitResults[2].parentMessages, ["Queue this", "Queue that"]);
-  assert.equal(waitResults[3].wakeReason, "any");
+  assert.deepEqual(waitResults[3].parentMessages, ["Queue this", "Queue that"]);
+  assert.equal(waitResults[4].wakeReason, "any");
 });
 
 test("terminating an orchestrator aborts active workers, kills queued workers, and never wakes the Mouth", { timeout: 5000 }, async (t) => {
@@ -1310,9 +1319,9 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   assert.equal(active.details?.running, true);
   assert.equal(active.details?.model, "child-model");
   assert.deepEqual((await f.call("subagents", { action: "steer", runId: queuedId, text: "Keep this correction" })).structuredContent,
-    { steered: false, delivered: false, mode: "queued" });
+    { steered: false, accepted: true, delivery: "queued", delivered: false, mode: "queued" });
   assert.deepEqual((await f.call("subagents", { action: "steer", runId: second.details?.runId, text: "Apply this before starting" })).structuredContent,
-    { steered: false, delivered: false, mode: "queued" });
+    { steered: false, accepted: true, delivery: "queued", delivered: false, mode: "queued" });
   assert.equal((await f.call("subagents", { action: "steer", runId, text: "Focus" })).details?.steered, true);
   assert.equal((await f.call("sessions_send", { sessionId: childSessionId, text: "Narrow it", mode: "steer" })).details?.status, "steered");
   assert.deepEqual(f.steering, [[childSessionId, "Focus"], [childSessionId, "Narrow it"]]);

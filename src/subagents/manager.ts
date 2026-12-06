@@ -11,7 +11,7 @@ import { LedgerCoordinator, type Deliver } from "./ledger-coordinator.ts";
 const orchestratorPrompt = `You are the OODA Loop Orchestrator. Own the objective end to end.
 Observe: Gather ground truth about the workspace, current state, and constraints with codemode or a scout worker.
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
-Decide: Handle trivial one-step tasks with codemode (or direct tools if off). For independent slices, spawn parallel sessions_spawn workers with profile: "worker" and wakeOnComplete: false. Park this turn with a DIRECT subagents({ action: "wait", runIds, checkInSec }) call, never from inside codemode.
+Decide: Handle trivial one-step tasks with codemode (or direct tools if off). For independent slices, spawn parallel sessions_spawn workers with profile: "worker" and wakeOnComplete: false. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
 Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise, evidence-backed final report; name anything you could not verify.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
@@ -35,6 +35,7 @@ interface SpawnInput {
 interface ChildWork {
   child: ChildRunRecord;
   turn: DispatchTurnInput & Required<Pick<DispatchTurnInput, "parentMailbox">>;
+  mailboxRevision: number;
   parentPrincipal: Principal;
   telemetry: ChildRunTelemetry;
   termination?: Termination;
@@ -178,6 +179,7 @@ export class SubagentManager {
       parentSessionId: input.parentSessionId, title: label, principal, signal: abort.signal,
       originPrincipal,
       parentMailbox: {
+        revision: () => work.mailboxRevision,
         peek: () => [...work.inbox],
         acknowledge: (messages) => {
           const consumed = new Set(messages);
@@ -197,7 +199,7 @@ export class SubagentManager {
     void done.catch((err: unknown) => console.error(`[subagent] ${runId}:`, err));
     const work: ChildWork = {
       child, turn, parentPrincipal: { ...input.principal }, telemetry,
-      abort, done, resolve, reject, inbox: [], pendingParentSteer: false, waitWakers: new Set(),
+      abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(),
     };
     this.db.upsertChildRun(child);
     this.work.set(runId, work);
@@ -280,7 +282,8 @@ export class SubagentManager {
     const child = this.get(runId);
     if (!child || !this.work.has(runId)) return child;
     await this.waitMany({
-      requesterSessionId: requesterSessionId ?? child.parentSessionId, runIds: [runId], checkInSec: 0, timeoutMs, signal,
+      requesterSessionId: requesterSessionId ?? child.parentSessionId, runIds: [runId],
+      checkInSec: timeoutMs === undefined ? 0 : undefined, timeoutMs, signal,
       observer: requesterSessionId === undefined,
     });
     return this.get(runId);
@@ -291,11 +294,12 @@ export class SubagentManager {
       : this.listStatus(requesterSessionId);
     const initiallyRunning = new Set(targets.filter((child) => child.status === "running").map((child) => child.runId));
     const requester = observer ? undefined : this.bySession.get(requesterSessionId);
-    const delay = timeoutMs ?? (checkInSec ?? this.cfg.subagents.defaultWaitCheckInSec) * 1000;
-    if (!isDuration(delay) || (timeoutMs !== undefined && !Number.isSafeInteger(timeoutMs))) {
+    const legacyTimeout = checkInSec === undefined ? timeoutMs : undefined;
+    const delay = legacyTimeout ?? (checkInSec ?? this.cfg.subagents.defaultWaitCheckInSec) * 1000;
+    if (!isDuration(delay) || (legacyTimeout !== undefined && !Number.isSafeInteger(legacyTimeout))) {
       throw new Error("Wait timing must be non-negative and finite; timeoutMs must be an integer");
     }
-    const read = (trigger?: "check_in" | "aborted" | "parent_message"): WaitResult | undefined => {
+    const read = (trigger?: "check_in" | "aborted" | "parent_message", correction?: string): WaitResult | undefined => {
       const now = Date.now();
       const completed: WaitResult["completed"] = [];
       const stillRunning: WaitResult["stillRunning"] = [];
@@ -305,6 +309,7 @@ export class SubagentManager {
       }
       const aborted = trigger === "aborted" || signal?.aborted || requester?.abort.signal.aborted;
       const parentMessages = !aborted && requester ? this.takeInbox(requester) : [];
+      if (!aborted && correction !== undefined) parentMessages.push(correction);
       const parentSteered = !aborted && requester?.pendingParentSteer;
       if (parentSteered && requester) requester.pendingParentSteer = false;
       const wakeReason = aborted ? "aborted"
@@ -317,20 +322,22 @@ export class SubagentManager {
       return { wakeReason, interruptedByParent: wakeReason === "parent_message", parentMessages, completed, stillRunning };
     };
     // Explicit zero milliseconds is the legacy nonblocking status poll.
-    const immediate = read(timeoutMs === 0 ? "check_in" : undefined);
+    const immediate = read(legacyTimeout === 0 ? "check_in" : undefined);
     if (immediate) return immediate;
     const parked = new Promise<WaitResult>((resolve, reject) => {
-      const notify = (trigger?: "check_in" | "aborted" | "parent_message") => {
+      const notify = (trigger?: "check_in" | "aborted" | "parent_message", correction?: string): boolean => {
         try {
-          const result = read(trigger);
+          const result = read(trigger, correction);
           if (result) {
             cleanup();
             resolve(result);
+            return result.wakeReason === "parent_message";
           }
         } catch (err) {
           cleanup();
           reject(err);
         }
+        return false;
       };
       const wake = (parentMessage?: true) => notify(parentMessage ? "parent_message" : undefined);
       const abort = () => notify("aborted");
@@ -348,8 +355,11 @@ export class SubagentManager {
         return [{ runId, waiters }];
       });
       const stopTimer = delay > 0 ? startTimer(delay, () => notify("check_in")) : undefined;
+      const stopSteering = observer ? undefined : this.engine.onParkedSteer(requesterSessionId,
+        (correction) => notify("parent_message", correction));
       const cleanup = () => {
         stopTimer?.();
+        stopSteering?.();
         requester?.waitWakers.delete(wake);
         signal?.removeEventListener("abort", abort);
         requester?.abort.signal.removeEventListener("abort", abort);
@@ -371,6 +381,7 @@ export class SubagentManager {
   }
 
   async message(runId: string, text: string, parentSessionId?: string): Promise<{
+    accepted: true; delivery: "queued" | "immediate";
     delivered: boolean; mode: "woke_wait" | "steered" | "queued";
   }> {
     const work = this.work.get(runId);
@@ -381,13 +392,16 @@ export class SubagentManager {
     if (!text.trim()) throw new Error("message is required");
     const entry: ChildWork["inbox"][number] = { text };
     work.inbox.push(entry);
-    if (this.pending.has(work)) return { delivered: false, mode: "queued" };
+    work.mailboxRevision++;
+    const queued = { accepted: true, delivery: "queued", delivered: false, mode: "queued" } as const;
+    const woke = { accepted: true, delivery: "immediate", delivered: true, mode: "woke_wait" } as const;
+    if (this.pending.has(work)) return queued;
     const wakeWait = (parentMessage?: true) => {
       for (const wake of [...work.waitWakers]) wake(parentMessage);
     };
     if (work.waitWakers.size) {
       wakeWait(true);
-      return { delivered: true, mode: "woke_wait" };
+      return work.inbox.includes(entry) ? queued : woke;
     }
     const mailbox: MailboxSteer = {
       peek: work.turn.parentMailbox.peek,
@@ -422,9 +436,10 @@ export class SubagentManager {
     const steered = await this.engine.steer(work.child.childSessionId, text, mailbox).catch(() => false);
     if (steered) {
       work.telemetry.lastActivityAt = Date.now();
-      return { delivered: true, mode: "steered" };
+      // Keep the legacy acknowledgement; "delivery" describes consumption, not runner acceptance.
+      return { ...queued, delivered: true, mode: "steered" };
     }
-    return work.inbox.includes(entry) ? { delivered: false, mode: "queued" } : { delivered: true, mode: "woke_wait" };
+    return work.inbox.includes(entry) ? queued : woke;
   }
 
   private takeInbox(work: ChildWork): string[] {
@@ -598,18 +613,20 @@ export class SubagentManager {
     if (!phase.trim() || !summary.trim()) throw new Error("phase and summary are required");
     Object.assign(work.telemetry, { phase, progressNote: summary, lastActivityAt: Date.now() });
     this.db.upsertChildRun({ ...work.child, telemetry: work.telemetry });
-    this.progress(work, { type: "status", text: `[${phase}] ${summary}` });
+    this.progress(work, { type: "status", text: `[${phase}] ${summary}` }, "milestone");
   }
 
-  private progress(work: ChildWork, event: TurnEvent): void {
+  private progress(work: ChildWork, event: TurnEvent, statusKind: "routine" | "milestone" = "routine"): void {
     const { runId, childSessionId, parentSessionId, label } = work.child;
     const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label };
     work.telemetry.lastActivityAt = Date.now();
     if (event.type === "tool_start" || event.type === "tool_end") work.telemetry.lastTool = event.toolName;
-    if (event.type === "tool_end") {
-      this.bus.emit("child.lifecycle", { ...ids, toolName: event.toolName, isError: event.isError, durationMs: event.durationMs });
+    if (event.type === "tool_start") {
+      this.bus.emit("child.lifecycle", { ...ids, activityKind: "tool_start", toolName: event.toolName });
+    } else if (event.type === "tool_end") {
+      this.bus.emit("child.lifecycle", { ...ids, activityKind: "tool_end", toolName: event.toolName, isError: event.isError, durationMs: event.durationMs });
     } else if (event.type === "status") {
-      this.bus.emit("child.lifecycle", { ...ids, statusText: event.text });
+      this.bus.emit("child.lifecycle", { ...ids, activityKind: statusKind, statusText: event.text });
     }
   }
 }

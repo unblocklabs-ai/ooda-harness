@@ -16,6 +16,8 @@ export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type
 
 export const mouthLifecycleTools = ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"] as const;
 export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress"] as const;
+export const defaultCodemodeSpillRetentionSec = 86_400;
+export const defaultCodemodeMaxResultChars = 12_000;
 
 export function expandHome(input: string): string {
   if (!input) return input;
@@ -110,12 +112,14 @@ export function defaultConfig(): OodaConfig {
       responder: null,
       contextStrategy: "append",
       recentEventLimit: 40,
+      maxRetainedImages: 2,
       timeoutSec: 0,
       streamIdleTimeoutSec: 600,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
-        defaultTimeoutMs: 0, maxTimeoutMs: 0,
+        defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: defaultCodemodeMaxResultChars,
+        spillRetentionSec: defaultCodemodeSpillRetentionSec,
         directTools: [...codemodeDirectTools] },
       providers: {
         "codex-lb": {
@@ -327,6 +331,7 @@ const codemodeSchema = Type.Object({
   mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
   defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
+  maxResultChars: Type.Optional(nonnegativeInt),
   models: Type.Boolean(), directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 const profileBootstrapFileSchema = Type.Union([
@@ -362,6 +367,7 @@ const reloadableSchemas = {
       api: Type.Optional(contextStrategy), cli: Type.Optional(contextStrategy),
     }, { additionalProperties: false })),
     recentEventLimit: Type.Integer({ minimum: 0 }),
+    maxRetainedImages: nonnegativeInt,
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
     mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
@@ -371,7 +377,7 @@ const reloadableSchemas = {
     foreignContext: Type.Object({
       maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
     }),
-    codemode: codemodeSchema,
+    codemode: Type.Object({ ...codemodeSchema.properties, spillRetentionSec: Type.Optional(seconds) }, { additionalProperties: false }),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: Type.Union(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"].map((api) => Type.Literal(api))),
@@ -499,6 +505,7 @@ function applyEnv(config: OodaConfig): void {
       mouthPrompt: env.OODA_MOUTH_PROMPT,
       recallTools: toolListEnv(env.OODA_RECALL_TOOLS),
       streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
+      maxRetainedImages: numberEnv(env.OODA_MAX_RETAINED_IMAGES),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
       foreignContext: {
         maxChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_CHARS),
@@ -510,6 +517,8 @@ function applyEnv(config: OodaConfig): void {
         inlineBudget: numberEnv(env.OODA_CODEMODE_INLINE_BUDGET),
         maxWorkers: numberEnv(piWorkersOverride() ?? env.OODA_CODEMODE_MAX_WORKERS),
         maxOutputTokens: numberEnv(env.OODA_CODEMODE_MAX_OUTPUT_TOKENS),
+        maxResultChars: numberEnv(env.OODA_CODEMODE_MAX_RESULT_CHARS),
+        spillRetentionSec: numberEnv(env.OODA_CODEMODE_SPILL_RETENTION_SEC),
         defaultTimeoutMs: numberEnv(env.OODA_CODEMODE_DEFAULT_TIMEOUT_MS),
         maxTimeoutMs: numberEnv(env.OODA_CODEMODE_MAX_TIMEOUT_MS),
         directTools: toolListEnv(env.OODA_CODEMODE_DIRECT_TOOLS),
