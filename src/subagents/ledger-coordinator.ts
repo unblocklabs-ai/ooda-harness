@@ -60,8 +60,10 @@ export class LedgerCoordinator {
   }
 
   async sweep(runIds?: readonly string[], includeInterrupted = true): Promise<SweepResult> {
-    const { cfg, db, liveRuns, preview } = this.options;
+    const { cfg, db, engine, liveRuns, preview } = this.options;
     if (this.abort.signal.aborted || !cfg.subagents.ledger.enabled) return { notifiedRuns: 0, entries: [] };
+    try { engine.checkAdmission(); }
+    catch { return { notifiedRuns: 0, entries: [] }; }
     const now = Date.now();
     const { staleRunningSec, remindCooldownSec, maxRemindersPerRun } = cfg.subagents.ledger;
     const excludedRunIds = [...this.wakeups.values()].flatMap((wake) => wake.runIds);
@@ -105,17 +107,24 @@ export class LedgerCoordinator {
     return { notifiedRuns: entries.length, entries };
   }
 
-  scheduleCompletion(child: ChildRunRecord, principal: Principal): void {
+  scheduleCompletion(child: ChildRunRecord, principal: Principal, childTurnRunId?: string): void {
     const { label, runId, status, resultText, error } = child;
     const notice = `Internal child completion:\n${JSON.stringify({
       label, runId, status, resultText, error, unconsumedParentMessages: child.telemetry?.unconsumedParentMessages,
     })}`;
     const prompt = [this.options.cfg.subagents.wakePrompt ?? wakePrompt, notice].filter(Boolean).join("\n\n");
     const wake = this.runParentWake(child, "child_completion", prompt, "Background agent finished", principal).then((result) => {
-      if (result?.delivered && isLedgerOrchestrator(child)) this.options.db.markChildWakeDelivered(runId);
+      if (!result || !isLedgerOrchestrator(child)) return;
+      const { medium, channelId, threadId, accountId } = child;
+      const deliveredDirectly = result.silent && child.status === "completed" && childTurnRunId && medium && channelId
+        && this.options.db.hasCommittedOutboundIntent(child.childSessionId, childTurnRunId, medium,
+          { channelId, threadId, accountId: accountId ?? principal.accountId });
+      if (result.delivered || deliveredDirectly) this.options.db.markChildWakeDelivered(runId);
     }).catch((err: unknown) => console.error(`[child wake] ${runId}:`, err));
     this.track(wake, child.parentSessionId, [runId]);
   }
+
+  get pendingWakeCount(): number { return this.wakeups.size; }
 
   private track<T>(wake: Promise<T>, parentSessionId: string, runIds: readonly string[]): Promise<T> {
     this.wakeups.set(wake, { parentSessionId, runIds });
@@ -153,7 +162,7 @@ export class LedgerCoordinator {
       originPrincipal: options?.originPrincipal ?? child.telemetry?.originPrincipal,
     });
     if (this.abort.signal.aborted || result.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId) return;
-    if (!sendReply || result.noReply || !result.text.trim()) return { delivered: false };
+    if (!sendReply || result.noReply || !result.text.trim()) return { delivered: false, silent: result.noReply === true };
     if (principal.medium === "cli" && onCliWake) {
       await onCliWake(result);
       return { delivered: true };

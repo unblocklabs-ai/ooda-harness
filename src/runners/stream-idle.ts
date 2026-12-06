@@ -11,13 +11,13 @@ export class StreamIdleError extends Error {
 }
 
 export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: StreamIdleError) => void) {
-  let holdDepth = 0;
+  const activeTools = new Set<string>();
   let stopped = false;
   let cancel: (() => void) | undefined;
 
   function arm(extraMs = 0): void {
-    cancel?.();
-    if (stopped || holdDepth || !(timeoutSec > 0)) return;
+    pause();
+    if (stopped || activeTools.size || !(timeoutSec > 0)) return;
     const duration = Math.min(Number.MAX_SAFE_INTEGER, timeoutSec * 1000 + Math.max(0, extraMs));
     cancel = startTimer(duration, () => {
       stop();
@@ -45,20 +45,17 @@ export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: Stre
       // delay. A stuck summary still expires; zero disables both watchdogs.
       arm(timeoutSec * 4000 + delayMs);
     },
-    hold(): void {
+    toolStarted(id: string): void {
       if (stopped) return;
-      if (holdDepth++ === 0) {
-        cancel?.();
-        cancel = undefined;
-      }
+      if (activeTools.size === 0) pause();
+      activeTools.add(id);
     },
-    release(): void {
-      if (stopped || holdDepth === 0) return;
-      if (--holdDepth === 0) arm();
+    toolEnded(id: string): void {
+      if (activeTools.delete(id) && !activeTools.size) arm();
     },
-    resetHold(): void {
-      if (holdDepth === 0) return;
-      holdDepth = 0;
+    resetTools(): void {
+      if (!activeTools.size) return;
+      activeTools.clear();
       arm();
     },
     pause,

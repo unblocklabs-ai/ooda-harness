@@ -9,6 +9,7 @@ import { Type } from "typebox";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers } from "../config.ts";
+import { isInternalWake } from "../core/engine.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -207,7 +208,7 @@ export class PiRunner implements OodaRunner {
       const situated = req.contextStrategy === "situated";
       const resume = !situated && !!req.nativeHandleId;
       // Fresh frames reserve prior entry IDs without reading older image bytes.
-      const saved = this.db.loadPiSession(req.sessionId, resume ? "resume" : "ids");
+      const saved = this.db.loadPiSession(req.sessionId, resume ? "resume" : "fork-base");
       if (resume && !saved?.activeLeafId) {
         throw Object.assign(new Error(`Missing Pi native session: ${req.nativeHandleId}`), { code: "MISSING_NATIVE_HANDLE" });
       }
@@ -220,21 +221,27 @@ export class PiRunner implements OodaRunner {
       }) : undefined;
       const sessionManager = SessionManager.inMemory(workspace, { id: req.sessionId }, files);
       if (resume && saved?.activeLeafId) sessionManager.branch(saved.activeLeafId);
+      else if (saved?.forkBaseLeafId) sessionManager.branch(saved.forkBaseLeafId);
       else if (saved) sessionManager.resetLeaf(); // Keep old audit entries and their IDs, not their context.
       const persistedCount = sessionManager.getEntryCount();
       const coveredThrough = resume ? req.coveredThroughSeq ?? 0 : 0;
       const catchUp = req.recentEvents?.filter((event) => event.seq > coveredThrough) ?? [];
-      // An abort can clear the handle; fresh append recovery then starts at the recent-event suffix.
-      const recoveryFromSeq = resume ? coveredThrough + 1 : catchUp[0]?.seq;
-      const recoveredTools = !situated && recoveryFromSeq !== undefined ? this.db.readUncoveredPiTools(req.sessionId,
-        req.commitContext ? req.commitContext.branchLeafEventId : record.activeLeafEventId, recoveryFromSeq) : [];
+      const forkRecovery = !resume && !!saved?.forkBaseLeafId;
+      const appendHistory = !situated || forkRecovery;
+      const branchLeaf = req.commitContext ? req.commitContext.branchLeafEventId : record.activeLeafEventId;
+      // The cloned request exists only in the fork base; replay the child-local branch on top of it.
+      const history = forkRecovery
+        ? this.db.readForkRecoveryMessages(req.sessionId, branchLeaf, req.commitContext?.ingressEventId) : catchUp;
+      const recoveryFromSeq = resume ? coveredThrough + 1 : forkRecovery ? 0 : catchUp[0]?.seq;
+      const recoveredTools = appendHistory && recoveryFromSeq !== undefined
+        ? this.db.readUncoveredPiTools(req.sessionId, branchLeaf, recoveryFromSeq) : [];
       const recoveredContext = recoveredPiToolContext(recoveredTools);
-      const missedHistory = catchUp.flatMap((event) =>
+      const missedHistory = history.flatMap((event) =>
         (event.kind === "user" || event.kind === "assistant") && typeof event.payload.text === "string"
           ? [{ eventId: event.eventId, role: event.kind, text: event.payload.text, timestamp: event.occurredAt,
-            internalWake: event.payload.internalWake === "child_completion" || event.payload.internalWake === "orchestrator_reminder" }] : []);
+            internalWake: isInternalWake(event.payload.internalWake) }] : []);
       const wakeEntryIds = new Set<string>();
-      if (!situated) {
+      if (appendHistory) {
         for (const { role, text, timestamp, internalWake } of missedHistory) {
           if (role === "user") {
             const id = sessionManager.appendMessage({ role, content: text, timestamp });
@@ -248,7 +255,7 @@ export class PiRunner implements OodaRunner {
       }
       const beforePrompt = sessionManager.getEntryCount();
       const context = [...req.wakeContextBlocks, ...foreignToolContext(catchUp, settings.foreignContext),
-        ...(situated && missedHistory.length ? [`Recent transcript (context only):\n${JSON.stringify(
+        ...(!appendHistory && missedHistory.length ? [`Recent transcript (context only):\n${JSON.stringify(
           missedHistory.map(({ role, text, timestamp }) => ({ role, text, timestamp })),
         )}`] : [])].filter(Boolean).join("\n\n");
       const toolStarts = new Map<string, { time: number; args: Record<string, unknown>; parentToolCallId?: string }>();
@@ -339,7 +346,6 @@ export class PiRunner implements OodaRunner {
       signal.addEventListener("abort", abort, { once: true });
       const toolCalls: RunnerRecordedToolCall[] = [];
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
-      const messages: string[] = [];
       let terminalText = "";
       let providerError: string | undefined;
       let providerAborted = false;
@@ -427,14 +433,12 @@ export class PiRunner implements OodaRunner {
         stopSession(modelSession);
       });
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
-      const activeTools = new Set<string>();
       unsubscribe = session.subscribe((event) => {
         // Compaction can start before the next turn_start. These model phases
         // cannot overlap top-level tools, even if Pi missed an end notification.
         if (event.type === "turn_start" || event.type === "compaction_start" ||
             (event.type === "message_start" && event.message.role === "assistant")) {
-          activeTools.clear();
-          idle?.resetHold();
+          idle?.resetTools();
         }
         switch (event.type) {
           case "agent_start":
@@ -462,13 +466,10 @@ export class PiRunner implements OodaRunner {
             if (compacting) idle?.compaction();
             break;
           case "tool_execution_start":
-            if (event.parentToolCallId === undefined) {
-              if (activeTools.size === 0) idle?.hold();
-              activeTools.add(event.toolCallId);
-            }
+            if (event.parentToolCallId === undefined) idle?.toolStarted(event.toolCallId);
             break;
           case "tool_execution_end":
-            if (event.parentToolCallId === undefined && activeTools.delete(event.toolCallId) && activeTools.size === 0) idle?.release();
+            if (event.parentToolCallId === undefined) idle?.toolEnded(event.toolCallId);
             break;
           case "message_update": {
             const update = event.assistantMessageEvent;
@@ -512,7 +513,6 @@ export class PiRunner implements OodaRunner {
             providerAborted = message.stopReason === "aborted";
             const text = contentText(message.content);
             terminalText = providerError || providerAborted || message.stopReason === "toolUse" ? "" : text;
-            if (text && !providerError && !providerAborted) messages.push(text);
             usage.inputTokens += message.usage.input;
             usage.outputTokens += message.usage.output;
             usage.cacheReadTokens += message.usage.cacheRead;
@@ -577,14 +577,13 @@ export class PiRunner implements OodaRunner {
       if (journalFailure) throw journalFailure.cause;
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
-      const text = messages.join("\n\n");
       const noReply = isSilentReply(terminalText, req.lane);
-      const final = { ...result(text), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
+      const final = { ...result(terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted || terminalCause === "stall") {
         const turnEntries = entries.slice(beforePrompt).map(withoutNestedRecords);
         const representedRecovery = turnEntries.some((entry) => entry.type === "custom_message" && entry.customType === RECOVERED_TOOLS);
-        const commitContext = req.commitContext && { ...req.commitContext, representedEventIds: situated ? []
+        const commitContext = req.commitContext && { ...req.commitContext, representedEventIds: !appendHistory ? []
           : [...missedHistory, ...(representedRecovery ? recoveredTools : [])].map(({ eventId }) => eventId) };
         this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, {
           header, entries: entries.slice(journaledThrough).map(nativeEntry), rewriteGeneration: generation,

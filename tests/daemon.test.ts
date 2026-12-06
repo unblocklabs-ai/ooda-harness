@@ -15,6 +15,7 @@ import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, findUnknownConfigKeys, getPackageVersion, loadConfig, loadEnvFileIfExists, redactConfig } from "../src/config.ts";
+import { mainDelegation } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { inspectPlugin } from "../src/plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
@@ -118,6 +119,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         const state = { wake: [], observations: [], committed: [], deliveries: [], handles: [], reload: [], ephemeral: [], restartPrompts: [] };
         const mediumId = host.pluginConfig.medium ?? 'fixture';
         let connected = false;
+        let finishDelivery;
         host.onEphemeralSessionEnded?.((event) => state.ephemeral.push(event));
         const boot = host.pluginConfig.boot;
         if (boot) registerService({ id: 'stall-startup',
@@ -198,6 +200,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
               if (req.prompt === 'disconnect probe') state.disconnectAborted = req.signal.aborted;
             }
             if (req.prompt === 'Delegate this standalone check') {
+              if (!req.allowedToolNames.includes('spawn_orchestrator')) return reply('Verified the receipt inline.');
               const spawned = await host.executeTool('spawn_orchestrator', {
                 objective: 'Verify the standalone receipt', context: '',
               }, {runId: req.runId});
@@ -212,6 +215,20 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             if (req.prompt.includes('Internal child completion:') && req.prompt.includes('receipt verified')) {
               return {runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text: 'Verified the receipt.'};
             }
+            if (req.lane === 'subagent' && req.prompt.startsWith('Direct delivery proof: ')) {
+              const proof = req.prompt.slice('Direct delivery proof: '.length);
+              const origin = req.originPrincipal;
+              if (proof !== 'missing') host.recordOutboundIntent({
+                operationId: 'direct:' + req.runId, sessionId: req.sessionId,
+                runId: proof === 'wrong run' ? 'unrelated' : req.runId, medium: origin.medium,
+                target: { channelId: origin.channelId, threadId: proof === 'wrong thread' ? 'elsewhere' : origin.threadId,
+                  accountId: proof === 'wrong account' ? 'another-account' : origin.accountId },
+                status: proof === 'unconfirmed' ? 'in_flight' : 'committed',
+                platformReceipt: { action: proof === 'deleted' ? 'delete' : 'post', messageId: 'native-answer' },
+              });
+              return reply('The complete answer was posted directly.');
+            }
+            if (req.prompt.includes('Internal child completion:') && req.prompt.includes('posted directly')) return reply('NO_REPLY');
             if (req.prompt === 'Start restart probe') {
               state.restartPrompts.push({ system: req.systemPrompt });
               const spawned = await host.executeTool('spawn_orchestrator', {
@@ -276,7 +293,10 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
           parameters: {type: 'object'},
           async execute({runId}) { return host.executeTool('fixture_tool_context', {}, { runId }); }});
         registerTool({name: 'fixture_capture', label: 'State', description: 'Fixture state', parameters: { type: 'object' },
-          async execute() { return { content: [], details: { ...structuredClone(state), pluginConfig: host.pluginConfig } } }});
+          async execute({ releaseDelivery }) {
+            if (releaseDelivery) finishDelivery?.();
+            return { content: [], details: { ...structuredClone(state), pluginConfig: host.pluginConfig } };
+          }});
         registerMedium({id: mediumId, async start() { connected = true; state.pendingOnStart = host.listPendingIngress?.(mediumId) },
           async stop() { connected = false },
           async previewDelivery(target) { return { ...target, channelId: 'resolved-' + target.channelId } },
@@ -288,6 +308,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
           async deliver(target, text) {
             if (!connected) throw Error('medium is offline');
             state.deliveries.push({target, text});
+            if (host.pluginConfig.holdDelivery) await new Promise((resolve) => { finishDelivery = resolve; });
             return {messageId: 'platform-receipt'};
           }});
       }
@@ -434,6 +455,19 @@ test("standalone ask stays alive through its child completion reply", { timeout:
   assert.ok(typeof timing.runId === "string" && timing.runId.length && timing.durationMs >= 0);
   const json: RunnerTurnResult = JSON.parse((await exec(process.execPath, [...input, "--json"])).stdout);
   assert.equal(json.text, "Verified the receipt.");
+});
+
+test("daemon-connected chat returns the inline answer without a completion sink", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const { stdout } = await exec(process.execPath, [cliEntry, "--config", configPath, "chat",
+    "Delegate this standalone check", "--new", "--json"]);
+  const reply: RunnerTurnResult = JSON.parse(stdout);
+  assert.equal(reply.text, "Verified the receipt inline.");
+  assert.ok(daemon.db.getSessionById(reply.sessionId), "the CLI used the resident daemon");
+  assert.deepEqual(daemon.db.listDescendantSessionIds(reply.sessionId), []);
 });
 
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
@@ -758,7 +792,8 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
   const expectBusy = async (activeTurns: number, runningCronRuns: number, pendingIngress = 0) => {
     const response = await request("/v1/quiesce");
     assert.equal(response.status, 409);
-    assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns, pendingIngress, activeRpcs: 0 });
+    assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns,
+      pendingIngress, activeRpcs: 0, pendingWakes: 0 });
     assert.equal(daemon.status().quiescing, false);
   };
 
@@ -816,6 +851,46 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
   assert.deepEqual(JSON.parse(resumed.body), { ok: true, quiesced: false });
   assert.equal((await request("/v1/turns", { prompt: "resumed" })).status, 200);
   while (daemon.cron.listRuns(due.id)[0]?.status !== "ok") await delay(10, undefined, { signal: t.signal });
+});
+
+test("quiesce and shutdown count a child wake through outbound commit and ledger finalization", { timeout: 8_000 }, async (t) => {
+  const { cfg } = await fixture(t);
+  cfg.plugins[0].config = { holdDelivery: true };
+  cfg.subagents.ledger.sweepIntervalSec = 0;
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  const { apiSocket } = await daemon.start();
+  assert.ok(apiSocket);
+  const parent = await daemon.engine.runTurn({ sessionKey: "held-wake", principal, prompt: "Check the receipt" });
+  const session = daemon.db.getSessionById(parent.sessionId)!;
+  const child = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Verify the standalone receipt",
+    isOrchestrator: true, wakeOnComplete: true });
+  try {
+    while (!daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId }).some(({ status }) => status === "in_flight")) {
+      await delay(5, undefined, { signal: t.signal });
+    }
+    assert.equal(daemon.db.getChildRun(child.runId)?.resolution, null);
+    const busy = await unixRequest(apiSocket, "/v1/quiesce", null);
+    assert.equal(busy.status, 409);
+    assert.deepEqual(JSON.parse(busy.body), { ok: false, busy: true, activeTurns: 0, runningChildRuns: 0,
+      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, pendingWakes: 1 });
+    assert.equal(daemon.status().quiescing, false);
+    let stopped = false;
+    void daemon.stop().then(() => { stopped = true; });
+    await settled();
+    assert.equal(stopped, false);
+    assert.equal(daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId })[0]?.status, "in_flight");
+  } finally {
+    await daemon.tools.execute("fixture_capture", { releaseDelivery: true }, {
+      ...session, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, runId: parent.runId,
+    });
+    await daemon.stop();
+  }
+  const db = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
+  try {
+    assert.equal(db.prepare("SELECT status FROM outbound_intents WHERE session_id = ?").get(parent.sessionId)?.status, "committed");
+    assert.equal(db.prepare("SELECT resolution FROM child_runs WHERE run_id = ?").get(child.runId)?.resolution, "resolved");
+  } finally { db.close(); }
 });
 
 test("a turn that fails before dispatch does not prevent quiescing", async (t) => {
@@ -1172,7 +1247,7 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
       assert.deepEqual(await recovered.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
       const prompts = details?.restartPrompts as Array<{ system: string; sessionId: string; prompt: string }>;
       assert.equal(prompts.length, 1);
-      assert.equal(prompts[0].system, system);
+      assert.equal(prompts[0].system, system.replace(mainDelegation + "\n\n", ""));
       assert.equal(prompts[0].sessionId, parent.sessionId);
       for (const part of [runId, "Restart probe", "verify", "One check left."]) assert.ok(prompts[0].prompt.includes(part), part);
       assert.deepEqual(details?.deliveries, [{
@@ -1286,6 +1361,44 @@ test("daemon starts the periodic ledger sweeper and skips archived parents", { t
   await seen;
   assert.equal(daemon.db.getChildRun(active.runId)?.remindCount, 1);
   assert.equal(daemon.db.getChildRun(inactive.runId)?.remindCount, 0);
+});
+
+test("a ledger sweep during maintenance preserves the only durable reminder", async (t) => {
+  const { cfg } = await fixture(t);
+  Object.assign(cfg.subagents.ledger, { sweepIntervalSec: 0, maxRemindersPerRun: 1 });
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const parent = await daemon.engine.runTurn({ sessionKey: "maintenance-ledger", principal, prompt: "User request" });
+  const { runId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Complete without a wake", isOrchestrator: true });
+  await daemon.subagents.settleSession(parent.sessionId);
+  assert.equal(daemon.db.getChildRun(runId)?.status, "completed");
+  assert.equal(daemon.quiesce({ leaseMs: 0 }).ok, true);
+  assert.deepEqual(await daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
+  assert.equal(daemon.db.getChildRun(runId)?.remindCount, 0);
+  daemon.unquiesce();
+  assert.equal((await daemon.subagents.sweepLedger()).entries[0]?.runId, runId);
+  assert.equal(daemon.db.getChildRun(runId)?.remindCount, 1);
+});
+
+test("a silent completion resolves only with a committed child receipt for the exact origin", async (t) => {
+  const { cfg } = await fixture(t);
+  cfg.subagents.ledger.sweepIntervalSec = 0;
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const origin = { ...principal, accountId: "origin-account", threadId: "origin-thread" };
+  const parent = await daemon.engine.runTurn({ sessionKey: "direct-delivery", principal: origin, prompt: "Send the complete result" });
+  for (const proof of ["match", "wrong run", "wrong account", "wrong thread", "unconfirmed", "missing", "deleted"]) {
+    const { runId, childSessionId } = daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: origin,
+      task: `Direct delivery proof: ${proof}`, isOrchestrator: true, wakeOnComplete: true });
+    await daemon.subagents.settleSession(parent.sessionId);
+    assert.equal(daemon.db.getChildRun(runId)?.status, "completed", proof);
+    assert.equal(daemon.db.getChildRun(runId)?.resolution, proof === "match" ? "resolved" : null, proof);
+    const intents = daemon.transcripts.listOutboundIntents({ sessionId: childSessionId });
+    assert.equal(intents.length, proof === "missing" ? 0 : 1, proof);
+  }
+  assert.deepEqual(daemon.transcripts.listOutboundIntents({ sessionId: parent.sessionId }), [], "parent must not send NO_REPLY");
 });
 
 test("Unix API creates a private socket directory and closes on socket chmod failure", {
@@ -1630,7 +1743,7 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
     daemon.engine.runTurn({ sessionKey, principal, prompt, contextStrategy, runner: "pi", model: "fixture-pi" });
   const first = await pi("Return to Pi");
   assert.equal(first.noReply, true);
-  assert.match(first.text, /Checking the result/);
+  assert.equal(first.text, "`NO_REPLY`");
   assert.ok(queued);
   const call = daemon.transcripts.readActiveBranch(first.sessionId)?.events.find(({ kind }) => kind === "tool_call");
   assert.ok(call && queued.seq !== undefined && call.seq < queued.seq, "the completed call precedes ingress received inside the tool");

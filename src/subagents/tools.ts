@@ -73,7 +73,7 @@ export function createSubagentAndSessionTools(
   }
 
   return [
-    tool("spawn_orchestrator", "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context).", Type.Object({
+    tool("spawn_orchestrator", "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context) or during an internal wake.", Type.Object({
       fork: Type.Optional(Type.Boolean({ default: true })),
       focus: Type.Optional(text), objective: Type.Optional(text), context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
@@ -194,9 +194,11 @@ export function createSubagentAndSessionTools(
         return await engine.steer(session.sessionId, prompt)
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
+      if (session.status === "archived") return fail("Target session is archived");
       // Never hold the calling turn open while the target's keyed queue drains.
-      void engine.runTurn({ sessionKey: session.sessionKey, lane: session.lane, prompt,
-        principal: ctx.principal, originPrincipal: ctx.originPrincipal }).catch((err: unknown) => {
+      void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.parentTurnOptions(session.sessionId),
+        sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
+        principal: ctx.principal }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
       return result({ sessionId: session.sessionId, status: "queued" });

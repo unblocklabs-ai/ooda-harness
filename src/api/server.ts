@@ -20,7 +20,8 @@ export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
   quiesce?(options?: { leaseMs?: number }): { ok: true; quiesced: true; leaseMs: number } | {
-    ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number; pendingIngress: number; activeRpcs: number;
+    ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number;
+    pendingIngress: number; activeRpcs: number; pendingWakes: number;
   };
   unquiesce?(): { ok: true; quiesced: false };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
