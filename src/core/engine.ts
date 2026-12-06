@@ -9,7 +9,7 @@ import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
-import { buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
+import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import { KeyedQueue } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
@@ -17,7 +17,11 @@ import { isDuration, startTimer } from "./timer.ts";
 
 const orchestratorLifecycleTools = new Set(["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]);
 
-type AssembledPrompt = { readonly text: string; readonly additions: readonly string[] };
+type AssembledPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
+
+export function isInternalWake(value: unknown): value is NonNullable<WakeContext["internalWake"]> {
+  return value === "child_completion" || value === "orchestrator_reminder";
+}
 
 type TurnOverrides = {
   provider?: string;
@@ -51,6 +55,8 @@ type ActiveRun = {
   allowedToolNames: string[];
   toolCalled: boolean;
   systemPrompt?: AssembledPrompt;
+  internalWake?: WakeContext["internalWake"];
+  cleanUserText: string;
 };
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
@@ -104,16 +110,20 @@ export class OodaEngine {
   private readonly db: StateDb;
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
+  private readonly hasCompletionSink: (principal: Principal) => boolean;
   private stopping = false;
   private admitting = 0;
 
   get pendingAdmissions(): number { return this.admitting; }
 
-  constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry) {
+  constructor(cfg: OodaConfig, db: StateDb, transcripts: OodaTranscriptReader, tools: ToolRegistry,
+    hasCompletionSink: (principal: Principal) => boolean = () => false,
+  ) {
     this.cfg = cfg;
     this.db = db;
     this.transcripts = transcripts;
     this.tools = tools;
+    this.hasCompletionSink = hasCompletionSink;
   }
 
   registerRunner(runner: OodaRunner): void {
@@ -159,14 +169,29 @@ export class OodaEngine {
     return this.active.get(sessionId)?.systemPrompt;
   }
 
-  commitIngress(input: IngestMessageInput): IngestCommitReceipt {
+  getActiveInternalWake(sessionId: string, runId: string): ActiveRun["internalWake"] {
+    const active = this.activeByRunId.get(runId);
+    if (active?.context.sessionId === sessionId) return active.internalWake;
+  }
+
+  getActiveUserText(sessionId: string, runId: string): string | undefined {
+    const active = this.activeByRunId.get(runId);
+    if (active?.context.sessionId === sessionId) return active.cleanUserText;
+  }
+
+  checkAdmission(): void {
     if (this.stopping) throw new Error("Engine is stopping");
+  }
+
+  commitIngress(input: IngestMessageInput): IngestCommitReceipt {
+    this.checkAdmission();
     this.admitting++;
     try { return this.db.commitIngress(input, undefined, this.cfg); }
     finally { this.admitting--; }
   }
 
-  runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
+  async runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
+    this.checkAdmission();
     if (matchesPrincipalList(this.cfg.permissions.deny, input.principal)) return Promise.reject(new Error("Turn denied by permissions.deny"));
     return this.enqueue(input.sessionKey, () => {
       input.signal?.throwIfAborted();
@@ -184,7 +209,8 @@ export class OodaEngine {
     });
   }
 
-  dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {
+  async dispatchTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {
+    this.checkAdmission();
     const session = this.transcripts.getSession(input.sessionId);
     if (!session || session.status === "archived" || session.sessionKey !== input.sessionKey) {
       return Promise.reject(new Error("Committed session not found"));
@@ -242,9 +268,12 @@ export class OodaEngine {
     const agentId = cfg.agent.id;
     const runId = randomUUID();
     const mainTurn = lane === "user" || lane === "cli";
+    const wakeKind = ingress.payload.internalWake;
+    const internalWake = isInternalWake(wakeKind) ? wakeKind : undefined;
     const runnerId = input.runner ?? cfg.runtime.backend;
+    const model = input.model ?? this.runners.get(runnerId)?.defaultModel;
     const duplicate = (): RunnerTurnResult => ({
-      runId, sessionId, text: "", runner: runnerId, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true,
+      runId, sessionId, text: "", runner: runnerId, model: model ?? "", durationMs: 0, noReply: true,
     });
     const claim = () => this.db.claimIngressDispatch(ingress.eventId, runId);
     if (matchesPrincipalList(cfg.permissions.deny, principal)) {
@@ -258,11 +287,17 @@ export class OodaEngine {
       throw new Error(`Runner ${runner.id} does not support situated context`);
     }
     if (!claim()) return duplicate();
+    const completionSink = mainTurn && this.hasCompletionSink(principal);
+    const lifecycleAllowed = (name: string): boolean => {
+      if (!orchestratorLifecycleTools.has(name)) return true;
+      if (!cfg.subagents.enabled) return false;
+      if (lane === "subagent") return name !== "resolve_orchestrator" && !!input.allowedToolNames?.includes(name);
+      if (name === "spawn_orchestrator" && principal.medium === "cli") return completionSink;
+      return true;
+    };
     const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
       (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
-      !input.deniedToolNames?.includes(name) &&
-      (!orchestratorLifecycleTools.has(name) || (cfg.subagents.enabled &&
-        (lane !== "subagent" || (name !== "resolve_orchestrator" && input.allowedToolNames?.includes(name))))));
+      !input.deniedToolNames?.includes(name) && lifecycleAllowed(name));
     const codemodeOverride = mainTurn && cfg.subagents.enabled ? {
       ...input.codemodeOverride,
       directTools: [...new Set([
@@ -281,7 +316,10 @@ export class OodaEngine {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
       ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
     };
-    const active: ActiveRun = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context, allowedToolNames, toolCalled: false };
+    const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
+      : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
+    const active: ActiveRun = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
+      allowedToolNames, toolCalled: false, internalWake, cleanUserText };
     this.active.set(sessionId, active);
     this.activeByRunId.set(runId, active);
     const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
@@ -329,38 +367,37 @@ export class OodaEngine {
       const handle = candidate?.nativeHandleId && candidate.rewriteGeneration === snapshot.rewriteGeneration
         && candidate.coveredThroughSeq < ingressSeq ? candidate : null;
       const recentEvents = snapshot.events;
-      const internalWake = ingress.payload.internalWake === "child_completion" || ingress.payload.internalWake === "orchestrator_reminder"
-        ? ingress.payload.internalWake : undefined;
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt, principal, recentEvents, deadlineMs: 0, signal,
-        ingressEventId: ingress.eventId, internalWake,
-        cleanUserText: internalWake || ingress.visibility.isSynthetic ? ""
-          : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : ""),
+        ingressEventId: ingress.eventId, internalWake, cleanUserText,
         allowedToolNames, originPrincipal: input.originPrincipal,
       };
       const contributions = await Promise.all([...this.contributors.values()]
         .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
         .map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
-      const model = input.model ?? runner.defaultModel;
       const inherited = input.inheritedSystemPrompt;
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
-      const basePrompt = inherited?.text ?? [
-        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles),
-        cfg.subagents.enabled && mainTurn ? mainDelegation : undefined,
-      ].filter(Boolean).join("\n\n");
+      const base = inherited ?? await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles);
+      const delegate = !inherited && completionSink && !internalWake && !principal.isBot && !ingress.visibility.isSynthetic
+        && allowedToolNames.includes("spawn_orchestrator");
+      const completionDirective = internalWake === "child_completion"
+        ? "A child completed. Verify its result against the objective and deliver the answer, or finish any remaining work. Do not delegate the completed work again."
+        : undefined;
       const additions = [
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
+        completionDirective,
         ...styleDirectives(cfg, model),
       ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
-      const systemPrompt = [basePrompt, ...additions].filter(Boolean).join("\n\n");
-      const taskBootstrap = inherited && input.bootstrapFiles?.length
-        ? await readBootstrapPrompt(cfg.agent.workspace, principal, input.bootstrapFiles) : "";
+      const systemPrompt = [base.text, delegate ? mainDelegation : undefined, ...additions].filter(Boolean).join("\n\n");
+      const taskBootstrap = inherited && await readBootstrapPrompt(cfg.agent.workspace, principal,
+        [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths);
       signal.throwIfAborted();
-      active.systemPrompt = { text: systemPrompt, additions: [...(inherited?.additions ?? []), ...additions] };
-      const taskPrompt = taskBootstrap ? prompt + "\n\n" + taskBootstrap : prompt;
+      active.systemPrompt = { text: systemPrompt, bootstrapPaths: base.bootstrapPaths,
+        additions: [...(inherited?.additions ?? []), ...additions] };
+      const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
       const req: TurnCommitRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt: input.parentMailbox?.appendToPrompt(taskPrompt) ?? taskPrompt,
@@ -434,13 +471,9 @@ export class OodaEngine {
       for (const [toolCallId, action] of actions) {
         if (action) this.observe(correlatedCalls.has(toolCallId) ? { ...action, toolCallId } : action);
       }
-      const finalResult = result ?? {
-        runId, sessionId, runner: runner.id, text: "", model: input.model ?? cfg.runtime.model,
-        durationMs: Date.now() - started, aborted: signal.aborted,
-      };
       this.observe({
-        kind: "turn", phase: "end", ...turn, model: finalResult.model, isError: error !== undefined,
-        aborted: finalResult.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
+        kind: "turn", phase: "end", ...turn, model: result?.model ?? model, isError: error !== undefined,
+        aborted: result ? result.aborted : signal.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
       });
     }
   }

@@ -4,13 +4,13 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
-  OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane, WakeContext,
+  MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane, WakeContext,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
-import type { ChildRunRecord, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
+import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
 import * as ledger from "./ledger.ts";
 import { ACTIVE_BRANCH, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
@@ -129,6 +129,18 @@ export interface PiSessionDelta {
   activeLeafId: string | null;
   events?: CanonicalEventInput[];
   rewriteGeneration?: string;
+}
+
+type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
+type PiFork = { leafId: string; prompt?: PiForkPrompt };
+
+function piAncestry(anchor: string): string {
+  return `WITH RECURSIVE branch(id) AS (
+    ${anchor} UNION
+    SELECT json_extract(e.entry_json, '$.parentId') FROM branch b
+      JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
+    WHERE CASE WHEN json_valid(e.entry_json) THEN json_type(e.entry_json, '$.parentId') IN ('text', 'null') END
+  )`;
 }
 
 function omittedImage({ mimeType, data }: { mimeType: string; data: string }) {
@@ -541,46 +553,45 @@ export class StateDb {
     this.updateBackendHandle(sessionId, backend, null);
   }
 
-  loadPiSession(sessionId: string, mode: "audit" | "resume" | "ids" = "audit"): { header: unknown; entries: unknown[]; activeLeafId: string | null } | null {
-    // Walk only indexed parent lookups from the active leaf. Detached rows contribute IDs, not payloads.
-    const chain = mode === "resume" ? `WITH RECURSIVE active(id) AS (
-      SELECT active_leaf_id FROM pi_session_meta WHERE session_id = ?
-      UNION
-      SELECT json_extract(e.entry_json, '$.parentId') FROM active a
-        JOIN pi_entries e ON e.session_id = ? AND e.entry_id = a.id
-    )` : "";
-    const payload = mode === "audit" ? "e.entry_json" : mode === "ids" ? "NULL"
-      : "CASE WHEN e.entry_id IN active THEN e.entry_json END";
-    const rows = this.db.prepare(`${chain} SELECT m.header_json, m.active_leaf_id, e.entry_id, ${payload} AS entry
-      FROM pi_session_meta m LEFT JOIN pi_entries e USING (session_id)
-      WHERE m.session_id = ? ORDER BY e.entry_seq`).all(...(chain ? [sessionId, sessionId, sessionId] : [sessionId]));
-    if (!rows.length) return null;
+  loadPiSession(sessionId: string, mode: "audit" | "resume" | "ids" | "fork-base" = "audit") {
+    const meta = this.db.prepare("SELECT header_json, active_leaf_id FROM pi_session_meta WHERE session_id = ?").get(sessionId);
+    if (!meta) return null;
+    const header = JSON.parse(String(meta.header_json)) as unknown;
+    const forkBaseLeafId = header && typeof header === "object" && "forkBaseLeafId" in header && typeof header.forkBaseLeafId === "string"
+      ? header.forkBaseLeafId : null;
+    const activeLeafId = textOrNull(meta.active_leaf_id);
+    const leaf = mode === "fork-base" ? forkBaseLeafId : activeLeafId;
+    // Walk only indexed parent lookups. Detached rows contribute IDs, not payloads.
+    const chain = leaf !== null && (mode === "resume" || mode === "fork-base") ? piAncestry("VALUES (?)") : "";
+    const payload = mode === "audit" ? "e.entry_json" : chain ? "CASE WHEN e.entry_id IN branch THEN e.entry_json END" : "NULL";
+    const rows = this.db.prepare(`${chain} SELECT e.entry_id, ${payload} AS entry
+      FROM pi_entries e WHERE e.session_id = ? ORDER BY e.entry_seq`).all(...(chain ? [leaf, sessionId, sessionId] : [sessionId]));
     return {
-      header: JSON.parse(String(rows[0].header_json)) as unknown,
-      activeLeafId: textOrNull(rows[0].active_leaf_id),
-      entries: rows.flatMap(({ entry, entry_id }) => entry_id === null ? [] : [entry === null
+      header, activeLeafId, forkBaseLeafId,
+      entries: rows.map(({ entry, entry_id }) => entry === null
         ? { type: "custom", id: String(entry_id), parentId: null, timestamp: "", customType: "ooda-audit-id" }
-        : JSON.parse(String(entry)) as unknown]),
+        : JSON.parse(String(entry)) as unknown),
     };
   }
 
   forkPiSession(parentSessionId: string, forkLeafId: string, child: SessionInput) {
-    return this.write(() => {
-      const parent = this.db.prepare(`SELECT m.header_json FROM pi_session_meta m
-        JOIN pi_entries e USING (session_id) WHERE m.session_id = ? AND e.entry_id = ?`).get(parentSessionId, forkLeafId);
-      if (!parent) return null;
-      const session = this.getOrCreateSession(child, parentSessionId);
-      const childSessionId = session.sessionId;
-      const now = Date.now();
-      this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
-        VALUES (?, json_set(?, '$.id', ?), NULL, ?)`).run(childSessionId, parent.header_json, childSessionId, now);
-      // Copy just the verified ancestry, keeping audit bytes in SQLite as well as
-      // entry IDs used by compaction and context edits.
-      const copied = this.db.prepare(`WITH RECURSIVE branch(id) AS (
-        VALUES (?) UNION
-        SELECT json_extract(e.entry_json, '$.parentId')
-        FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
-      )
+    return this.write(() => this.copyPiFork(parentSessionId, child, { leafId: forkLeafId }));
+  }
+
+  private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt }: PiFork) {
+    const ancestry = piAncestry("VALUES (?)");
+    const parent = this.db.prepare(`${ancestry}
+      SELECT header_json FROM pi_session_meta WHERE session_id = ? AND EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`)
+      .get(leafId, parentSessionId, parentSessionId);
+    if (!parent) return null;
+
+    const session = this.getOrCreateSession(child, parentSessionId);
+    const childSessionId = session.sessionId;
+    this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
+      VALUES (?, json_set(?, '$.id', ?, '$.forked', json('true'), '$.forkBaseLeafId', ?, '$.oodaForkPrompt', json(?)), NULL, ?)`)
+      .run(childSessionId, parent.header_json, childSessionId, leafId, JSON.stringify(prompt ?? null), Date.now());
+    // Retain audit bytes and compaction anchors, stripping the parent wake payloads.
+    this.db.prepare(`${ancestry}
       INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json)
       SELECT ?, e.entry_seq, e.entry_id, CASE
         WHEN json_extract(e.entry_json, '$.oodaInternalWake') = 1 OR
@@ -589,12 +600,29 @@ export class StateDb {
           'timestamp', json_extract(e.entry_json, '$.timestamp'),
           'customType', COALESCE(json_extract(e.entry_json, '$.customType'), 'ooda-internal-wake'))
         ELSE e.entry_json END
-      FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
-      WHERE EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`).run(forkLeafId, parentSessionId, childSessionId, parentSessionId);
-      if (!copied.changes) throw new Error("Pi fork ancestry does not reach a root");
-      this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(forkLeafId, childSessionId);
-      this.updateBackendHandle(childSessionId, "pi", childSessionId, 0);
-      return session;
+      FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id`).run(leafId, parentSessionId, childSessionId, parentSessionId);
+    this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(leafId, childSessionId);
+    this.updateBackendHandle(childSessionId, "pi", childSessionId, 0);
+    return session;
+  }
+
+  getPiForkPrompt(sessionId: string): PiForkPrompt | undefined {
+    const row = this.db.prepare("SELECT json_extract(header_json, '$.oodaForkPrompt') AS prompt FROM pi_session_meta WHERE session_id = ?")
+      .get(sessionId);
+    return typeof row?.prompt === "string" ? JSON.parse(row.prompt) as PiForkPrompt : undefined;
+  }
+
+  createChildRun(input: SessionInput, run: Omit<ChildRunRecord, "childSessionId"> & { telemetry: ChildRunTelemetry },
+    allowFresh: boolean, fork?: PiFork,
+  ) {
+    return this.write(() => {
+      const forked = fork ? this.copyPiFork(run.parentSessionId, input, fork) : null;
+      if (!forked && !allowFresh) throw new Error("An explicit task is required when no Pi conversation can be forked");
+      const session = forked ?? this.getOrCreateSession(input, run.parentSessionId);
+      const telemetry = { ...run.telemetry, ...(forked && { forked: true }) };
+      const child = { ...run, telemetry, childSessionId: session.sessionId };
+      this.upsertChildRun(child);
+      return { session, child, forked: !!forked };
     });
   }
 
@@ -602,6 +630,12 @@ export class StateDb {
     return this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?
       AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*' ORDER BY b.seq`)
       .all(sessionId, branchLeafEventId, fromSeq, fromSeq).map((row) => mapEvent(row));
+  }
+
+  readForkRecoveryMessages(sessionId: string, branchLeafEventId: string | null, ingressEventId?: string): CanonicalEvent[] {
+    return this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind IN ('user', 'assistant')${VISIBLE}
+      AND (e.kind != 'user' OR ? IS NULL OR b.seq < (SELECT seq FROM events WHERE event_id = ?)) ORDER BY b.seq`)
+      .all(sessionId, branchLeafEventId, 0, ingressEventId ?? null, ingressEventId ?? null).map(mapEvent);
   }
 
   private assertTurnBranch(sessionId: string, rewriteGeneration?: string): void {
@@ -725,6 +759,16 @@ export class StateDb {
       .run(intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target),
         intent.status, intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt), at, at);
     if (!updated.changes) throw new Error(`Outbound operation ID already belongs to another session or medium: ${intent.operationId}`);
+  }
+
+  hasCommittedOutboundIntent(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM outbound_intents
+      WHERE session_id = ? AND run_id = ? AND medium = ? AND status = 'committed'
+        AND json_extract(platform_receipt_json, '$.action') IS NOT 'delete'
+        AND json_extract(target_json, '$.channelId') = ?
+        AND json_extract(target_json, '$.threadId') IS ?
+        AND json_extract(target_json, '$.accountId') IS ? LIMIT 1`)
+      .get(sessionId, runId, medium, target.channelId, target.threadId ?? null, target.accountId ?? null);
   }
 
   // --- Cron Jobs ---

@@ -36,6 +36,9 @@ type Bound = { apiPort: number | null; apiSocket: string | null };
 type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
 type PluginStatus = { id: string; package: string; version: string | null; enabled: boolean; loaded: boolean };
 type RpcHandler = Parameters<OodaHostContext["registerRpc"]>[1];
+type OutboundDelivery = Pick<Parameters<OodaHostContext["recordOutboundIntent"]>[0],
+  "operationId" | "sessionId" | "runId" | "medium" | "target">;
+type Send = () => ReturnType<OodaMedium["deliver"]>;
 type RpcRegistrations = {
   base: Map<string, RpcHandler>;
   reloaded?: Map<string, RpcHandler>;
@@ -52,19 +55,9 @@ class DaemonEngine extends OodaEngine {
     this.admit = admit;
   }
 
-  override commitIngress(input: Parameters<OodaEngine["commitIngress"]>[0]) {
+  override checkAdmission(): void {
     this.admit();
-    return super.commitIngress(input);
-  }
-
-  override async dispatchTurn(input: Parameters<OodaEngine["dispatchTurn"]>[0]) {
-    this.admit();
-    return super.dispatchTurn(input);
-  }
-
-  override async runTurn(input: Parameters<OodaEngine["runTurn"]>[0]) {
-    this.admit();
-    return super.runTurn(input);
+    super.checkAdmission();
   }
 }
 
@@ -118,7 +111,10 @@ export class OodaDaemon {
     this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
     this.tools = new ToolRegistry(cfg);
-    this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools);
+    const cliWake = options.localOnly ? options.onCliWake : undefined;
+    this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools,
+      ({ medium, channelId }) => medium === "cli" ? cliWake !== undefined
+        : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium));
     this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
     this.tools.registerMany(createBuiltinTools(cfg, this.processes, this.pluginSkillDirs));
     const l2 = createEventTools(this.db.dbPath);
@@ -127,19 +123,9 @@ export class OodaDaemon {
     this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus, async (medium, target, text, { sessionId, runId }) => {
       const adapter = this.mediums.get(medium);
       if (!adapter) return;
-      // Record the logical wake delivery even when an adapter doesn't track its own sends.
       const intent = { operationId: `wake:${runId}`, sessionId, runId, medium, target };
-      this.db.recordOutboundIntent({ ...intent, status: "in_flight" });
-      let receipt: Awaited<ReturnType<OodaMedium["deliver"]>>;
-      try {
-        receipt = await adapter.deliver(target, text, { runId });
-      } catch (err) {
-        this.db.recordOutboundIntent({ ...intent, status: "unknown" });
-        throw err;
-      }
-      this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: receipt });
-      return receipt;
-    }, options.localOnly ? options.onCliWake : undefined);
+      return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
+    }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text) => this.deliverCron(job, run, text), this.bus,
       async (id, target) => this.cronMedium(id).previewDelivery?.(target), () => this.isQuiesced());
@@ -195,6 +181,7 @@ export class OodaDaemon {
       runningCronRuns: this.cron.runningCount(),
       pendingIngress: this.engine.pendingAdmissions,
       activeRpcs: this.activeRpcs.size,
+      pendingWakes: this.subagents.pendingWakeCount,
     };
   }
 
@@ -214,7 +201,7 @@ export class OodaDaemon {
     if (this.stopPromise) throw new DaemonDrainingError();
     const work = this.backgroundWork();
     const activeTurns = this.engine.listActiveTurns().length;
-    if (activeTurns || work.runningChildRuns || work.runningCronRuns || work.pendingIngress || work.activeRpcs) {
+    if (activeTurns || Object.values(work).some((count) => count > 0)) {
       return { ok: false, busy: true, activeTurns, ...work } as const;
     }
     this.quiescing = true;
@@ -269,23 +256,29 @@ export class OodaDaemon {
   }
 
   private async deliverCron(job: CronJobRecord, run: CronRunRecord, text: string): Promise<void> {
-    if (!job.deliveryMedium || !job.deliveryChannel) throw new Error("Cron announcement requires a medium and channel");
-    const target: MediumDeliveryTarget = { channelId: job.deliveryChannel, threadId: job.deliveryThreadTs };
-    const receipt = {
+    const { deliveryMedium: medium, deliveryChannel: channelId } = job;
+    if (!medium || !channelId) throw new Error("Cron announcement requires a medium and channel");
+    const target: MediumDeliveryTarget = { channelId, threadId: job.deliveryThreadTs };
+    const intent = {
       operationId: `cron:${run.id}`, sessionId: run.sessionId ?? this.db.ensureSession({
         sessionKey: `cron:${job.id}:deliveries`, lane: "cron", principal: { medium: "cron", chatType: "internal" },
       }).sessionId,
-      runId: run.id, medium: job.deliveryMedium, target,
+      runId: run.id, medium, target,
     };
-    this.db.recordOutboundIntent({ ...receipt, status: "in_flight" });
-    let message: { messageId?: string };
+    await this.deliverWithIntent(intent, () => this.cronMedium(medium).deliver(target, text));
+  }
+
+  private async deliverWithIntent(intent: OutboundDelivery, send: Send) {
+    this.db.recordOutboundIntent({ ...intent, status: "in_flight" });
+    let receipt: Awaited<ReturnType<Send>>;
     try {
-      message = await this.cronMedium(job.deliveryMedium).deliver(target, text);
+      receipt = await send();
     } catch (err) {
-      this.db.recordOutboundIntent({ ...receipt, status: "unknown" });
+      this.db.recordOutboundIntent({ ...intent, status: "unknown" });
       throw err;
     }
-    this.db.recordOutboundIntent({ ...receipt, status: "committed", platformReceipt: message });
+    this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: receipt });
+    return receipt;
   }
 
   private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {

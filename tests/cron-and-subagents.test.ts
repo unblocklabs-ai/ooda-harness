@@ -419,7 +419,6 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   assert.equal(f.db.getChildRun(failed)?.lastRemindedAt, Date.now());
   assert.equal(f.db.getChildRun(active)?.remindCount, 0);
   assert.equal(ledgerTurns.length, 1);
-  assert.equal(ledgerTurns[0].systemPrompt, f.requests.find(({ lane }) => lane === "user")!.systemPrompt);
   const summary = JSON.parse(ledgerTurns[0].prompt.split("\n")[1]);
   assert.deepEqual(summary.find(({ runId }: { runId: string }) => runId === stale), {
     runId: stale, status: "running", label: "Hold work stale", error: null, lastPhase: "observe",
@@ -1473,5 +1472,52 @@ test("session tools read the canonical branch, find old messages, and queue foll
   } finally {
     pending.release();
     await nextTick();
+  }
+});
+
+test("sessions_send runs a managed child follow-up with its stored runner and profile restrictions", async (t) => {
+  const f = await fixture(t);
+  f.cfg.subagents.profiles.restricted = { runner: "fixture", model: "restricted-model", systemPrompt: "Read-only follow-up policy",
+    toolsAllow: ["report_progress", "sessions_list"], toolsDeny: ["sessions_list"] };
+  const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check", profile: "restricted" });
+  await f.subagents.settleSession(f.parent.sessionId);
+  f.cfg.runtime.backend = "another-default";
+  assert.equal((await f.call("sessions_send", { sessionId: child.childSessionId, text: "Check again" })).details?.status, "queued");
+  await nextTick();
+  const followup = f.requests.find(({ prompt }) => prompt === "Check again");
+  assert.equal(followup?.sessionId, child.childSessionId);
+  assert.equal(followup.model, "restricted-model");
+  assert.match(followup.systemPrompt, /Read-only follow-up policy/);
+  assert.deepEqual(followup.allowedToolNames, ["report_progress"]);
+});
+
+test("sessions_send rejects archived IDs and cannot retarget a queued prompt after archival", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const entered = gate();
+  const finish = gate();
+  f.setResponse(async (req) => {
+    if (req.prompt === "Hold queue") { entered.release(); await finish.done; }
+    return { text: "Done" };
+  });
+  const { sessionId, sessionKey } = f.parent;
+  const active = f.engine.runTurn({ sessionKey, principal: f.ctx.principal, prompt: "Hold queue" });
+  try {
+    await entered.done;
+    assert.equal((await f.call("sessions_send", { sessionId, text: "Never retarget" })).details?.status, "queued");
+    const sql = new DatabaseSync(f.db.dbPath);
+    try { sql.prepare("UPDATE sessions SET status = 'archived' WHERE session_id = ?").run(sessionId); }
+    finally { sql.close(); }
+    const replacement = f.db.ensureSession({ sessionKey, principal: f.ctx.principal });
+    assert.notEqual(replacement.sessionId, sessionId);
+    const rejected = await f.call("sessions_send", { sessionId, text: "Archived target" });
+    assert.equal(rejected.isError, true);
+    assert.match(JSON.stringify(rejected.content), /archived/i);
+    finish.release();
+    await active;
+    await nextTick();
+    assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["Hold queue"]);
+  } finally {
+    finish.release();
+    await active;
   }
 });

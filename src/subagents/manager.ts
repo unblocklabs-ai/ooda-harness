@@ -6,7 +6,7 @@ import { isDuration } from "../core/timer.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
 import type { StateDb } from "../store/db.ts";
 import { CHILD_RESTART_ERROR, isLedgerOrchestrator } from "../store/ledger.ts";
-import type { BackendKind, ChildRunRecord, ChildRunTelemetry, OodaConfig, OrchestratorResolution, Principal, ThinkingLevel, TurnEvent } from "../types.ts";
+import type { BackendKind, ChildRunRecord, ChildRunTelemetry, OodaConfig, OrchestratorResolution, Principal, SubagentProfileConfig, ThinkingLevel, TurnEvent } from "../types.ts";
 import { LedgerCoordinator, type Deliver } from "./ledger-coordinator.ts";
 
 const orchestratorPrompt = `You are the OODA Loop Orchestrator. Own the objective end to end.
@@ -16,7 +16,7 @@ Decide: Handle trivial one-step tasks with codemode (or direct tools if off). Fo
 Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
-const forkHandoff = `You are the forked background orchestrator for this conversation. Carry out the user's latest request end to end, scoped by any notes below. For parallel or heavy slices, use sessions_spawn with profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs, and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
+const forkHandoff = `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. For parallel or heavy slices, use sessions_spawn with profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs, and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
 
 interface SpawnInput {
   parentSessionId: string;
@@ -38,6 +38,26 @@ interface SpawnInput {
   objective?: string;
   context?: string;
   constraints?: string;
+}
+
+function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean) {
+  const context = input.context ?? input.task;
+  const scope = [
+    input.objective?.trim() && `Objective:\n${input.objective}`,
+    input.focus?.trim() && `Focus:\n${input.focus}`,
+    context?.trim() && `Context:\n${context}`,
+  ].filter(Boolean);
+  const constraints = input.constraints?.trim() && `Constraints:\n${input.constraints}`;
+  const requested = input.objective?.trim() || input.focus?.trim() || input.context?.trim()
+    ? scope.join("\n\n") : input.task?.trim();
+  const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
+  const handoff = forked ? [forkHandoff, input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
+    profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`].filter(Boolean).join("\n\n") : task;
+  return { task, handoff };
+}
+
+function forkTurnOptions(inheritedSystemPrompt: DispatchTurnInput["inheritedSystemPrompt"]) {
+  return { contextStrategy: "append" as const, systemPromptAddition: undefined, inheritedSystemPrompt };
 }
 
 interface ChildWork {
@@ -104,20 +124,35 @@ export class SubagentManager {
     this.bus = bus;
     this.ledger = new LedgerCoordinator({ cfg, db, engine, deliver, onCliWake,
       liveRuns: () => this.work.values(), preview: (text) => this.preview(text),
-      parentTurnOptions: (sessionId) => {
-        const parent = this.db.getChildRunBySession(sessionId);
-        if (!parent) return;
-        return {
-          ...this.profileTurnOptions(parent.telemetry?.profile ?? undefined, parent.telemetry?.isOrchestrator),
-          runner: parent.runner, model: parent.model ?? undefined, originPrincipal: parent.telemetry?.originPrincipal,
-        };
-      },
+      parentTurnOptions: (sessionId) => this.parentTurnOptions(sessionId),
     });
   }
 
-  private profileTurnOptions(name?: string, isOrchestrator?: boolean) {
+  get pendingWakeCount(): number { return this.ledger.pendingWakeCount; }
+
+  parentTurnOptions(sessionId: string) {
+    const child = this.db.getChildRunBySession(sessionId);
+    if (!child) return;
+    const { telemetry } = child;
+    const { profile, isOrchestrator, originPrincipal } = telemetry ?? {};
+    const name = profile ?? undefined;
+    const options = this.profileTurnOptions(this.profile(name), name, isOrchestrator);
+    const forked = telemetry && "forked" in telemetry && telemetry.forked === true;
+    return {
+      ...options,
+      ...(forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
+      runner: child.runner, model: child.model ?? undefined, originPrincipal,
+    };
+  }
+
+  private profile(name?: string): SubagentProfileConfig | undefined {
+    if (!name) return;
     const profiles = this.cfg.subagents.profiles;
-    const profile = name && Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+    if (Object.hasOwn(profiles, name)) return profiles[name];
+    if (name !== "orchestrator" && name !== "worker") throw new Error(`Unknown subagent profile: ${name}`);
+  }
+
+  private profileTurnOptions(profile: SubagentProfileConfig | undefined, name?: string, isOrchestrator?: boolean) {
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
       systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt : undefined),
@@ -138,11 +173,11 @@ export class SubagentManager {
     if (settings.maxDepth > 0 && depth > settings.maxDepth) {
       throw new Error(`Subagent depth ${depth} exceeds maxDepth ${settings.maxDepth}`);
     }
-    const profile = input.profile && Object.hasOwn(settings.profiles, input.profile) ? settings.profiles[input.profile] : undefined;
-    if (input.profile && !profile && input.profile !== "orchestrator" && input.profile !== "worker") {
-      throw new Error(`Unknown subagent profile: ${input.profile}`);
-    }
+    const profile = this.profile(input.profile);
     const isOrchestrator = input.isOrchestrator === true || input.profile === "orchestrator";
+    if (isOrchestrator && input.parentRunId && this.engine.getActiveInternalWake(input.parentSessionId, input.parentRunId) && !input.objective?.trim()) {
+      throw new Error("An explicit objective is required when spawning an orchestrator from an internal wake");
+    }
     const runId = randomUUID();
     const backend = input.backend ?? profile?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
     const model = input.model ?? profile?.model ?? settings.defaultModel;
@@ -150,17 +185,11 @@ export class SubagentManager {
       ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
     const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
       ? parentRunner.forkPoint(input.parentSessionId, input.parentToolCallId) : undefined;
-    const context = input.context ?? input.task;
-    const scope = [
-      input.objective?.trim() && `Objective:\n${input.objective}`,
-      input.focus?.trim() && `Focus:\n${input.focus}`,
-      context?.trim() && `Context:\n${context}`,
-    ].filter(Boolean);
-    const constraints = input.constraints?.trim() && `Constraints:\n${input.constraints}`;
-    const requested = input.objective?.trim() || input.focus?.trim() || input.context?.trim()
-      ? scope.join("\n\n") : input.task?.trim() || "";
+    const { task, handoff } = childPrompts(input, profile, !!forkPoint);
     const hasExplicitTask = Boolean(input.objective?.trim() || input.task?.trim());
-    const words = input.objective?.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
+    const titleSource = input.objective?.trim() || input.focus?.trim() || (forkPoint && input.parentRunId
+      ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);
+    const words = titleSource?.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
     const derivedLabel = words.slice(0, settings.labelMaxWords || undefined).join(" ")
       .slice(0, settings.labelMaxChars || undefined).replace(/[^\p{L}\p{N})\]]+$/u, "");
     const label = input.label ?? (isOrchestrator ? derivedLabel || "orchestrator" : "subagent");
@@ -170,15 +199,10 @@ export class SubagentManager {
       chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
     };
     const sessionInput = { sessionKey: `subagent:${runId}`, lane: "subagent" as const, principal, title: label };
-    const forked = forkPoint ? this.db.forkPiSession(input.parentSessionId, forkPoint, sessionInput) : null;
-    if (!forked && !hasExplicitTask) throw new Error("An explicit task is required when no Pi conversation can be forked");
-    const session = forked ?? this.db.ensureSession(sessionInput, input.parentSessionId);
-    const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
-    const handoff = forked ? [forkHandoff, input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
-      profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`].filter(Boolean).join("\n\n") : task;
+    const prompt = forkPoint ? this.engine.captureSystemPrompt(input.parentSessionId) : undefined;
     const now = Date.now();
     const originPrincipal = { ...(input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal) };
-    const telemetry: ChildRunTelemetry = {
+    const telemetryInput: ChildRunTelemetry = {
       depth, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
       lastActivityAt: now, progressNote: null, lastTool: null,
       ...(isOrchestrator && input.principal.userId && { parentUserId: input.principal.userId }),
@@ -186,21 +210,19 @@ export class SubagentManager {
       originPrincipal,
       ...(input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
-    const child: ChildRunRecord = {
-      runId, childSessionId: session.sessionId, parentSessionId: input.parentSessionId, label, task,
-      runner: backend, model, status: "running", medium, accountId: telemetry.parentAccountId, channelId: channelId ?? null,
+    const { child, session, forked } = this.db.createChildRun(sessionInput, {
+      runId, parentSessionId: input.parentSessionId, label, task,
+      runner: backend, model, status: "running", medium, accountId: telemetryInput.parentAccountId, channelId: channelId ?? null,
       threadId: threadId ?? null, cardMessageId: null, startedAt: now,
-      endedAt: null, resultText: null, error: null, telemetry: { ...telemetry },
-    };
+      endedAt: null, resultText: null, error: null, telemetry: telemetryInput,
+    }, hasExplicitTask, forkPoint ? { leafId: forkPoint, prompt } : undefined);
+    const telemetry = { ...child.telemetry };
     const abort = new AbortController();
-    const profileOptions = this.profileTurnOptions(input.profile, isOrchestrator);
+    const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator);
     const turn: ChildWork["turn"] = {
       ...profileOptions,
-      ...(forked && {
-        contextStrategy: "append", systemPromptAddition: undefined,
-        inheritedSystemPrompt: this.engine.captureSystemPrompt(input.parentSessionId),
-      }),
-      sessionKey: session.sessionKey, lane: "subagent", prompt: handoff, runner: backend, model: model ?? undefined,
+      ...(forked && forkTurnOptions(prompt)),
+      sessionKey: session.sessionKey, lane: "subagent", prompt: forked ? handoff : task, runner: backend, model: model ?? undefined,
       provider: input.provider ?? profileOptions.provider, thinkingLevel: input.thinkingLevel ?? profileOptions.thinkingLevel,
       parentSessionId: input.parentSessionId, title: label, principal, signal: abort.signal,
       originPrincipal,
@@ -227,7 +249,6 @@ export class SubagentManager {
       child, turn, parentPrincipal: { ...input.principal }, telemetry,
       abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(),
     };
-    this.db.upsertChildRun(child);
     this.work.set(runId, work);
     this.bySession.set(child.childSessionId, work);
     this.pending.add(work);
@@ -588,17 +609,19 @@ export class SubagentManager {
 
   private async execute(work: ChildWork): Promise<void> {
     let outcome: Outcome;
+    let turnRunId: string | undefined;
     try {
       const result = await this.engine.runTurn(work.turn);
+      turnRunId = result.runId;
       outcome = result.aborted ? { status: "failed", error: "Agent turn aborted" }
         : { status: "completed", resultText: result.text };
     } catch (err) {
       outcome = { status: "failed", error: err instanceof Error ? err.message : String(err) };
     }
-    this.finish(work, work.termination ?? outcome);
+    this.finish(work, work.termination ?? outcome, turnRunId);
   }
 
-  private finish(work: ChildWork, outcome: Outcome): void {
+  private finish(work: ChildWork, outcome: Outcome, turnRunId?: string): void {
     const endedAt = Date.now();
     const child = { ...work.child, ...outcome, endedAt, telemetry: {
       ...work.telemetry, lastActivityAt: endedAt,
@@ -616,7 +639,7 @@ export class SubagentManager {
       }
       const stored = this.get(child.runId) ?? child; // Preserve a delivery card set while the child ran.
       if (work.telemetry.wakeOnComplete && !work.termination && !parentWaiting && !this.stopping) {
-        this.ledger.scheduleCompletion(stored, work.parentPrincipal);
+        this.ledger.scheduleCompletion(stored, work.parentPrincipal, turnRunId);
       }
       work.resolve(stored);
       this.bus.emit("child.lifecycle", { type: "ended", child: stored });

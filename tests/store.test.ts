@@ -334,6 +334,7 @@ test("Pi fork copies only the selected ancestry, preserving image bytes and comp
   assert.ok(child);
   const saved = db.loadPiSession(child.sessionId)!;
   assert.equal(saved.activeLeafId, prompt);
+  assert.equal(saved.forkBaseLeafId, prompt);
   assert.equal((saved.header as SessionHeader).id, child.sessionId);
   const entries = saved.entries as SessionEntry[];
   assert.deepEqual(entries.slice(0, 2), parentEntries.slice(0, 2));
@@ -341,6 +342,53 @@ test("Pi fork copies only the selected ancestry, preserving image bytes and comp
   assert.deepEqual(entries[2], { type: "custom", id: wake, parentId: compacted, timestamp: parentEntries[2].timestamp, customType: "ooda-context" });
   assert.deepEqual(entries[3], native.getEntry(prompt));
   assert.deepEqual(db.getBackendHandle(child.sessionId, "pi"), { nativeHandleId: child.sessionId, coveredThroughSeq: 0, rewriteGeneration: "0" });
+
+  const followUp = { id: "child-turn", parentId: prompt, type: "custom", customType: "test", timestamp: new Date(timestamp).toISOString() };
+  const childReq = { ...request, sessionId: child.sessionId, conversationId: child.conversationId, sessionKey: child.sessionKey, runId: "child" };
+  db.finishTurn(childReq, { runId: childReq.runId, sessionId: child.sessionId, text: "", model: "fixture", runner: "pi", durationMs: 0,
+    nativeHandleId: child.sessionId }, { header, entries: [followUp], activeLeafId: followUp.id });
+  db.clearBackendHandle(child.sessionId, "pi");
+  const recovery = db.loadPiSession(child.sessionId, "fork-base")!;
+  assert.equal(recovery.activeLeafId, followUp.id);
+  assert.equal(recovery.forkBaseLeafId, prompt);
+  assert.deepEqual(recovery.entries.slice(0, -1), entries);
+  assert.deepEqual(db.loadPiSession(child.sessionId, "resume")?.entries.at(-1), followUp);
+});
+
+test("failed Pi forks leave no copied session, and an explicit task can fall back on broken ancestry", (t) => {
+  const { db, reader } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const req: TurnCommitRequest = {
+    ...ingress, sessionId, conversationId, runId: "fork-parent", agentId: "test-agent", lane: "user",
+    contextStrategy: "append", systemPrompt: "", wakeContextBlocks: [],
+  };
+  const entries = [{ id: "root", parentId: null }, { id: "dangling", parentId: "absent" },
+    { id: "cycle-a", parentId: "cycle-b" }, { id: "cycle-b", parentId: "cycle-a" }];
+  db.journalPiStep(req, "0", { header: { type: "session", id: sessionId }, entries });
+  const session = { sessionKey: "subagent:atomic-fork", principal: ingress.principal, lane: "subagent" as const };
+  for (const leafId of ["absent", "dangling", "cycle-a"]) {
+    assert.equal(db.forkPiSession(sessionId, leafId, session), null);
+    assert.equal(reader.getSessionByKey(session.sessionKey), null);
+  }
+
+  const child = {
+    runId: "child", parentSessionId: sessionId, label: "Atomic fork", task: "Test fork", runner: "pi", model: null,
+    status: "running" as const, medium: null, channelId: null, threadId: null, cardMessageId: null,
+    startedAt: Date.now(), endedAt: null, resultText: null, error: null,
+    telemetry: { depth: 1, profile: "orchestrator", isOrchestrator: true, phase: null, lastActivityAt: 0, progressNote: null, lastTool: null },
+  };
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  sql.exec(`CREATE TRIGGER fail_child_insert BEFORE INSERT ON child_runs BEGIN SELECT RAISE(ABORT, 'Child insert failed'); END`);
+  assert.throws(() => db.createChildRun(session, child, true, { leafId: "root" }), /Child insert failed/);
+  assert.equal(reader.getSessionByKey(session.sessionKey), null);
+  assert.equal(db.getChildRun(child.runId), null);
+  assert.equal(sql.prepare("SELECT COUNT(*) AS count FROM pi_session_meta").get()?.count, 1);
+
+  sql.exec("DROP TRIGGER fail_child_insert");
+  const fresh = db.createChildRun(session, child, true, { leafId: "dangling" });
+  assert.equal(db.loadPiSession(fresh.session.sessionId), null);
+  assert.equal(db.getChildRun(child.runId)?.childSessionId, fresh.session.sessionId);
 });
 
 test("queued ingress preserves existing prefixes, but a new handle cannot cover unseen input", (t) => {
