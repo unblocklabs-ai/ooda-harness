@@ -660,7 +660,7 @@ test("web_fetch saves typed and sniffed binary bodies privately without putting 
     assert.deepEqual(summary, {
       ok: true, status: 200, url, contentType,
       binary: true, bytes: body.byteLength,
-      hint: "Binary/PDF response saved to disk; inspect with a file/PDF tool rather than web_fetch text.",
+      hint: "Use process to inspect the download (e.g. pdftotext for PDFs or Python for other formats).",
     });
     assert.deepEqual(JSON.parse(text(result)), result.structuredContent);
     assert.deepEqual(await readFile(savedPath), body);
