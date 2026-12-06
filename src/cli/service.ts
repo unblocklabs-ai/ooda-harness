@@ -43,7 +43,7 @@ type StopOptions = {
   waitMs?: number;
   probeSignal?: AbortSignal;
   beforeStop?: () => void | Promise<void>;
-  stopRequested?: () => void;
+  stopRequested?: (pid: number | null) => void;
 };
 export interface ServiceManager {
   unitPath(): string;
@@ -408,7 +408,7 @@ export function createServiceManager({
   }
 
   async function stopOwnedJob({ currentPid, waitMs, probeSignal, beforeStop, stopRequested }: StopOptions = {},
-    oldUnit?: string, allowForeign = false, stopAccepted?: () => void) {
+    oldUnit?: string, allowForeign = false) {
     const checkPid = (pid: number | null) => {
       if (currentPid != null && pid !== currentPid) throw new CliError("DAEMON_BUSY", "Service PID changed before stop", EXIT.BUSY);
     };
@@ -417,12 +417,11 @@ export function createServiceManager({
       await beforeStop?.();
       probeSignal?.throwIfAborted();
     };
-    const requestStop = async (cmd: string, args: string[], timeout?: number, gone: number[] = []) => {
+    const requestStop = async (pid: number | null, cmd: string, args: string[], timeout?: number, gone: number[] = []) => {
       // A lost or failed supervisor reply does not prove the job never got the request.
-      stopRequested?.();
+      stopRequested?.(pid);
       const result = await exec(cmd, args, { env, timeout });
       if (!gone.includes(result.code)) checked(result, `${cmd} ${args[0] === "--user" ? "--user stop" : args[0]}`);
-      stopAccepted?.();
     };
     if (mac) {
       const timeout = oldUnit?.match(/<key>\s*ExitTimeOut\s*<\/key>\s*<integer>(\d+)<\/integer>/)?.[1];
@@ -450,7 +449,7 @@ export function createServiceManager({
       const pids = new Set([currentPid, before.pid].filter((pid) => pid != null));
       if (before.loaded) {
         await prepareStop();
-        await stopCall((t) => requestStop("launchctl", ["bootout", domain, unitPath], t, [36, 113]));
+        await stopCall((t) => requestStop(before.pid, "launchctl", ["bootout", domain, unitPath], t, [36, 113]));
       }
       let status = before.loaded ? await stopCall((t) => launchdStatus(t, oldUnit)) : before;
       while (status.loaded || [...pids].some(pidIsLive)) {
@@ -478,7 +477,7 @@ export function createServiceManager({
       stopSignal?.throwIfAborted();
       const remaining = Math.floor(deadline - performance.now());
       if (remaining <= 0) throw timeoutError;
-      try { await requestStop("systemctl", ["--user", "stop", unitName], Number.isFinite(remaining) ? remaining : undefined); }
+      try { await requestStop(before.pid, "systemctl", ["--user", "stop", unitName], Number.isFinite(remaining) ? remaining : undefined); }
       catch (err) { if ((err as { killed?: boolean }).killed) throw timeoutError; throw err; }
       const after = await raceAbort(systemdProperties(stopSignal), stopSignal, () => stopSignal?.reason);
       if (!["inactive", "failed"].includes(after.get("ActiveState") ?? "") || positivePid(after.get("MainPID")) !== null ||
@@ -554,8 +553,7 @@ export function createServiceManager({
         }
       };
       let wroteUnit = false;
-      let oldJobStopRequested = false;
-      let oldJobStopAccepted = false;
+      let oldJobStopPid: number | null | undefined;
       let oldJobStopped = false;
       let launchAttempted = false;
       let systemdChanged = false;
@@ -564,8 +562,7 @@ export function createServiceManager({
         if (before?.loaded && ((mac && start) || (!start && (takeover || changed || launcher)))) {
           // Keep the old unit and launcher in place until the stale job exits.
           assertUnchanged();
-          await stopOwnedJob({ stopRequested: () => { oldJobStopRequested = true; } }, oldUnit, takeover,
-            () => { oldJobStopAccepted = true; });
+          await stopOwnedJob({ stopRequested: (pid) => { oldJobStopPid = pid; } }, oldUnit, takeover);
           oldJobStopped = true;
         }
         if (changed) {
@@ -613,11 +610,18 @@ export function createServiceManager({
             else { fs.unlinkSync(unitPath); syncDirectory(path.dirname(unitPath)); }
           }
           if (launcherPublicationAttempted) launcher?.restore();
-          if (mac && oldJobStopAccepted && prior && !candidateStopError) {
-            if (!oldJobStopped && ((await launchdStatus(1_000, oldUnit)).loaded || (before?.pid != null && pidIsLive(before.pid)))) {
+          if (mac && oldJobStopPid !== undefined && !candidateStopError) {
+            if (!oldJobStopped && ((await launchdStatus(1_000, oldUnit)).loaded ||
+              [oldJobStopPid, before?.pid].some((pid) => pid != null && pidIsLive(pid)))) {
               throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${target} unloaded and exited`);
             }
+            if (oldUnit === undefined) throw new CliError("SERVICE_START_UNVERIFIED", `No prior plist to restore for ${target}`);
+            if (!wroteUnit) assertUnchanged();
             await bootstrap();
+            const restored = await launchdStatus(1_000, oldUnit);
+            if (!restored.loaded || !restored.effectiveOwned) {
+              throw new CliError("SERVICE_START_UNVERIFIED", `Could not verify ${target} was restored`);
+            }
           }
           if (!mac && (systemdChanged || wroteUnit)) {
             if (!freshSystemdUnit) {
@@ -631,7 +635,7 @@ export function createServiceManager({
             if (disableError) throw disableError;
           }
           if (candidateStopError) throw candidateStopError;
-          if (!mac && before?.running && (launchAttempted || oldJobStopRequested)) {
+          if (!mac && before?.running && (launchAttempted || oldJobStopPid !== undefined)) {
             if (!launchAttempted && !oldJobStopped) throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${unitName} stopped`);
             checked(await systemctl("start", unitName), "systemctl --user start");
             const restored = await systemdProperties();

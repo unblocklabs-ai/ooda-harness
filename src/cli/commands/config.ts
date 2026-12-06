@@ -62,8 +62,8 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
   // Keep edits serialized with the config publication/rollback of plugin cutovers.
   const releases = new Releases(configPath);
   return releases.locked(async () => {
-    const pending = releases.state().pendingTransaction;
-    if (pending) {
+    const { pendingTransaction, pendingStop } = releases.state();
+    if (pendingTransaction || pendingStop) {
       try {
         const authored = readAuthored(configPath);
         if (authored === null) throw new Error("Missing config");

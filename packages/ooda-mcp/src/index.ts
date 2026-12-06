@@ -64,7 +64,8 @@ function transportFor(server: Record<string, unknown>) {
 type RemoteTool = Awaited<ReturnType<Client["listTools"]>>["tools"][number];
 type RemoteResult = Awaited<ReturnType<Client["callTool"]>>;
 interface ReadyConnection {
-  client: Client;
+  connection: Connection;
+  revision: number;
   generation: number;
   catalog: ReadonlyMap<string, RemoteTool>;
 }
@@ -127,18 +128,22 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
     ...(remote.outputSchema && { outputSchema: remote.outputSchema as JsonSchemaObject }),
     async execute(params, ctx) {
       ctx.signal?.throwIfAborted();
-      const connection = await raceAbort(ready(), ctx.signal, () => ctx.signal?.reason);
-      ctx.signal?.throwIfAborted();
-      if (connection.generation !== generation) {
-        // The daemon has already published this descriptor; don't dispatch against a different contract.
-        const current = connection.catalog.get(remote.name);
-        if (!current || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
-          || !isDeepStrictEqual(current.outputSchema, remote.outputSchema)) {
-          throw new Error(`MCP tool ${name} changed or is unavailable`);
+      for (;;) {
+        const snapshot = await raceAbort(ready(), ctx.signal, () => ctx.signal?.reason);
+        ctx.signal?.throwIfAborted();
+        const { connection, revision } = snapshot;
+        // Awaiting even a cached catalog lets list_changed run. Verify and dispatch without yielding again.
+        if (connection.closing || connection.catalogRevision !== revision || connection.revision !== revision) continue;
+        if (snapshot.generation !== generation) {
+          // The daemon has already published this descriptor; don't dispatch against a different contract.
+          const current = snapshot.catalog.get(remote.name);
+          if (!current || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
+            || !isDeepStrictEqual(current.outputSchema, remote.outputSchema)) {
+            throw new Error(`MCP tool ${name} changed or is unavailable`);
+          }
         }
+        return convertResult(await connection.client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal }));
       }
-      const response = await connection.client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
-      return convertResult(response);
     },
   };
 }
@@ -320,7 +325,7 @@ class McpManager {
           if (this.connections.get(namespace) !== connection) throw new Error("MCP connection closed during discovery");
           if (revision !== connection.revision) continue;
           connection.catalogRevision = revision;
-          return { client, generation: ++this.generation, catalog };
+          return { connection, revision, generation: ++this.generation, catalog };
         }
       })(), signal, () => signal.reason);
     } catch (error) {

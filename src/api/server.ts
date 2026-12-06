@@ -19,7 +19,9 @@ import type { OodaConfig, Principal } from "../types.ts";
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
-  quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): { ok: true; quiesced: true; leaseMs: number; leaseToken: string } | {
+  quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): {
+    ok: true; quiesced: true; leaseMs: number; leaseToken: string; stopFence?: { pid: number; token: string };
+  } | {
     ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number;
     pendingIngress: number; activeRpcs: number; activeReloads: number; pendingWakes: number;
   };

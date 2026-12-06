@@ -9,6 +9,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createCodemodeExtension, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -194,6 +195,33 @@ test("MCP list-changed refreshes the current catalog before dispatching a publis
   const { tools } = await registerMcp(t, { fixture: { command: process.execPath, args: ["--input-type=module", "-e", source] } });
   await tools.get("fixture__change")!.execute({}, ctx);
   await assert.rejects(tools.get("fixture__old")!.execute({}, ctx), /changed or is unavailable/);
+});
+
+test("MCP list-changed invalidates a catalog snapshot already selected for dispatch", async t => {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const { connect } = Client.prototype;
+  t.mock.method(Client.prototype, "connect", function (this: Client, _transport: Parameters<Client["connect"]>[0], options?: Parameters<Client["connect"]>[1]) {
+    return connect.call(this, clientTransport, options);
+  });
+  const mcp = new Server({ name: "change-at-dispatch", version: "1" }, { capabilities: { tools: { listChanged: true } } });
+  let valueType = "string";
+  let calls = 0;
+  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [{ name: "lookup", inputSchema: { type: "object", properties: { value: { type: valueType } } } }],
+  }));
+  mcp.setRequestHandler(CallToolRequestSchema, async () => {
+    calls++;
+    return { content: [{ type: "text", text: "dispatched" }] };
+  });
+  await mcp.connect(serverTransport);
+  t.after(() => mcp.close());
+  const { tools } = await registerMcp(t, { fixture: { url: "http://unused.invalid" } });
+  const call = tools.get("fixture__lookup")!.execute({ value: "published schema" }, ctx);
+  // Deliver the notification while the tool is awaiting its selected catalog.
+  valueType = "number";
+  await mcp.sendToolListChanged();
+  await assert.rejects(call, /MCP tool fixture__lookup changed or is unavailable/);
+  assert.equal(calls, 0);
 });
 
 test("HTTP MCP aliases preserve colliding raw tools across discovery orders", async t => {

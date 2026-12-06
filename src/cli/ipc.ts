@@ -1,4 +1,5 @@
 import http from "node:http";
+import { errorMessage } from "../core/errors.ts";
 import { CliError, EXIT } from "./errors.ts";
 
 export interface IpcOptions {
@@ -77,7 +78,10 @@ export async function isDaemonReachable(socketPath: string | null): Promise<bool
 }
 
 export async function unquiesceDaemon(socketPath: string | null, leaseToken?: string): Promise<void> {
-  await ipcRequest(socketPath, "POST", "/v1/unquiesce", { leaseToken }, { timeoutMs: 1_000 }).catch(() => {});
+  const body = await ipcJson<unknown>(socketPath, "POST", "/v1/unquiesce", { leaseToken }, { timeoutMs: 1_000 });
+  if (body && typeof body === "object" && "ok" in body && body.ok === true &&
+    "quiesced" in body && body.quiesced === false) return;
+  throw new CliError("UNQUIESCE_FAILED", "Daemon did not confirm admission reopened", EXIT.UNREACHABLE);
 }
 
 export async function quiesceDaemon(socketPath: string | null, legacy: boolean, leaseToken: string,
@@ -88,12 +92,23 @@ export async function quiesceDaemon(socketPath: string | null, legacy: boolean, 
     if (status === 409) throw new CliError("DAEMON_BUSY", "Work arrived before shutdown; use --wait or --force", EXIT.BUSY, body);
     if ((status === 404 || status === 415) && legacy) return false;
     if (status === 200 && body && typeof body === "object" && "quiesced" in body && body.quiesced === true &&
-      (!("leaseToken" in body) || body.leaseToken === leaseToken) &&
-      (stopPid === undefined || ("leaseMs" in body && body.leaseMs === 0))) return true;
-    throw new CliError("QUIESCE_FAILED", `Unexpected daemon response to quiesce (HTTP ${status})`, EXIT.UNREACHABLE);
+      (!("leaseToken" in body) || body.leaseToken === leaseToken)) {
+      if (stopPid === undefined) return true;
+      const fence = "stopFence" in body ? body.stopFence : undefined;
+      if ("ok" in body && body.ok === true && "leaseMs" in body && body.leaseMs === 0 && fence && typeof fence === "object" &&
+        "pid" in fence && fence.pid === stopPid && "token" in fence && fence.token === leaseToken) return true;
+    }
+    throw new CliError("QUIESCE_FAILED", stopPid === undefined ? `Unexpected daemon response to quiesce (HTTP ${status})`
+      : `Daemon did not acknowledge the stop fence (HTTP ${status})`, EXIT.UNREACHABLE);
   } catch (err) {
     // A timeout or a lost reply can mean the daemon already closed admission.
-    if (stopPid === undefined && !(err instanceof CliError && err.code === "DAEMON_BUSY")) await unquiesceDaemon(socketPath, leaseToken);
+    if (stopPid === undefined && !(err instanceof CliError && err.code === "DAEMON_BUSY")) {
+      try { await unquiesceDaemon(socketPath, leaseToken); }
+      catch (cleanupError) {
+        throw new CliError("UNQUIESCE_FAILED",
+          `Quiesce failed: ${errorMessage(err)}; could not confirm admission reopened: ${errorMessage(cleanupError)}`, EXIT.UNREACHABLE);
+      }
+    }
     throw err;
   }
 }

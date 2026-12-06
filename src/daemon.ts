@@ -232,7 +232,9 @@ export class OodaDaemon {
     this.cancelLeaseExpiry = leaseMs > 0 ? startTimer(leaseMs, () => {
       if (this.admission === admission) this.reopenAdmission();
     }) : undefined;
-    return { ok: true, quiesced: true, leaseMs, leaseToken } as const;
+    return { ok: true, quiesced: true, leaseMs, leaseToken,
+      ...(stopPid === undefined ? {} : { stopFence: { pid: stopPid, token: leaseToken } }),
+    } as const;
   }
 
   unquiesce({ leaseToken }: { leaseToken?: string } = {}) {

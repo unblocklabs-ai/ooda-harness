@@ -1,16 +1,19 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import childProcess, { execFile, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
 import fs from "node:fs";
 import { createServer } from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test, type TestContext } from "node:test";
+import { mock, test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { CORE, Releases, type Installer, type PreflightRunner } from "../src/cli/releases.ts";
 import { CliError, EXIT } from "../src/cli/errors.ts";
+import { daemonStartId } from "../src/cli/host.ts";
 import { ipcJson, ipcRequest } from "../src/cli/ipc.ts";
 import type { ServiceManager } from "../src/cli/service.ts";
 import { getPackageVersion, loadConfig, stateDbPath } from "../src/config.ts";
@@ -152,9 +155,40 @@ function installedDaemon(dir: string) {
 const doctorReport = { ok: true, supportedSchemaVersion: 1,
   checks: ["node-engine", "config-valid", "config-unknown-keys", "plugins-preflight", "sqlite-schema"].map((id) => ({ id, status: "pass" })) };
 
+const fixtureStartIds = new Map<number, string>();
+test.before(() => {
+  if (process.platform !== "darwin" || daemonStartId(process.pid) !== null) return;
+  // Restricted macOS runners cannot execute ps. Only stub start-time reads for fixture children.
+  const realSpawn = childProcess.spawnSync;
+  mock.method(childProcess, "spawnSync", (cmd: string, args: string[], opts: SpawnSyncOptionsWithStringEncoding) => {
+    if (cmd === "/bin/ps" && args[1] === "lstart=") {
+      const id = fixtureStartIds.get(Number(args[3]));
+      if (id) return { status: 0, stdout: id };
+    }
+    return realSpawn(cmd, args, opts);
+  });
+  syncBuiltinESMExports();
+});
+test.after(() => { mock.restoreAll(); syncBuiltinESMExports(); });
+
 async function resident(t: TestContext, socket: string, runtime: string, initial: string, ownedQuiesce = false) {
+  const spawnProcess = () => {
+    const child = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
+    const pid = child.pid!;
+    fixtureStartIds.set(pid, randomUUID());
+    child.once("exit", () => fixtureStartIds.delete(pid));
+    return child;
+  };
+  let processHandle = spawnProcess();
+  const exitProcess = async () => {
+    if (processHandle.exitCode !== null || processHandle.signalCode !== null) return;
+    const exited = once(processHandle, "exit");
+    processHandle.kill();
+    await exited;
+  };
+  t.after(exitProcess);
   let version = initial;
-  let pid = 100;
+  let pid = processHandle.pid!;
   let turn = true;
   let children = 1;
   let cronRuns = 0;
@@ -178,6 +212,8 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   const leases: unknown[] = [];
   let quiesced = false;
   let leaseToken: string | undefined;
+  let beforePromotion: ((token: string) => void) | undefined;
+  let refuseUnquiesce = false;
   let statusTimeouts = 0;
   let stopCount = 0;
   let startCount = 0;
@@ -205,13 +241,15 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
         leaseToken = lease.leaseToken;
       }
       quiesced = true;
-      res.end(JSON.stringify({ ok: true, quiesced: true, leaseMs: lease.leaseMs, leaseToken }));
+      if (lease.stopPid !== undefined) beforePromotion?.(lease.leaseToken);
+      res.end(JSON.stringify({ ok: true, quiesced: true, leaseMs: lease.leaseMs, leaseToken,
+        ...(lease.stopPid === pid && { stopFence: { pid, token: lease.leaseToken } }) }));
       return;
     }
     if (req.method === "POST" && req.url === "/v1/unquiesce") {
       let body = "";
       for await (const chunk of req) body += chunk;
-      if (ownedQuiesce && quiesced && JSON.parse(body).leaseToken !== leaseToken) { res.writeHead(409).end(); return; }
+      if (refuseUnquiesce || (ownedQuiesce && quiesced && JSON.parse(body).leaseToken !== leaseToken)) { res.writeHead(409).end(); return; }
       quiesced = false;
       res.end(JSON.stringify({ ok: true, quiesced: false }));
       return;
@@ -245,7 +283,9 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     failNext = false;
     failedPlugins = [];
     restartRequired = [];
-    pid++;
+    await exitProcess();
+    processHandle = spawnProcess();
+    pid = processHandle.pid!;
     running = true;
     const hook = afterStart;
     afterStart = undefined;
@@ -260,6 +300,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     start,
     stop: async (options) => {
       await options?.beforeStop?.();
+      options?.stopRequested?.(pid);
       stopCount++;
       wrongFingerprint = wrongRuntime = false;
       reportedPid = undefined;
@@ -269,6 +310,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
       running = quiesced = false;
       leaseToken = undefined;
       omitted = undefined;
+      await exitProcess();
     },
     restart: async () => {
       await start();
@@ -299,11 +341,14 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     race: () => { races++; },
     quiesceTimeout: () => { quiesceTimeouts++; },
     leases: () => leases,
+    beforePromotion: (hook: (token: string) => void) => { beforePromotion = hook; },
+    refuseUnquiesce: (refuse: boolean) => { refuseUnquiesce = refuse; },
     pendingIngress: () => { pendingIngress = 1; },
     quiesced: () => quiesced,
     counts: () => ({ startCount, stopCount }),
     timeouts: (count: number) => { statusTimeouts = count; },
     pid: (value: number) => { pid = value; },
+    processPid: () => processHandle.pid!,
     legacyBusy: () => { turn = false; children = 0; legacyConversations = ["cli:legacy"]; },
     cronBusy: () => { cronRuns = 1; },
     isRunning: () => running,
@@ -1180,7 +1225,7 @@ test("an expired quiesce lease vetoes cutover after the supervisor ownership pro
   }, exec: async (_cmd, [verb]) => {
     assert.equal(verb, "print", "an expired lease must not dispatch bootout");
     if (host.quiesced()) now += 30_001; // ownership probe consumed the full lease
-    return { code: 0, stdout: `state = running\npid = 100\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
+    return { code: 0, stdout: `state = running\npid = ${host.processPid()}\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
   } });
   fs.mkdirSync(path.dirname(service.unitPath()), { recursive: true });
   fs.writeFileSync(service.unitPath(), service.render());
@@ -1215,7 +1260,7 @@ test("the wait deadline bounds both the initial and post-quiesce supervisor read
         stalled = true;
         return new Promise(() => {});
       }
-      return { code: 0, stdout: `state = running\npid = 100\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
+      return { code: 0, stdout: `state = running\npid = ${host.processPid()}\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
     } });
     fs.mkdirSync(path.dirname(service.unitPath()), { recursive: true });
     fs.writeFileSync(service.unitPath(), service.render());
@@ -1225,6 +1270,39 @@ test("the wait deadline bounds both the initial and post-quiesce supervisor read
     assert.equal(host.isRunning(), true);
     assert.equal(host.quiesced(), false);
   });
+});
+
+test("plain restart journals the fence before promotion and retains it until unquiesce is confirmed", async (t) => {
+  const { root, configPath, config, socket, run } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.10");
+  const host = await resident(t, socket, runtime, "0.0.10", true);
+  host.idle();
+  const releases = new Releases(configPath, config, { ...host, preflight: acceptPreflight, service: {
+    ...host.service,
+    async stop(options) {
+      await options?.beforeStop?.();
+      throw new Error("supervisor failed before dispatch");
+    },
+  } });
+  let receipt: unknown;
+  let leaseToken: string | undefined;
+  host.beforePromotion((token) => { receipt = releases.state().pendingStop; leaseToken = token; });
+  host.refuseUnquiesce(true);
+  await assert.rejects(releases.restart({}), { code: "HTTP_409" });
+  assert.ok(leaseToken);
+  const pid = host.processPid();
+  const startId = daemonStartId(pid);
+  assert.ok(startId);
+  assert.deepEqual(receipt, { pid, startId, leaseToken, dispatched: false });
+  assert.deepEqual(releases.state().pendingStop, receipt);
+  assert.equal(host.quiesced(), true);
+  await assert.rejects(run("--json", "config", "set", "api.socketPath", path.join(root, "new.sock")), envelope(EXIT.ERROR, "HTTP_409"));
+  await assert.rejects(run("--json", "restore", path.join(root, "snapshot.db")), envelope(EXIT.ATTENTION, "UPDATE_RECOVERY_REQUIRED"));
+  host.refuseUnquiesce(false);
+  assert.equal((await releases.reconcilePending()).pendingStop, undefined);
+  assert.equal(host.quiesced(), false);
+  assert.deepEqual(host.counts(), { startCount: 0, stopCount: 0 });
 });
 
 test("a dispatched stop stays fenced after a supervisor error and recovery completes the stop", async (t) => {
@@ -1240,7 +1318,7 @@ test("a dispatched stop stays fenced after a supervisor error and recovery compl
       if (!failStop) return host.service.stop(options);
       failStop = false;
       await options?.beforeStop?.();
-      options?.stopRequested?.();
+      options?.stopRequested?.(host.processPid());
       throw new Error("lost stop reply");
     },
   } });
@@ -1255,6 +1333,45 @@ test("a dispatched stop stays fenced after a supervisor error and recovery compl
   assert.equal(fs.readFileSync(configPath, "utf8"), prior);
 });
 
+test("handoff recovery waits for the journaled PID even after launchd reports unloaded", async (t) => {
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.10");
+  const host = await resident(t, socket, runtime, "0.0.10", true);
+  host.idle();
+  let unloaded = false;
+  let exiting: Promise<void> | undefined;
+  const pid = host.processPid();
+  const startId = daemonStartId(pid);
+  assert.ok(startId);
+  const releases = new Releases(configPath, config, { preflight: acceptPreflight, service: {
+    ...host.service,
+    async status() {
+      const status = await host.service.status();
+      if (!unloaded) return status;
+      exiting ??= delay(80).then(() => host.service.stop());
+      return { ...status, platform: "darwin", loaded: false, running: false, pid: null };
+    },
+    async stop(options) {
+      await options?.beforeStop?.();
+      options?.stopRequested?.(pid);
+      unloaded = true;
+      throw new Error("bootout reply lost");
+    },
+    async start() {
+      assert.notEqual(daemonStartId(pid), startId, "do not start while the predecessor is still alive");
+      await host.service.start();
+      unloaded = false;
+    },
+  } });
+  await assert.rejects(releases.changePlugins((raw) => { raw.runtime = { streamIdleTimeoutSec: 12 }; }, {}), /bootout reply lost/);
+  assert.equal(daemonStartId(pid), startId);
+  try {
+    assert.equal((await releases.reconcilePending()).pendingTransaction, undefined);
+    assert.deepEqual(host.counts(), { startCount: 1, stopCount: 1 });
+  } finally { await exiting; }
+});
+
 test("only a lease held by the identified daemon can become a non-expiring stop fence", async (t) => {
   const { configPath, config, socket } = home(t);
   const daemon = new OodaDaemon(config, { configPath });
@@ -1266,7 +1383,9 @@ test("only a lease held by the identified daemon can become a non-expiring stop 
   assert.equal((await promote(process.pid)).status, 409, "a handoff cannot acquire an unheld lease");
   assert.equal((await post("quiesce", { leaseMs: 250, leaseToken })).status, 200);
   assert.equal((await promote(process.pid + 1)).status, 409, "a different PID cannot receive the handoff");
-  assert.equal((await promote(process.pid)).status, 200);
+  const promoted = await promote(process.pid);
+  assert.equal(promoted.status, 200);
+  assert.deepEqual(promoted.body, { ok: true, quiesced: true, leaseMs: 0, leaseToken, stopFence: { pid: process.pid, token: leaseToken } });
   await delay(300);
   assert.equal((await ipcJson<{ quiescing: boolean }>(socket, "GET", "/status")).quiescing, true);
   assert.equal((await post("unquiesce", { leaseToken })).status, 200);

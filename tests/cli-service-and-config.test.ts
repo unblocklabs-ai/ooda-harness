@@ -456,6 +456,40 @@ test("launchd --no-start unloads the stale job before replacing its environment"
   assert.deepEqual({ owned, running, jobLoaded }, { owned: true, running: false, jobLoaded: false });
 });
 
+for (const mode of ["timed out", "failed reply", "old PID still live", "restore not loaded"] as const) {
+  test(`launchd install verifies rollback after an uncertain bootout: ${mode}`, async (t) => {
+    const spec = localSpec(tempDir(t));
+    const old = renderLaunchdPlist({ ...spec, nodePath: "/old/node" });
+    const oldPid = mode === "old PID still live" ? process.pid : 2_147_483_647;
+    let loaded = true;
+    const exec: ExecFn = async (_cmd, [verb]) => {
+      if (verb === "-v") return { code: 0, stdout: "v22.23.1", stderr: "" };
+      if (verb === "print") return loaded
+        ? { code: 0, stdout: `pid = ${oldPid}\narguments = {\n  /old/node\n  ${spec.entryPath}\n  --config\n  ${spec.configPath}\n}\n`, stderr: "" }
+        : { code: 113, stdout: "", stderr: "" };
+      if (verb === "bootout") {
+        loaded = false;
+        if (mode === "failed reply") return { code: 7, stdout: "", stderr: "launchd connection failed" };
+        throw Object.assign(new Error("timed out"), { killed: true, code: "ETIMEDOUT" });
+      }
+      assert.equal(verb, "bootstrap");
+      assert.notEqual(mode, "old PID still live", "never bootstrap beside the old process");
+      assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
+      loaded = mode !== "restore not loaded";
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const svc = createServiceManager({ platform: "darwin", spec, exec });
+    fs.mkdirSync(path.dirname(svc.unitPath()), { recursive: true });
+    fs.writeFileSync(svc.unitPath(), old);
+    const code = mode === "timed out" ? "SERVICE_STOP_TIMEOUT" : mode === "failed reply" ? "SERVICE_COMMAND_FAILED"
+      : "SERVICE_ROLLBACK_FAILED";
+    await assert.rejects(svc.install({ start: false }), { code });
+    assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
+    const restored = await svc.status();
+    assert.equal(restored.loaded && restored.owned, mode === "timed out" || mode === "failed reply");
+  });
+}
+
 test("systemd installs custom labels independently and restarts an active changed unit", async (t) => {
   const home = tempDir(t);
   const custom = { ...localSpec(home), label: "ai.example.ooda", nodePath: "/new/node" };

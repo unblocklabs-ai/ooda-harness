@@ -26,9 +26,7 @@ export async function restore(args: string[], { configPath }: CommandContext): P
   if (!source || extra.length) throw usage("Usage: ooda restore <file>");
   const releases = new Releases(configPath, loadConfig(configPath).config);
   await releases.locked(async () => {
-    if (releases.state().pendingTransaction) {
-      throw new CliError("UPDATE_RECOVERY_REQUIRED", "Run ooda update status to reconcile the interrupted transaction", EXIT.ATTENTION);
-    }
+    releases.assertNoPendingTransaction();
     await restoreOffline(releases.config, path.resolve(expandHome(source)));
   });
 }

@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { getPackageVersion, stateDbPath } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
-import { readLiveLockPid, readLockPid, tryPidLock } from "../core/pid-lock.ts";
+import { pidIsLive, readLiveLockPid, readLockPid, tryPidLock } from "../core/pid-lock.ts";
 import { startTimer } from "../core/timer.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
@@ -24,6 +24,8 @@ export const lockstep = [CORE, ...["sdk", "browser", "decisions", "mcp", "otel",
   .map((name) => `@unblocklabs/ooda-${name}`)];
 export type Dependencies = Record<string, string>;
 interface ReleaseInfo { configSnapshotPath: string; supportedSchemaVersion?: number }
+interface StopIdentity { pid: number; startId: string | null }
+interface PendingStop extends StopIdentity { startId: string; leaseToken: string; dispatched: boolean }
 interface PendingTransaction {
   kind: "release" | "plugin";
   targetReleaseId: string | null;
@@ -56,6 +58,7 @@ export interface ReleaseState {
   history: string[];
   releases?: Record<string, ReleaseInfo>;
   managedBackups?: string[];
+  pendingStop?: PendingStop;
   pendingTransaction?: PendingTransaction;
 }
 export interface Installer { install(directory: string, dependencies: Dependencies): Promise<void> }
@@ -289,6 +292,12 @@ function sameRuntime(reported: string, expected: string): boolean {
     path.join(root, "node_modules", ".bin", "oodad")].map(realpath).includes(realpath(reported));
 }
 
+function stopProcessIsLive({ pid, startId }: StopIdentity): boolean {
+  if (!pidIsLive(pid)) return false;
+  const actual = startId ? daemonStartId(pid) : null;
+  return actual === null || actual === startId;
+}
+
 export class Releases {
   readonly configPath: string;
   private effectiveConfig?: OodaConfig;
@@ -338,6 +347,12 @@ export class Releases {
     }
     if (state.managedBackups && (!Array.isArray(state.managedBackups) || !state.managedBackups.every((file) => this.backupKind(file)))) {
       throw new Error(`Invalid managed backups in ${this.stateFile}`);
+    }
+    const fence = state.pendingStop;
+    if (fence !== undefined && (!fence || !Number.isSafeInteger(fence.pid) || fence.pid <= 0 || fence.pid > 0x7fffffff ||
+      typeof fence.startId !== "string" || !fence.startId.trim() || typeof fence.leaseToken !== "string" || !fence.leaseToken.trim() ||
+      typeof fence.dispatched !== "boolean")) {
+      throw new Error(`Invalid stop fence in ${this.stateFile}`);
     }
     if (state.pendingTransaction) {
       const tx = state.pendingTransaction;
@@ -604,6 +619,7 @@ export class Releases {
 
   private async stopForCutover(opts: GuardOptions, deadline: number, live: DaemonStatus | undefined, version: string, prepared?: ReleaseState) {
     if (!live) return;
+    const settled = prepared ?? this.state();
     const socket = socketPath(this.config);
     const leaseToken = prepared?.pendingTransaction?.leaseToken ?? randomUUID();
     let leaseExpired: (() => boolean) | undefined;
@@ -630,7 +646,7 @@ export class Releases {
         }
       }
     } catch (err) {
-      if (prepared) this.save(this.clearPending(prepared));
+      if (prepared && !(err instanceof CliError && err.code === "UNQUIESCE_FAILED")) this.save(this.clearPending(prepared));
       throw err;
     }
     const expiredLease = busy("Quiesce lease expired before the supervisor could stop the daemon; retry the operation");
@@ -638,16 +654,24 @@ export class Releases {
     const timeout = new CliError("DAEMON_TIMEOUT", "Timed out probing daemon or supervisor before stop", EXIT.UNREACHABLE);
     const controller = new AbortController();
     const cancel = Number.isFinite(probeDeadline) ? startTimer(Math.max(0, probeDeadline - this.time.now()), () => controller.abort(timeout)) : undefined;
-    const transaction = prepared?.pendingTransaction;
+    const pid = live.pid;
+    let fence: PendingStop | undefined;
     let stopRequested = false;
     try {
       if (this.time.now() >= probeDeadline) throw timeout;
-      await this.service.stop({ currentPid: live.pid, probeSignal: controller.signal,
+      await this.service.stop({ currentPid: pid, probeSignal: controller.signal,
         beforeStop: async () => {
           if (leaseExpired?.()) throw expiredLease;
           if (this.time.now() >= probeDeadline) throw timeout;
-          if (leaseExpired && live.pid !== undefined) {
-            await quiesceDaemon(socket, false, leaseToken, { stopPid: live.pid, signal: controller.signal,
+          if (leaseExpired && pid !== undefined) {
+            const startId = daemonStartId(pid);
+            const expected = prepared?.pendingTransaction?.previousStartId;
+            if (!startId || (expected && expected !== startId)) throw busy("Cannot verify daemon process identity before stop; retry the operation");
+            fence = { pid, startId, leaseToken, dispatched: false };
+            this.save({ ...settled, pendingStop: fence });
+            if (leaseExpired()) throw expiredLease;
+            if (this.time.now() >= probeDeadline) throw timeout;
+            await quiesceDaemon(socket, false, leaseToken, { stopPid: pid, signal: controller.signal,
               timeoutMs: Math.max(1, Math.min(1_000, probeDeadline - this.time.now())) });
           }
           if (this.time.now() >= probeDeadline) throw timeout;
@@ -656,12 +680,24 @@ export class Releases {
         stopRequested: () => {
           // Recover by completing the stop, never by reopening admission while
           // an interrupted supervisor command might still deliver it.
-          if (prepared && transaction && leaseExpired) this.save({ ...prepared, pendingTransaction: { ...transaction, stopHandoff: true } });
+          if (fence) {
+            if (daemonStartId(fence.pid) !== fence.startId) throw busy("Daemon process changed before stop; retry the operation");
+            this.save({ ...settled, pendingStop: { ...fence, dispatched: true } });
+          }
           stopRequested = true;
         },
       });
+      if (fence) {
+        await this.waitForStopExit(fence);
+        this.save(settled);
+      }
     } catch (err) {
-      if (leaseExpired && !stopRequested) await unquiesceDaemon(socket, leaseToken);
+      if (leaseExpired && !stopRequested) {
+        if (fence) {
+          await this.reopenStopAdmission(fence);
+          this.save(settled);
+        } else await unquiesceDaemon(socket, leaseToken);
+      }
       const failure = controller.signal.aborted ? controller.signal.reason : err;
       if (!stopRequested && prepared && (failure === expiredLease || failure === timeout)) this.save(this.clearPending(prepared));
       throw failure;
@@ -836,13 +872,14 @@ export class Releases {
 
   async reconcilePending(): Promise<ReleaseState> {
     const state = this.state();
-    return state.pendingTransaction ? this.locked(() => this.recover()) : state;
+    return state.pendingTransaction || state.pendingStop ? this.locked(() => this.recover()) : state;
   }
 
   /** Reconcile the journal under the release lock before any new lifecycle changes. */
   async recover(): Promise<ReleaseState> {
     assertRestoreSettled(stateDbPath(this.config));
-    const state = this.state();
+    let state = this.state();
+    if (state.pendingStop) state = await this.recoverStop(state);
     const tx = state.pendingTransaction;
     if (!tx) return state;
     const result = await this.resolveTransaction(state, tx, true);
@@ -851,6 +888,46 @@ export class Releases {
       throw new CliError("CONFIG_CHANGED", result.configConflict, EXIT.BUSY, this.backupDetails(tx));
     }
     return result.state;
+  }
+
+  private async waitForStopExit(identity: StopIdentity): Promise<void> {
+    const timeout = this.config.runtime.shutdownTimeoutMs;
+    const deadline = timeout === 0 ? Infinity : this.time.now() + timeout + 7_000;
+    while (stopProcessIsLive(identity)) {
+      const remaining = deadline - this.time.now();
+      if (remaining <= 0) throw new CliError("SERVICE_STOP_TIMEOUT", `Timed out waiting for daemon PID ${identity.pid} to exit`);
+      await this.time.sleep(Math.min(100, remaining));
+    }
+  }
+
+  private async finishDispatchedStop(identity: StopIdentity, supervisor?: ServiceStatus): Promise<void> {
+    if (!stopProcessIsLive(identity)) return;
+    supervisor ??= await this.supervisor();
+    if (supervisor.pid === identity.pid && identity.startId && daemonStartId(identity.pid) === identity.startId) {
+      await this.service.stop({ currentPid: identity.pid, beforeStop: () => {
+        if (daemonStartId(identity.pid) !== identity.startId) throw busy("Daemon process changed before stop; retry recovery");
+      } });
+    }
+    // launchd can forget the job while the old process is still draining.
+    await this.waitForStopExit(identity);
+  }
+
+  private async recoverStop({ pendingStop: fence, ...state }: ReleaseState): Promise<ReleaseState> {
+    if (!fence) return state;
+    if (fence.dispatched) await this.finishDispatchedStop(fence);
+    else await this.reopenStopAdmission(fence);
+    this.save(state);
+    return state;
+  }
+
+  private async reopenStopAdmission(fence: PendingStop): Promise<void> {
+    if (!stopProcessIsLive(fence)) return;
+    const live = await daemonStatus(this.config, 1_000);
+    if (!stopProcessIsLive(fence)) return;
+    if (live?.pid !== fence.pid) {
+      throw new CliError("UNQUIESCE_FAILED", `Cannot confirm admission reopened for daemon PID ${fence.pid}`, EXIT.UNREACHABLE);
+    }
+    await unquiesceDaemon(socketPath(this.config), fence.leaseToken);
   }
 
   private backupDetails(tx: PendingTransaction) {
@@ -926,9 +1003,8 @@ export class Releases {
     let configConflict: string | undefined;
     try {
       let supervisor = tx.startTarget ? await this.supervisor() : undefined;
-      if (tx.stopHandoff && supervisor?.pid != null && supervisor.pid === tx.previousPid &&
-        (!tx.previousStartId || daemonStartId(supervisor.pid) === tx.previousStartId)) {
-        await this.service.stop({ currentPid: supervisor.pid });
+      if (tx.stopHandoff && tx.previousPid != null) {
+        await this.finishDispatchedStop({ pid: tx.previousPid, startId: tx.previousStartId ?? null }, supervisor);
         supervisor = await this.supervisor();
       }
       const unchangedConfig = configFingerprint(readAuthored(this.configPath)) === tx.previousConfigFingerprint;
@@ -940,7 +1016,9 @@ export class Releases {
         const sameIdentity = live?.pid === supervisor.pid && typeof live.runtimePath === "string" &&
           sameRuntime(live.runtimePath, tx.previousRuntimePath) && live.configFingerprint === tx.previousConfigFingerprint;
         if (sameProcess || sameIdentity) {
-          await unquiesceDaemon(socketPath(this.config), tx.leaseToken);
+          if (live?.quiescing === true || (live?.quiescing !== false && !legacy(live?.version ?? tx.previousVersion))) {
+            await unquiesceDaemon(socketPath(this.config), tx.leaseToken);
+          }
           const settled = this.clearPending(state);
           this.save(settled);
           return { state: settled };
@@ -1123,7 +1201,7 @@ export class Releases {
   }
 
   assertNoPendingTransaction(state = this.state()): void {
-    if (state.pendingTransaction) {
+    if (state.pendingTransaction || state.pendingStop) {
       throw new CliError("UPDATE_RECOVERY_REQUIRED", "Run ooda update status to reconcile the interrupted transaction", EXIT.ATTENTION);
     }
   }
