@@ -192,10 +192,6 @@ export function createSubagentAndSessionTools(
       if (!session) return fail("Session not found");
       const prompt = params.text ?? params.message;
       if (!prompt?.trim()) return fail("text is required");
-      if (params.mode === "steer") {
-        return await engine.steer(session.sessionId, prompt)
-          ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
-      }
       if (session.status === "archived") return fail("Target session is archived");
       const child = session.parentSessionId ? db.getChildRunBySession(session.sessionId) : null;
       if (child?.telemetry?.forked) {
@@ -203,8 +199,12 @@ export function createSubagentAndSessionTools(
         const senderAudience = db.getConversation(ctx.conversationId);
         if (!isSharedAudience(audience?.chatType)
           && [ctx.principal.chatType, ctx.originPrincipal?.chatType, senderAudience?.chatType].some(isSharedAudience)) {
-          return fail("A shared sender cannot prompt a private fork");
+          return fail("A shared sender cannot access a private fork");
         }
+      }
+      if (params.mode === "steer") {
+        return await engine.steer(session.sessionId, prompt)
+          ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.parentTurnOptions(session.sessionId),

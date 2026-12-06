@@ -1441,11 +1441,13 @@ test("internal wakes verify completion and need an explicit objective to fork", 
   const shared = { medium: "slack", chatType: "group", channelId: "G1" } as const;
   const caller = db.ensureSession({ sessionKey: "shared-caller", principal: shared });
   const before = transcripts.readActiveBranch(child.childSessionId)?.maxSeq;
-  const denied = await tools.execute("sessions_send", { sessionId: child.childSessionId, text: "Reuse private fork" }, {
-    ...caller, principal: shared, agentId: cfg.agent.id, workspace: cfg.agent.workspace, runId: "shared-caller",
-  });
-  assert.equal(denied.isError, true);
-  assert.match(JSON.stringify(denied.content), /private fork/i);
+  for (const mode of [undefined, "steer"] as const) {
+    const denied = await tools.execute("sessions_send", { sessionId: child.childSessionId, text: "Reuse private fork", ...(mode && { mode }) }, {
+      ...caller, principal: shared, agentId: cfg.agent.id, workspace: cfg.agent.workspace, runId: "shared-caller",
+    });
+    assert.equal(denied.isError, true);
+    assert.match(JSON.stringify(denied.content), /private fork/i);
+  }
   assert.equal(transcripts.readActiveBranch(child.childSessionId)?.maxSeq, before);
 });
 

@@ -245,7 +245,7 @@ const secretUrlParam = /(?:token|secret|apikey|accesskey|signature|password|cred
 function redactUrlParamValue(value: string): string {
   const decoded = new URLSearchParams(`url=${value}`).get("url") ?? value;
   const absolute = /^[a-z][a-z\d+.-]*:\/\//i.test(decoded);
-  if (!absolute && !/^(?:\.{1,2})?\/|^[^\s?#]+\?/u.test(decoded)) return redactUrls(value);
+  if (!absolute && !/^(?:\.{1,2}\/|[/?#])|^[^\s?#]+\?/u.test(decoded)) return redactUrls(value);
   const redacted = absolute ? redactUrls(decoded) : redactUrl(decoded);
   if (redacted === decoded) return value;
   return decoded === value ? redacted : encodeURIComponent(redacted);
