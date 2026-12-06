@@ -81,11 +81,11 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
       const url = string(params.targetUrl) ?? string(params.url);
       const savedPath = string(params.path) ? path.resolve(ctx.workspace, required(params.path, "path")) : undefined;
       switch (params.action) {
-        case "status": return result(await manager.status(profile));
+        case "status": return result(await manager.status(profile, signal));
         case "start": return result(await manager.start(profile, signal));
         case "stop":
           await manager.closeSession(owner, profile, signal);
-          return result(await manager.status(profile));
+          return result(await manager.status(profile, signal));
         case "profiles": return result(await manager.profiles());
         case "tabs": return result(await manager.tabs(owner, profile, signal));
         case "open": return result(await manager.open(owner, url, profile, signal));

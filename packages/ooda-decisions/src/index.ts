@@ -243,7 +243,6 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
 
 function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>): ToolResultTransform {
   return async ({ toolName, params, result, ctx }) => {
-    if (!isShieldEligible(config, toolName, ctx.isCodemodeNested)) return result;
     const focus = typeof params.focus === "string" ? params.focus : undefined;
     const hint = [params.query, params.command, params.url].find(value => typeof value === "string");
     const payloads = new Map<string, ShieldResult>();
@@ -309,11 +308,48 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
   };
 }
 
-function registerSpillCleanup(api: OodaPluginApi, { spillDir, spillRetentionSec }: OutputShieldConfig): void {
+type SpillSession =
+  | { kind: "open"; writes: Set<Promise<ToolExecutionResult>> }
+  | { kind: "ending"; drain: Promise<void> }
+  | { kind: "closed" };
+
+function registerShield(api: OodaPluginApi, config: OutputShieldConfig, decisionConfig: DecisionModelConfig): void {
+  const { spillDir, spillRetentionSec } = config;
   const { stateDir, logger } = api.host;
+  const transform = shieldTransform(stateDir, config, configuredShield(config, decisionConfig));
+  const sessions = new Map<string, SpillSession>();
+  let stopped = false;
+
+  api.registerToolResultTransform?.(async input => {
+    const { toolName, ctx: { sessionId, isCodemodeNested }, result } = input;
+    if (stopped || !isShieldEligible(config, toolName, isCodemodeNested)) return result;
+    const session = sessions.get(sessionId) ?? { kind: "open", writes: new Set<Promise<ToolExecutionResult>>() };
+    if (session.kind !== "open") return result;
+    sessions.set(sessionId, session);
+    const write = Promise.resolve().then(() => transform(input));
+    session.writes.add(write);
+    try {
+      const transformed = await write;
+      // Never hand back a pointer to a spill that is about to be reaped.
+      return sessions.get(sessionId) === session ? transformed : result;
+    } finally {
+      session.writes.delete(write);
+      if (!session.writes.size && sessions.get(sessionId) === session) sessions.delete(sessionId);
+    }
+  });
+
   const warn = (error: unknown) => { logger.warn("ooda-decisions spill cleanup failed", { error: String(error) }); };
-  const unsubscribe = api.host.onEphemeralSessionEnded?.(({ sessionId }) =>
-    removeSessionSpills(stateDir, sessionId, spillDir).catch(warn));
+  const unsubscribe = api.host.onEphemeralSessionEnded?.(({ sessionId }) => {
+    if (stopped) return;
+    const session = sessions.get(sessionId);
+    if (session?.kind === "ending") return session.drain;
+    if (session?.kind === "closed") return;
+    const drain = Promise.allSettled(session?.writes ?? [])
+      .then(() => removeSessionSpills(stateDir, sessionId, spillDir)).catch(warn)
+      .finally(() => { sessions.set(sessionId, { kind: "closed" }); });
+    sessions.set(sessionId, { kind: "ending", drain });
+    return drain;
+  });
   if (!unsubscribe && !spillRetentionSec) return;
   let timer: ReturnType<typeof setInterval> | undefined;
   let pending: Promise<void> | undefined;
@@ -322,17 +358,25 @@ function registerSpillCleanup(api: OodaPluginApi, { spillDir, spillRetentionSec 
   api.registerService({
     id: "ooda-decisions-spills",
     async start() {
-      if (!spillRetentionSec || timer) return;
+      if (stopped || !spillRetentionSec || timer) return;
       // A long retention may exceed the platform's maximum timer delay.
       const interval = Math.min(spillRetentionSec * 1_000, MAX_TIMER_MS);
       timer = setInterval(() => { void prune(); }, interval).unref();
       await prune();
     },
     async stop() {
-      unsubscribe?.();
-      clearInterval(timer);
-      timer = undefined;
-      await pending;
+      if (!stopped) {
+        stopped = true;
+        unsubscribe?.();
+        clearInterval(timer);
+        timer = undefined;
+      }
+      const drains: Promise<unknown>[] = pending ? [pending] : [];
+      for (const session of sessions.values()) {
+        if (session.kind === "ending") drains.push(session.drain);
+        if (session.kind === "open") for (const write of session.writes) drains.push(write);
+      }
+      await Promise.allSettled(drains);
     },
   });
 }
@@ -341,10 +385,7 @@ export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
     const { options, decisionConfig, shieldConfig } = setup(api.host.pluginConfig);
-    if (shieldConfig.enabled && api.registerToolResultTransform) {
-      api.registerToolResultTransform(shieldTransform(api.host.stateDir, shieldConfig, configuredShield(shieldConfig, decisionConfig)));
-      registerSpillCleanup(api, shieldConfig);
-    }
+    if (shieldConfig.enabled && api.registerToolResultTransform) registerShield(api, shieldConfig, decisionConfig);
     if (!options.exposeTools) return;
 
     const decide: DecisionsTool = {
