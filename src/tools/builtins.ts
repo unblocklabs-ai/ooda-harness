@@ -65,6 +65,28 @@ function readSkill({ name, file, resolved, updatedAt }: { name: string; file: st
   return { summary: { name, file, description, updatedAt }, body, declaredName };
 }
 
+function findExactSkill(files: ReturnType<typeof walkSkillFiles>, query: string) {
+  const candidates = [];
+  for (const file of files) {
+    if (query && file.name.toLowerCase() === query) return { exact: readSkill(file).summary };
+    candidates.push(file);
+  }
+  if (query) {
+    const exact = candidates.find(({ resolved }) => {
+      const filename = path.basename(resolved).toLowerCase();
+      return filename !== "skill.md" && path.parse(filename).name === query;
+    });
+    if (exact) return { exact: readSkill(exact).summary };
+  }
+  const skills = [];
+  for (const file of candidates) {
+    const skill = readSkill(file);
+    if (query && skill.declaredName === query) return { exact: skill.summary };
+    skills.push(skill);
+  }
+  return { skills };
+}
+
 export class ProcessManager {
   private readonly processes = new Map<string, ManagedProcess>();
   private readonly foreground = new Set<Promise<unknown>>();
@@ -227,6 +249,20 @@ const textualApplicationTypes = new Set([
   "application/graphql", "application/sql", "application/x-ndjson",
 ]);
 
+const pdfMagic = Buffer.from("%PDF-");
+
+function isPdf(mediaType: string, data: Buffer): boolean {
+  return mediaType === "application/pdf" || data.subarray(0, pdfMagic.length).equals(pdfMagic);
+}
+
+function downloadExtension(mediaType: string, data: Buffer, url: string): string {
+  if (isPdf(mediaType, data)) return ".pdf";
+  if (mediaType === "application/zip") return ".zip";
+  const suffix = path.extname(new URL(url).pathname).toLowerCase();
+  if (/^\.(avif|gif|heic|ico|jpe?g|png|svg|tiff?|webp|aac|flac|m4a|mp3|ogg|wav|m4v|mov|mp4|webm|pdf|zip)$/.test(suffix)) return suffix;
+  return ".bin";
+}
+
 function readableHtml(html: string): string {
   const tags = /<!--|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
   const skipped = /<\/(script|style|noscript|svg|nav|footer)\s*>/gi;
@@ -283,23 +319,24 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
         const response = { ok: res.ok, status: res.status, url, contentType,
           ...(!res.ok && { blocked: [401, 403, 429].includes(res.status) }) };
         const data = Buffer.from(await res.arrayBuffer());
-        const pdf = mediaType === "application/pdf" || data.subarray(0, 5).equals(Buffer.from("%PDF-"));
-        const zip = mediaType === "application/zip";
         const textual = !mediaType || mediaType.startsWith("text/") || mediaType.endsWith("+json")
           || mediaType.endsWith("+xml") || textualApplicationTypes.has(mediaType);
-        if (pdf || !textual || data.includes(0)) {
-          const suffix = path.extname(new URL(res.url || url).pathname).toLowerCase();
-          const mediaExtension = /^\.(avif|gif|heic|ico|jpe?g|png|svg|tiff?|webp|aac|flac|m4a|mp3|ogg|wav|m4v|mov|mp4|webm|pdf|zip)$/.test(suffix);
-          const extension = pdf ? ".pdf" : zip ? ".zip" : mediaExtension ? suffix : ".bin";
+        let raw: string | undefined;
+        if (textual && !isPdf(mediaType, data) && !data.includes(0)) {
+          try {
+            raw = new TextDecoder("utf-8", { fatal: !mediaType }).decode(data);
+          } catch { /* Without a media type, invalid UTF-8 is a download. */ }
+        }
+        if (raw === undefined) {
+          const extension = downloadExtension(mediaType, data, res.url || url);
           const dir = path.resolve(cfg.agent.stateDir, "downloads");
           await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
           const savedPath = path.join(dir, randomUUID() + extension);
           await writeAtomic(savedPath, data, 0o600, timer.signal);
           const summary = { ...response, binary: true, bytes: data.length, savedPath,
-            hint: "Binary/PDF response saved to disk; inspect with a file/PDF tool rather than web_fetch text." };
+            hint: "Use process to inspect the download (e.g. pdftotext for PDFs or Python for other formats)." };
           return jsonResult(summary, { structuredContent: summary, isError: !res.ok });
         }
-        const raw = new TextDecoder().decode(data);
         const body = mediaType === "text/html" ? readableHtml(raw) : raw;
         const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : cfg.tools.webFetchMaxChars;
         const truncated = maxChars > 0 && body.length > maxChars;
@@ -348,12 +385,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           headers: { Accept: "application/json", "X-Subscription-Token": braveKey },
           signal: ctx.signal,
         });
-        if (!res.ok) {
-          return {
-            content: [{ type: "text", text: `Brave search error: HTTP ${res.status}` }],
-            isError: true,
-          };
-        }
+        if (!res.ok) return failure(`Brave search error: HTTP ${res.status}`);
         const json = (await res.json()) as {
           web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
         };
@@ -388,24 +420,12 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
     parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
       const query = String(params.query ?? "").trim().toLowerCase();
-      const files = [];
-      for (const file of skillFiles()) {
-        if (query && file.name.toLowerCase() === query) return jsonResult([readSkill(file).summary]);
-        files.push(file);
-      }
-      if (query) {
-        const exact = files.find(({ resolved }) => {
-          const filename = path.basename(resolved).toLowerCase();
-          return filename !== "skill.md" && path.parse(filename).name === query;
-        });
-        if (exact) return jsonResult([readSkill(exact).summary]);
-      }
+      const match = findExactSkill(skillFiles(), query);
+      if (match.exact) return jsonResult([match.exact]);
       const tokenize = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
       const tokens = [...new Set(tokenize(query))];
       const ranked = [];
-      for (const file of files) {
-        const { summary, body, declaredName } = readSkill(file);
-        if (query && declaredName === query) return jsonResult([summary]);
+      for (const { summary, body } of match.skills) {
         const { name, description, updatedAt } = summary;
         if (!tokens.length) {
           ranked.push({ summary: { name, description, updatedAt }, coverage: 0, specificity: 0 });
@@ -443,7 +463,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           details: { skillName: name, skillPath: resolved },
         };
       }
-      return { content: [{ type: "text", text: `Skill not found: ${target}` }], isError: true };
+      return failure(`Skill not found: ${target}`);
     },
   };
 

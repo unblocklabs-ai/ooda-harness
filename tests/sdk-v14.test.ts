@@ -323,7 +323,7 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
 test("plugin RPC blocks quiesce while active and receives shutdown abort before HTTP drain", { timeout: 10_000 }, async (t) => {
   const root = await workspace(t);
   const cfg = defaultConfig();
-  Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state") });
+  Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state"), skillsDirs: [join(root, "skills")] });
   Object.assign(cfg.api, { port: 0, token: "rpc-test-token", socketPath: join(root, "ooda.sock") });
   cfg.cron.heartbeat.enabled = false;
   const fixture = await plugin(root, "lifecycle", `

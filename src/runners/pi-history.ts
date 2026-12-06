@@ -122,36 +122,50 @@ async function compactCodemodeOutput<T>(output: AgentToolResult<T>, maxChars: nu
   }), { type: "text", text: `\n\n${pointer}` }] };
 }
 
-/** Model-only projection: reserve the first occurrence before applying the recency limit. */
+/** Rank adjacent duplicate groups by their last occurrence, but show the first copy. */
 export function projectImages(messages: AgentMessage[], limit: number): AgentMessage[] {
-  let previous = new Map<string, string>();
-  const deduped = messages.map((message): AgentMessage => {
-    if (message.role === "assistant" && message.content.some(({ type }) => type === "toolCall")) return message;
+  type ImageGroup = { firstToolCallId?: string; shown?: boolean };
+  let previous = new Map<string, ImageGroup>();
+  const recent = new Set<ImageGroup>();
+  const groups = messages.map((message) => {
+    if (message.role === "assistant" && message.content.some(({ type }) => type === "toolCall")) return;
     const adjacent = previous;
     previous = new Map();
-    if (message.role !== "toolResult" || !message.content.some(({ type }) => type === "image")) return message;
-    const content = message.content.map((part) => {
-      if (part.type !== "image") return part;
-      const key = `${part.mimeType}:${part.data}`;
-      const first = previous.get(key) ?? adjacent.get(key);
-      previous.set(key, first ?? message.toolCallId);
-      return first === undefined ? part : { type: "text" as const, text: `[Duplicate image; first shown in tool call ${first}]` };
+    if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return;
+    if (typeof message.content === "string" || !message.content.some(({ type }) => type === "image")) return;
+    return message.content.map((part): ImageGroup | undefined => {
+      if (part.type !== "image") return;
+      let group: ImageGroup = {};
+      if (message.role === "toolResult") {
+        const key = `${part.mimeType}:${part.data}`;
+        group = previous.get(key) ?? adjacent.get(key) ?? { firstToolCallId: message.toolCallId };
+        previous.set(key, group);
+      }
+      recent.delete(group);
+      recent.add(group);
+      return group;
+    });
+  });
+  const retained = limit && limit < recent.size ? new Set([...recent].slice(-limit)) : recent;
+  return messages.map((message, index): AgentMessage => {
+    if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return message;
+    const assigned = groups[index];
+    if (!assigned || typeof message.content === "string") return message;
+    const content = message.content.map((part, i) => {
+      const group = assigned[i];
+      if (!group) return part;
+      if (!retained.has(group)) {
+        const source = message.role === "toolResult" ? ` from tool call ${message.toolCallId}` : "";
+        return { type: "text" as const, text: `[Image omitted from model context${source}]` };
+      }
+      if (group.shown) {
+        return { type: "text" as const, text: `[Duplicate image; first shown in tool call ${group.firstToolCallId}]` };
+      }
+      group.shown = true;
+      return part;
     });
     return { ...message, content };
   });
-  if (!limit) return deduped;
-  let remaining = limit;
-  return deduped.reverse().map((message): AgentMessage => {
-    if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return message;
-    if (typeof message.content === "string" || !message.content.some(({ type }) => type === "image")) return message;
-    const content = message.content.slice().reverse().map((part) => {
-      if (part.type !== "image") return part;
-      if (remaining > 0) { remaining--; return part; }
-      const source = message.role === "toolResult" ? ` from tool call ${message.toolCallId}` : "";
-      return { type: "text" as const, text: `[Image omitted from model context${source}]` };
-    }).reverse();
-    return { ...message, content };
-  }).reverse();
 }
 
 export function recoveredPiToolContext(events: readonly CanonicalEvent[]): string {

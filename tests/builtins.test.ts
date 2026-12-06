@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, readFile, readdir, rm, symlink, utimes, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { link, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
@@ -9,10 +9,10 @@ import { createBuiltinTools, ProcessManager } from "../src/tools/builtins.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
 async function fixture(t: TestContext) {
-  const workspace = await mkdtemp(join(tmpdir(), "ooda-builtins-"));
+  const workspace = await mkdtemp(join(os.tmpdir(), "ooda-builtins-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const cfg = defaultConfig();
-  Object.assign(cfg.agent, { workspace, skillsDirs: [join(workspace, "skills")] });
+  Object.assign(cfg.agent, { workspace, stateDir: join(workspace, "state"), skillsDirs: [join(workspace, "skills")] });
   const registry = new ToolRegistry(cfg);
   registry.registerMany(createBuiltinTools(cfg, new ProcessManager()));
   const context: ToolCallContext = {
@@ -42,7 +42,32 @@ test("write_file creates parent directories and publishes literal UTF-8 by repla
 
   const denied = await call("write_file", { path: "missing/file", content, createDirs: false });
   assert.equal(denied.isError, true);
+  const error = denied.content[0];
+  assert.equal(error?.type, "text");
+  assert.ok(error.text.includes(join(workspace, "missing/file")), error.text);
   await assert.rejects(readdir(join(workspace, "missing")), { code: "ENOENT" });
+});
+
+test("write_file and edit_file resolve ~/ against HOME outside the workspace", async (t) => {
+  const home = await mkdtemp(join(os.tmpdir(), "ooda-builtins-home-"));
+  t.mock.method(os, "homedir", () => home);
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const { call } = await fixture(t);
+
+  await t.test("write_file", async () => {
+    const target = join(home, "project/new.txt");
+    const result = await call("write_file", { path: "~/project/new.txt", content: "new" });
+    assert.equal(result.structuredContent?.path, target);
+    assert.equal(await readFile(target, "utf8"), "new");
+  });
+
+  await t.test("edit_file", async () => {
+    const target = join(home, "existing.txt");
+    await writeFile(target, "before");
+    const result = await call("edit_file", { path: "~/existing.txt", oldText: "before", newText: "after" });
+    assert.equal(result.structuredContent?.path, target, JSON.stringify(result.content));
+    assert.equal(await readFile(target, "utf8"), "after");
+  });
 });
 
 test("edit_file matches and replaces text literally without changing an ambiguous or missing match", async (t) => {
@@ -90,6 +115,41 @@ test("parallel edit_file calls retain every edit through canonical path aliases"
   })));
   for (const edit of edits) assert.equal(edit.structuredContent?.replacements, 1, JSON.stringify(edit.content));
   assert.equal(await readFile(target, "utf8"), "ALPHA\nBETA\nGAMMA\nDELTA\nEPSILON\nZETA");
+});
+
+test("edit_file rejects invalid UTF-8 and identifies the file", async (t) => {
+  const { workspace, call } = await fixture(t);
+  const target = join(workspace, "invalid.txt");
+  const bytes = Buffer.from([0x61, 0xff, 0x62]);
+  await writeFile(target, bytes);
+
+  const result = await call("edit_file", { path: "invalid.txt", oldText: "a", newText: "c" });
+  assert.equal(result.isError, true);
+  const error = result.content[0];
+  assert.equal(error?.type, "text");
+  assert.ok(error.text.includes(target), error.text);
+  assert.match(error.text, /UTF-8/i);
+  assert.deepEqual(await readFile(target), bytes);
+});
+
+test("web_fetch privately downloads NUL-free invalid UTF-8 without a content type", async (t) => {
+  const { workspace, call } = await fixture(t);
+  const bytes = Uint8Array.of(0xff, 0xfe, 0xfd);
+  t.mock.method(globalThis, "fetch", async () => new Response(bytes));
+
+  const result = await call("web_fetch", { url: "https://example.test/download" });
+  const summary = result.structuredContent;
+  assert.equal(summary?.ok, true);
+  assert.equal(summary.contentType, "");
+  assert.equal(summary.binary, true);
+  assert.equal(summary.text, undefined);
+  assert.equal(summary.bytes, bytes.length);
+  assert.match(String(summary.hint), /\bprocess\b/);
+  const savedPath = summary.savedPath;
+  assert.ok(typeof savedPath === "string");
+  assert.equal(dirname(savedPath), join(workspace, "state/downloads"));
+  assert.deepEqual(await readFile(savedPath), Buffer.from(bytes));
+  assert.equal((await stat(savedPath)).mode & 0o777, 0o600);
 });
 
 test("skills_search narrows exact names without treating SKILL.md as a skill name", async (t) => {

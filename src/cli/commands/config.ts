@@ -1,5 +1,5 @@
 import { redactConfig, retiredRuntimeKeys, stateDbPath } from "../../config.ts";
-import { authoredObject, backupAuthored, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
+import { authoredObject, backupAuthored, loadCliConfig, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
 import { checkUnknownKeys } from "../checks.ts";
 import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath } from "../config-file.ts";
 import { parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
@@ -33,10 +33,10 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
     if (explicitConfig !== undefined && text === null) {
       throw new CliError("INVALID_CONFIG", `Config file not found: ${configPath}`, EXIT.ATTENTION);
     }
-    const raw = parse(text);
-    validateAuthored(configPath, JSON.stringify(raw));
-    const unknown = checkUnknownKeys(raw);
-    printJson({ ok: true, path: configPath, warnings: unknown.status === "warn" ? [unknown.detail] : [] });
+    const { warnings } = loadCliConfig(configPath, { authored: text });
+    const unknown = checkUnknownKeys(parse(text));
+    if (unknown.status === "warn") warnings.push(unknown.detail);
+    printJson({ ok: true, path: configPath, warnings });
     return;
   }
   if (sub === "get") {
@@ -52,8 +52,9 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
   if (sub === "set") {
     const [section, field] = parsePath(key);
     if (section === "runtime") {
-      const fields = typeof field === "string" ? [field] : field === undefined && replacement && typeof replacement === "object"
-        ? Object.keys(replacement) : [];
+      let fields: string[] = [];
+      if (typeof field === "string") fields = [field];
+      else if (field === undefined && replacement && typeof replacement === "object") fields = Object.keys(replacement);
       const retired = fields.find((name) => retiredRuntimeKeys.has(name));
       if (retired) throw new CliError("INVALID_CONFIG", `Config key is retired: runtime.${retired}`, EXIT.ATTENTION);
     }

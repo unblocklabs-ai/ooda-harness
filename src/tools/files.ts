@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { expandHome } from "../config.ts";
 import type { HarnessTool } from "../types.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
 
@@ -60,6 +61,12 @@ async function withFileWrite<T>(file: string, signal: AbortSignal | undefined,
   }
 }
 
+function countLines(content: string): number {
+  if (!content) return 0;
+  const lines = content.split(/\r\n?|\n/).length;
+  return /[\r\n]$/.test(content) ? lines - 1 : lines;
+}
+
 export const fileTools: HarnessTool[] = [
   {
     name: "write_file",
@@ -72,16 +79,23 @@ export const fileTools: HarnessTool[] = [
       ok: { type: "boolean" }, path: { type: "string" }, bytes: { type: "integer" }, lines: { type: "integer" },
     } },
     async execute(params, ctx) {
-      const file = path.resolve(ctx.workspace, String(params.path));
+      const file = path.resolve(ctx.workspace, expandHome(String(params.path)));
       const content = String(params.content);
       const data = Buffer.from(content);
-      await withFileWrite(file, ctx.signal, async (target, mode) => {
+      return withFileWrite(file, ctx.signal, async (target, mode) => {
         if (params.createDirs !== false) await fs.mkdir(path.dirname(target), { recursive: true });
-        await writeAtomic(target, data, mode, ctx.signal);
+        try {
+          await writeAtomic(target, data, mode, ctx.signal);
+        } catch (cause) {
+          const error = cause as NodeJS.ErrnoException;
+          if (params.createDirs === false && error?.code === "ENOENT" && error.syscall === "open") {
+            return failure(`Parent directory does not exist for ${file}`);
+          }
+          throw cause;
+        }
+        const result = { ok: true, path: file, bytes: data.length, lines: countLines(content) };
+        return jsonResult(result, { structuredContent: result });
       });
-      const lines = content ? content.split(/\r\n?|\n/).length - Number(/[\r\n]$/.test(content)) : 0;
-      const result = { ok: true, path: file, bytes: data.length, lines };
-      return jsonResult(result, { structuredContent: result });
     },
   },
   {
@@ -98,11 +112,16 @@ export const fileTools: HarnessTool[] = [
     async execute(params, ctx) {
       const oldText = String(params.oldText);
       if (!oldText) return failure("oldText must not be empty");
-      const file = path.resolve(ctx.workspace, String(params.path));
+      const file = path.resolve(ctx.workspace, expandHome(String(params.path)));
       return withFileWrite(file, ctx.signal, async (target, mode) => {
         if (mode === undefined) return failure(`File does not exist: ${file}`);
         const original = await fs.readFile(target, { signal: ctx.signal });
-        const content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original);
+        let content: string;
+        try {
+          content = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(original);
+        } catch {
+          return failure(`Invalid UTF-8 in ${file}`);
+        }
         const first = content.indexOf(oldText);
         if (first < 0) return failure(`oldText not found in ${file}`);
         const newText = String(params.newText);

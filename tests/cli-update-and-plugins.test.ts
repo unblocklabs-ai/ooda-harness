@@ -1287,6 +1287,56 @@ test("config edits preserve authored environment expressions, redact effective s
   }
 });
 
+test("retired Mouth settings warn on load and config validate without rejecting the config", async (t) => {
+  const { root, configPath, authored, run } = home(t);
+  const runtime = { mainRole: "mouth", mouthTools: ["lookup"], recallTools: [], mouthPrompt: "retired-prompt-value" };
+  const envNames = ["OODA_MAIN_ROLE", "OODA_MOUTH_TOOLS", "OODA_RECALL_TOOLS", "OODA_MOUTH_PROMPT"];
+  write(configPath, { ...authored, runtime });
+  fs.writeFileSync(path.join(root, ".env"), envNames.map((name) => `${name}=`).join("\n"));
+
+  const result = JSON.parse((await run("--json", "config", "validate")).stdout);
+  assert.equal(result.ok, true);
+  const warnings = result.warnings.join("\n");
+  assert.match(warnings, /retired.*remove/i);
+  for (const key of [...Object.keys(runtime).map((name) => `runtime.${name}`), ...envNames]) {
+    assert.ok(warnings.includes(key), `missing warning for ${key}`);
+  }
+
+  const logged: string[] = [];
+  t.mock.method(console, "warn", (message: string) => logged.push(message));
+  const loaded = loadConfig(configPath, { required: true }).config;
+  for (const name of Object.keys(runtime)) {
+    assert.equal(Object.hasOwn(loaded.runtime, name), false);
+    assert.ok(logged.join("\n").includes(`runtime.${name}`), `missing load warning for runtime.${name}`);
+  }
+  assert.doesNotMatch(warnings + logged.join("\n"), /retired-prompt-value/);
+});
+
+test("effective config redacts nested URL credentials and preserves placeholders", async (t) => {
+  const { root, configPath, authored, run } = home(t);
+  const inner = "https://inner-user:inner-secret@nested.example/resource";
+  const safeInner = "https://[REDACTED]@nested.example/resource";
+  const outer = "https://api.example/Products('See https://docs.example')";
+  const redirect = "https://outer.example/?redirect=";
+  fs.writeFileSync(path.join(root, ".env"), "WAVE_TWO_NESTED_PLACEHOLDER='${TARGET}'\n");
+  write(configPath, { ...authored, plugins: [{ id: "url-fixture", package: "url-fixture", enabled: false, config: {
+    endpoints: [
+      redirect + inner,
+      `${outer}?redirect=${inner}&access_key=outer-secret&target=\${WAVE_TWO_NESTED_PLACEHOLDER}`,
+      redirect + encodeURIComponent(inner + "?access_key=inner-query-secret"),
+      redirect + "https://${WAVE_TWO_NESTED_PLACEHOLDER}@nested.example/resource",
+    ],
+  } }] });
+
+  const { stdout } = await run("--json", "config", "get", "plugins[url-fixture].config.endpoints", "--effective");
+  assert.deepEqual(JSON.parse(stdout), [
+    redirect + safeInner,
+    `${outer}?redirect=${safeInner}&access_key=[REDACTED]&target=\${TARGET}`,
+    redirect + encodeURIComponent(safeInner + "?access_key=[REDACTED]"),
+    redirect + "https://${TARGET}@nested.example/resource",
+  ]);
+});
+
 test("session reads agree online and offline, abort resolves a session key, and restore requires an offline daemon", async (t) => {
   const { root, config, configPath, socket, run } = home(t);
   const daemon = new OodaDaemon(config, { configPath });

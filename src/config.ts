@@ -242,11 +242,19 @@ const isPlaceholder = (value: string) => /^\$\{[A-Za-z0-9_]+\}$/.test(value);
 const redactString = (value: string) => !value || isPlaceholder(value) ? value : "[REDACTED]";
 const secretUrlParam = /(?:token|secret|apikey|accesskey|signature|password|credential|privatekey)$|^(?:key|passwd|pwd|auth|authorization|sig|jwt|bearer|credentials|sas)$/;
 
+function redactUrlParamValue(value: string): string {
+  if (!/^[a-z][a-z\d+.-]*%3a%2f%2f/i.test(value)) return redactUrls(value);
+  const decoded = new URLSearchParams(`url=${value}`).get("url") ?? value;
+  const redacted = redactUrls(decoded);
+  return redacted === decoded ? value : encodeURIComponent(redacted);
+}
+
 function redactUrlParams(params: string): string {
-  return params.replace(/(^|&)([^&=]+)=([^&]*)/g, (part, prefix: string, key: string, value: string) => {
+  return params.replace(/(^|&)([^&=]+)=([^&]*)/g, (_part, prefix: string, key: string, value: string) => {
     const decodedKey = new URLSearchParams(key + "=").keys().next().value;
     const normalized = decodedKey?.toLowerCase().replace(/[-_]/g, "");
-    return normalized && secretUrlParam.test(normalized) ? `${prefix}${key}=${redactString(value)}` : part;
+    const redacted = normalized && secretUrlParam.test(normalized) ? redactString(value) : redactUrlParamValue(value);
+    return `${prefix}${key}=${redacted}`;
   });
 }
 
@@ -263,7 +271,7 @@ function redactUrl(url: string): string {
 function redactUrls(value: string): string {
   const embedded = value.replace(/\b[a-z][a-z\d+.-]*:\/\/[^\s"'<>]+/gi, redactUrl);
   const url = embedded.trim();
-  if (/^https?:\/\//i.test(url) && !/[\r\n]/.test(url) && URL.canParse(url)) {
+  if (/^https?:\/\//i.test(url) && /[\s"'<>]/.test(url) && !/[\r\n]/.test(url) && URL.canParse(url)) {
     // Keep authored placeholders and escaping instead of reserializing the URL.
     return embedded.replace(url, () => redactUrl(url));
   }
@@ -431,7 +439,13 @@ const reloadableSchemas = {
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);
-export const retiredRuntimeKeys: ReadonlySet<string> = new Set(["mainRole", "mouthTools", "recallTools", "mouthPrompt"]);
+const retiredMouthEnvVars = {
+  mainRole: "OODA_MAIN_ROLE",
+  mouthTools: "OODA_MOUTH_TOOLS",
+  recallTools: "OODA_RECALL_TOOLS",
+  mouthPrompt: "OODA_MOUTH_PROMPT",
+};
+export const retiredRuntimeKeys: ReadonlySet<string> = new Set(Object.keys(retiredMouthEnvVars));
 
 // Use the same schema for typo warnings and validation, including optional keys.
 // Records allow arbitrary names; unknown values (e.g. plugin config) are opaque.
@@ -578,8 +592,14 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   for (const section of ["slack", "memory", "browser", "mcp", "otel"]) {
     if (Object.hasOwn(parsed, section)) throw new Error(`Move legacy ${section} configuration into plugins`);
   }
-  if (isPlainObject(parsed.runtime)) {
-    for (const key of retiredRuntimeKeys) delete parsed.runtime[key];
+  const retired: string[] = [];
+  const runtime = isPlainObject(parsed.runtime) ? parsed.runtime : undefined;
+  for (const [key, env] of Object.entries(retiredMouthEnvVars)) {
+    if (runtime && Object.hasOwn(runtime, key)) {
+      retired.push(`runtime.${key}`);
+      delete runtime[key];
+    }
+    if (process.env[env] !== undefined) retired.push(env);
   }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
@@ -627,7 +647,10 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
     cfg.runtime.codexCli.codexHome = resolvePath(cfg.runtime.codexCli.codexHome);
   }
 
-  return { config: cfg, configPath, configFingerprint: raw === undefined ? null : createHash("sha256").update(raw).digest("hex") };
+  const warnings = retired.length ? [`Retired Mouth settings are ignored; remove ${retired.join(", ")}`] : [];
+  // Return diagnostics for authored candidates without polluting CLI error envelopes.
+  if (authored === undefined) for (const warning of warnings) console.warn(`[config] ${warning}`);
+  return { config: cfg, configPath, configFingerprint: raw === undefined ? null : createHash("sha256").update(raw).digest("hex"), warnings };
 }
 
 export function ensureHarnessDirs(cfg: OodaConfig): void {
