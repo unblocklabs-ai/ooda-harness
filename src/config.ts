@@ -14,7 +14,6 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
-export const mouthLifecycleTools = ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"] as const;
 export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 12_000;
@@ -106,15 +105,12 @@ export function defaultConfig(): OodaConfig {
       provider: "codex-lb",
       model: "gpt-6.2-sol",
       thinkingLevel: "high",
-      mainRole: "full",
-      mouthTools: [...mouthLifecycleTools],
-      recallTools: ["memory_search", "memory_get"],
       responder: null,
       contextStrategy: "append",
       recentEventLimit: 40,
       maxRetainedImages: 2,
       timeoutSec: 0,
-      streamIdleTimeoutSec: 600,
+      streamIdleTimeoutSec: 180,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
@@ -370,8 +366,6 @@ const reloadableSchemas = {
     maxRetainedImages: nonnegativeInt,
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
-    mainRole: Type.Union([Type.Literal("full"), Type.Literal("mouth"), Type.Literal("mouth+recall")]),
-    mouthTools: strings, recallTools: strings, mouthPrompt: Type.Optional(Type.String()),
     timeoutSec: seconds, streamIdleTimeoutSec: seconds,
     shutdownTimeoutMs: nonnegativeInt,
     foreignContext: Type.Object({
@@ -401,6 +395,8 @@ const reloadableSchemas = {
     }),
   }),
   prompt: Type.Object({
+    style: Type.Optional(Type.String()),
+    modelStyles: Type.Optional(Type.Array(Type.Object({ match: Type.String(), text: Type.String() }, { additionalProperties: false }))),
     fleetFetchTimeoutMs: nonnegativeInt, fleetCacheTtlMs: nonnegativeInt, fleetErrorBackoffMs: nonnegativeInt,
   }),
   tools: Type.Object({
@@ -435,6 +431,7 @@ const reloadableSchemas = {
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);
+export const retiredRuntimeKeys: ReadonlySet<string> = new Set(["mainRole", "mouthTools", "recallTools", "mouthPrompt"]);
 
 // Use the same schema for typo warnings and validation, including optional keys.
 // Records allow arbitrary names; unknown values (e.g. plugin config) are opaque.
@@ -449,6 +446,7 @@ export function findUnknownConfigKeys(raw: unknown): string[] {
         if (object) visit(value, object, prefix);
       } else if (Type.IsObject(schema)) {
         for (const [key, child] of Object.entries(value)) {
+          if (prefix === "runtime" && retiredRuntimeKeys.has(key)) continue;
           const dotted = prefix ? `${prefix}.${key}` : key;
           if (Object.hasOwn(schema.properties, key)) visit(child, schema.properties[key], dotted);
           else unknown.push(dotted);
@@ -500,10 +498,6 @@ function applyEnv(config: OodaConfig): void {
   const env = process.env;
   const overlay = {
     runtime: {
-      mainRole: env.OODA_MAIN_ROLE,
-      mouthTools: toolListEnv(env.OODA_MOUTH_TOOLS),
-      mouthPrompt: env.OODA_MOUTH_PROMPT,
-      recallTools: toolListEnv(env.OODA_RECALL_TOOLS),
       streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
       maxRetainedImages: numberEnv(env.OODA_MAX_RETAINED_IMAGES),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
@@ -526,6 +520,7 @@ function applyEnv(config: OodaConfig): void {
       },
     },
     prompt: {
+      style: env.OODA_PROMPT_STYLE,
       fleetFetchTimeoutMs: numberEnv(env.OODA_FLEET_FETCH_TIMEOUT_MS),
       fleetCacheTtlMs: numberEnv(env.OODA_FLEET_CACHE_TTL_MS),
       fleetErrorBackoffMs: numberEnv(env.OODA_FLEET_ERROR_BACKOFF_MS),
@@ -583,12 +578,22 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   for (const section of ["slack", "memory", "browser", "mcp", "otel"]) {
     if (Object.hasOwn(parsed, section)) throw new Error(`Move legacy ${section} configuration into plugins`);
   }
+  if (isPlainObject(parsed.runtime)) {
+    for (const key of retiredRuntimeKeys) delete parsed.runtime[key];
+  }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
   applyEnv(cfg);
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);
+  }
+  for (const [index, { match }] of (cfg.prompt.modelStyles ?? []).entries()) {
+    try {
+      new RegExp(match, "i");
+    } catch {
+      throw new Error(`Invalid regex in prompt.modelStyles[${index}].match`);
+    }
   }
   if (!["127.0.0.1", "::1", "localhost"].includes(cfg.api.host)) throw new Error("API host must be loopback");
   cfg.api.token = cfg.api.token.trim();

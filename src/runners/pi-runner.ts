@@ -1,5 +1,5 @@
 import {
-  createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
+  buildSessionProjection, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
@@ -19,7 +19,7 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
-const codemodePrompt = "Prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
+const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
 
 function isProviderProgress(data: unknown): boolean {
   if (data === null || typeof data !== "object" || !("type" in data) || typeof data.type !== "string") return false;
@@ -38,6 +38,7 @@ interface ActiveTurn {
   queuedSteers: Set<object>;
   closing: boolean;
   done: Promise<RunnerTurnResult>;
+  forkPoint?: (toolCallId: string) => string | undefined;
 }
 
 export class PiRunner implements OodaRunner {
@@ -60,6 +61,12 @@ export class PiRunner implements OodaRunner {
     this.cfg = cfg;
     this.db = db;
     this.tools = tools;
+  }
+
+  get defaultModel(): string { return this.cfg.runtime.model; }
+
+  forkPoint(sessionId: string, toolCallId: string): string | undefined {
+    return this.active.get(sessionId)?.forkPoint?.(toolCallId);
   }
 
   // Pi's workers are process-wide. An explicit profile limit is an independent
@@ -135,7 +142,7 @@ export class PiRunner implements OodaRunner {
     const { signal } = turn;
     const started = Date.now();
     const { agent, runtime: settings } = this.cfg;
-    const modelId = req.model ?? settings.model;
+    const modelId = req.model ?? this.defaultModel;
     const result = (text: string): RunnerTurnResult => ({
       runId: req.runId, sessionId: req.sessionId, runner: this.id, model: modelId,
       text, durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
@@ -224,11 +231,15 @@ export class PiRunner implements OodaRunner {
       const recoveredContext = recoveredPiToolContext(recoveredTools);
       const missedHistory = catchUp.flatMap((event) =>
         (event.kind === "user" || event.kind === "assistant") && typeof event.payload.text === "string"
-          ? [{ eventId: event.eventId, role: event.kind, text: event.payload.text, timestamp: event.occurredAt }] : []);
+          ? [{ eventId: event.eventId, role: event.kind, text: event.payload.text, timestamp: event.occurredAt,
+            internalWake: event.payload.internalWake === "child_completion" || event.payload.internalWake === "orchestrator_reminder" }] : []);
+      const wakeEntryIds = new Set<string>();
       if (!situated) {
-        for (const { role, text, timestamp } of missedHistory) {
-          if (role === "user") sessionManager.appendMessage({ role, content: text, timestamp });
-          else sessionManager.appendMessage({
+        for (const { role, text, timestamp, internalWake } of missedHistory) {
+          if (role === "user") {
+            const id = sessionManager.appendMessage({ role, content: text, timestamp });
+            if (internalWake) wakeEntryIds.add(id);
+          } else sessionManager.appendMessage({
             role, content: [{ type: "text", text }], timestamp, api: model.api, provider: model.provider, model: model.id,
             stopReason: "stop", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0,
               totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -248,6 +259,7 @@ export class PiRunner implements OodaRunner {
           if (!compacting && isProviderProgress(data)) idle?.touch();
         });
         pi.on("before_agent_start", (event) => {
+          // Keep the harness prompt as the shared prefix even when a fork uses a different codemode profile.
           event.systemPromptOptions.customPrompt = codemodeFactory ? req.systemPrompt + "\n\n" + codemodePrompt : req.systemPrompt;
           if (recoveredContext) return { message: { customType: RECOVERED_TOOLS, content: recoveredContext, display: false } };
         });
@@ -336,13 +348,34 @@ export class PiRunner implements OodaRunner {
       let journaledThrough = persistedCount;
       let promptEntryId: string | undefined;
       let assistantEntryId: string | undefined;
+      if (!situated) turn.forkPoint = (toolCallId) => {
+        if (signal.aborted || journalFailure || this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) return;
+        const tool = toolStarts.get(toolCallId);
+        if (!tool || tool.parentToolCallId !== undefined || !assistantEntryId) return;
+        const entry = sessionManager.getEntry(assistantEntryId);
+        if (entry?.type !== "message" || entry.message.role !== "assistant" || !entry.parentId ||
+            !entry.message.content.some((part) => part.type === "toolCall" && part.id === toolCallId)) return;
+        // The enclosing native batch is excluded. Inspect only model-visible
+        // messages, not audit entries hidden by recovery edits or compaction.
+        const { messages } = buildSessionProjection(sessionManager.getBranch(entry.parentId), entry.parentId);
+        const pending = new Set<string>();
+        for (const message of messages) {
+          if (message.role === "assistant") {
+            if (pending.size) return;
+            for (const part of message.content) if (part.type === "toolCall") pending.add(part.id);
+          } else if (message.role === "toolResult" && !pending.delete(message.toolCallId)) return;
+        }
+        if (!pending.size) return entry.parentId;
+      };
       const completedResultKeys = new Map<string, string>();
       const nativeResultKeys = new Map<string, string>();
       const nativeEntry = (entry: SessionEntry) => {
         const clean = withoutNestedRecords(entry);
         const originals = clean.type === "message" && clean.message.role === "toolResult"
           ? originalToolImages.get(clean.message.toolCallId) : clean.id === promptEntryId ? images : undefined;
-        return withOriginalImages(clean, originals);
+        const restored = withOriginalImages(clean, originals);
+        return (clean.id === promptEntryId && req.internalWake) || wakeEntryIds.has(clean.id)
+          ? { ...restored, oodaInternalWake: true } : restored;
       };
       const flushJournal = (holdTerminal = true) => {
         if (journalFailure || sessionManager.getEntryCount() === journaledThrough) return;
@@ -394,7 +427,15 @@ export class PiRunner implements OodaRunner {
         stopSession(modelSession);
       });
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
+      const activeTools = new Set<string>();
       unsubscribe = session.subscribe((event) => {
+        // Compaction can start before the next turn_start. These model phases
+        // cannot overlap top-level tools, even if Pi missed an end notification.
+        if (event.type === "turn_start" || event.type === "compaction_start" ||
+            (event.type === "message_start" && event.message.role === "assistant")) {
+          activeTools.clear();
+          idle?.resetHold();
+        }
         switch (event.type) {
           case "agent_start":
             agentStarted = true;
@@ -420,8 +461,15 @@ export class PiRunner implements OodaRunner {
           case "summarization_retry_attempt_start":
             if (compacting) idle?.compaction();
             break;
-          case "tool_execution_start": idle?.hold(); break;
-          case "tool_execution_end": idle?.release(); break;
+          case "tool_execution_start":
+            if (event.parentToolCallId === undefined) {
+              if (activeTools.size === 0) idle?.hold();
+              activeTools.add(event.toolCallId);
+            }
+            break;
+          case "tool_execution_end":
+            if (event.parentToolCallId === undefined && activeTools.delete(event.toolCallId) && activeTools.size === 0) idle?.release();
+            break;
           case "message_update": {
             const update = event.assistantMessageEvent;
             if (!("delta" in update) || update.delta) idle?.touch();

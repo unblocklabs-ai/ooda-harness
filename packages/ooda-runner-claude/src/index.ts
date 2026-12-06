@@ -84,6 +84,11 @@ class ClaudeCliRunner implements OodaRunner {
 
   constructor(host: OodaHostContext) { this.host = host; }
 
+  get defaultModel(): string {
+    const { model } = this.host.pluginConfig;
+    return typeof model === "string" ? model : "claude-opus-5-5";
+  }
+
   async runTurn(req: TurnRequest): Promise<TurnResult> {
     if (this.disposed) throw new Error("Claude CLI runner is disposed");
     if (this.active.has(req.sessionId)) throw new Error(`Claude turn already active for ${req.sessionId}`);
@@ -112,7 +117,7 @@ class ClaudeCliRunner implements OodaRunner {
     const permissionMode = !autoApprove && configuredMode === "bypassPermissions" ? "default"
       : configuredMode ?? (autoApprove ? "bypassPermissions" : "default");
     const workspace = this.host.workspace;
-    const model = req.model ?? (typeof config.model === "string" ? config.model : "claude-opus-5-5");
+    const model = req.model ?? this.defaultModel;
     const effort = req.thinkingLevel === "minimal" ? "low" : req.thinkingLevel;
     const situated = req.contextStrategy === "situated";
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;

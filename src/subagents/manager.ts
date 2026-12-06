@@ -3,6 +3,7 @@ import { startTimer, type MailboxSteer, type RunnerTurnResult } from "@unblockla
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
+import { PiRunner } from "../runners/pi-runner.ts";
 import type { StateDb } from "../store/db.ts";
 import { CHILD_RESTART_ERROR, isLedgerOrchestrator } from "../store/ledger.ts";
 import type { BackendKind, ChildRunRecord, ChildRunTelemetry, OodaConfig, OrchestratorResolution, Principal, ThinkingLevel, TurnEvent } from "../types.ts";
@@ -12,14 +13,16 @@ const orchestratorPrompt = `You are the OODA Loop Orchestrator. Own the objectiv
 Observe: Gather ground truth about the workspace, current state, and constraints with codemode or a scout worker.
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
 Decide: Handle trivial one-step tasks with codemode (or direct tools if off). For independent slices, spawn parallel sessions_spawn workers with profile: "worker" and wakeOnComplete: false. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
-Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise, evidence-backed final report; name anything you could not verify.
+Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
+
+const forkHandoff = `You are the forked background orchestrator for this conversation. Carry out the user's latest request end to end, scoped by any notes below. For parallel or heavy slices, use sessions_spawn with profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs, and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
 
 interface SpawnInput {
   parentSessionId: string;
   principal: Principal;
   originPrincipal?: Principal;
-  task: string;
+  task?: string;
   label?: string;
   profile?: string;
   provider?: string;
@@ -28,7 +31,12 @@ interface SpawnInput {
   thinkingLevel?: ThinkingLevel;
   wakeOnComplete?: boolean;
   isOrchestrator?: boolean;
+  fork?: boolean;
+  parentRunId?: string;
+  parentToolCallId?: string;
+  focus?: string;
   objective?: string;
+  context?: string;
   constraints?: string;
 }
 
@@ -123,12 +131,6 @@ export class SubagentManager {
   spawn(input: SpawnInput): ChildRunRecord {
     const settings = this.cfg.subagents;
     if (this.stopping || !settings.enabled) throw new Error("Subagents are disabled");
-    if (input.objective !== undefined && !input.objective.trim()) throw new Error("objective is required");
-    const task = input.objective === undefined ? input.task : [
-      `Objective:\n${input.objective}`, `Context:\n${input.task}`,
-      ...(input.constraints?.trim() ? [`Constraints:\n${input.constraints}`] : []),
-    ].join("\n\n");
-    if (!task.trim()) throw new Error("task is required");
     const parent = this.bySession.get(input.parentSessionId);
     if (parent?.termination) throw new Error("Parent subagent is terminating");
     const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(input.parentSessionId)?.telemetry;
@@ -144,6 +146,20 @@ export class SubagentManager {
     const runId = randomUUID();
     const backend = input.backend ?? profile?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
     const model = input.model ?? profile?.model ?? settings.defaultModel;
+    const parentRunner = isOrchestrator && input.fork !== false && backend === "pi" && input.parentRunId
+      ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
+    const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
+      ? parentRunner.forkPoint(input.parentSessionId, input.parentToolCallId) : undefined;
+    const context = input.context ?? input.task;
+    const scope = [
+      input.objective?.trim() && `Objective:\n${input.objective}`,
+      input.focus?.trim() && `Focus:\n${input.focus}`,
+      context?.trim() && `Context:\n${context}`,
+    ].filter(Boolean);
+    const constraints = input.constraints?.trim() && `Constraints:\n${input.constraints}`;
+    const requested = input.objective?.trim() || input.focus?.trim() || input.context?.trim()
+      ? scope.join("\n\n") : input.task?.trim() || "";
+    const hasExplicitTask = Boolean(input.objective?.trim() || input.task?.trim());
     const words = input.objective?.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
     const derivedLabel = words.slice(0, settings.labelMaxWords || undefined).join(" ")
       .slice(0, settings.labelMaxChars || undefined).replace(/[^\p{L}\p{N})\]]+$/u, "");
@@ -153,7 +169,13 @@ export class SubagentManager {
       ...input.principal, medium: "subagent",
       chatType: chatType === "channel" || chatType === "group" ? chatType : "internal",
     };
-    const session = this.db.ensureSession({ sessionKey: `subagent:${runId}`, lane: "subagent", principal, title: label }, input.parentSessionId);
+    const sessionInput = { sessionKey: `subagent:${runId}`, lane: "subagent" as const, principal, title: label };
+    const forked = forkPoint ? this.db.forkPiSession(input.parentSessionId, forkPoint, sessionInput) : null;
+    if (!forked && !hasExplicitTask) throw new Error("An explicit task is required when no Pi conversation can be forked");
+    const session = forked ?? this.db.ensureSession(sessionInput, input.parentSessionId);
+    const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
+    const handoff = forked ? [forkHandoff, input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
+      profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`].filter(Boolean).join("\n\n") : task;
     const now = Date.now();
     const originPrincipal = { ...(input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal) };
     const telemetry: ChildRunTelemetry = {
@@ -174,7 +196,11 @@ export class SubagentManager {
     const profileOptions = this.profileTurnOptions(input.profile, isOrchestrator);
     const turn: ChildWork["turn"] = {
       ...profileOptions,
-      sessionKey: session.sessionKey, lane: "subagent", prompt: task, runner: backend, model: model ?? undefined,
+      ...(forked && {
+        contextStrategy: "append", systemPromptAddition: undefined,
+        inheritedSystemPrompt: this.engine.captureSystemPrompt(input.parentSessionId),
+      }),
+      sessionKey: session.sessionKey, lane: "subagent", prompt: handoff, runner: backend, model: model ?? undefined,
       provider: input.provider ?? profileOptions.provider, thinkingLevel: input.thinkingLevel ?? profileOptions.thinkingLevel,
       parentSessionId: input.parentSessionId, title: label, principal, signal: abort.signal,
       originPrincipal,

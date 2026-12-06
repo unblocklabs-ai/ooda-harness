@@ -1,7 +1,7 @@
-import { redactConfig, stateDbPath } from "../../config.ts";
+import { redactConfig, retiredRuntimeKeys, stateDbPath } from "../../config.ts";
 import { authoredObject, backupAuthored, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
 import { checkUnknownKeys } from "../checks.ts";
-import { getAtPath, parseCliValue, setAtPath, unsetAtPath } from "../config-file.ts";
+import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath } from "../config-file.ts";
 import { parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { socketPath } from "../host.ts";
@@ -48,6 +48,16 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
     else printJson(result);
     return;
   }
+  const replacement = value === undefined ? undefined : parseCliValue(value);
+  if (sub === "set") {
+    const [section, field] = parsePath(key);
+    if (section === "runtime") {
+      const fields = typeof field === "string" ? [field] : field === undefined && replacement && typeof replacement === "object"
+        ? Object.keys(replacement) : [];
+      const retired = fields.find((name) => retiredRuntimeKeys.has(name));
+      if (retired) throw new CliError("INVALID_CONFIG", `Config key is retired: runtime.${retired}`, EXIT.ATTENTION);
+    }
+  }
   // Keep edits serialized with the config publication/rollback of plugin cutovers.
   const releases = new Releases(configPath);
   return releases.locked(async () => {
@@ -68,7 +78,7 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
     try { prior = validateAuthored(configPath, before ?? "{}"); }
     catch { /* Allow a valid edit to repair invalid authored settings. */ }
     if (prior) assertRestoreSettled(stateDbPath(prior));
-    if (sub === "set") setAtPath(raw, key, parseCliValue(value!));
+    if (sub === "set") setAtPath(raw, key, replacement);
     else if (!unsetAtPath(raw, key)) throw new CliError("CONFIG_PATH_NOT_FOUND", `Config path not found: ${key}`, EXIT.ATTENTION);
     const authored = JSON.stringify(raw, null, 2) + "\n";
     const next = validateAuthored(configPath, authored);

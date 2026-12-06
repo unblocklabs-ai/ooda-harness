@@ -156,6 +156,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
           async runTurn(req) {
             state.handles.push([id, req.nativeHandleId ?? null]);
             const reply = text => ({ runId: req.runId, sessionId: req.sessionId, runner: id, model: 'fixture', durationMs: 1, text });
+            if (req.prompt === 'Inspect reloaded prompt') return reply(req.systemPrompt);
             if (req.prompt === 'lost handle' && req.nativeHandleId) {
               throw Object.assign(Error('fixture lost its native handle'), { code: 'MISSING_NATIVE_HANDLE' });
             }
@@ -422,10 +423,8 @@ test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t)
   assert.equal(local.request.sessionKey, "cli:default");
 });
 
-test("standalone ask keeps Mouth alive through its child completion reply", { timeout: 12_000 }, async (t) => {
-  const { cfg, configPath } = await fixture(t);
-  cfg.runtime.mainRole = "mouth";
-  await writeFile(configPath, JSON.stringify(cfg));
+test("standalone ask stays alive through its child completion reply", { timeout: 12_000 }, async (t) => {
+  const { configPath } = await fixture(t);
   const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
   const { stdout, stderr } = await exec(process.execPath, input);
   assert.equal(stdout, "Checking.\nVerified the receipt.\n");
@@ -482,6 +481,7 @@ test("config helpers preserve env precedence, report typos in known sections, an
     t.after(() => { if (value === undefined) delete process.env[key]; else process.env[key] = value; });
     delete process.env[key];
   }
+  assert.equal(loadConfig(undefined, { authored: "{}" }).config.runtime.streamIdleTimeoutSec, 180);
   process.env.OODA_TEST_CONFIG_TOKEN = "from-shell";
   const envPath = join(dir, ".env");
   loadEnvFileIfExists(envPath);
@@ -492,7 +492,7 @@ test("config helpers preserve env precedence, report typos in known sections, an
   ].join("\n"));
   loadEnvFileIfExists(envPath);
   const raw = {
-    runtime: { streamIdleTimoutSec: 21, mouthPrompt: "custom", providers: { "codex-lb": { apiKey: "raw-key" } } },
+    runtime: { streamIdleTimoutSec: 21, providers: { "codex-lb": { apiKey: "raw-key" } } },
     subagents: { wakePrompt: "custom", profiles: { worker: { bootstrapFiles: [{ path: "WORKER.md", privateOnly: true }] } } },
     service: { logMaxBytes: 0 },
     update: { keepReleases: 0, healthTimeoutSec: 0 },
@@ -691,6 +691,7 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   }
 
   const updated = { ...cfg, agent: { ...cfg.agent, name: "Restart to rename" },
+    prompt: { ...cfg.prompt, style: "Reloaded reply style", modelStyles: [{ match: "^fixture$", text: "Reloaded model style" }] },
     plugins: [{ ...cfg.plugins[0], config: { copy: "second" } }, cfg.plugins[1]] };
   const replacement = configPath + ".new";
   await writeFile(replacement, JSON.stringify(updated));
@@ -700,6 +701,10 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   assert.deepEqual(await reload.json(), { ok: true, reloaded: [pluginId], restartRequired: ["agent"], failedPlugins: [] });
   assert.deepEqual((await status()).restartRequired, ["agent"]);
   assert.ok(((await call("fixture_capture")).details?.reload as string[]).includes("second"));
+  const styled = await fetch(base + "/v1/turns", { method: "POST", headers,
+    body: JSON.stringify({ sessionKey: apiKey, prompt: "Inspect reloaded prompt", model: "provider/fixture" }) });
+  assert.equal(styled.status, 200);
+  assert.ok((await styled.json() as RunnerTurnResult).text.endsWith("\n\nReloaded reply style\n\nReloaded model style"));
   const rejected = { ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy: "reject" } }, cfg.plugins[1]] };
   await writeFile(configPath, JSON.stringify(rejected));
   assert.deepEqual(await (await fetch(base + "/v1/reload", { method: "POST", headers })).json(),
@@ -1111,7 +1116,6 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
     const { cfg, configPath } = await fixture(t);
     const slack = { medium: "slack", accountId: "T1", channelId: "C1", threadId: "123.456", chatType: "channel", userId: "U1" } as const;
     cfg.plugins[0].config = { medium: slack.medium };
-    cfg.runtime.mainRole = "mouth";
     cfg.cron.enabled = false;
     await writeFile(configPath, JSON.stringify({
       ...cfg, subagents: { ...cfg.subagents, ...(mode === "opt-out" && { notifyOnRestartInterrupt: false }) },

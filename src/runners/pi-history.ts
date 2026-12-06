@@ -16,6 +16,12 @@ export function contentText(parts: readonly { type: string }[]): string {
 
 type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
 
+const pinnedTools = [
+  ["process", 'tools.process({ action: "run" | "start" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, tailChars?, timeoutSec? })'],
+  ["write_file", "tools.write_file({ path: string, content: string, createDirs?: boolean })"],
+  ["edit_file", "tools.edit_file({ path: string, oldText: string, newText: string, replaceAll?: boolean })"],
+] as const;
+
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
 ): ExtensionFactory {
@@ -31,10 +37,10 @@ export function codemodeExtension(
         prepareLoadout(loadout) {
           const changes = tool.prepareLoadout?.(loadout);
           const descriptions = changes?.descriptions;
-          const process = loadout.callable.some(({ name }) => name === "process");
+          const pinned = pinnedTools.filter(([name]) => loadout.callable.some((entry) => entry.name === name)).map(([, signature]) => signature);
           return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)),
-            descriptions: process && descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
-              '\n\nPinned: tools.process({ action: "run" | "start" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, tailChars?, timeoutSec? })' } : descriptions,
+            descriptions: pinned.length && descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
+              "\n\nPinned: " + pinned.join("\n") } : descriptions,
           };
         },
         async execute(id, params, signal, update, ctx) {

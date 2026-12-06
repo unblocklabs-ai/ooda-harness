@@ -7,17 +7,22 @@ import type {
 import type { StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import { isAdminPrincipal, matchesPrincipalList, mouthLifecycleTools } from "../config.ts";
+import { isAdminPrincipal, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
-import { buildSystemPrompt } from "./prompt.ts";
+import { buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import { KeyedQueue } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
 import { isDuration, startTimer } from "./timer.ts";
 
+const orchestratorLifecycleTools = new Set(["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]);
+
+type AssembledPrompt = { readonly text: string; readonly additions: readonly string[] };
+
 type TurnOverrides = {
   provider?: string;
   systemPromptAddition?: string;
+  inheritedSystemPrompt?: AssembledPrompt;
   allowedToolNames?: string[];
   deniedToolNames?: string[];
   originPrincipal?: Principal;
@@ -38,12 +43,14 @@ export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
 
 type ActiveRun = {
   runner: OodaRunner;
+  contextStrategy: RunnerTurnRequest["contextStrategy"];
   startedAt: number;
   lastActivityAt: number;
   abort: AbortController;
   context: ToolCallContext;
   allowedToolNames: string[];
   toolCalled: boolean;
+  systemPrompt?: AssembledPrompt;
 };
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
@@ -143,6 +150,15 @@ export class OodaEngine {
     return runner;
   }
 
+  getActiveAppendRunner(sessionId: string, runId: string): OodaRunner | undefined {
+    const active = this.active.get(sessionId);
+    if (active?.context.runId === runId && active.contextStrategy === "append") return active.runner;
+  }
+
+  captureSystemPrompt(sessionId: string): AssembledPrompt | undefined {
+    return this.active.get(sessionId)?.systemPrompt;
+  }
+
   commitIngress(input: IngestMessageInput): IngestCommitReceipt {
     if (this.stopping) throw new Error("Engine is stopping");
     this.admitting++;
@@ -225,7 +241,7 @@ export class OodaEngine {
     const contextStrategy = input.contextStrategy ?? cfg.runtime.contextStrategyByLane?.[lane] ?? cfg.runtime.contextStrategy;
     const agentId = cfg.agent.id;
     const runId = randomUUID();
-    const mouth = (lane === "user" || lane === "cli") && cfg.runtime.mainRole !== "full";
+    const mainTurn = lane === "user" || lane === "cli";
     const runnerId = input.runner ?? cfg.runtime.backend;
     const duplicate = (): RunnerTurnResult => ({
       runId, sessionId, text: "", runner: runnerId, model: input.model ?? cfg.runtime.model, durationMs: 0, noReply: true,
@@ -241,19 +257,19 @@ export class OodaEngine {
     if (contextStrategy === "situated" && !runner.capabilities.supportsFreshFrame) {
       throw new Error(`Runner ${runner.id} does not support situated context`);
     }
-    if (mouth && !runner.capabilities.enforcesHarnessToolList) {
-      throw new Error(`Mouth requires a runner that enforces the harness tool list; ${runner.id} does not`);
-    }
     if (!claim()) return duplicate();
-    const mouthTools = mouth ? new Set([...cfg.runtime.mouthTools,
-      ...(cfg.runtime.mainRole === "mouth+recall" ? cfg.runtime.recallTools : [])]) : undefined;
-    const childMouthTools = lane === "subagent" ? new Set<string>(mouthLifecycleTools) : undefined;
     const allowedToolNames = this.tools.available(principal, jobId).filter((name) =>
       (!input.allowedToolNames || input.allowedToolNames.includes(name)) &&
       !input.deniedToolNames?.includes(name) &&
-      (!mouthTools || mouthTools.has(name)) &&
-      (!childMouthTools?.has(name) || (name !== "resolve_orchestrator" && input.allowedToolNames?.includes(name))));
-    const codemodeOverride = mouth ? { ...input.codemodeOverride, mode: "off" as const } : input.codemodeOverride;
+      (!orchestratorLifecycleTools.has(name) || (cfg.subagents.enabled &&
+        (lane !== "subagent" || (name !== "resolve_orchestrator" && input.allowedToolNames?.includes(name))))));
+    const codemodeOverride = mainTurn && cfg.subagents.enabled ? {
+      ...input.codemodeOverride,
+      directTools: [...new Set([
+        ...(input.codemodeOverride?.directTools ?? cfg.runtime.codemode.directTools ?? []),
+        ...orchestratorLifecycleTools,
+      ])],
+    } : input.codemodeOverride;
     const { commitsOwnTranscript, detectsSilentReply } = runner.capabilities;
     const started = Date.now();
     const abort = new AbortController();
@@ -265,7 +281,7 @@ export class OodaEngine {
       agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
       ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
     };
-    const active: ActiveRun = { runner, startedAt: started, lastActivityAt: started, abort, context, allowedToolNames, toolCalled: false };
+    const active: ActiveRun = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context, allowedToolNames, toolCalled: false };
     this.active.set(sessionId, active);
     this.activeByRunId.set(runId, active);
     const unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
@@ -327,18 +343,31 @@ export class OodaEngine {
         .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
         .map((item) => wake(item, wakeContext)));
       signal.throwIfAborted();
-      const systemPrompt = [
-        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles, mouth ? "mouth" : "full"),
+      const model = input.model ?? runner.defaultModel;
+      const inherited = input.inheritedSystemPrompt;
+      // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
+      const basePrompt = inherited?.text ?? [
+        await buildSystemPrompt(cfg, principal, undefined, lane, signal, input.bootstrapFiles),
+        cfg.subagents.enabled && mainTurn ? mainDelegation : undefined,
+      ].filter(Boolean).join("\n\n");
+      const additions = [
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
-      ].filter(Boolean).join("\n\n");
+        ...styleDirectives(cfg, model),
+      ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
+      const systemPrompt = [basePrompt, ...additions].filter(Boolean).join("\n\n");
+      const taskBootstrap = inherited && input.bootstrapFiles?.length
+        ? await readBootstrapPrompt(cfg.agent.workspace, principal, input.bootstrapFiles) : "";
       signal.throwIfAborted();
+      active.systemPrompt = { text: systemPrompt, additions: [...(inherited?.additions ?? []), ...additions] };
+      const taskPrompt = taskBootstrap ? prompt + "\n\n" + taskBootstrap : prompt;
       const req: TurnCommitRequest = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt: input.parentMailbox?.appendToPrompt(prompt) ?? prompt,
+        prompt: input.parentMailbox?.appendToPrompt(taskPrompt) ?? taskPrompt,
         parentMailbox: input.parentMailbox, images: input.images, principal: { ...principal },
+        ...(internalWake && { internalWake }),
         ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
-        provider: input.provider ?? cfg.runtime.provider, model: input.model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
+        provider: input.provider ?? cfg.runtime.provider, model, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
         autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
         systemPrompt, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
         recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,

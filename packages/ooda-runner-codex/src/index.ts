@@ -23,7 +23,6 @@ function nonnegativeInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): numb
 function settings({ pluginConfig: config }: OodaHostContext) {
   return {
     command: textSetting(config.command, "codex"),
-    model: textSetting(config.model, "gpt-6.2-sol"),
     codexHome: typeof config.codexHome === "string" ? config.codexHome : null,
     approvalPolicy: textSetting(config.approvalPolicy, "never"),
     sandboxMode: textSetting(config.sandboxMode, "danger-full-access"),
@@ -267,6 +266,8 @@ class CodexCliRunner implements OodaRunner {
 
   constructor(host: OodaHostContext) { this.host = host; }
 
+  get defaultModel(): string { return textSetting(this.host.pluginConfig.model, "gpt-6.2-sol"); }
+
   async runTurn(req: TurnRequest): Promise<TurnResult> {
     if (this.disposed) throw new Error("Codex CLI runner is disposed");
     if (this.active.has(req.sessionId)) throw new Error(`Codex turn already active for ${req.sessionId}`);
@@ -285,7 +286,7 @@ class CodexCliRunner implements OodaRunner {
     const started = Date.now();
     const cfg = settings(this.host);
     const workspace = this.host.workspace;
-    const model = req.model ?? cfg.model;
+    const model = req.model ?? this.defaultModel;
     const autoApprove = req.autoApproveRunnerPrompts ?? this.host.defaults.autoApproveRunnerPrompts;
     const situated = req.contextStrategy === "situated";
     let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;

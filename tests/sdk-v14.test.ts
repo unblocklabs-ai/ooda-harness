@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -174,7 +174,7 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
     bundled: "---\ndescription: >\n  bundled 3D print\n  CAD tools\n---\n" };
   const shared = await skill(configuredSkills, "shared", text.configured);
   const bundled = await skill(join(provider.pkg, "skills"), "bundled", text.bundled);
-  await skill(configuredSkills, "bambu", `---\ndescription: Prepare 3D models\n---\n${" ".repeat(1300)}Printing from CAD.\n`);
+  const bambu = await skill(configuredSkills, "bambu", `---\ndescription: Prepare 3D models\n---\n${" ".repeat(1300)}Printing from CAD.\n`);
   await skill(join(provider.pkg, "skills"), "shared", "description: shadowed plugin version\n");
   const escaped = join(provider.pkg, "skills", "escaped", "SKILL.md");
   await mkdir(dirname(escaped), { recursive: true });
@@ -227,9 +227,9 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
   const { receipt, turn } = admitted.body.result as { receipt: { eventId: string }; turn: { runId: string; text: string } };
   const reply = JSON.parse(turn.text);
   assert.deepEqual(reply.search, [
-    { name: "bambu", description: "Prepare 3D models" },
-    { name: "shared", description: "workspace\nversion" },
-    { name: "bundled", description: "bundled 3D print CAD tools" },
+    { name: "bambu", description: "Prepare 3D models", updatedAt: (await stat(bambu)).mtime.toISOString() },
+    { name: "shared", description: "workspace\nversion", updatedAt: (await stat(shared)).mtime.toISOString() },
+    { name: "bundled", description: "bundled 3D print CAD tools", updatedAt: (await stat(bundled)).mtime.toISOString() },
   ]);
   assert.deepEqual(reply.ranked.map(({ name }: { name: string }) => name), ["bambu", "bundled"]);
   assert.equal(reply.shared, text.configured);

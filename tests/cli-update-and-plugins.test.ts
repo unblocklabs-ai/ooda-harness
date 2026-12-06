@@ -1253,7 +1253,7 @@ if (dependencies[dependency]) {
 
 test("config edits preserve authored environment expressions, redact effective secrets and don't publish invalid values", async (t) => {
   const { root, configPath, authored, run } = home(t);
-  write(configPath, { ...authored, runtime: { inventedKey: true } });
+  write(configPath, { ...authored, runtime: { inventedKey: true, mainRole: "mouth" } });
   fs.writeFileSync(path.join(root, ".env"), "WAVE_TWO_TEST_SECRET=wave-two-private\n");
   assert.equal((await run("config", "path")).stdout.trim(), configPath);
   assert.match((await run("config", "validate")).stdout, /runtime\.inventedKey/);
@@ -1262,8 +1262,18 @@ test("config edits preserve authored environment expressions, redact effective s
   await run("config", "set", "runtime.streamIdleTimeoutSec", "0");
   assert.equal(json(configPath).api.token, "${WAVE_TWO_TEST_SECRET}");
   const before = fs.readFileSync(configPath, "utf8");
-  await assert.rejects(run("--json", "config", "set", "runtime.streamIdleTimeoutSec", "-1"), envelope(EXIT.ATTENTION, "INVALID_CONFIG"));
-  assert.equal(fs.readFileSync(configPath, "utf8"), before);
+  for (const [key, value] of [
+    ["runtime.streamIdleTimeoutSec", "-1"],
+    ["runtime.mainRole", "full"],
+    ["runtime.mouthTools", "[]"],
+    ["runtime.mouthTools[0]", "lookup"],
+    ["runtime.recallTools", "[]"],
+    ["runtime.mouthPrompt", "obsolete"],
+    ["runtime", '{"mouthPrompt":"obsolete"}'],
+  ]) {
+    await assert.rejects(run("--json", "config", "set", key, value), envelope(EXIT.ATTENTION, "INVALID_CONFIG"), key);
+    assert.equal(fs.readFileSync(configPath, "utf8"), before, key);
+  }
   await run("config", "unset", "runtime.streamIdleTimeoutSec");
   assert.equal(json(configPath).runtime.streamIdleTimeoutSec, undefined);
   for (const [verb, ...args] of [["get", "plugins[unknown]"], ["set", "plugins[unknown]", "true"], ["unset", "plugins[unknown]"]]) {

@@ -1,9 +1,11 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { expandHome } from "../config.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
+import { fileTools, writeAtomic } from "./files.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
 import { deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
@@ -40,11 +42,27 @@ function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[])
         const rel = path.relative(packageRoot, resolved);
         if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue;
       }
-      if (!fs.statSync(resolved, { throwIfNoEntry: false })?.isFile()) continue;
+      const stat = fs.statSync(resolved, { throwIfNoEntry: false });
+      if (!stat?.isFile()) continue;
       seen.add(entry.name);
-      yield { name: entry.name, file, resolved };
+      yield { name: entry.name, file, resolved, updatedAt: stat.mtime.toISOString() };
     }
   }
+}
+
+function readSkill({ name, file, resolved, updatedAt }: { name: string; file: string; resolved: string; updatedAt: string }) {
+  const source = fs.readFileSync(resolved, "utf8");
+  let body = source;
+  let description = "";
+  let declaredName = "";
+  try {
+    const parsed = parseFrontmatter(source);
+    body = parsed.body;
+    if (typeof parsed.frontmatter.name === "string") declaredName = parsed.frontmatter.name.trim().toLowerCase();
+    if (typeof parsed.frontmatter.description === "string") description = parsed.frontmatter.description.trim();
+    else if (!source.startsWith("---")) description = source.match(/^description:[ \t]*(.+)$/m)?.[1].trim() ?? "";
+  } catch { /* A malformed skill should not prevent discovery of other skills. */ }
+  return { summary: { name, file, description, updatedAt }, body, declaredName };
 }
 
 export class ProcessManager {
@@ -203,6 +221,12 @@ export class ProcessManager {
   }
 }
 
+const textualApplicationTypes = new Set([
+  "application/json", "application/xml", "application/javascript", "application/ecmascript",
+  "application/x-www-form-urlencoded", "application/yaml", "application/x-yaml", "application/toml",
+  "application/graphql", "application/sql", "application/x-ndjson",
+]);
+
 function readableHtml(html: string): string {
   const tags = /<!--|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
   const skipped = /<\/(script|style|noscript|svg|nav|footer)\s*>/gi;
@@ -237,14 +261,16 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
   const webFetchTool: HarnessTool = {
     name: "web_fetch",
     label: "Web Fetch",
-    description: "Fetch a URL over HTTP(S) and return readable text or raw response body.",
+    description: "Fetch readable text over HTTP(S), or save a binary/PDF response to disk and return its path.",
     parameters: { type: "object", required: ["url"], properties: {
       url: { type: "string" }, maxChars: { type: "number", description: "Maximum body characters; 0 keeps the full response." },
     } },
     outputSchema: {
-      type: "object", required: ["url", "status", "contentType", "text", "truncated"], properties: {
+      type: "object", required: ["ok", "url", "status", "contentType"], properties: {
+        ok: { type: "boolean" }, blocked: { type: "boolean" },
         url: { type: "string" }, status: { type: "integer" }, contentType: { type: "string" },
         text: { type: "string" }, truncated: { type: "boolean" },
+        binary: { type: "boolean" }, bytes: { type: "integer" }, savedPath: { type: "string" }, hint: { type: "string" },
       },
     },
     async execute(params, ctx) {
@@ -253,14 +279,34 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
       try {
         const res = await fetch(url, { headers: { "user-agent": "ooda-harness/0.1" }, signal: timer.signal });
         const contentType = res.headers.get("content-type") ?? "";
-        const raw = await res.text();
-        const body = contentType.includes("text/html") ? readableHtml(raw) : raw;
+        const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+        const response = { ok: res.ok, status: res.status, url, contentType,
+          ...(!res.ok && { blocked: [401, 403, 429].includes(res.status) }) };
+        const data = Buffer.from(await res.arrayBuffer());
+        const pdf = mediaType === "application/pdf" || data.subarray(0, 5).equals(Buffer.from("%PDF-"));
+        const zip = mediaType === "application/zip";
+        const textual = !mediaType || mediaType.startsWith("text/") || mediaType.endsWith("+json")
+          || mediaType.endsWith("+xml") || textualApplicationTypes.has(mediaType);
+        if (pdf || !textual || data.includes(0)) {
+          const suffix = path.extname(new URL(res.url || url).pathname).toLowerCase();
+          const mediaExtension = /^\.(avif|gif|heic|ico|jpe?g|png|svg|tiff?|webp|aac|flac|m4a|mp3|ogg|wav|m4v|mov|mp4|webm|pdf|zip)$/.test(suffix);
+          const extension = pdf ? ".pdf" : zip ? ".zip" : mediaExtension ? suffix : ".bin";
+          const dir = path.resolve(cfg.agent.stateDir, "downloads");
+          await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+          const savedPath = path.join(dir, randomUUID() + extension);
+          await writeAtomic(savedPath, data, 0o600, timer.signal);
+          const summary = { ...response, binary: true, bytes: data.length, savedPath,
+            hint: "Binary/PDF response saved to disk; inspect with a file/PDF tool rather than web_fetch text." };
+          return jsonResult(summary, { structuredContent: summary, isError: !res.ok });
+        }
+        const raw = new TextDecoder().decode(data);
+        const body = mediaType === "text/html" ? readableHtml(raw) : raw;
         const maxChars = typeof params.maxChars === "number" && params.maxChars >= 0 ? params.maxChars : cfg.tools.webFetchMaxChars;
         const truncated = maxChars > 0 && body.length > maxChars;
         const text = truncated ? body.slice(0, maxChars) : body;
         return {
           content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated ? "\n...[truncated]" : ""}` }],
-          structuredContent: { url, status: res.status, contentType, text, truncated },
+          structuredContent: { ...response, text, truncated },
           isError: !res.ok,
         };
       } finally {
@@ -338,22 +384,33 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
   const skillsSearchTool: HarnessTool = {
     name: "skills_search",
     label: "Search Skills",
-    description: "List or search installed SKILL.md files across configured skill directories.",
+    description: "List or search installed SKILL.md files, including each file's last modification time.",
     parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
+      const query = String(params.query ?? "").trim().toLowerCase();
+      const files = [];
+      for (const file of skillFiles()) {
+        if (query && file.name.toLowerCase() === query) return jsonResult([readSkill(file).summary]);
+        files.push(file);
+      }
+      if (query) {
+        const exact = files.find(({ resolved }) => {
+          const filename = path.basename(resolved).toLowerCase();
+          return filename !== "skill.md" && path.parse(filename).name === query;
+        });
+        if (exact) return jsonResult([readSkill(exact).summary]);
+      }
       const tokenize = (value: string) => value.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
-      const tokens = [...new Set(tokenize(String(params.query ?? "")))];
-      const ranked = Array.from(skillFiles(), ({ name, file, resolved }) => {
-        const source = fs.readFileSync(resolved, "utf8");
-        let body = source;
-        let description = "";
-        try {
-          const parsed = parseFrontmatter(source);
-          body = parsed.body;
-          if (typeof parsed.frontmatter.description === "string") description = parsed.frontmatter.description.trim();
-          else if (!source.startsWith("---")) description = source.match(/^description:[ \t]*(.+)$/m)?.[1].trim() ?? "";
-        } catch { /* A malformed skill should not prevent discovery of other skills. */ }
-        if (!tokens.length) return { summary: { name, description }, coverage: 0, specificity: 0 };
+      const tokens = [...new Set(tokenize(query))];
+      const ranked = [];
+      for (const file of files) {
+        const { summary, body, declaredName } = readSkill(file);
+        if (query && declaredName === query) return jsonResult([summary]);
+        const { name, description, updatedAt } = summary;
+        if (!tokens.length) {
+          ranked.push({ summary: { name, description, updatedAt }, coverage: 0, specificity: 0 });
+          continue;
+        }
         const fields = [name, description, body]
           .map((field) => new Set(tokenize(field)));
         let coverage = 0;
@@ -364,13 +421,11 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           coverage++;
           specificity += fields.length - index;
         }
-        return { summary: { name, file, description }, coverage, specificity };
-      });
+        ranked.push({ summary, coverage, specificity });
+      }
       const filtered = tokens.length ? ranked.filter(({ coverage }) => coverage > 0)
         .sort((a, b) => b.coverage - a.coverage || b.specificity - a.specificity) : ranked;
-      return {
-        content: [{ type: "text", text: JSON.stringify(filtered.map(({ summary }) => summary)) }],
-      };
+      return jsonResult(filtered.map(({ summary }) => summary));
     },
   };
 
@@ -392,5 +447,5 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
     },
   };
 
-  return [processes.tool(cfg), webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
+  return [processes.tool(cfg), ...fileTools, webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
 }

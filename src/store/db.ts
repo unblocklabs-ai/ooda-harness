@@ -148,6 +148,7 @@ export function omitImageBlocks(value: unknown): unknown {
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
 export type TurnCommitRequest = RunnerTurnRequest & {
+  internalWake?: WakeContext["internalWake"];
   parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & {
     appendToPrompt(prompt: string): string;
     revision(): number;
@@ -563,6 +564,40 @@ export class StateDb {
     };
   }
 
+  forkPiSession(parentSessionId: string, forkLeafId: string, child: SessionInput) {
+    return this.write(() => {
+      const parent = this.db.prepare(`SELECT m.header_json FROM pi_session_meta m
+        JOIN pi_entries e USING (session_id) WHERE m.session_id = ? AND e.entry_id = ?`).get(parentSessionId, forkLeafId);
+      if (!parent) return null;
+      const session = this.getOrCreateSession(child, parentSessionId);
+      const childSessionId = session.sessionId;
+      const now = Date.now();
+      this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
+        VALUES (?, json_set(?, '$.id', ?), NULL, ?)`).run(childSessionId, parent.header_json, childSessionId, now);
+      // Copy just the verified ancestry, keeping audit bytes in SQLite as well as
+      // entry IDs used by compaction and context edits.
+      const copied = this.db.prepare(`WITH RECURSIVE branch(id) AS (
+        VALUES (?) UNION
+        SELECT json_extract(e.entry_json, '$.parentId')
+        FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
+      )
+      INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json)
+      SELECT ?, e.entry_seq, e.entry_id, CASE
+        WHEN json_extract(e.entry_json, '$.oodaInternalWake') = 1 OR
+          (json_extract(e.entry_json, '$.type') = 'custom_message' AND json_extract(e.entry_json, '$.customType') = 'ooda-context')
+        THEN json_object('type', 'custom', 'id', e.entry_id, 'parentId', json_extract(e.entry_json, '$.parentId'),
+          'timestamp', json_extract(e.entry_json, '$.timestamp'),
+          'customType', COALESCE(json_extract(e.entry_json, '$.customType'), 'ooda-internal-wake'))
+        ELSE e.entry_json END
+      FROM branch b JOIN pi_entries e ON e.session_id = ? AND e.entry_id = b.id
+      WHERE EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`).run(forkLeafId, parentSessionId, childSessionId, parentSessionId);
+      if (!copied.changes) throw new Error("Pi fork ancestry does not reach a root");
+      this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(forkLeafId, childSessionId);
+      this.updateBackendHandle(childSessionId, "pi", childSessionId, 0);
+      return session;
+    });
+  }
+
   readUncoveredPiTools(sessionId: string, branchLeafEventId: string | null, fromSeq: number): CanonicalEvent[] {
     return this.db.prepare(`${ACTIVE_BRANCH} WHERE b.seq >= ?
       AND e.kind IN ('tool_call', 'tool_result') AND e.idempotency_key GLOB 'pi:*' ORDER BY b.seq`)
@@ -644,18 +679,18 @@ export class StateDb {
     });
   }
 
-  private updateBackendHandle(sessionId: string, backend: string, nativeHandleId: string | null | undefined): void {
+  private updateBackendHandle(sessionId: string, backend: string, nativeHandleId: string | null | undefined, coveredThroughSeq?: number): void {
     if (nativeHandleId === null) {
       this.db.prepare("DELETE FROM backend_handles WHERE session_id = ? AND backend = ?").run(sessionId, backend);
     } else if (nativeHandleId) {
       this.db.prepare(`INSERT INTO backend_handles
           (session_id, backend, native_handle_id, covered_through_seq, rewrite_generation, updated_at)
-          SELECT s.session_id, ?, ?, COALESCE(e.seq, 0), s.rewrite_generation, ? FROM sessions s
+          SELECT s.session_id, ?, ?, COALESCE(?, e.seq, 0), s.rewrite_generation, ? FROM sessions s
           LEFT JOIN events e ON e.event_id = s.active_leaf_event_id WHERE s.session_id = ?
           ON CONFLICT(session_id, backend) DO UPDATE SET native_handle_id = excluded.native_handle_id,
             covered_through_seq = excluded.covered_through_seq, rewrite_generation = excluded.rewrite_generation,
             updated_at = excluded.updated_at`)
-        .run(backend, nativeHandleId, Date.now(), sessionId);
+        .run(backend, nativeHandleId, coveredThroughSeq ?? null, Date.now(), sessionId);
     }
   }
 

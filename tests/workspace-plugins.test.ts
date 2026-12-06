@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -575,14 +575,20 @@ test("web_fetch preserves article headers, transforms HTTP errors, and times out
   const { cfg, context } = await fixture(t);
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
+  const html = "<header><h1>Article title</h1></header><p>Useful error evidence.</p>" + "<script>raw-script".repeat(1000);
   const server = createServer((req, res) => {
     if (req.url === "/slow") {
       res.writeHead(200, { "content-type": "text/plain" });
       res.write("unfinished");
       return;
     }
-    res.writeHead(404, { "content-type": "text/html" });
-    res.end("<header><h1>Article title</h1></header><p>Useful error evidence.</p>" + "<script>raw-script".repeat(1000));
+    if (req.url === "/plain") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("Plain text\n  preserved ☃");
+      return;
+    }
+    res.writeHead(req.url === "/blocked" ? 403 : req.url === "/article" ? 200 : 404, { "content-type": "text/html" });
+    res.end(html);
   });
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -602,6 +608,14 @@ test("web_fetch preserves article headers, transforms HTTP errors, and times out
   const capped = await execute("/missing");
   assert.equal(capped.structuredContent?.truncated, true);
   assert.equal(capped.structuredContent?.text, "Article title");
+  assert.equal(capped.structuredContent?.blocked, false);
+  const blocked = await execute("/blocked", 0);
+  assert.equal(blocked.isError, true);
+  assert.equal(blocked.structuredContent?.ok, false);
+  assert.equal(blocked.structuredContent?.status, 403);
+  assert.equal(blocked.structuredContent?.blocked, true);
+  assert.equal((await execute("/article", 0)).structuredContent?.text, "Article title\n\nUseful error evidence.");
+  assert.equal((await execute("/plain", 0)).structuredContent?.text, "Plain text\n  preserved ☃");
   daemon.tools.registerResultTransform(({ result }) => result.structuredContent?.status === 404
     ? { ...result, isError: false, content: [{ type: "text", text: String(result.structuredContent.text) }] } : result);
   const transformed = await execute("/missing", 0);
@@ -611,6 +625,47 @@ test("web_fetch preserves article headers, transforms HTTP errors, and times out
   const slow = await execute("/slow");
   assert.equal(slow.isError, true);
   assert.match(JSON.stringify(slow.content), /timed out|aborted/i);
+});
+
+test("web_fetch saves typed and sniffed binary bodies privately without putting bytes in context", { timeout: 5000 }, async (t) => {
+  const { cfg, context } = await fixture(t);
+  const daemon = new OodaDaemon(cfg);
+  t.after(() => daemon.stop());
+  const pdf = Buffer.from("%PDF-1.7\nraw PDF objects");
+  const fixtures = [
+    ["/report.pdf", Buffer.from("Declared PDF body"), ".pdf", "Application/PDF; version=1.7"],
+    ["/mislabelled?name=../../escape", pdf, ".pdf", "text/plain"],
+    ["/binary", Buffer.from([1, 0, 255]), ".bin", "text/plain"],
+    ["/cbor", Buffer.from([0xa1, 0x61, 0x6b, 0x01]), ".bin", "application/cbor"],
+  ] as const;
+  const server = createServer((req, res) => {
+    const fixture = fixtures.find(([route]) => route === req.url);
+    if (!fixture) { res.writeHead(404).end(); return; }
+    const [, body, , contentType] = fixture;
+    res.writeHead(200, { "content-type": contentType });
+    res.end(body);
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string");
+  await daemon.start();
+  for (const [route, body, ext, contentType] of fixtures) {
+    const url: string = `http://127.0.0.1:${addr.port}${route}`;
+    const result = await daemon.tools.execute("web_fetch", { url, maxChars: 1 }, context("web-download"));
+    const { savedPath, ...summary } = result.structuredContent ?? {};
+    assert.ok(typeof savedPath === "string", `Expected a download for ${contentType}`);
+    assert.equal(path.dirname(savedPath), path.join(cfg.agent.stateDir, "downloads"));
+    assert.equal(path.extname(savedPath), ext);
+    assert.deepEqual(summary, {
+      ok: true, status: 200, url, contentType,
+      binary: true, bytes: body.byteLength,
+      hint: "Binary/PDF response saved to disk; inspect with a file/PDF tool rather than web_fetch text.",
+    });
+    assert.deepEqual(JSON.parse(text(result)), result.structuredContent);
+    assert.deepEqual(await readFile(savedPath), body);
+    assert.equal((await stat(savedPath)).mode & 0o777, 0o600);
+  }
 });
 
 test("compiled MCP plugin infers stdio, filters paginated discovery by raw tool name, and stops its child", async (t) => {

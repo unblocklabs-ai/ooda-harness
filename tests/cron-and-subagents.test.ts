@@ -97,12 +97,21 @@ function spawnedId(result: Awaited<ReturnType<ToolRegistry["execute"]>>): string
   return id;
 }
 
+test("legacy routing keys are ignored when loading an existing ooda.json", async (t) => {
+  const f = await fixture(t);
+  const configPath = join(f.cfg.agent.workspace, "ooda.json");
+  const legacy = { mainRole: "mouth+recall", mouthTools: ["spawn_orchestrator"], recallTools: ["memory_search"], mouthPrompt: "Legacy router" };
+  await writeFile(configPath, JSON.stringify({ runtime: { ...legacy, timeoutSec: 37 } }));
+  const { runtime } = loadConfig(configPath, { required: true }).config;
+  assert.equal(runtime.timeoutSec, 37);
+  for (const key of Object.keys(legacy)) assert.equal(Object.hasOwn(runtime, key), false, key);
+});
+
 test("delegation config validates partial profiles and preserves explicit zero and empty tool lists", async (t) => {
   const f = await fixture(t);
   const configPath = join(f.cfg.agent.workspace, "ooda.json");
   for (const [key, value] of Object.entries({
-    OODA_MAIN_ROLE: "mouth+recall", OODA_MOUTH_TOOLS: "spawn_orchestrator, orchestrator_status",
-    OODA_RECALL_TOOLS: "memory_search", OODA_CODEMODE_DIRECT_TOOLS: "",
+    OODA_CODEMODE_DIRECT_TOOLS: "",
     OODA_LEDGER_ENABLED: "false", OODA_LEDGER_SWEEP_SEC: "0", OODA_LEDGER_STALE_SEC: "0",
     OODA_LEDGER_REMIND_COOLDOWN_SEC: "0", OODA_LEDGER_MAX_REMINDERS: "0",
     OODA_SHUTDOWN_TIMEOUT_MS: "0", OODA_FOREIGN_CONTEXT_MAX_CHARS: "0", OODA_FOREIGN_CONTEXT_MAX_EXCERPT_CHARS: "256",
@@ -118,13 +127,10 @@ test("delegation config validates partial profiles and preserves explicit zero a
     codemode: { mode: "only", inlineBudget: 0 }, timeoutSec: 0, toolsAllow: [], directTools: ["report_progress"],
   } };
   const write = (maxDepth: number) => writeFile(configPath, JSON.stringify({
-    runtime: { mainRole: "mouth", recallTools: [] }, subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles, ledger: { sweepIntervalSec: 10 } },
+    subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles, ledger: { sweepIntervalSec: 10 } },
   }));
   await write(0);
   const { runtime, prompt, subagents, cron } = loadConfig(configPath).config;
-  assert.equal(runtime.mainRole, "mouth+recall");
-  assert.deepEqual(runtime.mouthTools, ["spawn_orchestrator", "orchestrator_status"]);
-  assert.deepEqual(runtime.recallTools, ["memory_search"]);
   assert.deepEqual(runtime.codemode.directTools, []);
   assert.equal(runtime.shutdownTimeoutMs, 0);
   assert.deepEqual(runtime.foreignContext, { maxChars: 0, maxExcerptChars: 256, maxLabelChars: 32 });
@@ -296,7 +302,7 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
   assert.equal(waitResults[4].wakeReason, "any");
 });
 
-test("terminating an orchestrator aborts active workers, kills queued workers, and never wakes the Mouth", { timeout: 5000 }, async (t) => {
+test("terminating an orchestrator aborts active workers, kills queued workers, and never wakes the parent", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.maxConcurrent = 2;
   const parked = gate();
@@ -346,7 +352,6 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
     return {};
   });
   Object.assign(f.cfg.subagents.ledger, { staleRunningSec: 5, remindCooldownSec: 10, maxRemindersPerRun: 2 });
-  f.cfg.runtime.mainRole = "mouth";
   const empty = { notifiedRuns: 0, entries: [] };
   assert.deepEqual(await f.subagents.sweepLedger(), empty);
   assert.equal(f.requests.length, 0);

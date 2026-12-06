@@ -56,6 +56,11 @@ export function createStreamIdleWatchdog(timeoutSec: number, onStall: (err: Stre
       if (stopped || holdDepth === 0) return;
       if (--holdDepth === 0) arm();
     },
+    resetHold(): void {
+      if (holdDepth === 0) return;
+      holdDepth = 0;
+      arm();
+    },
     pause,
     stop,
   };

@@ -20,8 +20,6 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   codemodeScope?: string;
 };
 
-export type MainRole = "full" | "mouth" | "mouth+recall";
-
 export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
 
 export interface SubagentProfileConfig {
@@ -192,10 +190,6 @@ export interface OodaConfig {
     provider: string;
     model: string;
     thinkingLevel: ThinkingLevel;
-    mainRole: MainRole;
-    mouthTools: string[];
-    mouthPrompt?: string;
-    recallTools: string[];
     responder: null;
     contextStrategy: ContextStrategy;
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
@@ -211,6 +205,8 @@ export interface OodaConfig {
     codexCli: CodexCliConfig;
   };
   prompt: {
+    style?: string;
+    modelStyles?: Array<{ match: string; text: string }>;
     fleetFetchTimeoutMs: number; // 0 = unlimited
     fleetCacheTtlMs: number; // 0 = no freshness window
     fleetErrorBackoffMs: number; // 0 = no backoff

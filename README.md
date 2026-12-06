@@ -75,7 +75,7 @@ that database before starting `0.0.3` and migrating it.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
-- `runtime.streamIdleTimeoutSec` bounds Pi stream inactivity (default `600`;
+- `runtime.streamIdleTimeoutSec` bounds Pi stream inactivity (default `180`;
   `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`.
 - `runtime.maxRetainedImages` keeps the newest two images in Pi model requests by default
   (`0` removes the limit; consecutive duplicate screenshots are still projected once).
@@ -85,6 +85,7 @@ that database before starting `0.0.3` and migrating it.
   Call `subagents` waits directly; they do not use a QuickJS worker.
   Override with `OODA_CODEMODE_MODE`, `OODA_CODEMODE_INLINE_BUDGET`, `OODA_CODEMODE_MAX_WORKERS`,
   `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, `OODA_CODEMODE_MODELS`, and `OODA_CODEMODE_DIRECT_TOOLS`.
+  `OODA_CODEMODE_DIRECT_TOOLS` accepts comma-separated tool names or an empty value to clear the list.
   Zero means unlimited for the inline and output budgets; zero runtime workers uses Pi's default.
   `runtime.codemode.maxResultChars` compacts script text above 12,000 characters by default
   and points to the original under `agent.stateDir`. Set `0` to disable compaction, or use
@@ -92,13 +93,16 @@ that database before starting `0.0.3` and migrating it.
   `runtime.codemode.spillRetentionSec` (or `OODA_CODEMODE_SPILL_RETENTION_SEC`) prunes session-owned
   spills after 86,400 seconds by default; `0` disables pruning.
   An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence for the process-wide pool.
-- `runtime.mainRole` (or `OODA_MAIN_ROLE`) is `full` by default. Set it to `mouth` or `mouth+recall`
-  to delegate work from user and CLI turns without enabling codemode on those turns. Mouth requires Pi
-  or another runner that enforces the harness tool list.
-  Mouth uses `runtime.mouthPrompt` (or the built-in router prompt), without the full agent prompt,
-  `AGENTS.md`, `TOOLS.md`, or fleet execution prompt.
-  `OODA_MOUTH_TOOLS`, `OODA_RECALL_TOOLS`, and `OODA_CODEMODE_DIRECT_TOOLS` accept comma-separated names
-  or an empty value to clear the list.
+- User and CLI turns can work inline with the full tool loadout and workspace prompts.
+  When subagents are enabled, orchestrator tools are always direct, even in codemode-only mode.
+  Use `spawn_orchestrator` for background user work. It forks the current Pi conversation by default;
+  pass `focus` to narrow the handoff or `fork: false` with an objective for a fresh session.
+- `prompt.style` replaces the built-in reply style; `""` turns it off.
+  `OODA_PROMPT_STYLE`, even when empty, overrides the file.
+  `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off.
+  Each `{ "match": "regex", "text": "instruction" }` uses a case-insensitive regex on the model ID
+  after the last `/`. All matches append in order. Omit either key to inherit its built-in.
+  Both settings hot-reload and apply after profile and wake instructions.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 120 (0 disables the timer).

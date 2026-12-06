@@ -73,14 +73,16 @@ export function createSubagentAndSessionTools(
   }
 
   return [
-    tool("spawn_orchestrator", "Delegate an objective and return immediately; completion is reported separately.", Type.Object({
-      objective: text, context: Type.String(),
+    tool("spawn_orchestrator", "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context).", Type.Object({
+      fork: Type.Optional(Type.Boolean({ default: true })),
+      focus: Type.Optional(text), objective: Type.Optional(text), context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
       constraints: Type.Optional(text),
       profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
-    }), ({ objective, context, profile = "orchestrator", ...params }, ctx) => {
+    }), ({ profile = "orchestrator", ...params }, ctx) => {
       const { runId, childSessionId, status } = subagents.spawn({
-        ...params, profile, objective, task: context, parentSessionId: ctx.sessionId, principal: ctx.principal,
+        ...params, profile, parentSessionId: ctx.sessionId, principal: ctx.principal,
+        parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
         originPrincipal: ctx.originPrincipal,
         isOrchestrator: true, wakeOnComplete: true,
       });
@@ -119,7 +121,7 @@ export function createSubagentAndSessionTools(
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
       const { runId, childSessionId, status } = subagents.spawn({
-        ...params, parentSessionId: ctx.sessionId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
+        ...params, fork: false, parentSessionId: ctx.sessionId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),

@@ -5,12 +5,9 @@
   },
   "runtime": {
     "backend": "pi",
-    "mainRole": "full",
-    "mouthTools": ["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"],
-    "recallTools": ["memory_search", "memory_get"],
     "responder": null,
     "contextStrategy": "append",
-    "streamIdleTimeoutSec": 600,
+    "streamIdleTimeoutSec": 180,
     "maxRetainedImages": 2,
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
@@ -26,6 +23,13 @@
     }
   },
   "prompt": {
+    "style": "Reply style: Lead with the answer or result. Caveats are rare. Do not add disclaimers, hedges, or notes about what you did not do, check, or queue unless knowing it would change what the reader does next; then say that one fact once, beside the claim it affects. Report real failures and unfinished work plainly, once. Do not end with a recap of limits or of what you could not confirm. Verification is how you work, not something to narrate: skip process notes, tool play-by-play, validation receipts, and unchanged status. When something is done and verified, say so and stop.",
+    "modelStyles": [
+      {
+        "match": "^(gpt-[56]|codex)",
+        "text": "Model calibration: You over-qualify and over-structure by default; correct for it. An unverified side detail nobody asked about is not worth a sentence. Write like a person in chat, not edited copy: fit length to the moment, and skip bolded thesis lines, headings or bullets on short replies, staged openers (\"Great question\", \"Here's the thing\"), \"it's not X, it's Y\" contrasts, closing aphorisms or summary lines, and \"Want me to...?\" sign-offs. Casual talk gets a casual reply, not a spec. After spawn_orchestrator succeeds, give a 2–6 word casual acknowledgment without repeating the request, plan, or constraints. Have a take. When the user flags an obvious flaw in a reversible draft, design, render, or local edit, own it in one line and fix or re-render it now (or call spawn_orchestrator) instead of stopping at “I’d…”; save confirmation for external or irreversible actions like printing, sending, deploying, or deleting. Act instead of announcing: never end a turn on \"next I'll...\" for work you can do or delegate now, do not re-ask for approval you already have, and treat a failing build or missing dependency as yours to fix."
+      }
+    ],
     "fleetFetchTimeoutMs": 5000,
     "fleetCacheTtlMs": 300000,
     "fleetErrorBackoffMs": 30000

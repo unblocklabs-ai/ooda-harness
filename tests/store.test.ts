@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import type { TestContext } from "node:test";
 import { Worker } from "node:worker_threads";
+import { SessionManager, type SessionEntry, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import type { IngestMessageInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { PidLockBusyError } from "../src/core/pid-lock.ts";
@@ -294,6 +295,52 @@ test("a failure committing canonical output rolls back the Pi entry delta", (t) 
     runId: req.runId, sessionId, text: "committed", model: "test-model", runner: "pi", durationMs: 0, nativeHandleId: sessionId,
   });
   assert.equal(settledStatuses.at(-1), "settled");
+});
+
+test("Pi fork copies only the selected ancestry, preserving image bytes and compaction anchors", (t) => {
+  const { db, dir } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const request: TurnCommitRequest = {
+    sessionId, conversationId, sessionKey: ingress.sessionKey, prompt: ingress.prompt, principal: ingress.principal,
+    agentId: "test-agent", runId: "fork-parent", lane: "user", contextStrategy: "append",
+    systemPrompt: "", wakeContextBlocks: [],
+  };
+  const native = SessionManager.inMemory(dir, { id: sessionId });
+  const timestamp = Date.now();
+  const image = { type: "image" as const, mimeType: "image/png", data: "aW1hZ2U=" };
+  const root = native.appendMessage({ role: "user", timestamp, content: [image] });
+  const compacted = native.appendCompaction("Earlier thread summary", root, 100);
+  const header = native.getHeader();
+  const kept = native.getEntries();
+  db.finishTurn(request, { runId: request.runId, sessionId, text: "", model: "fixture", runner: "pi", durationMs: 0,
+    nativeHandleId: sessionId }, { header, entries: kept, activeLeafId: compacted });
+
+  const wake = native.appendCustomMessageEntry("ooda-context", "stale wake", false);
+  const prompt = native.appendMessage({ role: "user", timestamp, content: "Current request" });
+  native.appendMessage({
+    role: "assistant", api: "openai-responses", provider: "fixture", model: "fixture", timestamp, stopReason: "toolUse",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    content: ["completed", "still-pending"].map((id) => ({ type: "toolCall", id, name: "lookup", arguments: {} })),
+  });
+  native.appendMessage({ role: "toolResult", timestamp, toolName: "lookup", toolCallId: "completed", isError: false,
+    content: [{ type: "text", text: "Partial batch result" }] });
+  native.resetLeaf();
+  native.appendMessage({ role: "user", timestamp, content: "Detached journal branch" });
+  db.journalPiStep(request, "0", { header, entries: native.getEntries().slice(kept.length) });
+  const parentEntries = db.loadPiSession(sessionId)!.entries as SessionEntry[];
+
+  const child = db.forkPiSession(sessionId, prompt, { sessionKey: "subagent:fork", lane: "subagent", principal: ingress.principal });
+  assert.ok(child);
+  const saved = db.loadPiSession(child.sessionId)!;
+  assert.equal(saved.activeLeafId, prompt);
+  assert.equal((saved.header as SessionHeader).id, child.sessionId);
+  const entries = saved.entries as SessionEntry[];
+  assert.deepEqual(entries.slice(0, 2), parentEntries.slice(0, 2));
+  assert.equal(entries.length, 4);
+  assert.deepEqual(entries[2], { type: "custom", id: wake, parentId: compacted, timestamp: parentEntries[2].timestamp, customType: "ooda-context" });
+  assert.deepEqual(entries[3], native.getEntry(prompt));
+  assert.deepEqual(db.getBackendHandle(child.sessionId, "pi"), { nativeHandleId: child.sessionId, coveredThroughSeq: 0, rewriteGeneration: "0" });
 });
 
 test("queued ingress preserves existing prefixes, but a new handle cannot cover unseen input", (t) => {

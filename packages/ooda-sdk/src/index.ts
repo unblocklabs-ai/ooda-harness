@@ -425,6 +425,8 @@ export interface MailboxSteer {
 export interface OodaRunner {
   readonly id: string; // e.g. "pi", "codex-cli", "claude-cli"
   readonly capabilities: RunnerCapabilities;
+  /** Current model used when a turn does not select one, if known before dispatch. */
+  readonly defaultModel?: string;
   runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult>;
   steer(sessionId: string, text: string): Promise<boolean>;
   steerMailbox?(sessionId: string, mailbox: MailboxSteer): boolean | Promise<boolean>;
@@ -555,7 +557,8 @@ export interface OodaMedium {
   readonly id: string; // e.g. "slack", "imessage"
   start(): Promise<void>;
   stop(): Promise<void>;
-  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown }): Promise<{ messageId?: string }>;
+  /** runId, when present, identifies the turn that produced this reply. */
+  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string }): Promise<{ messageId?: string }>;
   /** Resolve delivery aliases without posting or creating outbound intents. */
   previewDelivery?(target: MediumDeliveryTarget): Promise<MediumDeliveryTarget>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
