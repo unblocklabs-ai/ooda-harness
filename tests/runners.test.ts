@@ -377,7 +377,7 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, first.nativeHandleId);
   assert.deepEqual(events.filter((e) => e.type === "delta").map((e) => e.text), ["work", "test-user:claude"]);
   assert.ok(events.some((e) => e.type === "thinking" && e.text === "checking"));
-  assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "c1"], ["tool_end", "lookup", "c1"]]);
+  assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "1"], ["tool_end", "lookup", "1"]]);
   assert.deepEqual(first.toolCalls?.map((call) => call.toolName), ["lookup"]);
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "1");
@@ -476,7 +476,7 @@ test("Claude applies the configured permission policy and pauses idle expiry dur
         const { tools: [tool] } = await rpc('tools/list');
         send({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'slow', name: 'mcp__ooda__' + tool.name, input: {} }] } });
         const { content } = await rpc('tools/call', { name: tool.name, arguments: {} });
-        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'slow', content }] } });
+        send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'slow', content: 'provider summary' }] } });
         assert.equal(content[0].text, 'tool finished');
       }
       if (scenario === 'idle disabled') await delay(1250);
@@ -507,8 +507,9 @@ test("Claude applies the configured permission policy and pauses idle expiry dur
   const result = await runner.runTurn(req);
   assert.equal(result.aborted, undefined);
   assert.equal(result.text, "bypassPermissions");
-  assert.deepEqual(result.toolCalls?.map((call) => call.toolName), ["remote.slow"]);
-  assert.deepEqual(toolEvents(events), [["tool_start", "remote.slow", "slow"], ["tool_end", "remote.slow", "slow"]]);
+  assert.deepEqual(result.toolCalls?.map(({ toolCallId, toolName, resultText }) => [toolCallId, toolName, resultText]),
+    [["1", "remote.slow", "tool finished"]]);
+  assert.deepEqual(toolEvents(events), [["tool_start", "remote.slow", "1"], ["tool_end", "remote.slow", "1"]]);
 
   pluginConfig.idleTimeoutSec = 0;
   assert.equal((await runner.runTurn({ ...req, prompt: "idle disabled", autoApproveRunnerPrompts: false })).text, "default");
@@ -541,7 +542,7 @@ async function claudeRegressionFixture(t: TestContext, script: string, host: Par
 
 const claudeFixtureProtocol = String.raw`
 import { createInterface } from 'node:readline';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 const args = process.argv.slice(2);
 const arg = (flag) => args[args.indexOf(flag) + 1];
@@ -625,35 +626,62 @@ test("Claude regression: seals admission and drains an admitted MCP call on succ
     } finally {
       release();
     }
-    assert.equal((await done).aborted, stop === "abort" ? true : undefined);
+    const result = await done;
+    assert.equal(result.aborted, stop === "abort" ? true : undefined);
+    assert.deepEqual(result.toolCalls?.map(({ toolCallId, toolName, resultText }) => [toolCallId, toolName, resultText]),
+      [["first", "lookup", "tool finished"]]);
   });
 });
 
-test("Claude regression: a quiet native tool suspends idle expiry until its result", { timeout: 12_000 }, async (t) => {
+test("Claude keeps the idle watchdog armed until native arguments finish streaming", { timeout: 12_000 }, async (t) => {
   const { request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
     for await (const line of lines) {
       const { type, request_id, message } = JSON.parse(line);
       if (type === 'control_request') { initialized(request_id); continue; }
       const part = { type: 'tool_use', id: 'native', name: 'Read', input: { file_path: 'mock.mjs' } };
-      send({ type: 'stream_event', event: { type: 'content_block_start', content_block: part } });
+      const prompt = message.content[0].text;
+      const assistant = (content) => send({ type: 'assistant', message: { content } });
+      send({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { ...part, input: {} } } });
+      if (prompt === 'incomplete') {
+        send({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"file' } } });
+        continue;
+      }
+      if (prompt === 'streamed') send({ type: 'stream_event', event: { type: 'content_block_stop', index: 0 } });
+      else assistant([part]);
       await delay(1250);
-      send({ type: 'assistant', message: { content: [part] } });
+      if (prompt === 'streamed') assistant([part]);
       send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: part.id, content: 'read finished' }] } });
-      if (message.content[0].text === 'finish') success('finished');
+      if (prompt !== 'mcp') success('finished');
       else {
         // An MCP name in the model stream is not itself an active bridge request.
-        send({ type: 'assistant', message: { content: [{ ...part, id: 'mcp', name: 'mcp__ooda__lookup' }] } });
-        setInterval(() => {}, 1000);
+        assistant([{ ...part, id: 'mcp', name: 'mcp__ooda__lookup' }]);
       }
     }
   `, { pluginConfig: { idleTimeoutSec: 1, killGraceMs: 0 } });
-  const events: TurnEvent[] = [];
-  const completed = await runner.runTurn({ ...request, prompt: "finish", onEvent: (event) => events.push(event) });
-  assert.equal(completed.text, "finished");
-  assert.deepEqual(toolEvents(events), [["tool_start", "Read", "native"], ["tool_end", "Read", "native"]]);
-  const abort = AbortSignal.timeout(4_000);
-  const stalled = await runner.runTurn({ ...request, prompt: "stall", signal: AbortSignal.any([t.signal, abort]) });
-  assert.equal("idleTimedOut" in stalled && stalled.idleTimedOut, true);
+  for (const prompt of ["streamed", "assistant", "incomplete", "mcp"]) await t.test(prompt, async (t) => {
+    const events: TurnEvent[] = [];
+    const signal = AbortSignal.any([t.signal, AbortSignal.timeout(4_000)]);
+    const result = await runner.runTurn({ ...request, prompt, signal, onEvent: (event) => events.push(event) });
+    if (prompt === "streamed" || prompt === "assistant") {
+      assert.equal(result.text, "finished");
+      assert.deepEqual(toolEvents(events), [["tool_start", "Read", "native"], ["tool_end", "Read", "native"]]);
+    } else {
+      assert.equal("idleTimedOut" in result && result.idleTimedOut, true);
+    }
+  });
+});
+
+test("Claude fails on stdout EOF when idle is disabled and the child remains alive", { timeout: 5_000 }, async (t) => {
+  const { request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
+    for await (const line of lines) {
+      const { type, request_id } = JSON.parse(line);
+      if (type === 'control_request') initialized(request_id);
+      if (type === 'user') closeSync(1);
+      // Keep waiting on stdin after closing stdout.
+    }
+  `);
+  await assert.rejects(runner.runTurn({ ...request, signal: AbortSignal.any([t.signal, AbortSignal.timeout(1_500)]) }),
+    /stdout closed unexpectedly/);
 });
 
 test("Claude regression: initialization gates terminal frames and missing-resume recovery", { timeout: 10_000 }, async (t) => {
@@ -1060,12 +1088,12 @@ test("Codex grants effects and consumes provisional events only for the confirme
   const { dir, request, runner } = await codexRegressionFixture(t, String.raw`
     if (method === 'turn/start') {
       globalThis.startId = id;
-      const terminal = params.input[0].text === 'terminal';
-      globalThis.terminal = terminal;
+      const scenario = params.input[0].text;
+      globalThis.scenario = scenario;
       const approve = (id, scopedTo) => send({ id, method: 'item/commandExecution/requestApproval', params: {
         threadId, turnId: scopedTo, itemId: id, command: 'printf fixture',
       } });
-      if (!terminal) {
+      if (scenario === 'test') {
         tool('stale-tool', 'previous-turn');
         approve('stale-approval', 'previous-turn');
         event('turn/completed', { turnId: 'previous-turn', turn: { id: 'previous-turn', status: 'failed', error: { message: 'stale completion' } } });
@@ -1075,16 +1103,21 @@ test("Codex grants effects and consumes provisional events only for the confirme
       event('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 7 } } });
       tool('early-tool');
       approve('early-approval', turnId);
+      if (scenario === 'buffered completion') complete('early reply');
       send({ id: 'barrier', method: 'unsupported/request', params: { threadId, turnId } });
     } else if (id === 'barrier') {
       assert.equal(error.code, -32601);
       writeFileSync('correlated', 'yes');
       globalThis.confirmed = true;
-      reply(globalThis.startId, { turn: { id: turnId, status: globalThis.terminal ? 'completed' : 'inProgress' } });
+      reply(globalThis.startId, { turn: { id: turnId, status: globalThis.scenario === 'terminal' ? 'completed' : 'inProgress' } });
     } else if (id) {
-      assert.ok(globalThis.confirmed && !globalThis.terminal, 'effects require a confirmed, running turn');
-      assert.equal(result.decision ?? result.success, ({ 'stale-tool': false, 'stale-approval': 'decline',
-        'early-tool': true, 'early-approval': 'accept' })[id]);
+      assert.ok(globalThis.confirmed, 'responses require turn correlation');
+      const running = globalThis.scenario === 'test';
+      const actual = result.decision ?? result.success;
+      const expected = ({ 'stale-tool': false, 'stale-approval': 'decline',
+        'early-tool': running, 'early-approval': running ? 'accept' : 'decline' })[id];
+      assert.equal(actual, expected);
+      if (!running) writeFileSync(globalThis.scenario + '-' + id, String(actual));
       globalThis.replies = (globalThis.replies ?? 0) + 1;
       if (globalThis.replies === 4) complete('early reply');
     }
@@ -1097,10 +1130,72 @@ test("Codex grants effects and consumes provisional events only for the confirme
   assert.equal(result.text, "early reply");
   assert.equal(result.usage?.inputTokens, 7);
   assert.deepEqual(calls, ["early-tool"]);
-  const terminal = await runner.runTurn({ ...request, prompt: "terminal" });
-  assert.equal(terminal.text, "early ");
-  assert.equal(terminal.usage?.inputTokens, 7);
-  assert.deepEqual(calls, ["early-tool"]);
+  for (const [prompt, text] of [["buffered completion", "early reply"], ["terminal", "early "]]) {
+    const terminal = await runner.runTurn({ ...request, prompt });
+    assert.equal(terminal.text, text);
+    assert.equal(terminal.usage?.inputTokens, 7);
+    assert.deepEqual(calls, ["early-tool"]);
+    assert.equal(await readFile(join(dir, `${prompt}-early-tool`), "utf8"), "false");
+    assert.equal(await readFile(join(dir, `${prompt}-early-approval`), "utf8"), "decline");
+  }
+});
+
+test("Codex preserves provisional text when cancelled before turn/start replies", { timeout: 5_000 }, async (t) => {
+  const { dir, request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'turn/start') {
+      globalThis.startId = id;
+      event('item/agentMessage/delta', { itemId: 'message', delta: 'before ' });
+      send({ id: 'barrier', method: 'unsupported/request', params: { threadId, turnId } });
+    } else if (id === 'barrier') {
+      const { existsSync } = await import('node:fs');
+      const { setTimeout: delay } = await import('node:timers/promises');
+      writeFileSync('provisional', 'seen');
+      while (!existsSync('reply')) await delay(10);
+      event('item/agentMessage/delta', { itemId: 'message', delta: 'confirming' });
+      reply(globalThis.startId, { turn: { id: turnId, status: 'inProgress' } });
+    } else if (method === 'turn/interrupt') {
+      reply(id, {});
+      event('turn/completed', { turn: { id: turnId, status: 'interrupted' } });
+    }
+  `);
+  const done = runner.runTurn(request);
+  void done.catch(() => {});
+  while (!(await access(join(dir, "provisional")).then(() => true, () => false))) {
+    await delay(10, undefined, { signal: t.signal });
+  }
+  assert.equal(await runner.abort(request.sessionId), true);
+  await writeFile(join(dir, "reply"), "");
+  const result = await done;
+  assert.equal(result.aborted, true);
+  assert.equal(result.text, "before confirming");
+});
+
+test("Codex settles a pending same-session steer before draining the host tool that awaits it", { timeout: 5_000 }, async (t) => {
+  const outcomes: unknown[] = [];
+  const { request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'turn/start') {
+      reply(id, { turn: { id: turnId, status: 'inProgress' } });
+      tool('self-steer');
+    } else if (method === 'turn/steer') {
+      complete('done'); // The peer never answers the steer, regardless of its configured timeout.
+    }
+  `, { pluginConfig: { rpcTimeoutMs: 0 }, async executeTool() {
+    const fallback = new AbortController();
+    try {
+      outcomes.push(await Promise.race([
+        runner.steer(request.sessionId, "correction"),
+        delay(1_500, "stalled", { signal: fallback.signal }),
+      ]));
+    } finally {
+      fallback.abort();
+    }
+    return { content: [{ type: "text", text: "steer settled" }] };
+  } });
+  const result = await runner.runTurn(request);
+  assert.equal(result.text, "done");
+  assert.deepEqual(outcomes, [false]);
+  assert.deepEqual(result.toolCalls?.map(({ toolCallId, resultText }) => [toolCallId, resultText]),
+    [["self-steer", "steer settled"]]);
 });
 
 test("Codex seals host tools and retains the thread lease through tool cleanup", { timeout: 8_000 }, async (t) => {
@@ -1191,18 +1286,17 @@ test("Codex disposal re-entered from listTools cancels startup", { timeout: 5_00
   await assert.rejects(access(join(dir, "spawned")), { code: "ENOENT" });
 });
 
-test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", { timeout: 8_000 }, async (t) => {
+test("OTLP evicts orphaned turn and child spans and reports losses left at shutdown", { timeout: 8_000 }, async (t) => {
   const packets: Array<Array<{ name: string; parentSpanId?: string }>> = [];
   const warnings: Array<{ message: string; meta?: Record<string, unknown> }> = [];
-  let notifyFirstExport!: () => void;
-  const firstExport = new Promise<void>((resolve) => { notifyFirstExport = resolve; });
+  let notifyFirstWarning!: () => void;
+  const firstWarning = new Promise<void>((resolve) => { notifyFirstWarning = resolve; });
   const server = createServer(async (req, res) => {
     req.setEncoding("utf8");
     let body = "";
     for await (const chunk of req) body += chunk;
     packets.push(JSON.parse(body).resourceSpans[0].scopeSpans[0].spans);
     res.writeHead(503).end();
-    if (packets.length === 1) notifyFirstExport();
   });
   t.after(() => {
     server.closeAllConnections();
@@ -1218,7 +1312,7 @@ test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", {
   await registerFixturePlugin(otelPlugin, {
     agentId: "test-agent",
     pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100, metrics: false, logs: false },
-    logger: { ...console, warn(message, meta) { warnings.push({ message, meta }); } },
+    logger: { ...console, warn(message, meta) { warnings.push({ message, meta }); notifyFirstWarning(); } },
   }, {
     registerObservationSink(value: ObservationSink) { sink = value; },
   });
@@ -1232,7 +1326,7 @@ test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", {
     toolName: "lookup", durationMs: 1, isError: false, disposition: "executed" } as const;
   // Saturate the queue without completing the orphaned spans.
   for (let i = 0; i < 2050; i++) sink.offer({ ...action, timestampMs: at });
-  await firstExport;
+  await firstWarning;
 
   sink.offer({ ...action, timestampMs: Date.now() });
   sink.offer({ ...turn, runId: "new-turn", sessionId: "child", phase: "start", timestampMs: Date.now() });
@@ -1244,6 +1338,7 @@ test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", {
     [["ooda.tool", undefined], ["ooda.turn", undefined]]);
   assert.deepEqual(warnings.map(({ meta }) => meta), [
     { droppedSpans: 2052, queueDrops: 2, orphanedSpans: 2, failedExports: 1, error: "HTTP 503" },
+    { droppedSpans: 2, failedExports: 1, error: "HTTP 503" },
   ]);
 });
 

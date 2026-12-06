@@ -11,7 +11,7 @@ import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
 import { CORE, Releases, type Installer, type PreflightRunner } from "../src/cli/releases.ts";
 import { CliError, EXIT } from "../src/cli/errors.ts";
-import { ipcJson } from "../src/cli/ipc.ts";
+import { ipcJson, ipcRequest } from "../src/cli/ipc.ts";
 import type { ServiceManager } from "../src/cli/service.ts";
 import { getPackageVersion, loadConfig, stateDbPath } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
@@ -167,6 +167,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   let supervisorHangs = false;
   let hungProbes = 0;
   let failedPlugins: string[] = [];
+  let restartRequired: string[] = [];
   let afterStart: (() => void) | undefined;
   let afterStop: (() => void) | undefined;
   let wrongRuntime = false;
@@ -204,7 +205,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
         leaseToken = lease.leaseToken;
       }
       quiesced = true;
-      res.end(JSON.stringify({ ok: true, quiesced: true, leaseToken }));
+      res.end(JSON.stringify({ ok: true, quiesced: true, leaseMs: lease.leaseMs, leaseToken }));
       return;
     }
     if (req.method === "POST" && req.url === "/v1/unquiesce") {
@@ -222,7 +223,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     }
     if (req.url !== "/status") { res.writeHead(404).end(); return; }
     if (statusTimeouts > 0) { statusTimeouts--; return; }
-    res.end(JSON.stringify({ ok: true, pid: reportedPid ?? pid, version, failedPlugins,
+    res.end(JSON.stringify({ ok: true, pid: reportedPid ?? pid, version, failedPlugins, restartRequired,
       activeTurns: turn ? [{ sessionKey: "cli:work" }] : [],
       activeConversations: legacyConversations, runningChildRuns: legacyConversations ? undefined : children,
       runningCronRuns: cronRuns, pendingIngress,
@@ -243,6 +244,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     if (version === rejectVersion || failNext) version = "wrong-version";
     failNext = false;
     failedPlugins = [];
+    restartRequired = [];
     pid++;
     running = true;
     const hook = afterStart;
@@ -256,7 +258,8 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     install: async () => ({ installed: true, started: true, unitPath: "" }),
     uninstall: async () => ({ uninstalled: true, unitPath: "" }),
     start,
-    stop: async () => {
+    stop: async (options) => {
+      await options?.beforeStop?.();
       stopCount++;
       wrongFingerprint = wrongRuntime = false;
       reportedPid = undefined;
@@ -286,6 +289,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     hangSupervisor: () => { supervisorHangs = true; },
     hungProbes: () => hungProbes,
     failPlugin: () => { failedPlugins = ["candidate-plugin"]; },
+    requireRestart: () => { restartRequired = ["agent"]; },
     onStart: (hook: () => void) => { afterStart = hook; },
     onStop: (hook: () => void) => { afterStop = hook; },
     mismatch: (field: "runtime" | "config") => { wrongRuntime = field === "runtime"; wrongFingerprint = field === "config"; },
@@ -912,6 +916,30 @@ test("service install leaves an unchanged healthy daemon running and rolls back 
   await assert.rejects(run("--json", "reload"), envelope(EXIT.BUSY, "SERVICE_OWNERSHIP_CONFLICT"));
 });
 
+test("service install activates a restart-required daemon and rolls back a launcher-only replacement", async (t) => {
+  const fixture = home(t);
+  const { root, socket } = fixture;
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.3");
+  const host = await resident(t, socket, runtime, "0.0.3");
+  host.pid(2_147_480_000);
+  const run = supervisedCli(fixture);
+  await run("service", "install", "--no-start");
+  host.requireRestart();
+  await run("service", "install");
+  assert.equal(host.counts().startCount, 1);
+  assert.deepEqual((await ipcJson<{ restartRequired: string[] }>(socket, "GET", "/status")).restartRequired, []);
+
+  const launcher = path.join(root, "ooda-service.mjs");
+  const prior = fs.readFileSync(launcher, "utf8") + "// Prior launcher\n";
+  fs.writeFileSync(launcher, prior);
+  host.failNextRestart();
+  await assert.rejects(run("--json", "service", "install"), envelope(EXIT.UNREACHABLE, "HEALTH_TIMEOUT"));
+  assert.equal(fs.readFileSync(launcher, "utf8"), prior);
+  assert.equal(host.counts().startCount, 3);
+  assert.equal((await ipcJson<{ version: string }>(socket, "GET", "/status")).version, "0.0.3");
+});
+
 test("a hung supervisor health probe times out and releases the lifecycle lock", { timeout: 5_000 }, async (t) => {
   const fixture = home(t);
   const runtime = path.join(fixture.root, "runtime");
@@ -1094,7 +1122,7 @@ test("restart --wait retries busy ingress and quiesce races; --force requires a 
   host.race();
   host.quiesceTimeout();
   assert.equal((await manager.restart({ waitSec: 2 })).version, "0.0.3");
-  assert.deepEqual(host.leases(), [30_000, 30_000, 30_000]);
+  assert.deepEqual(host.leases(), [30_000, 30_000, 30_000, 0]);
   host.pid(process.pid);
   host.timeouts(1);
   await assert.rejects(manager.restart({ force: true }), { code: "SERVICE_NOT_INSTALLED" });
@@ -1166,6 +1194,83 @@ test("an expired quiesce lease vetoes cutover after the supervisor ownership pro
   assert.equal(host.isRunning(), true);
   assert.equal(manager.state().pendingTransaction, undefined);
   assert.equal(fs.readFileSync(configPath, "utf8"), prior);
+});
+
+test("the wait deadline bounds both the initial and post-quiesce supervisor reads", { timeout: 5_000 }, async (t) => {
+  for (const stall of ["initial", "post-quiesce"] as const) await t.test(stall, async (t) => {
+    const { root, configPath, config, socket } = home(t);
+    config.update.healthTimeoutSec = 0;
+    const runtime = path.join(root, "runtime");
+    installed(runtime, "0.0.3");
+    const host = await resident(t, socket, runtime, "0.0.3", true);
+    host.idle();
+    const args = [process.execPath, path.join(root, "ooda-service.mjs"), "--config", configPath];
+    let stalled = false;
+    const service = createServiceManager({ platform: "darwin", spec: {
+      label: config.service.label, nodePath: args[0], entryPath: args[1], configPath, workingDir: root,
+      logsDir: path.join(root, "logs"), homeDir: root, pathEnv: "", shutdownTimeoutMs: 0, uid: 501,
+    }, exec: async (_cmd, [verb]) => {
+      assert.equal(verb, "print", "an unverified read must never dispatch a stop");
+      if ((stall === "initial") !== host.quiesced()) {
+        stalled = true;
+        return new Promise(() => {});
+      }
+      return { code: 0, stdout: `state = running\npid = 100\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
+    } });
+    fs.mkdirSync(path.dirname(service.unitPath()), { recursive: true });
+    fs.writeFileSync(service.unitPath(), service.render());
+    const releases = new Releases(configPath, config, { service, preflight: acceptPreflight });
+    await assert.rejects(releases.restart({ waitSec: 0.1 }), { code: stall === "initial" ? "DAEMON_BUSY" : "DAEMON_TIMEOUT" });
+    assert.ok(stalled, "the hung read was reached");
+    assert.equal(host.isRunning(), true);
+    assert.equal(host.quiesced(), false);
+  });
+});
+
+test("a dispatched stop stays fenced after a supervisor error and recovery completes the stop", async (t) => {
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.3");
+  const host = await resident(t, socket, runtime, "0.0.3", true);
+  host.idle();
+  let failStop = true;
+  const releases = new Releases(configPath, config, { ...host, preflight: acceptPreflight, service: {
+    ...host.service,
+    async stop(options) {
+      if (!failStop) return host.service.stop(options);
+      failStop = false;
+      await options?.beforeStop?.();
+      options?.stopRequested?.();
+      throw new Error("lost stop reply");
+    },
+  } });
+  const prior = fs.readFileSync(configPath, "utf8");
+  await assert.rejects(releases.changePlugins((raw) => { raw.runtime = { streamIdleTimeoutSec: 12 }; }, {}), /lost stop reply/);
+  assert.deepEqual(host.leases(), [30_000, 0]);
+  assert.ok(host.quiesced(), "a dispatched stop keeps admission closed when its reply is lost");
+  host.onStop(() => assert.ok(host.quiesced()));
+  const recovered = await releases.reconcilePending();
+  assert.deepEqual(host.counts(), { startCount: 1, stopCount: 1 });
+  assert.equal(recovered.pendingTransaction, undefined);
+  assert.equal(fs.readFileSync(configPath, "utf8"), prior);
+});
+
+test("only a lease held by the identified daemon can become a non-expiring stop fence", async (t) => {
+  const { configPath, config, socket } = home(t);
+  const daemon = new OodaDaemon(config, { configPath });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const post = (route: string, data: unknown) => ipcRequest(socket, "POST", `/v1/${route}`, data);
+  const leaseToken = "test-stop";
+  const promote = (stopPid: number) => post("quiesce", { leaseMs: 0, leaseToken, stopPid });
+  assert.equal((await promote(process.pid)).status, 409, "a handoff cannot acquire an unheld lease");
+  assert.equal((await post("quiesce", { leaseMs: 250, leaseToken })).status, 200);
+  assert.equal((await promote(process.pid + 1)).status, 409, "a different PID cannot receive the handoff");
+  assert.equal((await promote(process.pid)).status, 200);
+  await delay(300);
+  assert.equal((await ipcJson<{ quiescing: boolean }>(socket, "GET", "/status")).quiescing, true);
+  assert.equal((await post("unquiesce", { leaseToken })).status, 200);
+  assert.equal((await ipcJson<{ quiescing: boolean }>(socket, "GET", "/status")).quiescing, false);
 });
 
 test("a failed stop reopens admission; candidate health requires identity, ownership, and clean plugins", async (t) => {

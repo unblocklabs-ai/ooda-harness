@@ -40,6 +40,12 @@ function text(result: ToolExecutionResult): string {
   return item.text;
 }
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
 test("browser's named-profile setting leaves the desktop launcher on the dedicated main profile", async (t) => {
   const { dir } = await fixture(t);
   const cfg = {
@@ -108,6 +114,44 @@ for (const startupTimeoutMs of [0, 30_000]) test(
   }
 });
 
+test("browser shutdown detaches an external CDP client with an unanswered new page", { timeout: 5000 }, async (t) => {
+  const { dir } = await fixture(t);
+  const cdp = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(cdp, "listening");
+  const address = cdp.address();
+  assert.ok(address && typeof address === "object");
+  const manager = new BrowserManager({ mode: "attach", startupTimeoutMs: 0, settleTimeoutMs: 0, profiles: {
+    main: { cdpUrl: `ws://127.0.0.1:${address.port}` },
+  } }, path.join(dir, "browser.db"));
+  const created = deferred<void>();
+  const detached = deferred<void>();
+  const methods: string[] = [];
+  cdp.on("connection", (socket) => {
+    socket.on("close", () => detached.resolve());
+    socket.on("message", (data) => {
+      const { id, method } = JSON.parse(data.toString()) as { id: number; method: string };
+      methods.push(method);
+      if (method === "Target.createTarget") { created.resolve(); return; }
+      const result = method === "Browser.getVersion" ? { product: "Chrome/145", revision: "test", userAgent: "Chrome/145" } : {};
+      socket.send(JSON.stringify({ id, result }));
+    });
+  });
+  try {
+    const rejects = assert.rejects(manager.open("opening"), /shutting down/);
+    void rejects.catch(() => undefined);
+    await created.promise;
+    await Promise.race([
+      Promise.all([manager.dispose(), rejects, detached.promise]),
+      delay(350, undefined, { ref: false }).then(() => assert.fail("shutdown remained behind Target.createTarget")),
+    ]);
+    assert.ok(!methods.includes("Browser.close"), "closing the client must not close the external browser");
+  } finally {
+    for (const socket of cdp.clients) socket.terminate();
+    await manager.dispose();
+    await new Promise<void>((resolve) => cdp.close(() => resolve()));
+  }
+});
+
 test("browser sessions cannot target each other's tabs on a shared Chrome profile, including after reconnect", async (t) => {
   const { cfg, dir, context } = await fixture(t);
   // The CDP surrogate represents one shared profile and has no concept of OODA ownership.
@@ -133,15 +177,19 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     };
   }
   let missTarget: string | undefined;
+  let holdCreation: ((page: CdpPage) => Promise<void>) | undefined;
+  let holdLookup: ((page: CdpPage) => Promise<void>) | undefined;
   const chrome = Object.assign(new EventEmitter(), {
     pages: () => [...pages.values()],
     newPage: async () => {
       const page = new CdpPage();
       pages.set(page.id, page);
+      await holdCreation?.(page);
       return page;
     },
     newCDPSession: async (page: CdpPage) => ({
       send: async () => {
+        await holdLookup?.(page);
         if (missTarget === page.id) throw new Error("Transient CDP target lookup failure");
         return { targetInfo: { targetId: page.id } };
       },
@@ -160,7 +208,9 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     return Object.assign(connection, {
       contexts: () => [chrome],
       isConnected: () => connected,
-      newBrowserCDPSession: async () => ({ send: async () => {}, detach: async () => {} }),
+      newBrowserCDPSession: async () => ({ send: async () => ({
+        targetInfos: [...pages.keys()].map((targetId) => ({ targetId })),
+      }), detach: async () => {} }),
       close: async () => { connected = false; transport.close?.(); connection.emit("disconnected"); },
     }) as unknown as Browser;
   });
@@ -271,6 +321,89 @@ test("browser sessions cannot target each other's tabs on a shared Chrome profil
     rejectClose = undefined;
     assert.deepEqual(await restored.tabs("close-retry"), []);
     assert.ok(!pages.has(failed.targetId));
+
+    await t.test("crashed targets are immediately unselectable and retain a close record", async () => {
+      const crashed = await restored.open("crash");
+      rejectClose = crashed.targetId;
+      try {
+        pages.get(crashed.targetId)!.emit("crash");
+        await assert.rejects(restored.focus("crash", crashed.targetId), /Unknown browser tab/);
+        assert.deepEqual(await restored.tabs("crash"), []);
+        assert.ok(ownedTabs().some((tab) => tab.id === crashed.targetId && tab.close && !tab.active));
+      } finally { rejectClose = undefined; }
+      await restored.close("crash", crashed.targetId);
+      assert.ok(!pages.has(crashed.targetId));
+    });
+
+    await t.test("failed tombstone writes still close owner admission and allow durable retry", async () => {
+      const owner = "tombstone-retry";
+      const fenced = await restored.open(owner);
+      const db = new DatabaseSync(dbPath);
+      const release = new AbortController();
+      try {
+        db.exec(`CREATE TRIGGER fail_tombstone BEFORE INSERT ON browser_ended_owner
+          BEGIN SELECT RAISE(FAIL, 'tombstone unavailable'); END`);
+        const entered = deferred<void>();
+        const active = restored.withTab(owner, undefined, fenced.targetId, release.signal, async (_tab, signal) => {
+          entered.resolve();
+          await delay(10_000, undefined, { signal });
+        });
+        const interrupted = assert.rejects(active, /session ended/);
+        void interrupted.catch(() => undefined);
+        await entered.promise;
+        await assert.rejects(restored.endSession(owner), /tombstone unavailable/);
+        await assert.rejects(restored.open(owner), /session already ended/);
+        await interrupted;
+        db.exec("DROP TRIGGER fail_tombstone");
+        await restored.endSession(owner);
+        assert.ok(!pages.has(fenced.targetId));
+        assert.ok(db.prepare("SELECT 1 FROM browser_ended_owner WHERE owner = ?").get(owner));
+      } finally {
+        release.abort();
+        db.exec("DROP TRIGGER IF EXISTS fail_tombstone");
+        db.close();
+      }
+    });
+
+    for (const stage of ["creation", "target lookup"]) await t.test(`ending a session cancels a stalled page ${stage}`, async () => {
+      const entered = deferred<CdpPage>();
+      const response = deferred<void>();
+      const hold = (page: CdpPage) => { entered.resolve(page); return response.promise; };
+      if (stage === "creation") holdCreation = hold;
+      else holdLookup = hold;
+      const owner = `cancel-${stage}`;
+      const interrupted = assert.rejects(restored.open(owner), /session ended/);
+      void interrupted.catch(() => undefined);
+      const page = await entered.promise;
+      try {
+        await Promise.race([
+          Promise.all([restored.endSession(owner), interrupted]),
+          delay(350, undefined, { ref: false }).then(() => assert.fail(`session end waited for the missing ${stage} response`)),
+        ]);
+        const closed = !page.isClosed() && once(page, "close", { signal: AbortSignal.timeout(1000) });
+        response.resolve();
+        await closed;
+        assert.ok(!pages.has(page.id));
+        assert.ok(!ownedTabs().some((tab) => tab.id === page.id));
+      } finally {
+        holdCreation = holdLookup = undefined;
+        response.resolve();
+      }
+    });
+
+    await t.test("offline stop records close intent and authoritative absence discharges it", async () => {
+      const offline = await restored.open("offline-stop");
+      await restored.dispose();
+      const disconnected = new BrowserManager(browserConfig, dbPath);
+      try {
+        await disconnected.closeSession("offline-stop"); // The WS-only fixture cannot answer the HTTP probe.
+        assert.ok(pages.has(offline.targetId));
+        assert.ok(ownedTabs().some((tab) => tab.id === offline.targetId && tab.close && !tab.active));
+        await pages.get(offline.targetId)!.close(); // Human closes the recorded target while OODA is offline.
+        assert.deepEqual(await disconnected.tabs("offline-stop"), []);
+        assert.ok(!ownedTabs().some((tab) => tab.id === offline.targetId));
+      } finally { await disconnected.dispose(); }
+    });
   } finally { await restored.dispose(); }
 });
 
@@ -594,6 +727,34 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       assert.ok(logs.some((entry) => entry.status === 404 && entry.url === base + "/missing" && entry.method === "GET"));
       assert.ok(logs.some((entry) => entry.type === "requestfailed" && entry.url === base + "/failed" && entry.failure));
       assert.deepEqual(JSON.parse(await call("console", { since: logs.at(-1)?.timestamp })), []);
+    });
+
+    await t.test("external attachment leaves human prompts and beforeunload dialogs untouched", async () => {
+      const human = await chrome.newPage();
+      await human.goto(`${base}/human-dialog`);
+      await exec("dialog-observer", { action: "start" });
+      const opened = human.waitForEvent("dialog", { timeout: 3000 });
+      const pending = human.locator("#modal").click();
+      void pending.catch(() => undefined);
+      const prompt = await opened;
+      try {
+        // Give the second CDP client time to act; accepting a dialog whose peer already handled it fails.
+        await delay(100);
+        await prompt.accept("human answer");
+        await pending;
+        assert.equal(await human.locator("output").innerText(), "human answer");
+
+        await human.evaluate(() => { window.onbeforeunload = (event) => { event.preventDefault(); event.returnValue = true; }; });
+        const unloading = human.waitForEvent("dialog", { timeout: 3000 });
+        const closing = human.close({ runBeforeUnload: true });
+        void closing.catch(() => undefined);
+        const beforeUnload = await unloading;
+        assert.equal(beforeUnload.type(), "beforeunload");
+        await delay(100);
+        await beforeUnload.dismiss();
+        await deadline(closing, "human beforeunload request did not settle after dismissal");
+        assert.ok(!human.isClosed());
+      } finally { await human.close(); }
     });
 
     await t.test("daemon shutdown dismisses a modal and interrupts a tab wait", async () => {
@@ -1345,10 +1506,15 @@ test("OTLP reports partial collector rejections without replaying accepted telem
   });
   await waitFor(3);
   await delay(3 * interval);
-  await daemon.stop();
-  assert.deepEqual(packets.map(({ url }) => url).sort(), ["/v1/logs", "/v1/metrics", "/v1/traces"]);
-  const partial = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP partial success"));
-  assert.deepEqual(partial?.arguments[1], {
-    partialExports: 3, droppedSpans: 1, droppedLogs: 1, rejectedDataPoints: 1,
+  daemon.engine.observe({
+    kind: "turn", phase: "end", agentId: cfg.agent.id, runId: "rejected-on-stop", sessionId: "otel",
+    lane: "cli", runner: "pi", timestampMs: Date.now(),
   });
+  await daemon.stop();
+  assert.deepEqual(packets.map(({ url }) => url).sort(), ["/v1/logs", "/v1/logs", "/v1/metrics", "/v1/metrics", "/v1/traces", "/v1/traces"]);
+  const partial = warn.mock.calls.filter(({ arguments: [message] }) => String(message).includes("OTLP partial success"));
+  const losses = {
+    partialExports: 3, droppedSpans: 1, droppedLogs: 1, rejectedDataPoints: 1,
+  };
+  assert.deepEqual(partial.map(call => call.arguments[1]), [losses, losses], "shutdown bypasses the warning cooldown exactly once");
 });

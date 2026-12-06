@@ -7,7 +7,7 @@ import { expandHome, loadEnvFileIfExists } from "../config.ts";
 import { authoredObject, readAuthored } from "./authored.ts";
 import type { OodaConfig } from "../types.ts";
 import { optionalIpc } from "./context.ts";
-import { atomicWrite, realpath } from "./config-file.ts";
+import { atomicWrite, realpath, syncDirectory } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
 import { ipcJson } from "./ipc.ts";
 import { rotateLogIfNeeded } from "./logs.ts";
@@ -25,6 +25,7 @@ export interface DaemonStatus extends Record<string, unknown> {
   failedPlugins?: string[];
   runtimePath?: string;
   configFingerprint?: string | null;
+  restartRequired?: string[];
   plugins?: Array<{ id: string; package?: string; enabled?: boolean; loaded?: boolean; version?: string | null }>;
 }
 
@@ -180,10 +181,21 @@ export async function prepareLauncher(home: string, configPath: string, replace:
     'await import(pathToFileURL(selectedEntry).href);',
     "",
   ].join("\n");
-  return () => {
-    if (prior === contents) return () => {};
-    atomicWrite(file, contents, 0o600);
-    return () => { if (prior) atomicWrite(file, prior, 0o600); else fs.unlinkSync(file); };
+  if (prior === contents) return;
+  const changedDuringInstall = () => new CliError("SERVICE_OWNERSHIP_CONFLICT", `Service launcher changed during install: ${file}`, EXIT.BUSY);
+  return {
+    publish() {
+      atomicWrite(file, contents, 0o600, () => {
+        if (launcherContents(home) !== prior) throw changedDuringInstall();
+      });
+    },
+    restore() {
+      const current = launcherContents(home);
+      if (current === prior) return;
+      if (current !== contents) throw changedDuringInstall();
+      if (prior) atomicWrite(file, prior, 0o600);
+      else { fs.unlinkSync(file); syncDirectory(home); }
+    },
   };
 }
 

@@ -47,7 +47,7 @@ type TurnEvent = { id?: RpcId; method: string; params: Record<string, unknown> }
 type Turn =
   | { phase: "starting"; threadId: string; provisionalEvents: TurnEvent[] }
   | { phase: "running"; threadId: string; turnId: string }
-  | { phase: "interrupting"; threadId: string; turnId?: string }
+  | { phase: "interrupting"; threadId: string; turnId?: string; provisionalEvents?: TurnEvent[] }
   | { phase: "terminal" };
 const turnRequests = new Set([
   "item/tool/call", "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
@@ -123,9 +123,14 @@ class AppServer {
         if (typeof message.id !== "number") return;
         const request = this.pending.get(message.id);
         if (!request) return;
-        if (message.error) request.reject(new RpcError(String(object(message.error).message ?? "Codex RPC error")));
-        else request.resolve(message.result);
         this.pending.delete(message.id);
+        if (message.error) request.reject(new RpcError(String(object(message.error).message ?? "Codex RPC error")));
+        else try {
+          request.resolve(message.result);
+        } catch (err) {
+          request.reject(err instanceof Error ? err : new Error(String(err)));
+          throw err;
+        }
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       }
@@ -134,7 +139,7 @@ class AppServer {
 
   write(message: Record<string, unknown>): void {
     if (this.failure) throw this.failure;
-    if (!this.child.stdin.writable) throw new Error("Codex stdin is closed");
+    if (this.closing || !this.child.stdin.writable) throw new Error("Codex stdin is closed");
     // Codex app-server's stdio dialect omits the jsonrpc version field.
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
@@ -169,6 +174,9 @@ class AppServer {
 
   async close(): Promise<void> {
     this.closing = true;
+    const error = new Error("Codex app-server is closing");
+    for (const request of this.pending.values()) request.reject(error);
+    this.pending.clear();
     this.lines.close();
     this.child.stdin.end();
     if (this.childClosed) return;
@@ -338,11 +346,14 @@ class CodexCliRunner implements OodaRunner {
     const endedTools = new Set<string>();
     let turn: Turn | undefined;
     let cancelInterrupt: (() => void) | undefined;
+    let peerShutdown: Promise<void> | undefined;
+    const stopPeer = (): Promise<void> => peerShutdown ??= peer.close();
     let settle!: (error?: Error, interrupted?: boolean) => void;
     const completion = new Promise<boolean>((resolve, reject) => {
       settle = (error, interrupted) => {
         if (turn?.phase === "terminal") return;
         turn = { phase: "terminal" };
+        stopPeer();
         toolAbort.abort();
         if (error && !signal.aborted) reject(error);
         else resolve(signal.aborted || interrupted === true);
@@ -426,7 +437,9 @@ class CodexCliRunner implements OodaRunner {
       if (current?.phase === "terminal" || current?.phase === "interrupting") return;
       if (!current || cfg.killGraceMs === 0) return settle();
       const turnId = current.phase === "running" ? current.turnId : undefined;
-      turn = { phase: "interrupting", threadId: current.threadId, turnId };
+      turn = current.phase === "starting"
+        ? { phase: "interrupting", threadId: current.threadId, provisionalEvents: current.provisionalEvents }
+        : { phase: "interrupting", threadId: current.threadId, turnId };
       toolAbort.abort();
       cancelInterrupt = startTimer(1_500, () => settle());
       if (turnId) sendInterrupt(current.threadId, turnId);
@@ -487,6 +500,8 @@ class CodexCliRunner implements OodaRunner {
       if (params.turnId != null && nestedId != null && params.turnId !== nestedId) return undefined;
       return params.turnId ?? nestedId;
     };
+    const isTerminalNotification = ({ method, params }: TurnEvent) =>
+      method === "turn/completed" || (method === "error" && params.willRetry !== true);
     const handleNotification = (method: string, params: Record<string, unknown>) => {
       switch (method) {
         case "item/agentMessage/delta":
@@ -514,9 +529,10 @@ class CodexCliRunner implements OodaRunner {
       if (current?.phase === "terminal") return;
       const notification = id === undefined && turnNotifications.has(method);
       const eventTurn = id === undefined ? notificationTurnId(params) : params.turnId;
-      if (current?.phase === "starting" && params.threadId === current.threadId && typeof eventTurn === "string" &&
+      const provisionalEvents = current?.phase === "starting" || current?.phase === "interrupting" ? current.provisionalEvents : undefined;
+      if (provisionalEvents && params.threadId === current?.threadId && typeof eventTurn === "string" &&
         (notification || (id !== undefined && turnRequests.has(method)))) {
-        current.provisionalEvents.push({ id, method, params });
+        provisionalEvents.push({ id, method, params });
         return;
       }
       if (id !== undefined) return handleRequest(id, method, params);
@@ -584,24 +600,27 @@ class CodexCliRunner implements OodaRunner {
         const startedTurn = object(response.turn);
         const turnId = startedTurn.id;
         if (typeof turnId !== "string" || !turnId) throw new Error("Codex did not return a turn ID");
-        if (startedTurn.status !== "inProgress") {
-          // Keep already-streamed data for this ID without granting effects on an ended turn.
-          if (current.phase === "starting") for (const event of current.provisionalEvents) {
+        const provisional = current.provisionalEvents ?? [];
+        const passive = provisional.filter((event) => event.id === undefined && notificationTurnId(event.params) === turnId);
+        if (startedTurn.status !== "inProgress" || passive.some(isTerminalNotification)) {
+          // No buffered request can acquire authority after the matching turn has already ended.
+          for (const event of provisional) {
+            if (event.id !== undefined) handleRequest(event.id, event.method, event.params);
+          }
+          for (const event of passive) {
             if (isTerminal()) break;
-            if (event.id === undefined && notificationTurnId(event.params) === turnId) {
-              handleNotification(event.method, event.params);
-            }
+            handleNotification(event.method, event.params);
           }
           if (!isTerminal()) completeTurn(startedTurn);
           return;
         }
         if (current.phase === "interrupting") {
-          turn = { ...current, turnId };
-          sendInterrupt(id, turnId);
+          turn = { phase: "interrupting", threadId: id, turnId };
         } else {
           turn = { phase: "running", threadId: id, turnId };
-          for (const event of current.provisionalEvents) receiveTurnEvent(event);
         }
+        for (const event of provisional) receiveTurnEvent(event);
+        if (current.phase === "interrupting" && !isTerminal()) sendInterrupt(id, turnId);
       });
       return completion;
     };
@@ -626,8 +645,9 @@ class CodexCliRunner implements OodaRunner {
         signal.removeEventListener("abort", interrupt);
         cancelInterrupt?.();
         try {
-          await Promise.allSettled(tools.values());
-          await peer.close();
+          // A host tool can await a steer on this peer, even with RPC timeouts disabled.
+          const [shutdown] = await Promise.allSettled([stopPeer(), Promise.allSettled(tools.values())]);
+          if (shutdown.status === "rejected") throw shutdown.reason;
         } finally {
           if (lockedThreadId) this.activeThreads.delete(lockedThreadId);
         }

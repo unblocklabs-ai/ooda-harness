@@ -11,7 +11,8 @@ import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sd
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 import {
-  isShieldEligible, pruneExpiredSpills, relevanceCriteria, removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
+  holdSpillDirectory, isShieldEligible, markSpillSessionEnded, pruneExpiredSpills, relevanceCriteria,
+  removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
   type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldScoring,
 } from "./shield.js";
 
@@ -227,13 +228,14 @@ function createScorer(decisionConfig: DecisionModelConfig): ShieldScoring {
 
 function configuredShield(shieldConfig: OutputShieldConfig, decisionConfig: DecisionModelConfig) {
   const scorer = shieldConfig.enabled && shieldConfig.remoteScoring ? createScorer(decisionConfig) : undefined;
-  return (input: ShieldInput) => shieldResolvedOutput(input, shieldConfig, scorer);
+  return (input: ShieldInput, canPublish?: () => boolean) => shieldResolvedOutput(input, shieldConfig, scorer, canPublish);
 }
 
 /** For hosts with their own direct-output hook. Creating it performs no IO. */
 export function createOutputShield(config: OodaDecisionsConfig = {}) {
   const { decisionConfig, shieldConfig } = setup(config);
-  return configuredShield(shieldConfig, decisionConfig);
+  const shield = configuredShield(shieldConfig, decisionConfig);
+  return (input: ShieldInput) => shield(input);
 }
 
 function parseEnvelope(text: string): Record<string, unknown> | undefined {
@@ -241,8 +243,8 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
   try { return JSON.parse(text); } catch { /* Plain text, not an envelope. */ }
 }
 
-function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>): ToolResultTransform {
-  return async ({ toolName, params, result, ctx }) => {
+function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>) {
+  return async ({ toolName, params, result, ctx }: Parameters<ToolResultTransform>[0], canPublish: () => boolean) => {
     const focus = typeof params.focus === "string" ? params.focus : undefined;
     const hint = [params.query, params.command, params.url].find(value => typeof value === "string");
     const payloads = new Map<string, ShieldResult>();
@@ -253,7 +255,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
         focus, hint: typeof hint === "string" ? hint : undefined, signal: ctx.signal,
-      });
+      }, canPublish);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
       return shielded;
@@ -310,8 +312,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
 
 type SpillSession =
   | { kind: "open"; writes: Set<Promise<ToolExecutionResult>> }
-  | { kind: "ending"; drain: Promise<void> }
-  | { kind: "closed" };
+  | { kind: "ending"; writes: Promise<unknown>; drain?: Promise<void> };
 
 function registerShield(api: OodaPluginApi, config: OutputShieldConfig, decisionConfig: DecisionModelConfig): void {
   const { spillDir, spillRetentionSec } = config;
@@ -326,29 +327,35 @@ function registerShield(api: OodaPluginApi, config: OutputShieldConfig, decision
     const session = sessions.get(sessionId) ?? { kind: "open", writes: new Set<Promise<ToolExecutionResult>>() };
     if (session.kind !== "open") return result;
     sessions.set(sessionId, session);
-    const write = Promise.resolve().then(() => transform(input));
+    const release = holdSpillDirectory(stateDir, sessionId, spillDir);
+    const canPublish = () => sessions.get(sessionId) === session;
+    const write = Promise.resolve().then(() => transform(input, canPublish));
     session.writes.add(write);
     try {
       const transformed = await write;
       // Never hand back a pointer to a spill that is about to be reaped.
-      return sessions.get(sessionId) === session ? transformed : result;
+      return canPublish() ? transformed : result;
     } finally {
+      release();
       session.writes.delete(write);
-      if (!session.writes.size && sessions.get(sessionId) === session) sessions.delete(sessionId);
+      if (!session.writes.size && canPublish()) sessions.delete(sessionId);
     }
   });
 
   const warn = (error: unknown) => { logger.warn("ooda-decisions spill cleanup failed", { error: String(error) }); };
+  const clean = (sessionId: string, session: Extract<SpillSession, { kind: "ending" }>) =>
+    session.drain ??= session.writes.then(async () => {
+      await markSpillSessionEnded(stateDir, sessionId, spillDir);
+      await removeSessionSpills(stateDir, sessionId, spillDir);
+      sessions.delete(sessionId);
+    }).catch(warn).finally(() => { session.drain = undefined; });
   const unsubscribe = api.host.onEphemeralSessionEnded?.(({ sessionId }) => {
     if (stopped) return;
-    const session = sessions.get(sessionId);
-    if (session?.kind === "ending") return session.drain;
-    if (session?.kind === "closed") return;
-    const drain = Promise.allSettled(session?.writes ?? [])
-      .then(() => removeSessionSpills(stateDir, sessionId, spillDir)).catch(warn)
-      .finally(() => { sessions.set(sessionId, { kind: "closed" }); });
-    sessions.set(sessionId, { kind: "ending", drain });
-    return drain;
+    const current = sessions.get(sessionId);
+    const session = current?.kind === "ending" ? current
+      : { kind: "ending" as const, writes: Promise.allSettled(current?.writes ?? []) };
+    sessions.set(sessionId, session);
+    return clean(sessionId, session);
   });
   if (!unsubscribe && !spillRetentionSec) return;
   let timer: ReturnType<typeof setInterval> | undefined;
@@ -372,8 +379,8 @@ function registerShield(api: OodaPluginApi, config: OutputShieldConfig, decision
         timer = undefined;
       }
       const drains: Promise<unknown>[] = pending ? [pending] : [];
-      for (const session of sessions.values()) {
-        if (session.kind === "ending") drains.push(session.drain);
+      for (const [sessionId, session] of sessions) {
+        if (session.kind === "ending") drains.push(clean(sessionId, session));
         if (session.kind === "open") for (const write of session.writes) drains.push(write);
       }
       await Promise.allSettled(drains);

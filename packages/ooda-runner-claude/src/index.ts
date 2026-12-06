@@ -144,6 +144,7 @@ class ClaudeCliRunner implements OodaRunner {
     if (signal.aborted) return result();
     let cancelIdle: (() => void) | undefined;
     let activeMcpCalls = 0;
+    const mcpCallIds = new Set<string>();
     const activeNativeTools = new Set<string>();
     let finished = false;
     const resetIdle = () => {
@@ -157,13 +158,32 @@ class ClaudeCliRunner implements OodaRunner {
     const bridge = await startMcpBridge(tools, { runId: req.runId, signal },
       async (name, args, call) => {
         if (!sent) throw new Error("Claude turn has not sent a prompt");
+        // The bridge sees the actual execution, even when Claude never echoes its result.
+        const rpcId = call.toolCallId ?? randomUUID();
+        const toolCallId = mcpCallIds.has(rpcId) ? randomUUID() : rpcId;
+        mcpCallIds.add(toolCallId);
+        const time = Date.now();
+        let isError = false;
+        let resultText = "";
         activeMcpCalls++;
         resetIdle();
         try {
-          return await this.host.executeTool(name, args, call);
+          req.onEvent?.({ type: "tool_start", toolCallId, toolName: name, args });
+          call.signal?.throwIfAborted();
+          const output = await this.host.executeTool(name, args, { ...call, toolCallId });
+          isError = output.isError ?? false;
+          resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+          return output;
+        } catch (error) {
+          isError = true;
+          resultText = String(error);
+          throw error;
         } finally {
           activeMcpCalls--;
           resetIdle();
+          const durationMs = Date.now() - time;
+          toolCalls.push({ toolCallId, toolName: name, args, resultText, isError, durationMs });
+          req.onEvent?.({ type: "tool_end", toolCallId, toolName: name, isError, durationMs, summary: resultText });
         }
       });
     try {
@@ -197,15 +217,12 @@ class ClaudeCliRunner implements OodaRunner {
       const write = (value: unknown) => child.stdin.write(`${JSON.stringify(value)}\n`);
       const initializeId = randomUUID();
       const toolStarts = new Map<string, { name: string; time: number; args: Record<string, unknown> }>();
+      const streamingNativeTools = new Map<string | undefined, Map<number, string>>();
       let streamedMessage = false;
       let assistantStarted = false;
       const observeAssistantContent = (part: Record<string, unknown>) => {
         if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") {
           assistantStarted = true;
-          if (!part.name.startsWith(mcpPrefix)) {
-            activeNativeTools.add(part.id);
-            resetIdle();
-          }
         } else if ((part.type === "text" && typeof part.text === "string" && part.text) ||
           (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) ||
           (part.type === "redacted_thinking" && typeof part.data === "string" && part.data)) {
@@ -231,6 +248,7 @@ class ClaudeCliRunner implements OodaRunner {
         return error;
       };
       let stop = (): void => {};
+      let unexpectedEof = false;
       try {
         await new Promise<void>((resolveTurn, reject) => {
           const settle = (err?: Error) => {
@@ -249,6 +267,10 @@ class ClaudeCliRunner implements OodaRunner {
           child.on("error", fail);
           child.stdin.on("error", fail);
           lines.on("error", fail);
+          lines.on("close", () => {
+            if (!finished && !signal.aborted) unexpectedEof = true;
+            settle();
+          });
           child.on("close", (code, sig) => settle(turnError(
             `Claude CLI exited before result (${sig ?? code})${stderr ? `: ${stderr.trim()}` : ""}`, stderr)));
           signal.addEventListener("abort", stop, { once: true });
@@ -298,8 +320,30 @@ class ClaudeCliRunner implements OodaRunner {
               }
               case "stream_event": {
                 const stream = object(event.event);
-                if (stream.type === "message_start") streamedMessage = false;
-                if (stream.type === "content_block_start") observeAssistantContent(object(stream.content_block));
+                const parent = typeof event.parent_tool_use_id === "string" ? event.parent_tool_use_id : undefined;
+                if (stream.type === "message_start" || stream.type === "message_stop") {
+                  streamingNativeTools.delete(parent);
+                  if (stream.type === "message_start") streamedMessage = false;
+                }
+                if (stream.type === "content_block_start") {
+                  const part = object(stream.content_block);
+                  observeAssistantContent(part);
+                  if (typeof stream.index === "number" && part.type === "tool_use" &&
+                    typeof part.id === "string" && typeof part.name === "string" && !part.name.startsWith(mcpPrefix)) {
+                    let blocks = streamingNativeTools.get(parent);
+                    if (!blocks) streamingNativeTools.set(parent, blocks = new Map());
+                    blocks.set(stream.index, part.id);
+                  }
+                } else if (stream.type === "content_block_stop" && typeof stream.index === "number") {
+                  const blocks = streamingNativeTools.get(parent);
+                  const toolCallId = blocks?.get(stream.index);
+                  if (toolCallId !== undefined) {
+                    blocks?.delete(stream.index);
+                    if (!blocks?.size) streamingNativeTools.delete(parent);
+                    activeNativeTools.add(toolCallId);
+                    resetIdle();
+                  }
+                }
                 if (stream.type !== "content_block_delta") break;
                 const delta = object(stream.delta);
                 if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
@@ -321,10 +365,12 @@ class ClaudeCliRunner implements OodaRunner {
                     observeAssistantContent(part);
                     if (part.type === "text" && typeof part.text === "string" && part.text && !streamedMessage) append(part.text);
                   }
-                  if (event.type === "assistant" && part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string" && !toolStarts.has(part.id)) {
+                  if (event.type === "assistant" && part.type === "tool_use" && typeof part.id === "string" &&
+                    typeof part.name === "string" && !part.name.startsWith(mcpPrefix) && !toolStarts.has(part.id)) {
                     const args = object(part.input);
-                    const wireName = part.name.startsWith(mcpPrefix) ? part.name.slice(mcpPrefix.length) : undefined;
-                    const name = wireName === undefined ? part.name : tools.get(wireName)?.name ?? wireName;
+                    const name = part.name;
+                    activeNativeTools.add(part.id);
+                    resetIdle();
                     toolStarts.set(part.id, { name, time: Date.now(), args });
                     req.onEvent?.({ type: "tool_start", toolCallId: part.id, toolName: name, args });
                   }
@@ -373,7 +419,6 @@ class ClaudeCliRunner implements OodaRunner {
             } });
           }
         });
-        return result();
       } finally {
         cancelIdle?.();
         signal.removeEventListener("abort", stop);
@@ -390,9 +435,12 @@ class ClaudeCliRunner implements OodaRunner {
           }
         }
       }
+      if (unexpectedEof) throw turnError(
+        `Claude CLI stdout closed unexpectedly before result${stderr ? `: ${stderr.trim()}` : ""}`, stderr);
     } finally {
       await bridge.close();
     }
+    return result();
   }
 
   async steer(_sessionId: string, _text: string): Promise<boolean> {

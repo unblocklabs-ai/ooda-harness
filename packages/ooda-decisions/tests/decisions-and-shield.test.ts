@@ -334,14 +334,15 @@ test("shield treats zero selection, concurrency, chunk, and preview limits as un
   await checkSpill(result, text);
 });
 
-async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig) {
+async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig,
+  warn: (message: string) => void = assert.fail) {
   let transform: ToolResultTransform | undefined;
   let ended: ((event: EphemeralSessionEndedEvent) => void | Promise<void>) | undefined;
   const services: OodaService[] = [];
   await plugin.register({
     host: {
       pluginConfig: { ...config }, stateDir,
-      logger: { warn(message: string) { assert.fail(message); } },
+      logger: { warn },
       onEphemeralSessionEnded(listener) { ended = listener; return () => { ended = undefined; }; },
     } as OodaPluginApi["host"],
     registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
@@ -387,6 +388,12 @@ test("spills are published only after writing, and an ending session cannot retu
     }
     return handle;
   });
+  const rename = fs.rename;
+  const published: string[] = [];
+  const publication = t.mock.method(fs, "rename", async (...args: Parameters<typeof rename>) => {
+    await rename(...args);
+    if (dirname(String(args[1])) === dir) published.push(String(args[1]));
+  });
   syncBuiltinESMExports();
   const initial = Promise.resolve(transform(call));
   let cleanup: Promise<void> | undefined;
@@ -409,9 +416,39 @@ test("spills are published only after writing, and an ending session cannot retu
       publishedDuringWrite: [], endedDuringWrite: false, residual: [], pointers: [undefined, undefined, undefined],
     });
     assert.deepEqual([original, late, afterEnd], [call.result, call.result, call.result]);
+    assert.deepEqual(published, [], "Ending won before the pending spill could publish");
   } finally {
     write.resolve();
     await Promise.allSettled([initial, cleanup]);
+    mock.mock.restore();
+    publication.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test("failed ephemeral spill cleanup stays fenced and retries on end and stop", async t => {
+  const stateDir = await testDir(t);
+  const warnings: string[] = [];
+  const { transform, endSession, stop } = await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } },
+    message => warnings.push(message));
+  const call = spillCall("cleanup-retry");
+  const path = (await transform(call)).details?.spillPath;
+  assert(typeof path === "string");
+  const unlink = fs.unlink;
+  let failures = 2;
+  const mock = t.mock.method(fs, "unlink", async (...args: Parameters<typeof unlink>) => {
+    if (args[0] === path && failures-- > 0) throw Object.assign(new Error("fixture unlink failure"), { code: "EACCES" });
+    await unlink(...args);
+  });
+  syncBuiltinESMExports();
+  try {
+    await endSession(endedEvent(call.ctx.sessionId));
+    assert.deepEqual(await transform(call), call.result);
+    await endSession(endedEvent(call.ctx.sessionId));
+    assert.equal(warnings.length, 2);
+    await stop();
+    await assert.rejects(stat(path), { code: "ENOENT" });
+  } finally {
     mock.mock.restore();
     syncBuiltinESMExports();
   }
@@ -609,14 +646,41 @@ test("startup prunes expired spills and leaves fresh spills and unrelated files 
   const raw = filler(180);
   const makeSpill = (sessionId: string) => shieldToolOutput({ stateDir, sessionId, toolName: "process", text: raw });
   const old = (await makeSpill("expired")).spillPath!;
+  const temp = `${old}.part`;
   const fresh = (await makeSpill("fresh")).spillPath!;
   const unrelated = join(dirname(fresh), "keep.txt");
   await writeFile(unrelated, "unrelated");
+  await writeFile(temp, "interrupted write");
   await utimes(old, new Date(0), new Date(0));
+  await utimes(temp, new Date(0), new Date(0));
   await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } });
   assert.equal(await readFile(old, "utf8"), raw);
   await registerShield(t, stateDir, { shield: { spillRetentionSec: 60 } });
   await assert.rejects(stat(dirname(old)), { code: "ENOENT" });
   assert.equal(await readFile(fresh, "utf8"), raw);
   assert.equal(await readFile(unrelated, "utf8"), "unrelated");
+});
+
+test("retention skips a spill whose preview is still being published", { timeout: 5_000 }, async t => {
+  const stateDir = await testDir(t);
+  const scoring = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const raw = filler(180);
+  const pending = shieldToolOutput({ stateDir, sessionId: "publishing", toolName: "web_fetch", text: raw },
+    { remoteScoring: true }, {
+      async scoreChunk() { scoring.resolve(); await finish.promise; return 2; },
+    });
+  try {
+    await scoring.promise;
+    const dir = join(stateDir, "spills", "publishing");
+    const [file] = await readdir(dir);
+    assert(file);
+    await utimes(join(dir, file), new Date(0), new Date(0));
+    await registerShield(t, stateDir, { shield: { spillRetentionSec: 60 } });
+    finish.resolve();
+    await checkSpill(await pending, raw);
+  } finally {
+    finish.resolve();
+    await pending;
+  }
 });

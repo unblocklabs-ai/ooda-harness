@@ -6,13 +6,14 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath, writeJsonAtomic } from "../src/cli/config-file.ts";
 import { CliError, EXIT, formatError } from "../src/cli/errors.ts";
 import { optionalIpc } from "../src/cli/context.ts";
 import { ipcJson, ipcRequest, isDaemonReachable } from "../src/cli/ipc.ts";
 import { followLogFiles, followLogs, readLogs, readTailLines, rotateLogIfNeeded, type LogEntry } from "../src/cli/logs.ts";
 import { createServiceManager, renderLaunchdPlist, renderSystemdUnit, type ExecFn, type ServiceSpec } from "../src/cli/service.ts";
-import { PidLockBusyError } from "../src/core/pid-lock.ts";
+import { pidIsLive, PidLockBusyError } from "../src/core/pid-lock.ts";
 
 const label = "ai.unblocklabs.ooda-harness";
 const unit = "ooda-harness.service";
@@ -230,6 +231,27 @@ test("launchd stop waits for the old process even after the job unloads", { time
   await exited;
 });
 
+test("a timed-out supervisor probe kills its child even if it ignores SIGTERM", { timeout: 5_000 }, async (t) => {
+  const home = tempDir(t);
+  const pidFile = path.join(home, "probe.pid");
+  const probe = path.join(home, "launchctl");
+  fs.writeFileSync(probe, `#!${process.execPath}
+process.on("SIGTERM", () => {});
+require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+setTimeout(() => {}, 4000);`, { mode: 0o700 });
+  const svc = createServiceManager({ platform: "darwin", spec: localSpec(home), env: { PATH: home } });
+  fs.mkdirSync(path.dirname(svc.unitPath()), { recursive: true });
+  fs.writeFileSync(svc.unitPath(), svc.render());
+  const pid = () => fs.existsSync(pidFile) ? Number(fs.readFileSync(pidFile, "utf8")) : 0;
+  t.after(() => { if (pidIsLive(pid())) process.kill(pid(), "SIGKILL"); });
+  await assert.rejects(Promise.race([svc.stop({ waitMs: 750 }), delay(2_000, undefined, { ref: false }).then(() => {
+    throw new Error("probe timeout did not settle");
+  })]), { code: "SERVICE_STOP_TIMEOUT" });
+  assert.ok(pid() > 0, "the probe process actually ran");
+  for (let i = 0; i < 20 && pidIsLive(pid()); i++) await delay(10);
+  assert.equal(pidIsLive(pid()), false);
+});
+
 test("launchd rejects loaded foreign argv before reporting ownership or signaling", async (t) => {
   const home = tempDir(t);
   const s = localSpec(home);
@@ -277,7 +299,8 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
     ["systemctl", show, loadedUnit(unitPath, spec.configPath, 0)],
     ["systemctl", ["--user", "enable", unit]], ["systemctl", ["--user", "start", unit]], login,
     ["systemctl", show, active], login,
-    nodeVersion(), ["systemctl", show, active], login,
+    nodeVersion(), ["systemctl", show, active], ["systemctl", ["--user", "is-enabled", unit], { code: 1, stdout: "disabled" }],
+    ["systemctl", ["--user", "enable", unit]], login,
     ["systemctl", show, active],
     ["systemctl", ["--user", "start", unit]],
     ["systemctl", show, active],
@@ -286,6 +309,7 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
     ["systemctl", ["--user", "restart", unit]],
     ["systemctl", show, active],
     ["systemctl", ["--user", "stop", unit]],
+    ["systemctl", show, loadedUnit(unitPath, spec.configPath, 0)],
     ["systemctl", show, active],
     ["systemctl", ["--user", "disable", "--now", unit]],
     ["systemctl", ["--user", "daemon-reload"]],
@@ -392,21 +416,28 @@ test("launchd reinstall gives the old job its stop margin and restores it on act
   assert.equal(bootstraps, 2);
 });
 
-test("launchd --no-start unloads old argv before replacing its plist", async (t) => {
+test("launchd --no-start unloads the stale job before replacing its environment", async (t) => {
   const spec = localSpec(tempDir(t));
-  const oldNode = "/old/node";
-  const old = renderLaunchdPlist({ ...spec, nodePath: oldNode });
+  const old = renderLaunchdPlist({ ...spec, pathEnv: "/old/bin" });
   let loaded = true;
   let refuseStop = true;
+  let failPoll = false;
+  let restored = false;
   const svc = createServiceManager({ platform: "darwin", spec, exec: async (_cmd, [verb]) => {
     if (verb === "-v") return { code: 0, stdout: "v22.23.1", stderr: "" };
-    if (verb === "print") return loaded
-      ? { code: 0, stdout: `state = running\npid = 2147483647\narguments = {\n  ${oldNode}\n  ${spec.entryPath}\n  --config\n  ${spec.configPath}\n}\n`, stderr: "" }
-      : { code: 113, stdout: "", stderr: "" };
+    if (verb === "print") {
+      if (!loaded && failPoll) { failPoll = false; return { code: 7, stdout: "", stderr: "" }; }
+      return loaded
+        ? { code: 0, stdout: `state = running\npid = 2147483647\narguments = {\n  ${spec.nodePath}\n  ${spec.entryPath}\n  --config\n  ${spec.configPath}\n}\n`, stderr: "" }
+        : { code: 113, stdout: "", stderr: "" };
+    }
     if (verb === "bootout") {
       assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
       if (refuseStop) return { code: 7, stdout: "", stderr: "bootout refused" };
       loaded = false;
+    } else if (verb === "bootstrap") {
+      assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
+      loaded = restored = true;
     } else assert.equal(verb, "enable");
     return { code: 0, stdout: "", stderr: "" };
   } });
@@ -416,6 +447,9 @@ test("launchd --no-start unloads old argv before replacing its plist", async (t)
   assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
   assert.equal((await svc.status()).owned, true);
   refuseStop = false;
+  failPoll = true;
+  await assert.rejects(svc.install({ start: false }), { message: /launchctl print: exit 7/ });
+  assert.ok(restored, "the accepted bootout must be rolled back despite the failed unload probe");
   assert.equal((await svc.install({ start: false })).started, false);
   assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), svc.render());
   const { owned, running, loaded: jobLoaded } = await svc.status();
@@ -443,6 +477,29 @@ test("systemd installs custom labels independently and restarts an active change
   fs.writeFileSync(svc.unitPath(), renderSystemdUnit({ ...custom, nodePath: "/old/node" }));
   await svc.install();
   assert.match(fs.readFileSync(svc.unitPath(), "utf8"), /ExecStart=\/new\/node /);
+});
+
+test("systemd --no-start stops the active job before replacing its environment", async (t) => {
+  const home = tempDir(t);
+  const replacement = localSpec(home);
+  const env = { USER: "bek" };
+  const file = path.join(home, ".config", "systemd", "user", unit);
+  const prior = renderSystemdUnit({ ...replacement, pathEnv: "/old/bin" });
+  const active = loadedUnit(file, spec.configPath, 2_147_483_647);
+  const inactive = loadedUnit(file, spec.configPath, 0);
+  const exec = scriptedExec(t, env, nodeVersion(), ["systemctl", systemdShow(), active],
+    ["systemctl", ["--user", "is-enabled", unit], { stdout: "enabled" }],
+    ["systemctl", systemdShow(), active], ["systemctl", ["--user", "stop", unit]], ["systemctl", systemdShow(), inactive],
+    ["systemctl", ["--user", "daemon-reload"]], ["systemctl", systemdShow(), inactive],
+    ["systemctl", ["--user", "enable", unit]], ["loginctl", ["show-user", "bek", "-p", "Linger"]]);
+  const svc = createServiceManager({ spec: replacement, platform: "linux", env, exec: (cmd, args, opts) => {
+    if (cmd === "systemctl" && args[1] === "stop") assert.equal(fs.readFileSync(file, "utf8"), prior);
+    return exec(cmd, args, opts);
+  } });
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, prior);
+  assert.equal((await svc.install({ start: false })).started, false);
+  assert.equal(fs.readFileSync(file, "utf8"), svc.render());
 });
 
 test("systemd refuses drop-ins that change the executable or argv, even with an identical flattened command", async (t) => {
@@ -478,7 +535,7 @@ test("systemd refuses drop-ins that change the executable or argv, even with an 
 });
 
 test("systemd replacement verifies Node and reports whether it restored the prior unit", async (t) => {
-  for (const mode of ["local unit", "vendor unit", "failed restoration"] as const) await t.test(mode, async (t) => {
+  for (const mode of ["local unit", "vendor unit", "failed restoration", "candidate stop refused", "candidate survived"] as const) await t.test(mode, async (t) => {
     const vendor = mode === "vendor unit";
     const failed = mode === "failed restoration";
     const replacement = localSpec(tempDir(t));
@@ -500,8 +557,11 @@ test("systemd replacement verifies Node and reports whether it restored the prio
         case "is-enabled": return enabled ? result("enabled") : result("disabled", 1);
         case "enable": enabled = true; break;
         case "disable": enabled = false; break;
-        case "restart": pid = 5555; break;
-        case "stop": pid = 0; break;
+        case "restart": pid = mode === "candidate survived" ? process.pid : 5555; break;
+        case "stop":
+          if (mode === "candidate stop refused") return { code: 1, stdout: "", stderr: "candidate stop refused" };
+          pid = 0;
+          break;
         case "start":
           assert.equal(reloads, 2, "restored unit was reloaded before starting");
           if (failed) return { code: 1, stdout: "", stderr: "old daemon failed to start" };
@@ -522,16 +582,18 @@ test("systemd replacement verifies Node and reports whether it restored the prio
     nodeVersion = "v22.19.0";
     await assert.rejects(svc.install({ replace: true, async verifyStarted(previousPid) {
       assert.equal(previousPid, 4321);
-      assert.equal(pid, 5555);
+      assert.equal(pid, mode === "candidate survived" ? process.pid : 5555);
       assert.equal(enabled, true);
       assert.equal(disk(), svc.render());
       throw new CliError("HEALTH_TIMEOUT", "Daemon did not come up healthy");
-    } }), failed
+    } }), mode === "candidate stop refused"
+      ? { code: "SERVICE_ROLLBACK_FAILED", message: /did not come up healthy.*candidate stop refused/ }
+      : mode === "candidate survived" ? { code: "SERVICE_ROLLBACK_FAILED", message: /Could not verify .* exited/ } : failed
       ? { code: "SERVICE_ROLLBACK_FAILED", message: /did not come up healthy.*old daemon failed to start/ }
       : { code: "HEALTH_TIMEOUT" });
     assert.equal(disk(), vendor ? null : prior);
     assert.equal(enabled, false);
-    assert.equal(pid, failed ? 0 : 4322);
+    assert.equal(pid, mode === "candidate stop refused" ? 5555 : failed || mode === "candidate survived" ? 0 : 4322);
   });
 });
 

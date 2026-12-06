@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 import { defineOodaPlugin, MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 
@@ -42,11 +43,19 @@ function parseToolFilter(value: unknown): ToolFilter {
   };
 }
 
+class StdioTransport extends StdioClientTransport {
+  private closing?: Promise<void>;
+
+  override close(): Promise<void> {
+    return this.closing ??= super.close();
+  }
+}
+
 function transportFor(server: Record<string, unknown>) {
   const { command, args, url, transport = typeof command === "string" && command.trim() ? "stdio" : "http" } = server;
   if (transport === "stdio") {
     if (typeof command !== "string" || !command) throw new Error("stdio transport requires a command");
-    return new StdioClientTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
+    return new StdioTransport({ command, args: stringArray(args, "command args"), env: stringMap(server.env) });
   }
   if (transport !== "http" || typeof url !== "string") throw new Error("http transport requires a URL");
   return new StreamableHTTPClientTransport(new URL(url), { requestInit: { headers: stringMap(server.headers) } });
@@ -58,6 +67,17 @@ interface ReadyConnection {
   client: Client;
   generation: number;
   catalog: ReadonlyMap<string, RemoteTool>;
+}
+
+interface Connection {
+  client: Client;
+  transport: ReturnType<typeof transportFor>;
+  filter: ToolFilter;
+  initialized: boolean;
+  revision: number;
+  catalogRevision?: number;
+  ready?: Promise<ReadyConnection>;
+  closing?: Promise<void>;
 }
 
 type Service =
@@ -114,7 +134,7 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
         const current = connection.catalog.get(remote.name);
         if (!current || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
           || !isDeepStrictEqual(current.outputSchema, remote.outputSchema)) {
-          throw new Error(`MCP tool ${name} changed or is unavailable after reconnect`);
+          throw new Error(`MCP tool ${name} changed or is unavailable`);
         }
       }
       const response = await connection.client.callTool({ name: remote.name, arguments: params }, undefined, { signal: ctx.signal });
@@ -127,7 +147,7 @@ class McpManager {
   private readonly api: OodaPluginApi;
   private readonly servers: Record<string, unknown>;
   private readonly startupTimeoutMs: number;
-  private readonly connections = new Map<string, { client: Client; ready: Promise<ReadyConnection> }>();
+  private readonly connections = new Map<string, Connection>();
   private generation = 0;
   private readonly closing = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
@@ -198,9 +218,24 @@ class McpManager {
     }
   }
 
-  private close(namespace: string, client: Client): void {
-    if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
-    const closing = Promise.resolve().then(() => client.close()).catch((error: unknown) => {
+  private close(namespace: string, connection: Connection): void {
+    if (connection.closing) return;
+    if (this.connections.get(namespace) === connection) this.connections.delete(namespace);
+    const { client, transport } = connection;
+    const closing = connection.closing = Promise.resolve().then(async () => {
+      try {
+        if (this.shutdown.signal.aborted && connection.initialized && transport instanceof StreamableHTTPClientTransport && transport.sessionId) {
+          const deadline = AbortSignal.timeout(1_000);
+          await raceAbort(transport.terminateSession(), deadline, () => deadline.reason);
+        }
+      } finally {
+        try { await client.close(); }
+        finally {
+          // The SDK can already have started stdio close on a failed handshake.
+          if (transport instanceof StdioTransport) await transport.close();
+        }
+      }
+    }).catch((error: unknown) => {
       this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] shutdown failed`, { error: String(error) });
     });
     this.closing.add(closing);
@@ -234,40 +269,62 @@ class McpManager {
 
   private connect(namespace: string): Promise<ReadyConnection> {
     this.shutdown.signal.throwIfAborted();
-    const existing = this.connections.get(namespace);
-    if (existing) return existing.ready;
-    const client = new Client({ name: "ooda-harness", version: "0.1.0" });
-    client.onclose = () => {
-      if (this.connections.get(namespace)?.client === client) this.connections.delete(namespace);
-    };
-    const generation = ++this.generation;
-    const ready = Promise.resolve().then(() => this.open(client, namespace, generation));
-    this.connections.set(namespace, { client, ready });
-    return ready;
+    let connection = this.connections.get(namespace);
+    if (!connection) {
+      const client = new Client({ name: "ooda-harness", version: "0.1.0" });
+      const server = configObject(this.servers[namespace]);
+      const created = {
+        client, filter: parseToolFilter(server.toolFilter), transport: transportFor(server), initialized: false, revision: 0,
+      } satisfies Connection;
+      client.setNotificationHandler(ToolListChangedNotificationSchema, () => { created.revision++; });
+      client.onclose = () => {
+        if (this.connections.get(namespace) === created) this.close(namespace, created);
+      };
+      this.connections.set(namespace, connection = created);
+    }
+    if (connection.catalogRevision !== undefined && connection.catalogRevision !== connection.revision) {
+      connection.ready = undefined;
+      connection.catalogRevision = undefined;
+    }
+    return connection.ready ??= this.open(namespace, connection);
   }
 
-  private async open(client: Client, namespace: string, generation: number): Promise<ReadyConnection> {
+  private async open(namespace: string, connection: Connection): Promise<ReadyConnection> {
+    const { client, transport, filter } = connection;
     const timeout = this.startupTimeoutMs;
     const deadline = new AbortController();
     const signal = AbortSignal.any([this.shutdown.signal, deadline.signal]);
     const cancel = timeout ? startTimer(timeout, () => deadline.abort(new Error(`MCP startup timed out after ${timeout} ms`))) : undefined;
     try {
       signal.throwIfAborted();
-      const server = configObject(this.servers[namespace]);
-      const filter = parseToolFilter(server.toolFilter);
-      const transport = transportFor(server);
       // The transport startup and initialized notification are not covered by MCP request timeouts.
-      const catalog = await raceAbort((async () => {
-        await client.connect(transport, { timeout: timeout || undefined });
-        signal.throwIfAborted();
-        return this.discover(client, filter, signal);
+      return await raceAbort((async () => {
+        if (!connection.initialized) {
+          await client.connect(transport, { timeout: timeout || undefined });
+          connection.initialized = true;
+          client.onerror = (error) => {
+            this.warn(namespace, error);
+            if (transport instanceof StreamableHTTPClientTransport && transport.sessionId &&
+                error instanceof StreamableHTTPError && error.code === 404 && this.connections.get(namespace) === connection) {
+              // Expiry can arrive over the standalone SSE stream or after caller cancellation.
+              // Let the SDK deliver the transport error before closing its pending requests. Never replay them.
+              queueMicrotask(() => this.close(namespace, connection));
+            }
+          };
+        }
+        for (;;) {
+          signal.throwIfAborted();
+          const revision = connection.revision;
+          const catalog = await this.discover(client, filter, signal);
+          signal.throwIfAborted();
+          if (this.connections.get(namespace) !== connection) throw new Error("MCP connection closed during discovery");
+          if (revision !== connection.revision) continue;
+          connection.catalogRevision = revision;
+          return { client, generation: ++this.generation, catalog };
+        }
       })(), signal, () => signal.reason);
-      signal.throwIfAborted();
-      if (this.connections.get(namespace)?.client !== client) throw new Error("MCP connection closed during startup");
-      client.onerror = (error) => this.warn(namespace, error);
-      return { client, generation, catalog };
     } catch (error) {
-      this.close(namespace, client);
+      this.close(namespace, connection);
       throw error;
     } finally {
       cancel?.();
@@ -297,7 +354,7 @@ class McpManager {
         ...Array.from(this.connections.values(), ({ ready }) => ready),
       ]);
     } finally {
-      for (const [namespace, { client }] of this.connections) this.close(namespace, client);
+      for (const [namespace, connection] of this.connections) this.close(namespace, connection);
       await Promise.allSettled(this.closing);
     }
   }

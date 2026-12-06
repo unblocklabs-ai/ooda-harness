@@ -93,6 +93,7 @@ export class OodaDaemon {
   private readonly mediums = new Map<string, OodaMedium>();
   private readonly startedMedia = new Set<OodaMedium>();
   private readonly services = new Map<string, OodaService>();
+  private stopStartingService?: () => Promise<void>;
   private readonly cleanups: (() => Promise<void>)[] = [];
   private readonly reloadHandlers = new Map<string, Set<Reload>>();
   private reloadTail: Promise<unknown> = Promise.resolve();
@@ -211,14 +212,17 @@ export class OodaDaemon {
     if (this.isQuiesced()) throw new DaemonDrainingError();
   }
 
-  quiesce({ leaseMs = 30_000, leaseToken }: { leaseMs?: number; leaseToken?: string } = {}) {
+  quiesce({ leaseMs = 30_000, leaseToken, stopPid }: { leaseMs?: number; leaseToken?: string; stopPid?: number } = {}) {
     if (this.admission.kind === "stopping") throw new DaemonDrainingError();
     if (!isDuration(leaseMs)) throw new Error("leaseMs must be a non-negative timer duration (0 = no expiry)");
     if (leaseMs === 0 && !leaseToken?.trim()) throw new Error("leaseToken is required when leaseMs is 0");
     const held = this.isQuiesced();
     const work = this.backgroundWork();
     const activeTurns = this.engine.listActiveTurns().length;
-    if ((held && this.admission.kind === "quiesced" && leaseToken !== this.admission.leaseToken) ||
+    // A stop handoff must promote the lease already held by this owner, not
+    // acquire a new lease on a replacement daemon or after the original expired.
+    if ((stopPid !== undefined && (stopPid !== process.pid || leaseMs !== 0 || !held)) ||
+      (held && this.admission.kind === "quiesced" && leaseToken !== this.admission.leaseToken) ||
       activeTurns || Object.values(work).some((count) => count > 0)) {
       return { ok: false, busy: true, activeTurns, ...work } as const;
     }
@@ -396,8 +400,10 @@ export class OodaDaemon {
       registerWakeContributor: (contributor) => engine.registerWakeContributor(contributor),
       registerObservationSink: (sink) => engine.registerObservationSink(sink),
       registerService: (service) => {
-        register(this.services, service);
-        this.cleanups.push(() => service.stop());
+        let stopped: Promise<void> | undefined;
+        const stop = () => stopped ??= Promise.resolve().then(() => service.stop());
+        register(this.services, { id: service.id, start: () => service.start(), stop });
+        this.cleanups.push(stop);
         if (service.onConfigReload) addReload((next) => service.onConfigReload?.(next));
       },
     };
@@ -525,28 +531,40 @@ export class OodaDaemon {
   }
 
   private async boot(): Promise<Bound> {
+    const checkStopping = () => {
+      if (this.admission.kind === "stopping") throw new DaemonDrainingError();
+    };
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
     this.db.sweepInterruptedOnBoot();
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
+      checkStopping();
       const enabled = plugin.enabled !== false;
       const loaded = enabled ? await loadPlugin(plugin, dir, this.pluginApi(plugin)) : null;
       if (loaded) this.pluginSkillDirs.push(...loaded.skillDirs);
       this.loadedPlugins.push({ id: plugin.id, package: plugin.package, version: loaded?.manifest.version ?? null,
         enabled, loaded: loaded !== null });
     }
+    checkStopping();
     this.engine.getRunner();
     for (const service of this.services.values()) {
-      await service.start();
+      checkStopping();
+      this.stopStartingService = service.stop;
+      try { await service.start(); }
+      finally { this.stopStartingService = undefined; }
     }
+    checkStopping();
     if (this.options.localOnly) return { apiPort: null, apiSocket: null };
     for (const medium of this.mediums.values()) {
+      checkStopping();
       this.startedMedia.add(medium);
       await medium.start();
     }
+    checkStopping();
     const bound = await this.api.start();
+    checkStopping();
     this.subagents.startLedgerSweeper();
     void this.subagents.recoverInterrupted()
       .catch((err: unknown) => console.error("[child restart recovery]", err));
@@ -565,6 +583,10 @@ export class OodaDaemon {
     this.cancelLeaseExpiry?.();
     for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
     const rpcsDrained = Promise.allSettled(this.activeRpcs.values());
+    const stopStarting = this.stopStartingService?.();
+    // A service can use stop() to release an in-progress, deadline-free start().
+    // Attach a handler immediately; the normal cleanup pass reports stop errors.
+    void stopStarting?.catch(() => {});
     await this.startPromise?.catch(() => {});
     this.started = false;
     this.closeConfigWatcher();

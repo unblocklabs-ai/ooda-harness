@@ -44,7 +44,12 @@ async function main(): Promise<void> {
     }
   });
 
-  const bound = await daemon.start();
+  let bound: Awaited<ReturnType<OodaDaemon["start"]>>;
+  try { bound = await daemon.start(); }
+  catch (error) {
+    if (shuttingDown) return;
+    throw error;
+  }
   if (shuttingDown) return;
   console.log(JSON.stringify({
     event: "ooda_daemon_started",

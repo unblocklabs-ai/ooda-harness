@@ -120,13 +120,12 @@ export async function service([sub = "status", ...args]: string[], { configPath,
     }
     const replace = values.replace === true;
     if (replace) await assertLegacyWorkingDirectory(manager, configPath, authored);
-    const installLauncher = await prepareLauncher(releases.home, configPath, replace, CURRENT_SCHEMA_VERSION);
-    const result = await manager.install({ replace, start, installLauncher, beforeWrite: () => releases.bindHome(),
-      verifyStarted: async (previousPid) => {
-        await waitForHealth(config, installedVersion(releases.home), previousPid, {
+    const launcher = await prepareLauncher(releases.home, configPath, replace, CURRENT_SCHEMA_VERSION);
+    const result = await manager.install({ replace, start, launcher, beforeWrite: () => releases.bindHome(),
+      verifyStarted: (previousPid, inspectRestartRequired) =>
+        waitForHealth(config, installedVersion(releases.home), previousPid, {
           runtimePath: runtimeIdentity(releases.home), configFingerprint: configFingerprint(authored),
-        }, undefined, ownsDaemonPid(manager));
-      },
+        }, undefined, ownsDaemonPid(manager), inspectRestartRequired),
     });
     const cached = !fs.existsSync(runtimeEntry(releases.home)) && launcherFallback(releases.home).includes("/_npx/");
     const runtimeWarning = cached ? "The service falls back to the npx cache until a managed runtime is installed. Run ooda update before clearing the cache." : undefined;

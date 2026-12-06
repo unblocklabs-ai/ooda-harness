@@ -435,11 +435,11 @@ class OtelExporter implements ObservationSink {
     if (this.cfg.enabled.traces) this.orphanedSpans += expiredTurns + expiredChildren;
   }
 
-  private warnLoss(): void {
+  private warnLoss(final = false): void {
     const now = Date.now();
     const droppedSpans = this.queueDrops + this.orphanedSpans + this.exportDrops;
     const { failedExports, partialExports, droppedLogs, rejectedDataPoints, queueDrops, orphanedSpans, exportError: error } = this;
-    if (!(droppedSpans || droppedLogs || failedExports || partialExports) || now < this.nextWarningAt) return;
+    if (!(droppedSpans || droppedLogs || failedExports || partialExports) || (!final && now < this.nextWarningAt)) return;
     this.nextWarningAt = now + this.cfg.lossWarnCooldownMs;
     this.queueDrops = this.orphanedSpans = this.exportDrops = this.droppedLogs = this.failedExports = 0;
     this.partialExports = this.rejectedDataPoints = 0;
@@ -529,12 +529,12 @@ class OtelExporter implements ObservationSink {
       posts.push(this.post("metrics", { resourceMetrics: [{ resource, scopeMetrics: [{ scope, metrics }] }] }, metrics.length, signal));
     }
     if (!posts.length) {
-      this.warnLoss();
+      if (!this.disposing) this.warnLoss();
       return;
     }
     this.inFlight = Promise.all(posts).then(() => {
       this.inFlight = undefined;
-      this.warnLoss();
+      if (!this.disposing) this.warnLoss();
     });
     return this.inFlight;
   }
@@ -559,6 +559,7 @@ class OtelExporter implements ObservationSink {
       await this.flush(unbounded ? AbortSignal.timeout(defaultExportTimeoutMs) : signal);
     } finally {
       this.lifetime.abort();
+      this.warnLoss(true);
     }
   }
 }

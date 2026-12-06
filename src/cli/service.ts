@@ -3,8 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { raceAbort } from "@unblocklabs/ooda-sdk";
 import { pidIsLive } from "../core/pid-lock.ts";
 import { errorMessage } from "../core/errors.ts";
+import { startTimer } from "../core/timer.ts";
 import { atomicWrite, realpath, syncDirectory } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
 
@@ -36,14 +38,20 @@ export interface ServiceStatus {
   lingerEnabled?: boolean;
 }
 
-type StopOptions = { currentPid?: number | null; waitMs?: number; beforeStop?: () => void };
+type StopOptions = {
+  currentPid?: number | null;
+  waitMs?: number;
+  probeSignal?: AbortSignal;
+  beforeStop?: () => void | Promise<void>;
+  stopRequested?: () => void;
+};
 export interface ServiceManager {
   unitPath(): string;
   workingDirectory?(): Promise<string | undefined>;
   render(): string;
   status(signal?: AbortSignal): Promise<ServiceStatus>;
-  install(opts?: { replace?: boolean; start?: boolean; beforeWrite?: () => void; installLauncher?: () => () => void;
-    verifyStarted?: (previousPid: number | null) => Promise<void> }): Promise<{
+  install(opts?: { replace?: boolean; start?: boolean; beforeWrite?: () => void; launcher?: { publish(): void; restore(): void };
+    verifyStarted?: (previousPid: number | null, inspectRestartRequired?: boolean) => Promise<void | { restartRequired?: string[] }> }): Promise<{
     installed: boolean; unitPath: string; started: boolean; lingerWarning?: string;
   }>;
   uninstall(): Promise<{ uninstalled: boolean; unitPath: string }>;
@@ -161,12 +169,28 @@ export function renderSystemdUnit(spec: ServiceSpec): string {
 }
 
 const defaultExec: ExecFn = (cmd, args, opts) => new Promise((resolve, reject) => {
-  execFile(cmd, args, { env: opts?.env, timeout: opts?.timeout, signal: opts?.signal,
-    killSignal: opts?.signal ? "SIGKILL" : undefined, encoding: "utf8" }, (err, stdout, stderr) => {
+  const signal = opts?.signal;
+  signal?.throwIfAborted();
+  let cancelTimeout: (() => void) | undefined;
+  const cleanup = () => {
+    cancelTimeout?.();
+    signal?.removeEventListener("abort", onAbort);
+  };
+  const child = execFile(cmd, args, { env: opts?.env, encoding: "utf8" }, (err, stdout, stderr) => {
+    cleanup();
     if (!err) resolve({ code: 0, stdout, stderr });
     else if (typeof err.code === "number") resolve({ code: err.code, stdout, stderr });
     else reject(err);
   });
+  const terminate = (err: unknown) => {
+    cleanup();
+    child.kill("SIGKILL");
+    reject(err);
+  };
+  const onAbort = () => terminate(signal?.reason);
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (opts?.timeout) cancelTimeout = startTimer(opts.timeout, () => terminate(
+    Object.assign(new Error(`Timed out running ${cmd}`), { code: "ETIMEDOUT", killed: true })));
 });
 
 interface ServiceOptions {
@@ -383,7 +407,23 @@ export function createServiceManager({
     }
   }
 
-  async function stopOwnedJob({ currentPid, waitMs, beforeStop }: StopOptions = {}, oldUnit?: string, allowForeign = false) {
+  async function stopOwnedJob({ currentPid, waitMs, probeSignal, beforeStop, stopRequested }: StopOptions = {},
+    oldUnit?: string, allowForeign = false, stopAccepted?: () => void) {
+    const checkPid = (pid: number | null) => {
+      if (currentPid != null && pid !== currentPid) throw new CliError("DAEMON_BUSY", "Service PID changed before stop", EXIT.BUSY);
+    };
+    const prepareStop = async () => {
+      probeSignal?.throwIfAborted();
+      await beforeStop?.();
+      probeSignal?.throwIfAborted();
+    };
+    const requestStop = async (cmd: string, args: string[], timeout?: number, gone: number[] = []) => {
+      // A lost or failed supervisor reply does not prove the job never got the request.
+      stopRequested?.();
+      const result = await exec(cmd, args, { env, timeout });
+      if (!gone.includes(result.code)) checked(result, `${cmd} ${args[0] === "--user" ? "--user stop" : args[0]}`);
+      stopAccepted?.();
+    };
     if (mac) {
       const timeout = oldUnit?.match(/<key>\s*ExitTimeOut\s*<\/key>\s*<integer>(\d+)<\/integer>/)?.[1];
       const exitSec = timeout === undefined ? launchdTimeout(spec) : Number(timeout);
@@ -404,16 +444,13 @@ export function createServiceManager({
           throw err;
         }
       };
-      const before = await stopCall((t) => launchdStatus(t, oldUnit));
+      const before = await stopCall((t) => raceAbort(launchdStatus(t, oldUnit, probeSignal), probeSignal, () => probeSignal?.reason));
       if (!allowForeign && before.loaded && !before.effectiveOwned) throw ownershipError("foreign");
-      if (currentPid != null && before.pid !== null && before.pid !== currentPid) throw new CliError("DAEMON_BUSY", "Service PID changed before stop", EXIT.BUSY);
+      if (before.pid !== null) checkPid(before.pid);
       const pids = new Set([currentPid, before.pid].filter((pid) => pid != null));
       if (before.loaded) {
-        const result = await stopCall((timeout) => {
-          beforeStop?.();
-          return exec("launchctl", ["bootout", domain, unitPath], { env, timeout });
-        });
-        if (![36, 113].includes(result.code)) checked(result, "launchctl bootout");
+        await prepareStop();
+        await stopCall((t) => requestStop("launchctl", ["bootout", domain, unitPath], t, [36, 113]));
       }
       let status = before.loaded ? await stopCall((t) => launchdStatus(t, oldUnit)) : before;
       while (status.loaded || [...pids].some(pidIsLive)) {
@@ -421,20 +458,38 @@ export function createServiceManager({
         await delay(Math.min(100, remaining() ?? 100));
         status = await stopCall((t) => launchdStatus(t, oldUnit));
       }
-      return before.loaded;
+      return;
     }
-    beforeStop?.();
-    checked(await systemctl("stop", unitName), "systemctl --user stop");
-    return true;
+    const oldTimeout = oldUnit?.match(/^TimeoutStopSec=(\d+)ms$/m)?.[1];
+    const budget = waitMs ?? (oldUnit?.includes("\nTimeoutStopSec=infinity\n") ? 0
+      : oldTimeout !== undefined ? Number(oldTimeout) + 2_000
+        : spec.shutdownTimeoutMs === 0 ? 0 : spec.shutdownTimeoutMs + 7_000);
+    const timeoutError = new CliError("SERVICE_STOP_TIMEOUT", `Timed out waiting for ${unitName} to stop and exit`);
+    const deadline = budget > 0 ? performance.now() + budget : Infinity;
+    const controller = budget > 0 ? new AbortController() : undefined;
+    const cancel = controller && startTimer(budget, () => controller.abort(timeoutError));
+    const stopSignal = controller?.signal;
+    const preStopSignal = probeSignal && stopSignal ? AbortSignal.any([probeSignal, stopSignal]) : probeSignal ?? stopSignal;
+    try {
+      const before = await raceAbort(systemdStatus(preStopSignal), preStopSignal, () => preStopSignal?.reason);
+      if (!allowForeign) requireEffective(before);
+      checkPid(before.pid);
+      await raceAbort(prepareStop(), stopSignal, () => stopSignal?.reason);
+      stopSignal?.throwIfAborted();
+      const remaining = Math.floor(deadline - performance.now());
+      if (remaining <= 0) throw timeoutError;
+      try { await requestStop("systemctl", ["--user", "stop", unitName], Number.isFinite(remaining) ? remaining : undefined); }
+      catch (err) { if ((err as { killed?: boolean }).killed) throw timeoutError; throw err; }
+      const after = await raceAbort(systemdProperties(stopSignal), stopSignal, () => stopSignal?.reason);
+      if (!["inactive", "failed"].includes(after.get("ActiveState") ?? "") || positivePid(after.get("MainPID")) !== null ||
+        (before.pid !== null && pidIsLive(before.pid))) {
+        throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${unitName} stopped${before.pid === null ? "" : ` and PID ${before.pid} exited`}`);
+      }
+    } finally { cancel?.(); }
   }
 
   async function stop(opts?: StopOptions) {
     const old = requireOwned();
-    if (!mac) {
-      const effective = await systemdStatus();
-      requireEffective(effective);
-      if (opts?.currentPid != null && effective.pid !== opts.currentPid) throw new CliError("DAEMON_BUSY", "Service PID changed before stop", EXIT.BUSY);
-    }
     await stopOwnedJob(opts, old);
   }
 
@@ -461,7 +516,7 @@ export function createServiceManager({
       const { loaded, running, pid, effectiveOwned } = await systemdStatus(signal);
       return { platform, installed: Boolean(existing), owned: diskOwned && effectiveOwned, unitPath, loaded, running, pid, lingerEnabled: await linger(signal) };
     },
-    async install({ replace = false, start = true, beforeWrite, installLauncher, verifyStarted } = {}) {
+    async install({ replace = false, start = true, beforeWrite, launcher, verifyStarted } = {}) {
       const existing = unitStat();
       if (existing && !existing.isFile()) throw ownershipError("foreign");
       const prior = existing ? fs.readFileSync(unitPath) : undefined;
@@ -481,14 +536,15 @@ export function createServiceManager({
       if (systemdBefore && (!takeover || systemdBefore.dropIns || (existing && systemdBefore.loaded && !systemdBefore.fragmentMatches))) {
         requireEffective(systemdBefore);
       }
-      if (!changed && before?.loaded && before.running && before.pid !== null && before.effectiveOwned) {
-        beforeWrite?.();
-        installLauncher?.();
-        if (start) await verifyStarted?.(null);
-        return { installed: true, unitPath, started: start, ...(mac ? {} : { lingerWarning: await lingerWarning() }) };
-      }
       const enablement = mac ? undefined : (await systemctl("is-enabled", unitName)).stdout.trim();
       beforeWrite?.();
+      if (!changed && !launcher && before?.loaded && before.running && before.pid !== null && before.effectiveOwned) {
+        const live = start ? await verifyStarted?.(null, true) : undefined;
+        if (!start || !verifyStarted || live?.restartRequired?.length === 0) {
+          if (!mac && enablement !== "enabled") checked(await systemctl("enable", unitName), "systemctl --user enable");
+          return { installed: true, unitPath, started: start, ...(mac ? {} : { lingerWarning: await lingerWarning() }) };
+        }
+      }
       fs.mkdirSync(path.dirname(unitPath), { recursive: true });
       if (mac) fs.mkdirSync(spec.logsDir, { recursive: true });
       const assertUnchanged = () => {
@@ -498,22 +554,26 @@ export function createServiceManager({
         }
       };
       let wroteUnit = false;
+      let oldJobStopRequested = false;
+      let oldJobStopAccepted = false;
       let oldJobStopped = false;
       let launchAttempted = false;
-      let restoreLauncher: (() => void) | undefined;
+      let systemdChanged = false;
+      let launcherPublicationAttempted = false;
       try {
-        const oldArgv = mac ? plistArgs(oldUnit ?? "") : undefined;
-        const argvChanged = mac && !daemonArgs(spec).every((arg, index) => arg === oldArgv?.[index]);
-        if (mac && before?.loaded && (start || takeover || argvChanged)) {
-          // launchd owns the old argv until bootout; keep that plist in place until it exits.
+        if (before?.loaded && ((mac && start) || (!start && (takeover || changed || launcher)))) {
+          // Keep the old unit and launcher in place until the stale job exits.
           assertUnchanged();
-          oldJobStopped = await stopOwnedJob(undefined, oldUnit, replace);
+          await stopOwnedJob({ stopRequested: () => { oldJobStopRequested = true; } }, oldUnit, takeover,
+            () => { oldJobStopAccepted = true; });
+          oldJobStopped = true;
         }
         if (changed) {
           atomicWrite(unitPath, content, 0o644, assertUnchanged);
           wroteUnit = true;
         }
-        restoreLauncher = installLauncher?.();
+        launcherPublicationAttempted = !!launcher;
+        launcher?.publish();
         if (mac) {
           checked(await launchctl("enable", target), "launchctl enable");
           if (start) {
@@ -523,8 +583,8 @@ export function createServiceManager({
           }
           return { installed: true, unitPath, started: start };
         }
-        if (takeover && !start && before?.loaded) oldJobStopped = await stopOwnedJob();
         const restartActive = start && before?.running;
+        systemdChanged = true;
         checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
         requireEffective(await systemdStatus());
         checked(await systemctl("enable", unitName), "systemctl --user enable");
@@ -535,8 +595,9 @@ export function createServiceManager({
           await verifyStarted?.(before?.pid ?? null);
         }
       } catch (err) {
+        let candidateStopError: unknown;
         if (launchAttempted) {
-          try { await stop(); } catch { /* Preserve the original activation failure. */ }
+          try { await stop(); } catch (err) { candidateStopError = err; }
         }
         // The on-disk unit is restored even if the supervisor is unavailable.
         try {
@@ -551,9 +612,14 @@ export function createServiceManager({
             if (prior && existing) atomicWrite(unitPath, prior, existing.mode & 0o777);
             else { fs.unlinkSync(unitPath); syncDirectory(path.dirname(unitPath)); }
           }
-          restoreLauncher?.();
-          if (mac && oldJobStopped && prior) await bootstrap();
-          if (!mac && (!changed || wroteUnit)) {
+          if (launcherPublicationAttempted) launcher?.restore();
+          if (mac && oldJobStopAccepted && prior && !candidateStopError) {
+            if (!oldJobStopped && ((await launchdStatus(1_000, oldUnit)).loaded || (before?.pid != null && pidIsLive(before.pid)))) {
+              throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${target} unloaded and exited`);
+            }
+            await bootstrap();
+          }
+          if (!mac && (systemdChanged || wroteUnit)) {
             if (!freshSystemdUnit) {
               const verb = enablement === "enabled" ? "enable" : "disable";
               checked(await systemctl(verb, unitName), `systemctl --user ${verb}`);
@@ -561,13 +627,22 @@ export function createServiceManager({
                 checked(await systemctl("enable", "--runtime", unitName), "systemctl --user enable --runtime");
               }
             }
-            checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
-            if (before?.running) checked(await systemctl("start", unitName), "systemctl --user start");
+            if (!candidateStopError) checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
             if (disableError) throw disableError;
+          }
+          if (candidateStopError) throw candidateStopError;
+          if (!mac && before?.running && (launchAttempted || oldJobStopRequested)) {
+            if (!launchAttempted && !oldJobStopped) throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${unitName} stopped`);
+            checked(await systemctl("start", unitName), "systemctl --user start");
+            const restored = await systemdProperties();
+            if (restored.get("ActiveState") !== "active" || positivePid(restored.get("MainPID")) === null) {
+              throw new CliError("SERVICE_START_UNVERIFIED", `Could not verify ${unitName} resumed running`);
+            }
           }
         } catch (rollbackError) {
           throw new CliError("SERVICE_ROLLBACK_FAILED",
-            `Service install failed: ${errorMessage(err)}; restoration failed: ${errorMessage(rollbackError)}`);
+            `Service install failed: ${errorMessage(err)}; restoration failed: ` +
+            (candidateStopError && candidateStopError !== rollbackError ? `${errorMessage(candidateStopError)}; ` : "") + errorMessage(rollbackError));
         }
         throw err;
       }

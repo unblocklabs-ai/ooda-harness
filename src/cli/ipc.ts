@@ -80,17 +80,20 @@ export async function unquiesceDaemon(socketPath: string | null, leaseToken?: st
   await ipcRequest(socketPath, "POST", "/v1/unquiesce", { leaseToken }, { timeoutMs: 1_000 }).catch(() => {});
 }
 
-export async function quiesceDaemon(socketPath: string | null, legacy: boolean, leaseToken: string, timeoutMs = 1_000): Promise<boolean> {
+export async function quiesceDaemon(socketPath: string | null, legacy: boolean, leaseToken: string,
+  { stopPid, timeoutMs = 1_000, signal }: IpcOptions & { stopPid?: number } = {}): Promise<boolean> {
   try {
-    const { status, body } = await ipcRequest(socketPath, "POST", "/v1/quiesce", { leaseMs: 30_000, leaseToken }, { timeoutMs });
+    const { status, body } = await ipcRequest(socketPath, "POST", "/v1/quiesce",
+      { leaseMs: stopPid === undefined ? 30_000 : 0, leaseToken, stopPid }, { timeoutMs, signal });
     if (status === 409) throw new CliError("DAEMON_BUSY", "Work arrived before shutdown; use --wait or --force", EXIT.BUSY, body);
     if ((status === 404 || status === 415) && legacy) return false;
     if (status === 200 && body && typeof body === "object" && "quiesced" in body && body.quiesced === true &&
-      (!("leaseToken" in body) || body.leaseToken === leaseToken)) return true;
+      (!("leaseToken" in body) || body.leaseToken === leaseToken) &&
+      (stopPid === undefined || ("leaseMs" in body && body.leaseMs === 0))) return true;
     throw new CliError("QUIESCE_FAILED", `Unexpected daemon response to quiesce (HTTP ${status})`, EXIT.UNREACHABLE);
   } catch (err) {
     // A timeout or a lost reply can mean the daemon already closed admission.
-    if (!(err instanceof CliError && err.code === "DAEMON_BUSY")) await unquiesceDaemon(socketPath, leaseToken);
+    if (stopPid === undefined && !(err instanceof CliError && err.code === "DAEMON_BUSY")) await unquiesceDaemon(socketPath, leaseToken);
     throw err;
   }
 }

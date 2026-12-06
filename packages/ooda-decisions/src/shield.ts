@@ -232,13 +232,35 @@ function spillRoot(stateDir: string, override?: string): string {
   return resolve(stateDir, override ?? "spills");
 }
 
-function sessionSpillDir(root: string, sessionId: string): string {
+function sessionKey(sessionId: string): string {
   const session = encodeURIComponent(sessionId);
-  return join(root, !session ? "%" : session === "." || session === ".." ? session.replaceAll(".", "%2E") : session);
+  return !session ? "%" : session === "." || session === ".." ? session.replaceAll(".", "%2E") : session;
 }
 
-async function spill(input: ShieldInput, override?: string): Promise<string> {
-  const dir = sessionSpillDir(spillRoot(input.stateDir, override), input.sessionId);
+// Not a possible encoded session key. A completed cleanup can forget its in-memory fence.
+const terminalDir = "#ended";
+
+export async function markSpillSessionEnded(stateDir: string, sessionId: string, override?: string): Promise<void> {
+  await mkdir(join(spillRoot(stateDir, override), terminalDir, sessionKey(sessionId)), { recursive: true, mode: 0o700 });
+}
+
+const activeDirectories = new Map<string, number>();
+
+export function holdSpillDirectory(stateDir: string, sessionId: string, override?: string): () => void {
+  const dir = join(spillRoot(stateDir, override), sessionKey(sessionId));
+  activeDirectories.set(dir, (activeDirectories.get(dir) ?? 0) + 1);
+  return () => {
+    const remaining = activeDirectories.get(dir)! - 1;
+    if (remaining) activeDirectories.set(dir, remaining);
+    else activeDirectories.delete(dir);
+  };
+}
+
+async function spill(input: ShieldInput, override?: string, canPublish?: () => boolean): Promise<string | undefined> {
+  const root = spillRoot(input.stateDir, override);
+  const key = sessionKey(input.sessionId);
+  if (canPublish && ((await lstat(join(root, terminalDir, key)).catch(ignoreMissing)) || !canPublish())) return;
+  const dir = join(root, key);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const name = input.toolName.replace(/[^\p{L}\p{N}_.-]/gu, "_");
   const path = join(dir, `${name}-${Date.now()}-${randomUUID()}.txt`);
@@ -251,6 +273,11 @@ async function spill(input: ShieldInput, override?: string): Promise<string> {
     } finally {
       await file.close();
     }
+    // Check and submit rename without yielding. An end observed before this point wins.
+    if (canPublish && !canPublish()) {
+      await unlink(temporary).catch(ignoreMissing);
+      return;
+    }
     await rename(temporary, path);
   } catch (error) {
     await unlink(temporary).catch(() => {});
@@ -260,12 +287,13 @@ async function spill(input: ShieldInput, override?: string): Promise<string> {
 }
 
 // Leave unrelated files and symlinks alone, even when an operator overrides the spill root.
-const spillName = /^[\p{L}\p{N}_.-]+-\d+-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.txt$/u;
+const spillName = /^[\p{L}\p{N}_.-]+-\d+-[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.txt(?:\.part)?$/u;
 function ignoreMissing(error: NodeJS.ErrnoException): undefined {
   if (error.code !== "ENOENT") throw error;
 }
 
-async function cleanSessionDirectory(dir: string, expiresBefore: number): Promise<void> {
+async function cleanSessionDirectory(dir: string, expiresBefore: number, isActive: () => boolean = () => false): Promise<void> {
+  if (isActive()) return;
   if (!(await lstat(dir).catch(ignoreMissing))?.isDirectory()) return;
   const entries = await readdir(dir, { withFileTypes: true }).catch(ignoreMissing);
   let removed = false;
@@ -273,17 +301,17 @@ async function cleanSessionDirectory(dir: string, expiresBefore: number): Promis
     if (!entry.isFile() || !spillName.test(entry.name)) continue;
     const path = join(dir, entry.name);
     const file = await lstat(path).catch(ignoreMissing);
-    if (!file?.isFile() || file.mtimeMs > expiresBefore) continue;
+    if (!file?.isFile() || file.mtimeMs > expiresBefore || isActive()) continue;
     await unlink(path).catch(ignoreMissing);
     removed = true;
   }
-  if (removed) await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
+  if ((removed || expiresBefore === Infinity) && !isActive()) await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") ignoreMissing(error);
   });
 }
 
 export function removeSessionSpills(stateDir: string, sessionId: string, override?: string): Promise<void> {
-  return cleanSessionDirectory(sessionSpillDir(spillRoot(stateDir, override), sessionId), Infinity);
+  return cleanSessionDirectory(join(spillRoot(stateDir, override), sessionKey(sessionId)), Infinity);
 }
 
 export async function pruneExpiredSpills(stateDir: string, retentionSec: number, override?: string): Promise<void> {
@@ -292,7 +320,9 @@ export async function pruneExpiredSpills(stateDir: string, retentionSec: number,
   const entries = await readdir(root, { withFileTypes: true }).catch(ignoreMissing);
   const expiresBefore = Date.now() - retentionSec * 1_000;
   for (const entry of entries ?? []) {
-    if (entry.isDirectory()) await cleanSessionDirectory(join(root, entry.name), expiresBefore);
+    if (!entry.isDirectory() || entry.name === terminalDir) continue;
+    const dir = join(root, entry.name);
+    await cleanSessionDirectory(dir, expiresBefore, () => activeDirectories.has(dir));
   }
 }
 
@@ -308,7 +338,8 @@ export function isShieldEligible(config: OutputShieldConfig, toolName: string, i
 }
 
 /** Internal configured path: the plugin resolves policy once, at setup. */
-export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, scoring?: ShieldScoring): Promise<ShieldResult> {
+export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, scoring?: ShieldScoring,
+  canPublish?: () => boolean): Promise<ShieldResult> {
   const { text, toolName, isCodemodeNested } = input;
   const passthrough = { text, strategy: "passthrough" } as const;
   const overCeiling = config.maxPassthroughChars > 0 && text.length > config.maxPassthroughChars;
@@ -317,8 +348,18 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   const structured = isDenseStructuredOrArt(text, config);
   if (structured && !overCeiling) return passthrough;
 
-  let spillPath: string;
-  try { spillPath = await spill(input, config.spillDir); } catch { return passthrough; }
+  const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
+  try {
+    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined);
+    return spillPath ? await previewSpill(input, config, spillPath, structured, scoring) : passthrough;
+  } finally {
+    release();
+  }
+}
+
+async function previewSpill(input: ShieldInput, config: OutputShieldConfig, spillPath: string,
+  structured: boolean, scoring?: ShieldScoring): Promise<ShieldResult> {
+  const { text, toolName } = input;
   const pointer = `[Full raw output saved to ${spillPath} (${text.length} chars) — inspect via file/shell or codemode if available]`;
   const finish = (preview: string, strategy: ShieldResult["strategy"]): ShieldResult =>
     ({ text: preview ? `${preview}\n\n${pointer}` : pointer, strategy, spillPath });

@@ -128,6 +128,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         if (boot) registerService({ id: 'stall-startup',
           start() {
             console.log('fixture startup entered');
+            if (boot === 'probe') return Promise.resolve();
             if (boot === 'reject') void Promise.reject(Error('fixture unhandled'));
             if (boot === 'throw') setImmediate(() => { throw Error('fixture uncaught'); });
             return new Promise(() => setInterval(() => {}, 1000));
@@ -1989,6 +1990,47 @@ test("daemon handles fatal errors and a second signal even during startup", { ti
     assert.equal(signal, null);
     assert.match(stderr, error);
     lines.close();
+  }
+});
+
+test("daemon shutdown cancels a deadline-free MCP handshake before starting the next service", { timeout: 5_000 }, async t => {
+  const { cfg, configPath } = await fixture(t);
+  let received!: (response: import("node:http").ServerResponse) => void;
+  const initializing = new Promise<import("node:http").ServerResponse>(resolve => { received = resolve; });
+  const server = createServer(async (req, res) => {
+    for await (const _ of req) { /* read the stalled initialization request */ }
+    received(res);
+  }).listen(0, "127.0.0.1");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await once(server, "listening");
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  cfg.plugins[0].config = { boot: "probe" };
+  cfg.plugins.unshift({ id: "ooda-mcp", package: "@unblocklabs/ooda-mcp", config: {
+    startupTimeoutMs: 0, servers: { stalled: { url: `http://127.0.0.1:${address.port}` } },
+  } });
+  await writeFile(configPath, JSON.stringify(cfg));
+  const child = spawn(process.execPath, [daemonEntry, "--config", configPath], { stdio: ["ignore", "pipe", "pipe"] });
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", data => { stdout += data; });
+  child.stderr.setEncoding("utf8").on("data", data => { stderr += data; });
+  const closed = once(child, "close");
+  let response: import("node:http").ServerResponse | undefined;
+  try {
+    const entered = await Promise.race([initializing, closed.then(() => undefined)]);
+    assert(entered, stderr);
+    response = entered;
+    const disconnected = once(entered, "close");
+    child.kill("SIGTERM");
+    const exit = await Promise.race([closed, delay(1_500, "hung", { ref: false })]);
+    assert.deepEqual(exit, [0, null], stderr);
+    await disconnected;
+    assert.doesNotMatch(stdout, /fixture startup entered|ooda_daemon_started/);
+  } finally {
+    if (response && !response.destroyed) response.writeHead(500).end();
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await closed;
   }
 });
 

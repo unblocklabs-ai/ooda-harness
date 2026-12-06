@@ -115,6 +115,87 @@ test("URL-only HTTP MCP exposes the server's schema and returns objects in Quick
   assert.match(text, /row count \+ 1 = 8/);
 });
 
+test("expired HTTP sessions reconnect on the next call and drain bounds a stalled session DELETE", { timeout: 5_000 }, async t => {
+  const sessions = new Map<string, StreamableHTTPServerTransport>();
+  let initialized = 0;
+  let listed = 0;
+  let expiredRequests = 0;
+  let calls = 0;
+  let expired: string | undefined;
+  const terminated: string[] = [];
+  const deleteClosed = Promise.withResolvers<void>();
+  const endpoint = await listen(t, async (req, res) => {
+    const sessionId = req.headers["mcp-session-id"];
+    if (typeof sessionId === "string") {
+      const session = sessions.get(sessionId);
+      if (!session || sessionId === expired) {
+        if (req.method === "POST") expiredRequests++;
+        res.writeHead(404).end("Session not found");
+      } else if (req.method === "DELETE") {
+        terminated.push(sessionId);
+        res.once("close", deleteClosed.resolve);
+        // The remote acknowledges neither termination nor the HTTP request.
+      } else await session.handleRequest(req, res);
+      return;
+    }
+    const mcp = new Server({ name: "stateful", version: "1" }, { capabilities: { tools: {} } });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: randomUUID, enableJsonResponse: true,
+      onsessioninitialized: id => { initialized++; sessions.set(id, transport); },
+    });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => {
+      listed++;
+      return { tools: [{ name: "lookup", inputSchema: { type: "object" } }] };
+    });
+    mcp.setRequestHandler(CallToolRequestSchema, async () => {
+      calls++;
+      return { content: [{ type: "text", text: transport.sessionId! }] };
+    });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const { tools, stop } = await registerMcp(t, { stateful: { url: endpoint } });
+  const tool = tools.get("stateful__lookup")!;
+  const call = async () => {
+    const { content: [item] } = await tool.execute({}, ctx);
+    assert(item?.type === "text");
+    return item.text;
+  };
+  expired = await call();
+  await assert.rejects(call(), /Session not found/);
+  assert.deepEqual({ initialized, listed, calls, expiredRequests }, { initialized: 1, listed: 1, calls: 1, expiredRequests: 1 });
+  const replacement = await call();
+  assert.notEqual(replacement, expired);
+  assert.deepEqual({ initialized, listed, calls }, { initialized: 2, listed: 2, calls: 2 });
+  await stop();
+  assert.deepEqual(terminated, [replacement]);
+  await deleteClosed.promise;
+});
+
+test("MCP list-changed refreshes the current catalog before dispatching a published tool", { timeout: 5_000 }, async t => {
+  const source = `
+    import { Server } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"))};
+    import { StdioServerTransport } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"))};
+    import { ListToolsRequestSchema, CallToolRequestSchema } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"))};
+    let changed = false;
+    const mcp = new Server({ name: "change", version: "1" }, { capabilities: { tools: { listChanged: true } } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: "change", inputSchema: { type: "object" } },
+      ...(!changed ? [{ name: "old", inputSchema: { type: "object" } }] : []),
+    ] }));
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      if (params.name === "change") {
+        changed = true;
+        await mcp.notification({ method: "notifications/tools/list_changed" });
+      }
+      return { content: [{ type: "text", text: params.name }] };
+    });
+    await mcp.connect(new StdioServerTransport());
+  `;
+  const { tools } = await registerMcp(t, { fixture: { command: process.execPath, args: ["--input-type=module", "-e", source] } });
+  await tools.get("fixture__change")!.execute({}, ctx);
+  await assert.rejects(tools.get("fixture__old")!.execute({}, ctx), /changed or is unavailable/);
+});
+
 test("HTTP MCP aliases preserve colliding raw tools across discovery orders", async t => {
   const long = "x".repeat(70);
   const firstNames = ["find.item", "find_item", long + "a", long + "b", "plain", "filtered"];
@@ -238,6 +319,35 @@ test("MCP stops every client after host-side startup failure even if a close rej
   } finally {
     // Also reap the fixture if the service regresses and stop leaks it.
     await Promise.allSettled([...clients].map(client => close.call(client)));
+  }
+});
+
+test("MCP drain waits for the stdio process after the SDK has started closing it", { timeout: 7_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "ooda-mcp-failed-init-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pidFile = join(dir, "pid");
+  const source = `
+    import { writeFileSync } from "node:fs";
+    import { createInterface } from "node:readline";
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    setInterval(() => {}, 60_000); // Refuse EOF so close must wait for the real child exit.
+    createInterface({ input: process.stdin }).once("line", line => {
+      const { id } = JSON.parse(line);
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32603, message: "no handshake" } }));
+    });
+  `;
+  const { service, warnings } = await setupMcp({ fixture: { command: process.execPath, args: ["--input-type=module", "-e", source] } });
+  await service.start();
+  const pid = Number(readFileSync(pidFile, "utf8"));
+  assert(pid > 0);
+  try {
+    assert(warnings.some(message => message.includes("no handshake")), warnings.join("\n"));
+    await service.stop();
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  } finally {
+    try { process.kill(pid, "SIGKILL"); } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
   }
 });
 

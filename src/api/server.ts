@@ -19,7 +19,7 @@ import type { OodaConfig, Principal } from "../types.ts";
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
-  quiesce?(options?: { leaseMs?: number; leaseToken?: string }): { ok: true; quiesced: true; leaseMs: number; leaseToken: string } | {
+  quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): { ok: true; quiesced: true; leaseMs: number; leaseToken: string } | {
     ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number;
     pendingIngress: number; activeRpcs: number; activeReloads: number; pendingWakes: number;
   };
@@ -256,7 +256,7 @@ export class LocalApiServer {
     } },
     "POST /v1/quiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.quiesce) throw new HttpError(503, "quiesce_unavailable");
-      const { leaseMs, leaseToken } = await this.readJsonBody(req);
+      const { leaseMs, leaseToken, stopPid } = await this.readJsonBody(req);
       if (leaseMs !== undefined && !isDuration(leaseMs)) {
         throw new HttpError(400, "leaseMs must be a non-negative timer duration (0 = no expiry)");
       }
@@ -266,7 +266,10 @@ export class LocalApiServer {
       if (leaseMs === 0 && leaseToken === undefined) {
         throw new HttpError(400, "leaseToken is required when leaseMs is 0");
       }
-      const result = this.statusProvider.quiesce({ leaseMs, leaseToken });
+      if (stopPid !== undefined && (typeof stopPid !== "number" || !Number.isSafeInteger(stopPid) || stopPid <= 0 || leaseMs !== 0)) {
+        throw new HttpError(400, "stopPid must be a positive PID and requires a non-expiring lease");
+      }
+      const result = this.statusProvider.quiesce({ leaseMs, leaseToken, stopPid });
       this.sendJson(res, result.ok ? 200 : 409, result);
     } },
     "POST /v1/unquiesce": { handle: async ({ req, res }) => {

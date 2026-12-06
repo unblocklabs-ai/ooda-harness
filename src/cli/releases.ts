@@ -37,6 +37,7 @@ interface PendingTransaction {
   previousPid?: number | null;
   previousStartId?: string | null;
   leaseToken?: string;
+  stopHandoff?: true;
   targetStartAttempted?: boolean;
   wasRunning: boolean;
   previousConfigBackup: string | null;
@@ -237,9 +238,10 @@ async function probeBefore<T>(deadline: number, time: Clock, run: (signal?: Abor
 }
 
 async function checkHealth(cfg: OodaConfig, version: string, previousPid: number | null,
-  identity: HealthIdentity, signal?: AbortSignal): Promise<DaemonStatus | undefined> {
+  identity: HealthIdentity, signal?: AbortSignal, inspectRestartRequired = false): Promise<DaemonStatus | undefined> {
   const live = await daemonStatus(cfg, 1_000, signal);
   if (!live || live.ok !== true) return;
+  if (inspectRestartRequired && live.restartRequired?.length) return live;
   if (!legacy(version) || live.runtimePath !== undefined) {
     if (typeof live.runtimePath !== "string" || !sameRuntime(live.runtimePath, identity.runtimePath)) return;
   }
@@ -253,11 +255,11 @@ async function checkHealth(cfg: OodaConfig, version: string, previousPid: number
 }
 
 function probeHealth(cfg: OodaConfig, version: string, previousPid: number | null, identity: HealthIdentity,
-  deadline: number, time: Clock, ownsPid?: OwnsPid) {
+  deadline: number, time: Clock, ownsPid?: OwnsPid, inspectRestartRequired = false) {
   return probeBefore(deadline, time, async (signal) => {
-    const live = await checkHealth(cfg, version, previousPid, identity, signal);
+    const live = await checkHealth(cfg, version, previousPid, identity, signal, inspectRestartRequired);
     signal?.throwIfAborted();
-    if (live?.pid && !live.failedPlugins?.length && !live.activeReloads &&
+    if (live?.pid && (!live.failedPlugins?.length || (inspectRestartRequired && live.restartRequired?.length)) && !live.activeReloads &&
       (!ownsPid || await ownsPid(live.pid, signal))) return live;
   }).catch((err: unknown) => { if (!timedOut(err)) throw err; });
 }
@@ -267,11 +269,11 @@ const healthDeadline = (cfg: OodaConfig, time: Clock, maxMs = Infinity) =>
 
 export async function waitForHealth(
   cfg: OodaConfig, version: string, previousPid: number | null, identity: HealthIdentity, time: Clock = clock,
-  ownsPid?: OwnsPid,
+  ownsPid?: OwnsPid, inspectRestartRequired = false,
 ): Promise<DaemonStatus> {
   const deadline = healthDeadline(cfg, time);
   while (time.now() < deadline) {
-    const live = await probeHealth(cfg, version, previousPid, identity, deadline, time, ownsPid);
+    const live = await probeHealth(cfg, version, previousPid, identity, deadline, time, ownsPid, inspectRestartRequired);
     if (live) return live;
     const remaining = deadline - time.now();
     if (remaining > 0) await time.sleep(Math.min(250, remaining));
@@ -348,6 +350,7 @@ export class Releases {
         ![tx.targetRuntimePath, tx.previousRuntimePath].every((file) => typeof file === "string" && path.isAbsolute(file)) ||
         typeof tx.wasRunning !== "boolean" || typeof tx.startTarget !== "boolean" ||
         (tx.leaseToken !== undefined && typeof tx.leaseToken !== "string") ||
+        (tx.stopHandoff !== undefined && tx.stopHandoff !== true) ||
         (tx.targetConfigSnapshot !== null && typeof tx.targetConfigSnapshot !== "string") ||
         (tx.previousConfigBackup !== null && this.backupKind(tx.previousConfigBackup) !== "config") ||
         (tx.backup !== null && this.backupKind(tx.backup) !== "db")) {
@@ -558,9 +561,9 @@ export class Releases {
       { unitPath: this.service.unitPath() });
   }
 
-  private async supervisor() {
+  private async supervisor(deadline = Infinity) {
     if (!fs.lstatSync(this.service.unitPath(), { throwIfNoEntry: false })) throw this.notInstalled();
-    const status = await probeBefore(healthDeadline(this.config, this.time), this.time,
+    const status = await probeBefore(Math.min(deadline, healthDeadline(this.config, this.time)), this.time,
       (signal) => this.service.status(signal));
     if (!status.installed) throw this.notInstalled();
     if (!status.owned) throw new CliError("SERVICE_OWNERSHIP_CONFLICT", `Service is not owned by ${this.configPath}: ${status.unitPath}`, EXIT.BUSY);
@@ -572,7 +575,7 @@ export class Releases {
       const socket = socketPath(this.config);
       const lockFile = path.join(this.config.agent.stateDir, "ooda.lock");
       let supervisor = allowUninstalled && !fs.lstatSync(this.service.unitPath(), { throwIfNoEntry: false })
-        ? undefined : await this.supervisor();
+        ? undefined : await this.supervisor(deadline);
       if (supervisor && !socket) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
       let live: DaemonStatus | undefined;
       let actualPid: number | undefined;
@@ -583,7 +586,7 @@ export class Releases {
       } catch (err) {
         if (!opts.force || !timedOut(err)) throw err;
         live = undefined;
-        supervisor = await this.supervisor();
+        supervisor = await this.supervisor(deadline);
       }
       const liveLockPid = readLiveLockPid(lockFile, { reclaimTorn: true }) ?? undefined;
       if (actualPid && liveLockPid && actualPid !== liveLockPid) throw this.notInstalled();
@@ -613,7 +616,7 @@ export class Releases {
           const requestedAt = this.time.now();
           const requestedMono = performance.now();
           if (await quiesceDaemon(socket, legacy(live.version ?? version), leaseToken,
-            Math.max(1, Math.min(1_000, deadline - requestedAt)))) {
+            { timeoutMs: Math.max(1, Math.min(1_000, deadline - requestedAt)) })) {
             leaseExpired = () => this.time.now() - requestedAt >= 30_000 || performance.now() - requestedMono >= 30_000;
           }
           break;
@@ -631,18 +634,38 @@ export class Releases {
       throw err;
     }
     const expiredLease = busy("Quiesce lease expired before the supervisor could stop the daemon; retry the operation");
-    const beforeStop = leaseExpired && (() => {
-      if (leaseExpired()) throw expiredLease;
-    });
+    const probeDeadline = Math.min(deadline, healthDeadline(this.config, this.time));
+    const timeout = new CliError("DAEMON_TIMEOUT", "Timed out probing daemon or supervisor before stop", EXIT.UNREACHABLE);
+    const controller = new AbortController();
+    const cancel = Number.isFinite(probeDeadline) ? startTimer(Math.max(0, probeDeadline - this.time.now()), () => controller.abort(timeout)) : undefined;
+    const transaction = prepared?.pendingTransaction;
+    let stopRequested = false;
     try {
-      beforeStop?.();
-      await this.service.stop({ currentPid: live.pid, beforeStop });
-    }
-    catch (err) {
-      if (leaseExpired) await unquiesceDaemon(socket, leaseToken);
-      if (err === expiredLease && prepared) this.save(this.clearPending(prepared));
-      throw err;
-    }
+      if (this.time.now() >= probeDeadline) throw timeout;
+      await this.service.stop({ currentPid: live.pid, probeSignal: controller.signal,
+        beforeStop: async () => {
+          if (leaseExpired?.()) throw expiredLease;
+          if (this.time.now() >= probeDeadline) throw timeout;
+          if (leaseExpired && live.pid !== undefined) {
+            await quiesceDaemon(socket, false, leaseToken, { stopPid: live.pid, signal: controller.signal,
+              timeoutMs: Math.max(1, Math.min(1_000, probeDeadline - this.time.now())) });
+          }
+          if (this.time.now() >= probeDeadline) throw timeout;
+          cancel?.();
+        },
+        stopRequested: () => {
+          // Recover by completing the stop, never by reopening admission while
+          // an interrupted supervisor command might still deliver it.
+          if (prepared && transaction && leaseExpired) this.save({ ...prepared, pendingTransaction: { ...transaction, stopHandoff: true } });
+          stopRequested = true;
+        },
+      });
+    } catch (err) {
+      if (leaseExpired && !stopRequested) await unquiesceDaemon(socket, leaseToken);
+      const failure = controller.signal.aborted ? controller.signal.reason : err;
+      if (!stopRequested && prepared && (failure === expiredLease || failure === timeout)) this.save(this.clearPending(prepared));
+      throw failure;
+    } finally { cancel?.(); }
   }
 
   private async restartCurrent(state: ReleaseState, opts: GuardOptions) {
@@ -903,6 +926,11 @@ export class Releases {
     let configConflict: string | undefined;
     try {
       let supervisor = tx.startTarget ? await this.supervisor() : undefined;
+      if (tx.stopHandoff && supervisor?.pid != null && supervisor.pid === tx.previousPid &&
+        (!tx.previousStartId || daemonStartId(supervisor.pid) === tx.previousStartId)) {
+        await this.service.stop({ currentPid: supervisor.pid });
+        supervisor = await this.supervisor();
+      }
       const unchangedConfig = configFingerprint(readAuthored(this.configPath)) === tx.previousConfigFingerprint;
       if (tx.wasRunning && supervisor?.running && supervisor.pid && (unchangedConfig || tx.targetStartAttempted === false) &&
         (tx.kind === "plugin" || !this.onTarget(tx))) {
