@@ -22,6 +22,7 @@ export interface DaemonStatus extends Record<string, unknown> {
   runningCronRuns?: number;
   pendingIngress?: number;
   activeReloads?: number;
+  failedPlugins?: string[];
   runtimePath?: string;
   configFingerprint?: string | null;
   plugins?: Array<{ id: string; package?: string; enabled?: boolean; loaded?: boolean; version?: string | null }>;
@@ -31,8 +32,8 @@ export function socketPath(config: OodaConfig): string | null {
   return config.api.enabled ? config.api.socketPath : null;
 }
 
-export function daemonStatus(config: OodaConfig, timeoutMs = 1_000): Promise<DaemonStatus | undefined> {
-  return optionalIpc(ipcJson<DaemonStatus>(socketPath(config), "GET", "/status", undefined, { timeoutMs }));
+export function daemonStatus(config: OodaConfig, timeoutMs = 1_000, signal?: AbortSignal): Promise<DaemonStatus | undefined> {
+  return optionalIpc(ipcJson<DaemonStatus>(socketPath(config), "GET", "/status", undefined, { timeoutMs, signal }));
 }
 
 // Legacy daemons have no lock identity sidecar or runtime/config identity in /status.

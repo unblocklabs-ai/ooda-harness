@@ -108,15 +108,13 @@ export async function service([sub = "status", ...args]: string[], { configPath,
   }
   const releases = new Releases(configPath, config);
   await releases.locked(async () => {
+    const state = releases.state();
+    releases.assertNoPendingTransaction(state);
     if (sub === "uninstall") return printJson(await manager.uninstall());
     const start = values["no-start"] !== true;
     const authored = readAuthored(configPath);
     if (start) {
       assertRestoreSettled(stateDbPath(config));
-      const state = releases.state();
-      if (state.pendingTransaction) {
-        throw new CliError("UPDATE_RECOVERY_REQUIRED", "Run ooda update status to reconcile the interrupted transaction", EXIT.ATTENTION);
-      }
       releases.assertStartCompatible(state);
       if (!socketPath(config)) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
     }

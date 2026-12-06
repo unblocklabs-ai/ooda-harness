@@ -521,6 +521,189 @@ test("Claude applies the configured permission policy and pauses idle expiry dur
   await assert.rejects(runner.runTurn({ ...req, nativeHandleId: "missing" }), { code: "MISSING_NATIVE_HANDLE" });
 });
 
+async function claudeRegressionFixture(t: TestContext, script: string, host: Partial<OodaHostContext> = {}) {
+  const { dir, command } = await fixture(t, "claude-cli");
+  const executable = await command(script);
+  const { pluginConfig, ...overrides } = host;
+  let runner!: OodaRunner;
+  await registerFixturePlugin(claudePlugin, {
+    workspace: dir, pluginConfig: { command: executable, idleTimeoutSec: 0, ...pluginConfig },
+    defaults: { autoApproveRunnerPrompts: true, claudeIdleTimeoutSec: 0, thinkingLevel: "off" },
+    listTools: () => [], logger: console, ...overrides,
+  }, { registerRunner(value) { runner = value; } });
+  const request: RunnerTurnRequest = {
+    agentId: "agent", sessionId: "session", sessionKey: "session", conversationId: "conversation", runId: "run",
+    lane: "api", contextStrategy: "append", principal, prompt: "test", systemPrompt: "", wakeContextBlocks: [], signal: t.signal,
+  };
+  t.after(() => runner.dispose());
+  return { dir, request, runner };
+}
+
+const claudeFixtureProtocol = String.raw`
+import { createInterface } from 'node:readline';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
+const args = process.argv.slice(2);
+const arg = (flag) => args[args.indexOf(flag) + 1];
+const send = (event) => console.log(JSON.stringify(event));
+const lines = createInterface({ input: process.stdin });
+const initialized = (request_id) => send({ type: 'control_response', response: { subtype: 'success', request_id } });
+const success = (result) => send({ type: 'result', subtype: 'success', result });
+`;
+
+test("Claude regression: seals admission and drains an admitted MCP call on success and abort", { timeout: 10_000 }, async (t) => {
+  for (const stop of ["result", "abort"] as const) await t.test(stop, async (t) => {
+    let entered!: (signal: AbortSignal) => void;
+    const toolStarted = new Promise<AbortSignal>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const cleanup = new Promise<void>((resolve) => { release = resolve; });
+    const executed: string[] = [];
+    const { dir, request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
+      const { mcpServers: { ooda: bridge } } = JSON.parse(readFileSync(arg('--mcp-config'), 'utf8'));
+      const call = async (id) => {
+        const reply = await fetch(bridge.url, {
+          method: 'POST', headers: { ...bridge.headers, 'content-type': 'application/json' },
+          body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'lookup', arguments: {} } }),
+        });
+        return reply.ok && Boolean((await reply.json()).result);
+      };
+      let closing = false;
+      async function lateCall() {
+        if (closing) return;
+        closing = true;
+        let admitted;
+        try { admitted = await call('late'); } catch { admitted = false; }
+        writeFileSync('late-call', String(admitted));
+        process.exit(0);
+      }
+      process.on('SIGINT', lateCall);
+      process.on('SIGTERM', () => {});
+      lines.on('close', lateCall);
+      for await (const line of lines) {
+        const { type, request_id } = JSON.parse(line);
+        if (type === 'control_request') initialized(request_id);
+        if (type === 'user') {
+          void call('first').catch(() => {});
+          const timer = setInterval(() => {
+            if (!existsSync('settle-turn')) return;
+            clearInterval(timer);
+            success('finished');
+          }, 10);
+        }
+      }
+    `, {
+      pluginConfig: { killGraceMs: 4_000 },
+      listTools: () => [{ name: "lookup", label: "Lookup", description: "Look up a value", parameters: { type: "object" } }],
+      async executeTool(_name, _args, call) {
+        assert.ok(call.toolCallId && call.signal);
+        executed.push(call.toolCallId);
+        if (call.toolCallId === "first") {
+          entered(call.signal);
+          await cleanup;
+        }
+        return { content: [{ type: "text", text: "tool finished" }] };
+      },
+    });
+    const done = runner.runTurn(request);
+    void done.catch(() => {});
+    try {
+      const toolSignal = await Promise.race([toolStarted, done.then(() => { throw new Error("Turn completed before the tool started"); })]);
+      if (stop === "result") await writeFile(join(dir, "settle-turn"), "ready");
+      else assert.equal(await runner.abort(request.sessionId), true);
+      let lateCall: string | undefined;
+      while (lateCall === undefined) {
+        lateCall = await readFile(join(dir, "late-call"), "utf8").catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "ENOENT") throw error;
+          return undefined;
+        });
+        if (lateCall === undefined) await delay(10, undefined, { signal: t.signal });
+      }
+      assert.equal(lateCall, "false", "tearing down the child must not admit another tool call");
+      assert.deepEqual(executed, ["first"]);
+      assert.equal(toolSignal.aborted, true);
+      assert.equal(await Promise.race([done.then(() => "returned"), delay(100, "draining")]), "draining");
+    } finally {
+      release();
+    }
+    assert.equal((await done).aborted, stop === "abort" ? true : undefined);
+  });
+});
+
+test("Claude regression: a quiet native tool suspends idle expiry until its result", { timeout: 12_000 }, async (t) => {
+  const { request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
+    for await (const line of lines) {
+      const { type, request_id, message } = JSON.parse(line);
+      if (type === 'control_request') { initialized(request_id); continue; }
+      const part = { type: 'tool_use', id: 'native', name: 'Read', input: { file_path: 'mock.mjs' } };
+      send({ type: 'stream_event', event: { type: 'content_block_start', content_block: part } });
+      await delay(1250);
+      send({ type: 'assistant', message: { content: [part] } });
+      send({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: part.id, content: 'read finished' }] } });
+      if (message.content[0].text === 'finish') success('finished');
+      else {
+        // An MCP name in the model stream is not itself an active bridge request.
+        send({ type: 'assistant', message: { content: [{ ...part, id: 'mcp', name: 'mcp__ooda__lookup' }] } });
+        setInterval(() => {}, 1000);
+      }
+    }
+  `, { pluginConfig: { idleTimeoutSec: 1, killGraceMs: 0 } });
+  const events: TurnEvent[] = [];
+  const completed = await runner.runTurn({ ...request, prompt: "finish", onEvent: (event) => events.push(event) });
+  assert.equal(completed.text, "finished");
+  assert.deepEqual(toolEvents(events), [["tool_start", "Read", "native"], ["tool_end", "Read", "native"]]);
+  const abort = AbortSignal.timeout(4_000);
+  const stalled = await runner.runTurn({ ...request, prompt: "stall", signal: AbortSignal.any([t.signal, abort]) });
+  assert.equal("idleTimedOut" in stalled && stalled.idleTimedOut, true);
+});
+
+test("Claude regression: initialization gates terminal frames and missing-resume recovery", { timeout: 10_000 }, async (t) => {
+  const { request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
+    const session = args.includes('--session-id') ? arg('--session-id') : undefined;
+    for await (const line of lines) {
+      const { type, request_id, session_id, message } = JSON.parse(line);
+      if (type === 'control_request') {
+        if (session) success('not prompted yet');
+        initialized(request_id);
+      } else if (args.includes('--resume')) {
+        send({ type: 'stream_event', event: { type: 'message_start' } });
+        if (message.content[0].text === 'content') send({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'real content' } } });
+        send({ type: 'result', subtype: 'error', result: 'No conversation found with session ID: ' + arg('--resume') });
+      } else {
+        if (session_id !== session) throw new Error('Prompt did not use the allocated session ID');
+        send({ session_id: 'unrelated-session', type: 'result', subtype: 'success', result: 'stale result' });
+        success(session);
+      }
+    }
+  `);
+  await t.test("only a prompted, matching session can complete", async () => {
+    const fresh = await runner.runTurn(request);
+    assert.match(fresh.text, /^[a-f0-9-]{36}$/);
+    assert.equal(fresh.nativeHandleId, fresh.text);
+  });
+  await t.test("stream framing alone does not consume the resume attempt", async () => {
+    await assert.rejects(runner.runTurn({ ...request, nativeHandleId: "missing" }), { code: "MISSING_NATIVE_HANDLE" });
+    await assert.rejects(runner.runTurn({ ...request, prompt: "content", nativeHandleId: "missing" }),
+      (error: Error & { code?: string }) => /No conversation found/.test(error.message) && error.code === undefined);
+  });
+});
+
+test("Claude regression: disposal from synchronous tool discovery owns the starting turn", { timeout: 10_000 }, async (t) => {
+  let disposing: Promise<void> | undefined;
+  const { dir, request, runner } = await claudeRegressionFixture(t, claudeFixtureProtocol + String.raw`
+    writeFileSync('spawned', 'yes');
+    for await (const line of lines) {
+      const { type, request_id } = JSON.parse(line);
+      if (type === 'control_request') initialized(request_id);
+      if (type === 'user') success('unexpected turn');
+    }
+  `, { listTools() { disposing = runner.dispose(); return []; } });
+  const result = await runner.runTurn(request);
+  assert.ok(disposing);
+  await disposing;
+  assert.equal(result.aborted, true);
+  await assert.rejects(access(join(dir, "spawned")), { code: "ENOENT" });
+});
+
 const codexScript = String.raw`
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -586,7 +769,14 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else if (input === 'disabled') {
         approve('approval-disabled', 'item/commandExecution/requestApproval');
       } else if (resumed) {
-        assert.ok(input === 'next' || input === 'fail');
+        assert.ok(input === 'next' || input === 'fail' || input === 'total-only');
+        notify('thread/tokenUsage/updated', { tokenUsage: {
+          total: { inputTokens: 2500, outputTokens: 90, cachedInputTokens: 1800 },
+        } });
+        if (input === 'total-only') {
+          complete('completed', [{ type: 'agentMessage', id: 'm', text: 'usage unknown' }]);
+          break;
+        }
         if (input === 'fail') responses = -1;
         notify('item/agentMessage/delta', { itemId: 'narration', delta: 'Checking first' });
         notify('thread/tokenUsage/updated', { tokenUsage: {
@@ -703,6 +893,9 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.deepEqual(resumed.usage, { inputTokens: 300, outputTokens: 40, cacheReadTokens: 60, cacheReadIncludedInInput: true });
   assert.equal(resumed.nativeHandleId, first.nativeHandleId);
   assert.equal(calls[1]?.runId, resumed.runId);
+  const unknown = await engine.runTurn({ ...input, prompt: "total-only" });
+  assert.equal(unknown.text, "usage unknown");
+  assert.equal(unknown.usage, undefined);
   cfg.permissions.autoApproveRunnerPrompts = false;
   const disabled = await engine.runTurn({ ...input, prompt: "disabled" });
   assert.equal(disabled.text, "approval disabled");
@@ -821,6 +1014,181 @@ test("Codex ignores unsupported requests and notifications before the turn ID is
   for (const prompt of ["unsupported request", "unsupported notification"]) {
     assert.equal((await engine.runTurn({ sessionKey: prompt, prompt, principal })).text, "real reply");
   }
+});
+
+async function codexRegressionFixture(t: TestContext, body: string, host: Partial<OodaHostContext> = {}) {
+  const { dir, command } = await fixture(t, "codex-cli");
+  const executable = await command(String.raw`
+    import assert from 'node:assert/strict';
+    import { writeFileSync, writeSync, closeSync } from 'node:fs';
+    import { createInterface } from 'node:readline';
+    const threadId = 'fixture-thread', turnId = 'real-turn';
+    const send = (message) => writeSync(1, JSON.stringify(message) + '\n');
+    const reply = (id, result) => send({ id, result });
+    const event = (method, params = {}) => send({ method, params: { threadId, turnId, ...params } });
+    const complete = (text, status = 'completed') => event('turn/completed', {
+      turn: { id: turnId, status, items: [{ type: 'agentMessage', id: 'message', text }] },
+    });
+    const tool = (id, scopedTo = turnId) => send({ id, method: 'item/tool/call', params: {
+      threadId, turnId: scopedTo, callId: id, tool: 'lookup', arguments: {},
+    } });
+    for await (const line of createInterface({ input: process.stdin })) {
+      const { id, method, params, result, error } = JSON.parse(line);
+      if (method === 'initialize') { reply(id, {}); continue; }
+      if (method === 'thread/start' || method === 'thread/resume') { reply(id, { thread: { id: threadId } }); continue; }
+      ${body}
+    }
+  `);
+  const { pluginConfig, ...overrides } = host;
+  let runner!: OodaRunner;
+  await registerFixturePlugin(codexPlugin, {
+    workspace: dir, pluginConfig: { command: executable, ...pluginConfig },
+    defaults: { autoApproveRunnerPrompts: true, claudeIdleTimeoutSec: 0, thinkingLevel: "off" },
+    listTools: () => [{ name: "lookup", label: "Lookup", description: "Look up a value", parameters: { type: "object" } }],
+    ...overrides,
+  }, { registerRunner(value) { runner = value; } });
+  const request: RunnerTurnRequest = {
+    agentId: "agent", sessionId: "session", sessionKey: "session", conversationId: "conversation", runId: "run",
+    lane: "api", contextStrategy: "append", principal, prompt: "test", systemPrompt: "", wakeContextBlocks: [], signal: t.signal,
+  };
+  t.after(() => runner.dispose());
+  return { dir, request, runner };
+}
+
+test("Codex grants effects and consumes provisional events only for the confirmed turn", { timeout: 5_000 }, async (t) => {
+  const calls: string[] = [];
+  const { dir, request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'turn/start') {
+      globalThis.startId = id;
+      const terminal = params.input[0].text === 'terminal';
+      globalThis.terminal = terminal;
+      const approve = (id, scopedTo) => send({ id, method: 'item/commandExecution/requestApproval', params: {
+        threadId, turnId: scopedTo, itemId: id, command: 'printf fixture',
+      } });
+      if (!terminal) {
+        tool('stale-tool', 'previous-turn');
+        approve('stale-approval', 'previous-turn');
+        event('turn/completed', { turnId: 'previous-turn', turn: { id: 'previous-turn', status: 'failed', error: { message: 'stale completion' } } });
+        event('turn/completed', { turn: { id: 'previous-turn', status: 'failed', error: { message: 'conflicting turn ID' } } });
+      }
+      event('item/agentMessage/delta', { itemId: 'message', delta: 'early ' });
+      event('thread/tokenUsage/updated', { tokenUsage: { total: { inputTokens: 7 } } });
+      tool('early-tool');
+      approve('early-approval', turnId);
+      send({ id: 'barrier', method: 'unsupported/request', params: { threadId, turnId } });
+    } else if (id === 'barrier') {
+      assert.equal(error.code, -32601);
+      writeFileSync('correlated', 'yes');
+      globalThis.confirmed = true;
+      reply(globalThis.startId, { turn: { id: turnId, status: globalThis.terminal ? 'completed' : 'inProgress' } });
+    } else if (id) {
+      assert.ok(globalThis.confirmed && !globalThis.terminal, 'effects require a confirmed, running turn');
+      assert.equal(result.decision ?? result.success, ({ 'stale-tool': false, 'stale-approval': 'decline',
+        'early-tool': true, 'early-approval': 'accept' })[id]);
+      globalThis.replies = (globalThis.replies ?? 0) + 1;
+      if (globalThis.replies === 4) complete('early reply');
+    }
+  `, { async executeTool(_name, _args, ctx) {
+    calls.push(ctx.toolCallId ?? "missing id");
+    await access(join(dir, "correlated"));
+    return { content: [{ type: "text", text: "found" }] };
+  } });
+  const result = await runner.runTurn(request);
+  assert.equal(result.text, "early reply");
+  assert.equal(result.usage?.inputTokens, 7);
+  assert.deepEqual(calls, ["early-tool"]);
+  const terminal = await runner.runTurn({ ...request, prompt: "terminal" });
+  assert.equal(terminal.text, "early ");
+  assert.equal(terminal.usage?.inputTokens, 7);
+  assert.deepEqual(calls, ["early-tool"]);
+});
+
+test("Codex seals host tools and retains the thread lease through tool cleanup", { timeout: 8_000 }, async (t) => {
+  for (const stop of ["complete", "abort"] as const) await t.test(stop, async (t) => {
+    let entered!: (signal: AbortSignal) => void;
+    const toolStarted = new Promise<AbortSignal>((resolve) => { entered = resolve; });
+    let release!: () => void;
+    const cleanup = new Promise<void>((resolve) => { release = resolve; });
+    const { request, runner } = await codexRegressionFixture(t, String.raw`
+      if (method === 'turn/start') {
+        const prompt = params.input[0].text;
+        if (prompt === 'second') { reply(id, { turn: { id: turnId, status: 'completed' } }); continue; }
+        reply(id, { turn: { id: turnId, status: 'inProgress' } });
+        tool('admitted');
+        if (prompt === 'complete') { complete('done'); tool('late'); }
+      } else if (method === 'turn/interrupt') {
+        reply(id, {});
+        tool('late');
+      } else if (id === 'late') {
+        assert.equal(result.success, false);
+        complete('done', 'interrupted');
+      }
+    `, { async executeTool(_name, _args, ctx) {
+      assert.equal(ctx.toolCallId, "admitted");
+      assert.ok(ctx.signal);
+      entered(ctx.signal);
+      await cleanup;
+      throw new Error("cleanup failed");
+    } });
+    const events: TurnEvent[] = [];
+    const done = runner.runTurn({ ...request, prompt: stop, onEvent: (event) => events.push(event) });
+    void done.catch(() => {});
+    try {
+      const toolSignal = await Promise.race([toolStarted, done.then(() => { throw new Error("Turn returned before tool admission"); })]);
+      if (stop === "abort") assert.equal(await runner.abort(request.sessionId), true);
+      if (!toolSignal.aborted) await once(toolSignal, "abort");
+      assert.equal(await Promise.race([done.then(() => "returned"), delay(180, "draining")]), "draining");
+      await assert.rejects(runner.runTurn({ ...request, sessionId: "second", runId: "second", prompt: "second",
+        nativeHandleId: "fixture-thread" }), /thread already has an active turn/);
+    } finally {
+      release();
+    }
+    const result = await done;
+    assert.equal(result.aborted, stop === "abort" ? true : undefined);
+    assert.equal(result.text, "done");
+    assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "admitted"], ["tool_end", "lookup", "admitted"]]);
+    assert.deepEqual(result.toolCalls?.map(({ resultText, isError }) => [resultText, isError]), [["Error: cleanup failed", true]]);
+  });
+});
+
+test("Codex records rejected host tools while the turn is still running", { timeout: 5_000 }, async (t) => {
+  const { request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'turn/start') { reply(id, { turn: { id: turnId, status: 'inProgress' } }); tool('rejected'); }
+    if (id === 'rejected') {
+      assert.deepEqual(result, { success: false, contentItems: [{ type: 'inputText', text: 'Error: host rejected tool' }] });
+      complete('handled');
+    }
+  `, { async executeTool() { throw new Error("host rejected tool"); } });
+  const events: TurnEvent[] = [];
+  const result = await runner.runTurn({ ...request, onEvent: (event) => events.push(event) });
+  assert.equal(result.text, "handled");
+  assert.deepEqual(toolEvents(events), [["tool_start", "lookup", "rejected"], ["tool_end", "lookup", "rejected"]]);
+  assert.deepEqual(result.toolCalls?.map(({ resultText, isError }) => [resultText, isError]), [["Error: host rejected tool", true]]);
+});
+
+test("Codex fails an active turn when stdout closes before the child exits", { timeout: 6_000 }, async (t) => {
+  const { request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'turn/start') {
+      reply(id, { turn: { id: turnId, status: 'inProgress' } });
+      closeSync(1);
+      // Keep reading stdin: there's no terminal frame or process exit for the runner to rely on.
+    }
+  `, { pluginConfig: { rpcTimeoutMs: 0 } });
+  await assert.rejects(runner.runTurn({ ...request, signal: AbortSignal.any([t.signal, AbortSignal.timeout(1_500)]) }),
+    /stdout closed unexpectedly/);
+});
+
+test("Codex disposal re-entered from listTools cancels startup", { timeout: 5_000 }, async (t) => {
+  let disposed: Promise<void> | undefined;
+  const { dir, request, runner } = await codexRegressionFixture(t, String.raw`
+    if (method === 'initialized') writeFileSync('spawned', 'yes');
+    if (method === 'turn/start') reply(id, { turn: { id: turnId, status: 'completed' } });
+  `, { listTools() { disposed = runner.dispose(); return []; } });
+  const result = await runner.runTurn(request);
+  assert.ok(disposed);
+  await disposed;
+  assert.equal(result.aborted, true);
+  await assert.rejects(access(join(dir, "spawned")), { code: "ENOENT" });
 });
 
 test("OTLP evicts orphaned turn and child spans and rate-limits loss reports", { timeout: 8_000 }, async (t) => {

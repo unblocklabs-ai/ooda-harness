@@ -94,7 +94,7 @@ class ClaudeCliRunner implements OodaRunner {
     if (this.active.has(req.sessionId)) throw new Error(`Claude turn already active for ${req.sessionId}`);
     const controller = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
-    const done = this.execute(req, signal);
+    const done = Promise.resolve().then(() => this.execute(req, signal));
     this.active.set(req.sessionId, { controller, done });
     try {
       return await done;
@@ -120,7 +120,8 @@ class ClaudeCliRunner implements OodaRunner {
     const model = req.model ?? this.defaultModel;
     const effort = req.thinkingLevel === "minimal" ? "low" : req.thinkingLevel;
     const situated = req.contextStrategy === "situated";
-    let nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
+    const nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
+    const expectedHandleId = situated ? undefined : nativeHandleId ?? randomUUID();
     const resuming = Boolean(nativeHandleId);
     const background = req.recentEvents?.flatMap((event) =>
       (!req.nativeHandleId || situated || event.seq > (req.coveredThroughSeq ?? 0)) && typeof event.payload.text === "string"
@@ -130,20 +131,24 @@ class ClaudeCliRunner implements OodaRunner {
     ].filter(Boolean).join("\n\n");
     let text = "";
     let usage: TurnResult["usage"];
+    let sent = false;
     const toolCalls: RunnerRecordedToolCall[] = [];
     const result = (): TurnResult & { idleTimedOut?: true } => ({
-      runId: req.runId, sessionId: req.sessionId, runner: this.id, model, text, usage, nativeHandleId: situated ? undefined : nativeHandleId, toolCalls,
+      runId: req.runId, sessionId: req.sessionId, runner: this.id, model, text, usage,
+      nativeHandleId: sent ? expectedHandleId : nativeHandleId, toolCalls,
       durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
       ...(idle.signal.aborted && { idleTimedOut: true }),
     });
     if (signal.aborted) return result();
     const tools = wireTools(this.host.listTools(req.allowedToolNames));
+    if (signal.aborted) return result();
     let cancelIdle: (() => void) | undefined;
-    let activeToolCalls = 0;
+    let activeMcpCalls = 0;
+    const activeNativeTools = new Set<string>();
     let finished = false;
     const resetIdle = () => {
       cancelIdle?.();
-      if (!(idleTimeoutSec > 0) || activeToolCalls || finished || signal.aborted) return;
+      if (!(idleTimeoutSec > 0) || activeMcpCalls || activeNativeTools.size || finished || signal.aborted) return;
       cancelIdle = startTimer(Math.min(idleTimeoutSec * 1_000, MAX_TIMER_MS), () => {
         idle.abort();
         this.host.logger.warn("Claude CLI idle timeout", { runId: req.runId, idleTimeoutSec, idleTimedOut: true });
@@ -151,16 +156,18 @@ class ClaudeCliRunner implements OodaRunner {
     };
     const bridge = await startMcpBridge(tools, { runId: req.runId, signal },
       async (name, args, call) => {
-        activeToolCalls++;
+        if (!sent) throw new Error("Claude turn has not sent a prompt");
+        activeMcpCalls++;
         resetIdle();
         try {
           return await this.host.executeTool(name, args, call);
         } finally {
-          activeToolCalls--;
+          activeMcpCalls--;
           resetIdle();
         }
       });
     try {
+      if (signal.aborted) return result();
       const mcpConfig = await bridge.writeClaudeMcpConfigFile();
       if (signal.aborted) return result();
       const child = spawn(typeof config.command === "string" ? config.command : "claude", [
@@ -168,7 +175,7 @@ class ClaudeCliRunner implements OodaRunner {
         "--include-partial-messages", "--replay-user-messages", "--permission-prompt-tool", "stdio",
         "--permission-mode", permissionMode, "--model", model,
         "--system-prompt-snapshot", "off",
-        ...(situated ? ["--no-session-persistence"] : nativeHandleId ? ["--resume", nativeHandleId] : ["--session-id", randomUUID()]),
+        ...(expectedHandleId === undefined ? ["--no-session-persistence"] : [resuming ? "--resume" : "--session-id", expectedHandleId]),
         ...(Array.isArray(config.extraArgs) ? config.extraArgs.filter((arg): arg is string => typeof arg === "string") : []),
         "--strict-mcp-config", "--mcp-config", mcpConfig,
       ], {
@@ -192,7 +199,19 @@ class ClaudeCliRunner implements OodaRunner {
       const toolStarts = new Map<string, { name: string; time: number; args: Record<string, unknown> }>();
       let streamedMessage = false;
       let assistantStarted = false;
-      let sent = false;
+      const observeAssistantContent = (part: Record<string, unknown>) => {
+        if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") {
+          assistantStarted = true;
+          if (!part.name.startsWith(mcpPrefix)) {
+            activeNativeTools.add(part.id);
+            resetIdle();
+          }
+        } else if ((part.type === "text" && typeof part.text === "string" && part.text) ||
+          (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) ||
+          (part.type === "redacted_thinking" && typeof part.data === "string" && part.data)) {
+          assistantStarted = true;
+        }
+      };
       let stderr = "";
       child.stderr.setEncoding("utf8");
       child.stderr.on("data", (chunk: string) => {
@@ -217,10 +236,15 @@ class ClaudeCliRunner implements OodaRunner {
           const settle = (err?: Error) => {
             if (finished) return;
             finished = true;
+            bridge.seal();
             if (err && !signal.aborted) reject(err);
             else resolveTurn();
           };
-          stop = () => { if (!finished) { killProcessGroup(child, "SIGINT"); settle(); } };
+          stop = () => {
+            if (finished) return;
+            settle();
+            killProcessGroup(child, "SIGINT");
+          };
           const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
           child.on("error", fail);
           child.stdin.on("error", fail);
@@ -232,15 +256,17 @@ class ClaudeCliRunner implements OodaRunner {
           const receive = async (line: string): Promise<void> => {
             if (finished || !line.trim()) return;
             const event = object(JSON.parse(line));
+            if (expectedHandleId && typeof event.session_id === "string" && event.session_id !== expectedHandleId) return;
+            const resultError = event.type === "result" && (event.is_error === true || event.subtype !== "success");
+            if (!sent && event.type !== "control_response" && !resultError) return;
             resetIdle();
-            if (typeof event.session_id === "string") nativeHandleId = event.session_id;
             switch (event.type) {
               case "control_response": {
                 const response = object(event.response);
                 if (sent || response.request_id !== initializeId) break;
                 if (response.subtype !== "success") throw new Error(`Claude initialize failed: ${String(response.error ?? response.subtype)}`);
                 write({
-                  type: "user", session_id: nativeHandleId ?? "", parent_tool_use_id: null,
+                  type: "user", session_id: expectedHandleId ?? "", parent_tool_use_id: null,
                   message: { role: "user", content: [
                     { type: "text", text: prompt },
                     ...(req.images ?? []).map((image) => ({
@@ -271,27 +297,31 @@ class ClaudeCliRunner implements OodaRunner {
                 break;
               }
               case "stream_event": {
-                assistantStarted = true;
                 const stream = object(event.event);
                 if (stream.type === "message_start") streamedMessage = false;
+                if (stream.type === "content_block_start") observeAssistantContent(object(stream.content_block));
                 if (stream.type !== "content_block_delta") break;
                 const delta = object(stream.delta);
-                if (delta.type === "text_delta" && typeof delta.text === "string") {
+                if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+                  assistantStarted = true;
                   streamedMessage = true;
                   append(delta.text);
-                } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+                } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+                  assistantStarted = true;
                   req.onEvent?.({ type: "thinking", text: delta.thinking });
                 }
                 break;
               }
               case "assistant": case "user": {
-                if (event.type === "assistant") assistantStarted = true;
                 const content = object(event.message).content;
                 if (!Array.isArray(content)) break;
                 for (const value of content) {
                   const part = object(value);
-                  if (event.type === "assistant" && part.type === "text" && typeof part.text === "string" && !streamedMessage) append(part.text);
-                  if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string" && !toolStarts.has(part.id)) {
+                  if (event.type === "assistant") {
+                    observeAssistantContent(part);
+                    if (part.type === "text" && typeof part.text === "string" && part.text && !streamedMessage) append(part.text);
+                  }
+                  if (event.type === "assistant" && part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string" && !toolStarts.has(part.id)) {
                     const args = object(part.input);
                     const wireName = part.name.startsWith(mcpPrefix) ? part.name.slice(mcpPrefix.length) : undefined;
                     const name = wireName === undefined ? part.name : tools.get(wireName)?.name ?? wireName;
@@ -299,6 +329,7 @@ class ClaudeCliRunner implements OodaRunner {
                     req.onEvent?.({ type: "tool_start", toolCallId: part.id, toolName: name, args });
                   }
                   if (part.type === "tool_result" && typeof part.tool_use_id === "string") {
+                    if (activeNativeTools.delete(part.tool_use_id)) resetIdle();
                     const tool = toolStarts.get(part.tool_use_id);
                     if (!tool) continue;
                     toolStarts.delete(part.tool_use_id);
@@ -315,7 +346,7 @@ class ClaudeCliRunner implements OodaRunner {
                 break;
               }
               case "result": {
-                if (event.is_error === true || event.subtype !== "success") {
+                if (resultError) {
                   const error = typeof event.result === "string" ? event.result : Array.isArray(event.errors) ? event.errors.join("\n") : event.subtype;
                   settle(turnError(`Claude turn failed: ${String(error)}`, String(error)));
                   break;

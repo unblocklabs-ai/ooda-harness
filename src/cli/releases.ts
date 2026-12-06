@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import { getPackageVersion, stateDbPath } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { readLiveLockPid, readLockPid, tryPidLock } from "../core/pid-lock.ts";
+import { startTimer } from "../core/timer.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
 import { authoredObject, backupAuthored, configFingerprint, loadCliConfig as loadConfig, readAuthored, replaceAuthored, validateAuthored, withCandidateConfig } from "./authored.ts";
@@ -15,7 +16,7 @@ import { optionalIpc, usage } from "./context.ts";
 import { CliError, EXIT } from "./errors.ts";
 import { assertLegacyWorkingDirectory, daemonStartId, daemonStatus, defaultSchemaCeiling, installedVersion, launcherFallback, rotateServiceLogs, runtimeIdentity, serviceFor, socketPath, type DaemonStatus } from "./host.ts";
 import { ipcJson, quiesceDaemon, unquiesceDaemon } from "./ipc.ts";
-import { ownsDaemonPid, type ServiceManager } from "./service.ts";
+import { ownsDaemonPid, type ServiceManager, type ServiceStatus } from "./service.ts";
 import { assertRestoreSettled, snapshotDatabase, timestamp } from "./snapshots.ts";
 
 export const CORE = "@unblocklabs/ooda-core";
@@ -213,11 +214,31 @@ async function checkGuard(
 }
 
 type HealthIdentity = { runtimePath: string; configFingerprint: string | null };
+type OwnsPid = (pid: number, signal?: AbortSignal) => Promise<boolean>;
+
+async function probeBefore<T>(deadline: number, time: Clock, run: (signal?: AbortSignal) => Promise<T>): Promise<T> {
+  if (deadline === Infinity) return run();
+  const timeout = new CliError("DAEMON_TIMEOUT", "Timed out probing daemon or supervisor", EXIT.UNREACHABLE);
+  const remaining = deadline - time.now();
+  if (remaining <= 0) throw timeout;
+  const controller = new AbortController();
+  let cancel = () => {};
+  const expired = new Promise<never>((_resolve, reject) => {
+    cancel = startTimer(Math.ceil(remaining), () => {
+      reject(timeout);
+      controller.abort(timeout);
+    });
+  });
+  try {
+    const result = await Promise.race([run(controller.signal), expired]);
+    if (time.now() >= deadline) throw timeout;
+    return result;
+  } finally { cancel(); }
+}
 
 async function checkHealth(cfg: OodaConfig, version: string, previousPid: number | null,
-  identity: HealthIdentity, timeoutMs: number): Promise<DaemonStatus | undefined> {
-  const retryTimeout = (err: unknown) => { if (!timedOut(err)) throw err; };
-  const live = await daemonStatus(cfg, timeoutMs).catch(retryTimeout);
+  identity: HealthIdentity, signal?: AbortSignal): Promise<DaemonStatus | undefined> {
+  const live = await daemonStatus(cfg, 1_000, signal);
   if (!live || live.ok !== true) return;
   if (!legacy(version) || live.runtimePath !== undefined) {
     if (typeof live.runtimePath !== "string" || !sameRuntime(live.runtimePath, identity.runtimePath)) return;
@@ -226,23 +247,35 @@ async function checkHealth(cfg: OodaConfig, version: string, previousPid: number
   if (live.pid && live.pid !== previousPid && live.version === version) return live;
   if (legacy(version) && live.version === undefined) {
     const health = await optionalIpc(ipcJson<{ ok: boolean; pid: number }>(socketPath(cfg), "GET", "/health",
-      undefined, { timeoutMs })).catch(retryTimeout);
+      undefined, { timeoutMs: 1_000, signal }));
     if (health && health.ok === true && health.pid && health.pid !== previousPid) return { ...live, pid: health.pid, version };
   }
 }
 
+function probeHealth(cfg: OodaConfig, version: string, previousPid: number | null, identity: HealthIdentity,
+  deadline: number, time: Clock, ownsPid?: OwnsPid) {
+  return probeBefore(deadline, time, async (signal) => {
+    const live = await checkHealth(cfg, version, previousPid, identity, signal);
+    signal?.throwIfAborted();
+    if (live?.pid && !live.failedPlugins?.length && !live.activeReloads &&
+      (!ownsPid || await ownsPid(live.pid, signal))) return live;
+  }).catch((err: unknown) => { if (!timedOut(err)) throw err; });
+}
+
+const healthDeadline = (cfg: OodaConfig, time: Clock, maxMs = Infinity) =>
+  time.now() + Math.min(maxMs, cfg.update.healthTimeoutSec ? cfg.update.healthTimeoutSec * 1_000 : Infinity);
+
 export async function waitForHealth(
   cfg: OodaConfig, version: string, previousPid: number | null, identity: HealthIdentity, time: Clock = clock,
-  ownsPid?: (pid: number) => Promise<boolean>,
+  ownsPid?: OwnsPid,
 ): Promise<DaemonStatus> {
-  const deadline = cfg.update.healthTimeoutSec ? time.now() + cfg.update.healthTimeoutSec * 1_000 : Infinity;
-  let live: DaemonStatus | undefined;
-  do {
-    const timeoutMs = Math.max(1, Math.min(1_000, deadline - time.now()));
-    live = await checkHealth(cfg, version, previousPid, identity, timeoutMs);
-    if (live?.pid && (!ownsPid || await ownsPid(live.pid))) return live;
-    if (time.now() < deadline) await time.sleep(Math.min(250, deadline - time.now()));
-  } while (time.now() < deadline);
+  const deadline = healthDeadline(cfg, time);
+  while (time.now() < deadline) {
+    const live = await probeHealth(cfg, version, previousPid, identity, deadline, time, ownsPid);
+    if (live) return live;
+    const remaining = deadline - time.now();
+    if (remaining > 0) await time.sleep(Math.min(250, remaining));
+  }
   throw new CliError("HEALTH_TIMEOUT", `Expected a new OODA ${version} daemon before the health deadline`, EXIT.UNREACHABLE,
     { previousPid, expected: identity });
 }
@@ -340,7 +373,7 @@ export class Releases {
   }
 
   dependencies(state = this.state()): Dependencies {
-    if (state.pendingTransaction) throw new CliError("UPDATE_RECOVERY_REQUIRED", "Run ooda update status to reconcile the interrupted transaction", EXIT.ATTENTION);
+    this.assertNoPendingTransaction(state);
     const base = state.staged ?? state.current;
     const file = path.join(base ? this.dir(base) : this.runtime, "package.json");
     const text = readAuthored(file);
@@ -461,9 +494,10 @@ export class Releases {
           const authored = readAuthored(this.configPath);
           const cfg = validateAuthored(this.configPath, authored ?? "{}");
           const version = installedVersion(this.home);
-          const live = await checkHealth(cfg, version, null,
-            { runtimePath: runtimeIdentity(this.home), configFingerprint: configFingerprint(authored) }, 1_000);
-          if (live?.pid && await ownsDaemonPid(this.service)(live.pid)) return live;
+          const live = await probeHealth(cfg, version, null,
+            { runtimePath: runtimeIdentity(this.home), configFingerprint: configFingerprint(authored) },
+            healthDeadline(cfg, this.time, 1_000), this.time, ownsDaemonPid(this.service));
+          if (live) return live;
         }
         return this.restartCurrent(state, opts);
       }
@@ -526,7 +560,8 @@ export class Releases {
 
   private async supervisor() {
     if (!fs.lstatSync(this.service.unitPath(), { throwIfNoEntry: false })) throw this.notInstalled();
-    const status = await this.service.status();
+    const status = await probeBefore(healthDeadline(this.config, this.time), this.time,
+      (signal) => this.service.status(signal));
     if (!status.installed) throw this.notInstalled();
     if (!status.owned) throw new CliError("SERVICE_OWNERSHIP_CONFLICT", `Service is not owned by ${this.configPath}: ${status.unitPath}`, EXIT.BUSY);
     return status;
@@ -568,13 +603,19 @@ export class Releases {
     if (!live) return;
     const socket = socketPath(this.config);
     const leaseToken = prepared?.pendingTransaction?.leaseToken ?? randomUUID();
-    let quiesced = false;
+    let leaseExpired: (() => boolean) | undefined;
     try {
       while (!opts.force) {
         if (this.time.now() >= deadline) throw busy("Timed out quiescing the daemon");
         try {
-          quiesced = await quiesceDaemon(socket, legacy(live.version ?? version), leaseToken,
-            Math.max(1, Math.min(1_000, deadline - this.time.now())));
+          // quiesceDaemon requests a 30s lease. Count from before the request,
+          // not its reply, so a delayed response can't extend our stop window.
+          const requestedAt = this.time.now();
+          const requestedMono = performance.now();
+          if (await quiesceDaemon(socket, legacy(live.version ?? version), leaseToken,
+            Math.max(1, Math.min(1_000, deadline - requestedAt)))) {
+            leaseExpired = () => this.time.now() - requestedAt >= 30_000 || performance.now() - requestedMono >= 30_000;
+          }
           break;
         } catch (err) {
           if (opts.waitSec === undefined || !(err instanceof CliError) || !["DAEMON_BUSY", "DAEMON_TIMEOUT"].includes(err.code)) throw err;
@@ -589,9 +630,17 @@ export class Releases {
       if (prepared) this.save(this.clearPending(prepared));
       throw err;
     }
-    try { await this.service.stop({ currentPid: live.pid }); }
+    const expiredLease = busy("Quiesce lease expired before the supervisor could stop the daemon; retry the operation");
+    const beforeStop = leaseExpired && (() => {
+      if (leaseExpired()) throw expiredLease;
+    });
+    try {
+      beforeStop?.();
+      await this.service.stop({ currentPid: live.pid, beforeStop });
+    }
     catch (err) {
-      if (quiesced) await unquiesceDaemon(socket, leaseToken);
+      if (leaseExpired) await unquiesceDaemon(socket, leaseToken);
+      if (err === expiredLease && prepared) this.save(this.clearPending(prepared));
       throw err;
     }
   }
@@ -818,22 +867,21 @@ export class Releases {
       realpath(this.runtime) === realpath(tx.targetRuntimePath);
   }
 
-  private async tryForward(state: ReleaseState, tx: PendingTransaction) {
+  private async tryForward(state: ReleaseState, tx: PendingTransaction, supervisor: ServiceStatus | undefined) {
     const authored = readAuthored(this.configPath);
-    if (!tx.startTarget || authored !== tx.targetConfigSnapshot) return;
+    if (!supervisor || authored !== tx.targetConfigSnapshot) return;
     const targetConfig = validateAuthored(this.configPath, authored ?? "{}");
-    const supervisor = await this.supervisor();
     const identity = { runtimePath: tx.targetRuntimePath, configFingerprint: configFingerprint(authored) };
     const published = this.onTarget(tx);
     if (supervisor.running && supervisor.pid) {
-      const live = await checkHealth(targetConfig, tx.targetVersion, tx.previousPid ?? null, identity, 1_000).catch(() => undefined);
+      const live = await probeHealth(targetConfig, tx.targetVersion, tx.previousPid ?? null, identity,
+        healthDeadline(targetConfig, this.time, 1_000), this.time, ownsDaemonPid(this.service)).catch(() => undefined);
       // Two releases can point at the same file: core. In that case, a matching
       // version and core realpath cannot identify an unpublished target tree.
       const unambiguous = published || (tx.kind === "release" && (tx.targetVersion !== tx.previousVersion ||
         (live?.runtimePath !== undefined && !sameRuntime(live.runtimePath, tx.previousRuntimePath))));
       if (live?.pid && unambiguous &&
-        (!legacy(tx.targetVersion) || (published && live.configFingerprint === identity.configFingerprint)) &&
-        await ownsDaemonPid(this.service)(live.pid)) {
+        (!legacy(tx.targetVersion) || (published && live.configFingerprint === identity.configFingerprint))) {
         return this.finishForward(state, tx);
       }
     }
@@ -871,7 +919,7 @@ export class Releases {
         }
       }
       if (allowForward) {
-        const forward = await this.tryForward(state, tx);
+        const forward = await this.tryForward(state, tx, supervisor);
         if (forward) return { state: forward };
         // Forward recovery may have started a candidate that failed its health check.
         state = this.state();
@@ -882,10 +930,11 @@ export class Releases {
       // after stopping it, except when preserving a verified healthy target.
       if (supervisor?.running) {
         const launchedCandidate = this.onTarget(tx) && tx.targetStartAttempted !== false && supervisor.pid !== tx.previousPid;
-        const healthy = launchedCandidate ? await checkHealth(this.config, tx.targetVersion, tx.previousPid ?? null, {
-          runtimePath: tx.targetRuntimePath, configFingerprint: configFingerprint(tx.targetConfigSnapshot),
-        }, 1_000).catch(() => undefined) : undefined;
-        if (launchedCandidate && healthy?.pid !== supervisor.pid) await this.service.stop({ currentPid: supervisor.pid });
+        const identified = launchedCandidate ? await probeBefore(healthDeadline(this.config, this.time, 1_000), this.time, (signal) =>
+          checkHealth(this.config, tx.targetVersion, tx.previousPid ?? null, {
+            runtimePath: tx.targetRuntimePath, configFingerprint: configFingerprint(tx.targetConfigSnapshot),
+          }, signal)).catch(() => undefined) : undefined;
+        if (launchedCandidate && identified?.pid !== supervisor.pid) await this.service.stop({ currentPid: supervisor.pid });
         else await this.stopForCutover({}, Infinity, await this.guard({}), tx.previousVersion);
       }
       const liveConfig = readAuthored(this.configPath);
@@ -1043,6 +1092,12 @@ export class Releases {
   bindHome(): void {
     const state = this.state();
     if (!state.configPath) this.save(state);
+  }
+
+  assertNoPendingTransaction(state = this.state()): void {
+    if (state.pendingTransaction) {
+      throw new CliError("UPDATE_RECOVERY_REQUIRED", "Run ooda update status to reconcile the interrupted transaction", EXIT.ATTENTION);
+    }
   }
 
   /** Register a config backup while holding the lifecycle lock. */

@@ -161,18 +161,13 @@ test("launchd lifecycle targets the GUI domain and restarts via graceful bootout
     ["launchctl", ["print", target], active],
     nodeVersion(),
     ["launchctl", ["print", target], active],
-    ["launchctl", ["bootout", domain, plist]],
-    ["launchctl", ["print", target], { code: 36 }],
-    ["launchctl", ["print", target], missing],
-    ["launchctl", ["enable", target]],
-    ["launchctl", ["bootstrap", domain, plist]],
     ["launchctl", ["print", target], active],
     ["launchctl", ["kickstart", target]],
     ["launchctl", ["print", target], active],
     ["launchctl", ["kill", "SIGHUP", target]],
     ["launchctl", ["print", target], active],
     ["launchctl", ["bootout", domain, plist]],
-    ["launchctl", ["print", target], active],
+    ["launchctl", ["print", target], { code: 36 }],
     ["launchctl", ["print", target], missing],
     ["launchctl", ["bootstrap", domain, plist]],
     ["launchctl", ["print", target], active],
@@ -282,6 +277,7 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
     ["systemctl", show, loadedUnit(unitPath, spec.configPath, 0)],
     ["systemctl", ["--user", "enable", unit]], ["systemctl", ["--user", "start", unit]], login,
     ["systemctl", show, active], login,
+    nodeVersion(), ["systemctl", show, active], login,
     ["systemctl", show, active],
     ["systemctl", ["--user", "start", unit]],
     ["systemctl", show, active],
@@ -304,6 +300,7 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
     platform: "linux", installed: true, owned: true, loaded: true, running: true, pid: 4321, lingerEnabled: false,
     unitPath,
   });
+  assert.equal((await svc.install()).started, true);
   await svc.start();
   await svc.reloadSignal();
   await svc.restart();
@@ -324,6 +321,7 @@ test("install protects foreign units, permits explicit replacement and does not 
       ["launchctl", ["print", `gui/501/${label}`], { code: 113 }],
       ["launchctl", ["enable", `gui/501/${label}`]],
       nodeVersion(),
+      ["launchctl", ["print", `gui/501/${label}`], { code: 113 }],
       ["launchctl", ["enable", `gui/501/${label}`]],
     ) : scriptedExec(t, env,
       nodeVersion(), ["systemctl", systemdShow(), unloadedUnit], ["systemctl", ["--user", "is-enabled", unit]],
@@ -363,7 +361,7 @@ test("install protects foreign units, permits explicit replacement and does not 
   }
 });
 
-test("launchd reinstall publishes before bootout, gives launchd its stop margin, and restores old bytes on activation failure", async (t) => {
+test("launchd reinstall gives the old job its stop margin and restores it on activation failure", async (t) => {
   const spec = { ...localSpec(tempDir(t)), shutdownTimeoutMs: 100 };
   const prior = renderLaunchdPlist({ ...spec, nodePath: "/prior/node" });
   let loaded = true;
@@ -375,7 +373,7 @@ test("launchd reinstall publishes before bootout, gives launchd its stop margin,
       ? { code: 0, stdout: `state = running\nprogram = /prior/node\narguments = {\n  /prior/node\n  ${spec.entryPath}\n  --config\n  ${spec.configPath}\n}\n`, stderr: "" }
       : { code: 113, stdout: "", stderr: "" };
     if (verb === "bootout") {
-      assert.equal(fs.readFileSync(unitPath, "utf8"), renderLaunchdPlist(spec));
+      assert.equal(fs.readFileSync(unitPath, "utf8"), prior);
       assert.ok((opts?.timeout ?? 0) > 7_000, "ExitTimeOut is 6s; the CLI should add 2s");
       loaded = false;
     }
@@ -392,6 +390,36 @@ test("launchd reinstall publishes before bootout, gives launchd its stop margin,
   await assert.rejects(svc.install(), { code: "SERVICE_COMMAND_FAILED", message: /activation failed/ });
   assert.equal(fs.readFileSync(unitPath, "utf8"), prior);
   assert.equal(bootstraps, 2);
+});
+
+test("launchd --no-start unloads old argv before replacing its plist", async (t) => {
+  const spec = localSpec(tempDir(t));
+  const oldNode = "/old/node";
+  const old = renderLaunchdPlist({ ...spec, nodePath: oldNode });
+  let loaded = true;
+  let refuseStop = true;
+  const svc = createServiceManager({ platform: "darwin", spec, exec: async (_cmd, [verb]) => {
+    if (verb === "-v") return { code: 0, stdout: "v22.23.1", stderr: "" };
+    if (verb === "print") return loaded
+      ? { code: 0, stdout: `state = running\npid = 2147483647\narguments = {\n  ${oldNode}\n  ${spec.entryPath}\n  --config\n  ${spec.configPath}\n}\n`, stderr: "" }
+      : { code: 113, stdout: "", stderr: "" };
+    if (verb === "bootout") {
+      assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
+      if (refuseStop) return { code: 7, stdout: "", stderr: "bootout refused" };
+      loaded = false;
+    } else assert.equal(verb, "enable");
+    return { code: 0, stdout: "", stderr: "" };
+  } });
+  fs.mkdirSync(path.dirname(svc.unitPath()), { recursive: true });
+  fs.writeFileSync(svc.unitPath(), old);
+  await assert.rejects(svc.install({ start: false }), { message: /bootout refused/ });
+  assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), old);
+  assert.equal((await svc.status()).owned, true);
+  refuseStop = false;
+  assert.equal((await svc.install({ start: false })).started, false);
+  assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), svc.render());
+  const { owned, running, loaded: jobLoaded } = await svc.status();
+  assert.deepEqual({ owned, running, jobLoaded }, { owned: true, running: false, jobLoaded: false });
 });
 
 test("systemd installs custom labels independently and restarts an active changed unit", async (t) => {
@@ -449,8 +477,10 @@ test("systemd refuses drop-ins that change the executable or argv, even with an 
   assert.equal(fs.readFileSync(svc.unitPath(), "utf8"), svc.render());
 });
 
-test("systemd replacement verifies Node and restores the running local or vendor unit on failed health", async (t) => {
-  for (const vendor of [false, true]) await t.test(vendor ? "vendor unit" : "local unit", async (t) => {
+test("systemd replacement verifies Node and reports whether it restored the prior unit", async (t) => {
+  for (const mode of ["local unit", "vendor unit", "failed restoration"] as const) await t.test(mode, async (t) => {
+    const vendor = mode === "vendor unit";
+    const failed = mode === "failed restoration";
     const replacement = localSpec(tempDir(t));
     const prior = renderSystemdUnit({ ...replacement, nodePath: "/old/node" });
     let nodeVersion = vendor ? "v22.19.0" : "v22.13.0";
@@ -474,6 +504,7 @@ test("systemd replacement verifies Node and restores the running local or vendor
         case "stop": pid = 0; break;
         case "start":
           assert.equal(reloads, 2, "restored unit was reloaded before starting");
+          if (failed) return { code: 1, stdout: "", stderr: "old daemon failed to start" };
           pid = 4322;
           break;
       }
@@ -495,10 +526,12 @@ test("systemd replacement verifies Node and restores the running local or vendor
       assert.equal(enabled, true);
       assert.equal(disk(), svc.render());
       throw new CliError("HEALTH_TIMEOUT", "Daemon did not come up healthy");
-    } }), { code: "HEALTH_TIMEOUT" });
+    } }), failed
+      ? { code: "SERVICE_ROLLBACK_FAILED", message: /did not come up healthy.*old daemon failed to start/ }
+      : { code: "HEALTH_TIMEOUT" });
     assert.equal(disk(), vendor ? null : prior);
     assert.equal(enabled, false);
-    assert.equal(pid, 4322);
+    assert.equal(pid, failed ? 0 : 4322);
   });
 });
 

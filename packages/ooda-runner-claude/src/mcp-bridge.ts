@@ -29,8 +29,14 @@ export interface McpBridge {
   url: string;
   token: string;
   writeClaudeMcpConfigFile(): Promise<string>;
+  seal(): void;
   close(): Promise<void>;
 }
+
+type TurnTools =
+  | { phase: "accepting"; calls: Set<Promise<void>> }
+  | { phase: "draining"; calls: Set<Promise<void>>; done: Promise<void> }
+  | { phase: "closed" };
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -45,7 +51,14 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
   const token = randomBytes(32).toString("base64url");
   const authorization = `Bearer ${token}`;
   const abort = new AbortController();
-  const signal = parentSignal ? AbortSignal.any([parentSignal, abort.signal]) : abort.signal;
+  let tools: TurnTools = { phase: "accepting", calls: new Set() };
+
+  function seal(): void {
+    if (tools.phase !== "accepting") return;
+    const { calls } = tools;
+    tools = { phase: "draining", calls, done: Promise.allSettled(calls).then(() => undefined) };
+    abort.abort(parentSignal?.reason);
+  }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const send = (status: number, body?: unknown): void => {
@@ -101,14 +114,25 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
           name, description: tool.description, inputSchema: tool.parameters,
         })) });
       case "tools/call": {
+        if (tools.phase !== "accepting") return error(-32000, "Turn is no longer accepting tool calls");
         const args = params.arguments ?? {};
         const tool = typeof params.name === "string" ? registry.get(params.name) : undefined;
         if (!tool) return error(-32602, "Unknown tool");
         if (!isObject(args) || !Check(tool.parameters, args)) return error(-32602, "Invalid tool arguments");
-        signal.throwIfAborted();
-        // MCP does not carry the provider's tool-use ID; the RPC ID identifies this bridge call.
-        const { content, isError } = await execute(tool.name, args, { runId, toolCallId: String(id), signal });
-        return result({ content, isError: isError ?? false });
+        const { calls } = tools;
+        const call = Promise.resolve().then(async () => {
+          try {
+            abort.signal.throwIfAborted();
+            // MCP does not carry the provider's tool-use ID; the RPC ID identifies this bridge call.
+            const { content, isError } = await execute(tool.name, args, { runId, toolCallId: String(id), signal: abort.signal });
+            result({ content, isError: isError ?? false });
+          } catch {
+            send(500);
+          }
+        });
+        calls.add(call);
+        try { await call; } finally { calls.delete(call); }
+        break;
       }
       default:
         return error(-32601, "Method not found");
@@ -130,6 +154,8 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("MCP bridge did not bind a TCP port");
   const url = `http://127.0.0.1:${address.port}/mcp`;
+  if (parentSignal?.aborted) seal();
+  else parentSignal?.addEventListener("abort", seal, { once: true });
   let configFile: Promise<string> | undefined;
   let configDir: string | undefined;
   let configPath: string | undefined;
@@ -139,7 +165,7 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
     url,
     token,
     async writeClaudeMcpConfigFile() {
-      if (closing) throw new Error("MCP bridge is closed");
+      if (tools.phase !== "accepting") throw new Error("MCP bridge is closed");
       return configFile ??= (async () => {
         configDir = await mkdtemp(join(tmpdir(), "ooda-mcp-"));
         configPath = join(configDir, "config.json");
@@ -149,9 +175,13 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
         return configPath;
       })();
     },
+    seal,
     close() {
+      seal();
       return closing ??= (async () => {
-        abort.abort();
+        if (tools.phase === "draining") await tools.done;
+        tools = { phase: "closed" };
+        parentSignal?.removeEventListener("abort", seal);
         const closed = new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
         server.closeAllConnections();
         try {

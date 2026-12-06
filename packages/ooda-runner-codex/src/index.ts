@@ -43,6 +43,16 @@ function object(value: unknown): Record<string, unknown> {
 
 const inputText = (text: string) => ({ type: "text", text, text_elements: [] });
 type RpcId = string | number;
+type TurnEvent = { id?: RpcId; method: string; params: Record<string, unknown> };
+type Turn =
+  | { phase: "starting"; threadId: string; provisionalEvents: TurnEvent[] }
+  | { phase: "running"; threadId: string; turnId: string }
+  | { phase: "interrupting"; threadId: string; turnId?: string }
+  | { phase: "terminal" };
+const turnRequests = new Set([
+  "item/tool/call", "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
+  "item/permissions/requestApproval", "mcpServer/elicitation/request",
+]);
 const turnNotifications = new Set([
   "turn/started", "turn/completed", "item/agentMessage/delta", "item/reasoning/textDelta",
   "item/reasoning/summaryTextDelta", "item/started", "item/completed", "thread/tokenUsage/updated", "error",
@@ -69,6 +79,7 @@ class AppServer {
   private readonly pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void }>();
   private readonly config: ReturnType<typeof settings>;
   private childClosed = false;
+  private closing = false;
   private nextId = 0;
   private failure?: Error;
 
@@ -101,6 +112,9 @@ class AppServer {
     this.child.on("close", (code, sig) => fail(new Error(`Codex app-server exited (${sig ?? code})${stderr ? `: ${stderr.trim()}` : ""}`)));
     this.lines = createInterface({ input: this.child.stdout, crlfDelay: Infinity });
     this.lines.on("error", fail);
+    this.lines.on("close", () => {
+      if (!this.closing) fail(new Error(`Codex app-server stdout closed unexpectedly${stderr ? `: ${stderr.trim()}` : ""}`));
+    });
     this.lines.on("line", (line) => {
       if (!line.trim() || this.failure) return;
       try {
@@ -109,9 +123,9 @@ class AppServer {
         if (typeof message.id !== "number") return;
         const request = this.pending.get(message.id);
         if (!request) return;
-        this.pending.delete(message.id);
         if (message.error) request.reject(new RpcError(String(object(message.error).message ?? "Codex RPC error")));
         else request.resolve(message.result);
+        this.pending.delete(message.id);
       } catch (err) {
         fail(err instanceof Error ? err : new Error(String(err)));
       }
@@ -125,14 +139,25 @@ class AppServer {
     this.child.stdin.write(`${JSON.stringify(message)}\n`);
   }
 
-  async request(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  async request(method: string, params: Record<string, unknown>,
+    onResult?: (value: Record<string, unknown>) => void): Promise<Record<string, unknown>> {
     const id = ++this.nextId;
     const { rpcTimeoutMs } = this.config;
     let cancel: (() => void) | undefined;
     try {
       const value = await new Promise<unknown>((resolve, reject) => {
-        this.pending.set(id, { resolve, reject });
-        if (rpcTimeoutMs) cancel = startTimer(rpcTimeoutMs, () => reject(new Error(`Codex RPC timed out: ${method}`)));
+        this.pending.set(id, {
+          resolve(value) {
+            // A response can establish authority for the very next line in the same stdout chunk.
+            onResult?.(object(value));
+            resolve(value);
+          },
+          reject,
+        });
+        if (rpcTimeoutMs) cancel = startTimer(rpcTimeoutMs, () => {
+          this.pending.delete(id);
+          reject(new Error(`Codex RPC timed out: ${method}`));
+        });
         this.write({ id, method, params });
       });
       return object(value);
@@ -143,6 +168,7 @@ class AppServer {
   }
 
   async close(): Promise<void> {
+    this.closing = true;
     this.lines.close();
     this.child.stdin.end();
     if (this.childClosed) return;
@@ -211,14 +237,18 @@ class TurnTracker {
     const totals = object(total);
     const latest = object(last);
     for (const [wireKey, key] of Object.entries(tokenKeys)) {
-      const count = totals[wireKey];
-      const step = latest[wireKey];
-      if (typeof count === "number") {
-        // Metadata-only resume does not replay totals. The first live total minus
-        // its last model request gives the cumulative baseline before this turn.
-        const baseline = this.baseline[key] ??= this.resumed && typeof step === "number" ? Math.max(0, count - step) : 0;
+      const count = nonnegativeInteger(totals[wireKey]);
+      const step = nonnegativeInteger(latest[wireKey]);
+      if (count !== undefined) {
+        if (this.baseline[key] === undefined) {
+          // A resumed thread's total alone cannot distinguish this turn from earlier usage.
+          if (!this.resumed) this.baseline[key] = 0;
+          else if (step !== undefined && step <= count) this.baseline[key] = count - step;
+          else continue;
+        }
+        const baseline = this.baseline[key];
         (this.usage ??= { cacheReadIncludedInInput: true })[key] = Math.max(0, count - baseline);
-      } else if (typeof step === "number" && this.baseline[key] === undefined) {
+      } else if (step !== undefined && this.baseline[key] === undefined) {
         (this.usage ??= { cacheReadIncludedInInput: true })[key] = step;
       }
     }
@@ -273,8 +303,10 @@ class CodexCliRunner implements OodaRunner {
     if (this.active.has(req.sessionId)) throw new Error(`Codex turn already active for ${req.sessionId}`);
     const controller = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
-    const done = this.execute(req, signal);
-    this.active.set(req.sessionId, { controller, done });
+    // Reserve the turn before listTools or any other synchronous host callback can re-enter dispose.
+    const done = Promise.resolve().then(() => this.execute(req, signal, active));
+    const active: ActiveTurn = { controller, done };
+    this.active.set(req.sessionId, active);
     try {
       return await done;
     } finally {
@@ -282,7 +314,7 @@ class CodexCliRunner implements OodaRunner {
     }
   }
 
-  private async execute(req: TurnRequest, signal: AbortSignal): Promise<TurnResult> {
+  private async execute(req: TurnRequest, signal: AbortSignal, active: ActiveTurn): Promise<TurnResult> {
     const started = Date.now();
     const cfg = settings(this.host);
     const workspace = this.host.workspace;
@@ -297,32 +329,29 @@ class CodexCliRunner implements OodaRunner {
       ...(aborted && { aborted: true }),
     });
     if (signal.aborted) return result(true);
-    const toolAbort = new AbortController();
-    const toolSignal = AbortSignal.any([signal, toolAbort.signal]);
     const registry = wireTools(this.host.listTools(req.allowedToolNames));
-    const tools = new Map<string, Promise<unknown>>();
+    if (signal.aborted) return result(true);
+    const toolAbort = new AbortController();
+    const { signal: toolSignal } = toolAbort;
+    const tools = new Map<string, ReturnType<typeof callTool>>();
     const nativeTools = new Map<string, { time: number; args: Record<string, unknown> }>();
     const endedTools = new Set<string>();
-    let threadId: string | undefined;
-    let turnId: string | undefined;
-    let turnRequested = false;
-    let interruptSent = false;
-    let finished = false;
+    let turn: Turn | undefined;
     let cancelInterrupt: (() => void) | undefined;
     let settle!: (error?: Error, interrupted?: boolean) => void;
-    const completion = new Promise<TurnResult>((resolve, reject) => {
+    const completion = new Promise<boolean>((resolve, reject) => {
       settle = (error, interrupted) => {
-        if (finished) return;
-        finished = true;
+        if (turn?.phase === "terminal") return;
+        turn = { phase: "terminal" };
         toolAbort.abort();
         if (error && !signal.aborted) reject(error);
-        else resolve(result(signal.aborted || interrupted === true));
+        else resolve(signal.aborted || interrupted === true);
       };
     });
     const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
 
     const toolFailure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
-    const callTool = async (candidateTurnId: string, callId: string, wireName: string, raw: unknown) => {
+    const callTool = async (callId: string, wireName: string, raw: unknown) => {
       const tool = registry.get(wireName);
       if (!tool) return toolFailure(`Unknown tool: ${wireName}`);
       const { name } = tool;
@@ -330,25 +359,29 @@ class CodexCliRunner implements OodaRunner {
       if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !Check(tool.parameters, raw)) {
         return toolFailure(`Invalid ${name} arguments`);
       }
-      turnId ??= candidateTurnId;
       const args = object(raw);
       const time = Date.now();
-      req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
-      toolSignal.throwIfAborted();
-      const output = await this.host.executeTool(name, args, {
-        runId: req.runId, toolCallId: callId, signal: toolSignal,
-      });
-      const durationMs = Date.now() - time;
-      const resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-      if (!finished) tracker.toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError: output.isError ?? false, durationMs });
-      if (!finished) req.onEvent?.({ type: "tool_end", toolCallId: callId, toolName: name,
-        isError: output.isError ?? false, durationMs, summary: resultText });
-      const contentItems = [];
-      for (const item of output.content) {
-        if (item.type === "text") contentItems.push({ type: "inputText", text: item.text });
-        else if (item.type === "image") contentItems.push({ type: "inputImage", imageUrl: `data:${item.mimeType};base64,${item.data}` });
+      let isError: boolean;
+      let resultText: string;
+      let contentItems;
+      try {
+        req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
+        toolSignal.throwIfAborted();
+        const output = await this.host.executeTool(name, args, { runId: req.runId, toolCallId: callId, signal: toolSignal });
+        isError = output.isError ?? false;
+        resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+        contentItems = output.content.map((item) => item.type === "text"
+          ? { type: "inputText", text: item.text }
+          : { type: "inputImage", imageUrl: `data:${item.mimeType};base64,${item.data}` });
+      } catch (error) {
+        isError = true;
+        resultText = String(error);
+        contentItems = toolFailure(resultText).contentItems;
       }
-      return { success: !output.isError, contentItems };
+      const durationMs = Date.now() - time;
+      tracker.toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError, durationMs });
+      req.onEvent?.({ type: "tool_end", toolCallId: callId, toolName: name, isError, durationMs, summary: resultText });
+      return { success: !isError, contentItems };
     };
 
     const handleItem = (item: Record<string, unknown>, complete: boolean) => {
@@ -385,19 +418,24 @@ class CodexCliRunner implements OodaRunner {
       else settle(new Error(String(object(turn.error).message ?? `Codex turn ended with status ${String(turn.status)}`)));
     };
 
-    const interrupt = () => {
-      if (finished) return;
-      if (!turnRequested || cfg.killGraceMs === 0) return settle();
-      cancelInterrupt ??= startTimer(1_500, () => settle());
-      if (!threadId || !turnId || interruptSent) return;
-      interruptSent = true;
+    const sendInterrupt = (threadId: string, turnId: string) => {
       void peer.request("turn/interrupt", { threadId, turnId }).catch(fail);
     };
+    const interrupt = () => {
+      const current = turn;
+      if (current?.phase === "terminal" || current?.phase === "interrupting") return;
+      if (!current || cfg.killGraceMs === 0) return settle();
+      const turnId = current.phase === "running" ? current.turnId : undefined;
+      turn = { phase: "interrupting", threadId: current.threadId, turnId };
+      toolAbort.abort();
+      cancelInterrupt = startTimer(1_500, () => settle());
+      if (turnId) sendInterrupt(current.threadId, turnId);
+    };
     const handleRequest = (id: RpcId, method: string, params: Record<string, unknown>) => {
-      const reqTurnId = typeof params.turnId === "string" ? params.turnId : undefined;
-      const inThread = !finished && !signal.aborted && turnRequested && params.threadId === threadId;
-      const inTurn = inThread && reqTurnId !== undefined && (!turnId || reqTurnId === turnId);
-      const inTurnOrNullTurn = inThread && (reqTurnId === undefined ? params.turnId === null : (!turnId || reqTurnId === turnId));
+      const current = turn;
+      const inThread = current?.phase === "running" && !signal.aborted && params.threadId === current.threadId;
+      const inTurn = inThread && params.turnId === current.turnId;
+      const inTurnOrNullTurn = inThread && (params.turnId === null || inTurn);
       const canApprove = inTurn && autoApprove;
       if (method !== "item/tool/call") {
         if (method === "item/commandExecution/requestApproval" || method === "item/fileChange/requestApproval") {
@@ -407,11 +445,9 @@ class CodexCliRunner implements OodaRunner {
               (params.additionalPermissions == null || cfg.allowAdditionalPermissions) &&
               (!Array.isArray(params.availableDecisions) || params.availableDecisions.includes("accept"))
             : params.grantRoot == null);
-          if (allowed) turnId ??= reqTurnId;
           peer.write({ id, result: { decision: allowed ? "accept" : "decline" } });
         } else if (method === "item/permissions/requestApproval") {
           const allowed = canApprove && cfg.allowAdditionalPermissions;
-          if (allowed) turnId ??= reqTurnId;
           peer.write({ id, result: { permissions: allowed ? object(params.permissions) : {}, scope: "turn" } });
         } else if (method === "mcpServer/elicitation/request") {
           const serverName = typeof params.serverName === "string" ? params.serverName : "";
@@ -426,7 +462,6 @@ class CodexCliRunner implements OodaRunner {
               ["accept", "allow", "approve", "approved", "confirm", "confirmed"].includes(field) && object(properties[field]).type === "boolean")) &&
             (!Array.isArray(schema.required) || schema.required.every((key) => names.includes(key)));
           const allowed = inTurnOrNullTurn && autoApprove && serverAllowed && modeAllowed && validForm;
-          if (allowed && reqTurnId) turnId ??= reqTurnId;
           const content = allowed ? (field ? { [field]: true } : {}) : null;
           peer.write({ id, result: { action: allowed ? "accept" : "decline", content, _meta: null } });
         } else peer.write({ id, error: { code: -32601, message: "Unsupported request" } });
@@ -439,22 +474,20 @@ class CodexCliRunner implements OodaRunner {
       }
       let call = tools.get(callId);
       if (!call) {
-        call = callTool(reqTurnId, callId, tool, params.arguments).catch((err: unknown) => toolFailure(String(err)));
+        // Own this call before onEvent or executeTool can synchronously abort the turn.
+        let attach!: (work: ReturnType<typeof callTool>) => void;
+        call = new Promise((resolve) => { attach = resolve; });
         tools.set(callId, call);
+        attach(callTool(callId, tool, params.arguments).catch((err: unknown) => toolFailure(String(err))));
       }
-      void call.then((output) => { if (!finished) peer.write({ id, result: output }); }).catch(fail);
+      void call.then((output) => { if (turn?.phase === "running") peer.write({ id, result: output }); }).catch(fail);
     };
-    const peer = new AppServer(cfg, workspace, (message) => {
-      if (finished || typeof message.method !== "string") return;
-      const method = message.method;
-      const params = object(message.params);
-      if (typeof message.id === "string" || typeof message.id === "number") return handleRequest(message.id, method, params);
-      if (!turnNotifications.has(method) || !turnRequested || params.threadId !== threadId) return;
-      const turn = object(params.turn);
-      const eventTurn = params.turnId ?? turn.id;
-      if (typeof eventTurn !== "string" || (turnId && eventTurn !== turnId)) return;
-      turnId ??= eventTurn;
-      if (signal.aborted) interrupt();
+    const notificationTurnId = (params: Record<string, unknown>) => {
+      const nestedId = object(params.turn).id;
+      if (params.turnId != null && nestedId != null && params.turnId !== nestedId) return undefined;
+      return params.turnId ?? nestedId;
+    };
+    const handleNotification = (method: string, params: Record<string, unknown>) => {
       switch (method) {
         case "item/agentMessage/delta":
           if (typeof params.itemId === "string" && typeof params.delta === "string") tracker.appendMessage(params.itemId, params.delta);
@@ -466,7 +499,7 @@ class CodexCliRunner implements OodaRunner {
           handleItem(object(params.item), method === "item/completed");
           break;
         case "turn/completed":
-          completeTurn(turn);
+          completeTurn(object(params.turn));
           break;
         case "thread/tokenUsage/updated":
           tracker.updateUsage(params.tokenUsage);
@@ -475,13 +508,36 @@ class CodexCliRunner implements OodaRunner {
           if (params.willRetry !== true) settle(new Error(String(object(params.error).message ?? "Codex turn failed")));
           break;
       }
+    };
+    const receiveTurnEvent = ({ id, method, params }: TurnEvent) => {
+      const current = turn;
+      if (current?.phase === "terminal") return;
+      const notification = id === undefined && turnNotifications.has(method);
+      const eventTurn = id === undefined ? notificationTurnId(params) : params.turnId;
+      if (current?.phase === "starting" && params.threadId === current.threadId && typeof eventTurn === "string" &&
+        (notification || (id !== undefined && turnRequests.has(method)))) {
+        current.provisionalEvents.push({ id, method, params });
+        return;
+      }
+      if (id !== undefined) return handleRequest(id, method, params);
+      if (notification && (current?.phase === "running" || current?.phase === "interrupting") &&
+        params.threadId === current.threadId && typeof eventTurn === "string" && eventTurn === current.turnId) {
+        handleNotification(method, params);
+      }
+    };
+    const peer = new AppServer(cfg, workspace, (message) => {
+      if (typeof message.method !== "string") return;
+      const id = typeof message.id === "string" || typeof message.id === "number" ? message.id : undefined;
+      receiveTurnEvent({ id, method: message.method, params: object(message.params) });
     }, fail);
 
-    const start = async (): Promise<TurnResult> => {
+    let lockedThreadId: string | undefined;
+    const isTerminal = () => turn?.phase === "terminal";
+    const start = async (): Promise<boolean> => {
       await peer.request("initialize", {
         clientInfo: { name: manifest.id, version: manifest.version }, capabilities: { experimentalApi: true },
       });
-      if (finished) return completion;
+      if (isTerminal()) return completion;
       peer.write({ method: "initialized", params: {} });
       const common = { cwd: workspace, model, approvalPolicy: cfg.approvalPolicy, sandbox: cfg.sandboxMode,
         // The harness owns project instructions, including private-file filtering.
@@ -501,7 +557,7 @@ class CodexCliRunner implements OodaRunner {
         : peer.request("thread/start", { ...common, ephemeral: situated, dynamicTools: [...registry].map(([name, tool]) => ({
           type: "function", name, description: tool.description, inputSchema: tool.parameters,
         })) }));
-      if (finished) return completion;
+      if (isTerminal()) return completion;
       const id = object(thread.thread).id;
       if (typeof id !== "string") throw new Error("Codex did not return a thread ID");
       if (lockedThreadId && id !== lockedThreadId) throw new Error("Codex resumed an unexpected thread");
@@ -510,53 +566,77 @@ class CodexCliRunner implements OodaRunner {
         this.activeThreads.add(id);
         lockedThreadId = id;
       }
-      threadId = nativeHandleId = id;
-      turnRequested = true;
+      nativeHandleId = id;
       const level = req.thinkingLevel;
       const background = req.recentEvents?.flatMap((event) =>
         (!req.nativeHandleId || situated || event.seq > (req.coveredThroughSeq ?? 0)) && typeof event.payload.text === "string"
           ? [{ role: event.role, text: event.payload.text }] : []) ?? [];
-      const response = await peer.request("turn/start", {
-        threadId, effort: level === "off" ? "none" : level === "max" ? "xhigh" : level,
-        input: [inputText([...req.wakeContextBlocks,
-          ...(background.length ? [`Recent transcript (context only):\n${JSON.stringify(background)}`] : []), req.prompt].filter(Boolean).join("\n\n")),
-          ...(req.images ?? []).map((image) => ({ type: "image", url: `data:${image.mimeType};base64,${image.data}` }))],
+      const input = [inputText([...req.wakeContextBlocks,
+        ...(background.length ? [`Recent transcript (context only):\n${JSON.stringify(background)}`] : []), req.prompt].filter(Boolean).join("\n\n")),
+        ...(req.images ?? []).map((image) => ({ type: "image", url: `data:${image.mimeType};base64,${image.data}` }))];
+      if (isTerminal()) return completion;
+      turn = { phase: "starting", threadId: id, provisionalEvents: [] };
+      await peer.request("turn/start", {
+        threadId: id, effort: level === "off" ? "none" : level === "max" ? "xhigh" : level, input,
+      }, (response) => {
+        const current = turn;
+        if (current?.phase !== "starting" && current?.phase !== "interrupting") return;
+        const startedTurn = object(response.turn);
+        const turnId = startedTurn.id;
+        if (typeof turnId !== "string" || !turnId) throw new Error("Codex did not return a turn ID");
+        if (startedTurn.status !== "inProgress") {
+          // Keep already-streamed data for this ID without granting effects on an ended turn.
+          if (current.phase === "starting") for (const event of current.provisionalEvents) {
+            if (isTerminal()) break;
+            if (event.id === undefined && notificationTurnId(event.params) === turnId) {
+              handleNotification(event.method, event.params);
+            }
+          }
+          if (!isTerminal()) completeTurn(startedTurn);
+          return;
+        }
+        if (current.phase === "interrupting") {
+          turn = { ...current, turnId };
+          sendInterrupt(id, turnId);
+        } else {
+          turn = { phase: "running", threadId: id, turnId };
+          for (const event of current.provisionalEvents) receiveTurnEvent(event);
+        }
       });
-      if (finished) return completion;
-      const turn = object(response.turn);
-      if (typeof turn.id !== "string" || (turnId && turnId !== turn.id)) throw new Error("Codex returned an unexpected turn ID");
-      turnId = turn.id;
-      if (signal.aborted) interrupt();
-      if (turn.status !== "inProgress") completeTurn(turn);
       return completion;
     };
-    let lockedThreadId: string | undefined;
     try {
-      signal.addEventListener("abort", interrupt, { once: true });
-      // Let runTurn register the active turn before exposing its steer function.
-      await Promise.resolve();
-      const active = this.active.get(req.sessionId);
-      if (active) active.steer = async (text) => {
-        if (!threadId || !turnId || finished || signal.aborted) return false;
+      active.steer = async (text) => {
+        const current = turn;
+        if (current?.phase !== "running" || signal.aborted) return false;
+        const { threadId, turnId } = current;
         try {
           await peer.request("turn/steer", { threadId, expectedTurnId: turnId, input: [inputText(text)] });
           return true;
         } catch { return false; }
       };
-      if (signal.aborted) interrupt();
-      return await Promise.race([completion, ...(finished ? [] : [start()])]);
+      let aborted: boolean;
+      try {
+        signal.addEventListener("abort", interrupt, { once: true });
+        if (signal.aborted) interrupt();
+        aborted = await Promise.race([completion, ...(isTerminal() ? [] : [start()])]);
+      } finally {
+        turn = { phase: "terminal" };
+        toolAbort.abort();
+        signal.removeEventListener("abort", interrupt);
+        cancelInterrupt?.();
+        try {
+          await Promise.allSettled(tools.values());
+          await peer.close();
+        } finally {
+          if (lockedThreadId) this.activeThreads.delete(lockedThreadId);
+        }
+      }
+      return result(aborted);
     } catch (err) {
       if (signal.aborted) return result(true);
       if (err instanceof Error && tracker.toolCalls.length) Object.assign(err, { partialToolCalls: tracker.toolCalls });
       throw err;
-    } finally {
-      finished = true;
-      toolAbort.abort();
-      signal.removeEventListener("abort", interrupt);
-      cancelInterrupt?.();
-      try { await peer.close(); } finally {
-        if (lockedThreadId) this.activeThreads.delete(lockedThreadId);
-      }
     }
   }
 

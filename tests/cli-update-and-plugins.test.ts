@@ -18,7 +18,7 @@ import { OodaDaemon } from "../src/daemon.ts";
 import { CURRENT_SCHEMA_VERSION, restoreJournalPath, StateDb } from "../src/store/db.ts";
 import { schema } from "../src/store/schema.ts";
 import { publishDaemonLock } from "../src/core/pid-lock.ts";
-import { systemdUnitName } from "../src/cli/service.ts";
+import { createServiceManager, systemdUnitName } from "../src/cli/service.ts";
 
 const exec = promisify(execFile);
 const repo = path.dirname(import.meta.dirname);
@@ -164,6 +164,9 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   let running = true;
   let rejectVersion: string | undefined;
   let failNext = false;
+  let supervisorHangs = false;
+  let hungProbes = 0;
+  let failedPlugins: string[] = [];
   let afterStart: (() => void) | undefined;
   let afterStop: (() => void) | undefined;
   let wrongRuntime = false;
@@ -181,7 +184,11 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   let reportedPid: number | undefined;
   const server = createServer(async (req, res) => {
     // The interrupted updater runs in a child process; the supervisor survives it.
-    if (req.url === "/fixture-supervisor") { res.end(JSON.stringify(await service.status())); return; }
+    if (req.url === "/fixture-supervisor") {
+      if (supervisorHangs) { hungProbes++; return; }
+      res.end(JSON.stringify(await service.status()));
+      return;
+    }
     if (req.url === "/fixture-start") { await service.start(); res.end("{}"); return; }
     if (req.url === "/fixture-stop") { await service.stop(); res.end("{}"); return; }
     if (!running) { res.destroy(); return; }
@@ -215,7 +222,8 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     }
     if (req.url !== "/status") { res.writeHead(404).end(); return; }
     if (statusTimeouts > 0) { statusTimeouts--; return; }
-    res.end(JSON.stringify({ ok: true, pid: reportedPid ?? pid, version, activeTurns: turn ? [{ sessionKey: "cli:work" }] : [],
+    res.end(JSON.stringify({ ok: true, pid: reportedPid ?? pid, version, failedPlugins,
+      activeTurns: turn ? [{ sessionKey: "cli:work" }] : [],
       activeConversations: legacyConversations, runningChildRuns: legacyConversations ? undefined : children,
       runningCronRuns: cronRuns, pendingIngress,
       runtimePath: omitted === "runtime" ? undefined : wrongRuntime ? path.dirname(runtime) : reportedRuntime ?? fs.realpathSync(runtime),
@@ -223,7 +231,10 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
         .update(fs.readFileSync(path.join(path.dirname(runtime), "ooda.json"))).digest("hex") }));
   });
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
-  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  t.after(() => new Promise<void>((resolve) => {
+    server.close(() => resolve());
+    server.closeAllConnections();
+  }));
   const unitPath = path.join(path.dirname(runtime), "fixture.service");
   fs.writeFileSync(unitPath, "");
   const start = async () => {
@@ -231,6 +242,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     version = json(path.join(runtime, "node_modules", CORE, "package.json")).version;
     if (version === rejectVersion || failNext) version = "wrong-version";
     failNext = false;
+    failedPlugins = [];
     pid++;
     running = true;
     const hook = afterStart;
@@ -271,6 +283,9 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     idle: () => { turn = false; children = 0; cronRuns = 0; legacyConversations = undefined; },
     reject: (target: string | undefined) => { rejectVersion = target; },
     failNextRestart: () => { failNext = true; },
+    hangSupervisor: () => { supervisorHangs = true; },
+    hungProbes: () => hungProbes,
+    failPlugin: () => { failedPlugins = ["candidate-plugin"]; },
     onStart: (hook: () => void) => { afterStart = hook; },
     onStop: (hook: () => void) => { afterStop = hook; },
     mismatch: (field: "runtime" | "config") => { wrongRuntime = field === "runtime"; wrongFingerprint = field === "config"; },
@@ -613,6 +628,13 @@ test("killing the updater before quiesce leaves the original daemon running duri
   await run("service", "install", "--no-start");
   const stateFile = path.join(root, "releases", "state.json");
   await assert.rejects(interruptedUpdater(fixture, "before-quiesce"), { signal: "SIGKILL" });
+  const { unitPath } = JSON.parse((await run("service", "status")).stdout);
+  const journal = fs.readFileSync(stateFile, "utf8");
+  host.pid(2_147_480_000); // A bootout regression must not wait for the test process itself.
+  await assert.rejects(run("--json", "service", "uninstall"), envelope(EXIT.ATTENTION, "UPDATE_RECOVERY_REQUIRED"));
+  host.pid(process.pid);
+  assert.ok(fs.existsSync(unitPath));
+  assert.equal(fs.readFileSync(stateFile, "utf8"), journal);
   assert.equal(json(stateFile).pendingTransaction.previousPid, process.pid);
   if (json(stateFile).pendingTransaction.previousStartId) {
     host.omit("runtime"); // Prove PID + start time suffices when the OS exposes it.
@@ -868,7 +890,7 @@ test("first-hop replacement refuses to abandon state resolved from the old unit'
   await run("service", "install", "--replace", "--no-start");
 });
 
-test("service install --replace rolls back when the new daemon fails health", async (t) => {
+test("service install leaves an unchanged healthy daemon running and rolls back failed replacement", async (t) => {
   const fixture = home(t);
   const { root, socket } = fixture;
   const runtime = path.join(root, "runtime");
@@ -877,6 +899,8 @@ test("service install --replace rolls back when the new daemon fails health", as
   host.pid(2_147_480_000);
   const run = supervisedCli(fixture);
   const { unitPath } = JSON.parse((await run("service", "install", "--no-start")).stdout);
+  await run("service", "install");
+  assert.deepEqual(host.counts(), { stopCount: 0, startCount: 0 });
   const prior = fs.readFileSync(unitPath, "utf8") + "\n";
   fs.writeFileSync(unitPath, prior);
   host.failNextRestart();
@@ -886,6 +910,19 @@ test("service install --replace rolls back when the new daemon fails health", as
   assert.equal((await ipcJson<{ version: string }>(socket, "GET", "/status")).version, "0.0.3");
   fs.writeFileSync(unitPath, prior.replace(fixture.configPath, path.join(root, "other.json")));
   await assert.rejects(run("--json", "reload"), envelope(EXIT.BUSY, "SERVICE_OWNERSHIP_CONFLICT"));
+});
+
+test("a hung supervisor health probe times out and releases the lifecycle lock", { timeout: 5_000 }, async (t) => {
+  const fixture = home(t);
+  const runtime = path.join(fixture.root, "runtime");
+  installed(runtime, "0.0.3");
+  const host = await resident(t, fixture.socket, runtime, "0.0.3");
+  const run = supervisedCli(fixture);
+  await run("service", "install", "--no-start");
+  host.onStart(host.hangSupervisor);
+  await assert.rejects(run("--json", "start"), envelope(EXIT.UNREACHABLE, "HEALTH_TIMEOUT"));
+  assert.ok(host.hungProbes() > 0, "health reached the supervisor ownership probe");
+  await run("config", "set", "runtime.streamIdleTimeoutSec", "12");
 });
 
 test("two config files cannot change the same canonical release home", async (t) => {
@@ -1101,7 +1138,37 @@ test("config-only plugin changes use managed preflight before quiesce; raced wor
   assert.ok(!host.quiesced());
 });
 
-test("a failed stop reopens quiesced admission; candidate health requires identity and supervisor ownership", async (t) => {
+test("an expired quiesce lease vetoes cutover after the supervisor ownership probe", async (t) => {
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.3");
+  const host = await resident(t, socket, runtime, "0.0.3", true);
+  host.idle();
+  const args = [process.execPath, path.join(root, "ooda-service.mjs"), "--config", configPath];
+  let now = 0;
+  const service = createServiceManager({ platform: "darwin", spec: {
+    label: config.service.label, nodePath: args[0], entryPath: args[1], configPath, workingDir: root,
+    logsDir: path.join(root, "logs"), homeDir: root, pathEnv: "", shutdownTimeoutMs: 1_000, uid: 501,
+  }, exec: async (_cmd, [verb]) => {
+    assert.equal(verb, "print", "an expired lease must not dispatch bootout");
+    if (host.quiesced()) now += 30_001; // ownership probe consumed the full lease
+    return { code: 0, stdout: `state = running\npid = 100\narguments = {\n${args.join("\n")}\n}\n`, stderr: "" };
+  } });
+  fs.mkdirSync(path.dirname(service.unitPath()), { recursive: true });
+  fs.writeFileSync(service.unitPath(), service.render());
+  const manager = new Releases(configPath, config, { service, preflight: acceptPreflight,
+    clock: { now: () => now, sleep: async (ms) => { now += ms; } } });
+  const prior = fs.readFileSync(configPath, "utf8");
+  await assert.rejects(manager.changePlugins((raw) => { raw.runtime = { streamIdleTimeoutSec: 12 }; }, {}), {
+    code: "DAEMON_BUSY", message: /Quiesce lease expired/,
+  });
+  assert.equal(host.quiesced(), false);
+  assert.equal(host.isRunning(), true);
+  assert.equal(manager.state().pendingTransaction, undefined);
+  assert.equal(fs.readFileSync(configPath, "utf8"), prior);
+});
+
+test("a failed stop reopens admission; candidate health requires identity, ownership, and clean plugins", async (t) => {
   const { root, configPath, config, socket } = home(t);
   const runtime = path.join(root, "runtime");
   installed(runtime, "0.0.3");
@@ -1114,8 +1181,12 @@ test("a failed stop reopens quiesced admission; candidate health requires identi
   await assert.rejects(broken.restart({}), /supervisor failed to stop/);
   assert.equal(host.quiesced(), false);
   const manager = new Releases(configPath, config, { ...host, installer: fixtureInstaller, preflight: acceptPreflight });
-  for (const field of ["config", "runtime", "pid"] as const) {
-    host.onStart(() => field === "pid" ? host.reportPid(2_147_480_000) : host.omit(field));
+  for (const field of ["config", "runtime", "pid", "plugin"] as const) {
+    host.onStart(() => {
+      if (field === "pid") host.reportPid(2_147_480_000);
+      else if (field === "plugin") host.failPlugin();
+      else host.omit(field);
+    });
     await assert.rejects(manager.stage(() => ({ dependencies: { [CORE]: "0.0.4" } }), {}), {
       code: "UPDATE_ROLLED_BACK", message: /Expected a new OODA 0\.0\.4 daemon/,
     });
