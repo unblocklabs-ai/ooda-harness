@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { realpathSync, watch, type FSWatcher } from "node:fs";
+import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -13,7 +13,9 @@ import { OodaEngine } from "./core/engine.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
+import { validateCronPolicyReferences } from "./cron/read.ts";
 import { createCronTools } from "./cron/tools.ts";
+import { loadIdentities, type IdentitySnapshot } from "./identities.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
@@ -23,6 +25,7 @@ import { SubagentManager } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
+import { ToolPolicyResolver, validateToolPolicyConfig } from "./tool-policy.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 
@@ -79,6 +82,7 @@ export class OodaDaemon {
   private readonly configPath?: string;
   private readonly bootConfig: OodaConfig;
   private configFingerprint: string | null;
+  private identities: IdentitySnapshot;
   private readonly startedAt = Date.now();
   private restartRequired: string[] = [];
   private failedPlugins: string[] = [];
@@ -103,7 +107,7 @@ export class OodaDaemon {
   private started = false;
   private admission: Admission = { kind: "open" };
   private cancelLeaseExpiry?: () => void;
-  private configWatcher?: FSWatcher;
+  private readonly configWatchers = new Map<string, { watcher: FSWatcher; names: Set<string> }>();
   private reloadTimer?: ReturnType<typeof setTimeout>;
   private pendingWatchReload = false;
   private piSpillCleanup?: ReturnType<typeof startPiSpillCleanup>;
@@ -114,6 +118,8 @@ export class OodaDaemon {
     this.configPath = options.configPath;
     this.bootConfig = structuredClone(cfg);
     this.configFingerprint = options.configFingerprint ?? null;
+    validateToolPolicyConfig(cfg);
+    this.identities = loadIdentities(cfg, this.configPath);
     ensureHarnessDirs(cfg);
     this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
@@ -121,7 +127,7 @@ export class OodaDaemon {
     const cliWake = options.localOnly ? options.onCliWake : undefined;
     this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools,
       ({ medium, channelId }) => medium === "cli" ? cliWake !== undefined
-        : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium));
+        : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium), this.policyResolver());
     this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
     this.tools.registerMany(createBuiltinTools(cfg, this.processes, this.pluginSkillDirs));
     const l2 = createEventTools(this.db.dbPath);
@@ -148,9 +154,14 @@ export class OodaDaemon {
         return this.subagents.sweepLedger();
       } },
       getStatus: () => this.status(),
+      toolCatalog: () => this.tools.catalog(),
       invokePluginRpc: (pluginId, method, params, requestSignal) => this.invokePluginRpc(pluginId, method, params, requestSignal),
     });
     this.wireChildObservations();
+  }
+
+  private policyResolver(cfg = this.cfg, identities = this.identities): ToolPolicyResolver {
+    return new ToolPolicyResolver(cfg, identities, () => this.tools.catalog());
   }
 
   startupSummary() {
@@ -181,6 +192,8 @@ export class OodaDaemon {
       runtimePath,
       configPath: this.configPath ?? null,
       configFingerprint: this.configFingerprint,
+      identityFingerprint: this.identities.identityFingerprint,
+      identityFiles: this.identities.identityFiles.length,
       restartRequired: [...this.restartRequired],
       failedPlugins: [...this.failedPlugins],
       plugins: this.loadedPlugins.map((plugin) => ({ ...plugin })),
@@ -299,7 +312,9 @@ export class OodaDaemon {
   private async deliverCron(job: CronJobRecord, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string): Promise<void> {
     const { deliveryMedium: medium, deliveryChannel: channelId } = job;
     if (!medium || !channelId) throw new Error("Cron announcement requires a medium and channel");
-    const target: MediumDeliveryTarget = { channelId, threadId: job.deliveryThreadTs };
+    const creator = job.creatorPrincipal?.principal;
+    const accountId = creator?.medium === medium && creator.channelId === channelId ? creator.accountId : undefined;
+    const target: MediumDeliveryTarget = { channelId, threadId: job.deliveryThreadTs, ...(accountId && { accountId }) };
     const source = turnRunId === undefined ? {} : { runId: turnRunId };
     const intent = {
       operationId: `cron:${run.id}`, sessionId: run.sessionId ?? this.db.ensureSession({
@@ -388,6 +403,11 @@ export class OodaDaemon {
       steerSession: (id, text) => engine.steer(id, text),
       abortSession: (id) => engine.abort(id),
       executeTool: (name, params, call) => engine.executeTool(name, params, call),
+      registerToolGuard: (guard) => {
+        const dispose = tools.registerToolGuard(guard);
+        this.cleanups.push(async () => { dispose(); });
+        return dispose;
+      },
       listTools: (allowedNames) => tools.list(allowedNames).map(({ name, label, description, parameters, outputSchema }) => ({
         name, label, description, parameters: structuredClone(parameters),
         ...(outputSchema && { outputSchema: structuredClone(outputSchema) }),
@@ -396,7 +416,8 @@ export class OodaDaemon {
     };
     return {
       host,
-      registerTool: (tool) => tools.register(tool),
+      registerTool: (tool, provenance) => tools.register(tool, { pluginId: plugin.id,
+        ...(plugin.id === "ooda-mcp" && provenance?.mcpServer && { mcpServer: provenance.mcpServer }) }),
       registerToolResultTransform: (transform) => {
         const dispose = tools.registerResultTransform(transform);
         this.cleanups.push(async () => { dispose(); });
@@ -431,6 +452,8 @@ export class OodaDaemon {
     const { configPath } = this;
     if (!configPath) throw new Error("No config file was configured for this daemon");
     const { config: next, configFingerprint } = loadConfig(configPath, { required: true });
+    const identities = loadIdentities(next, configPath);
+    validateCronPolicyReferences(next, this.db.listCronJobs(true));
     const { bootConfig, cfg } = this;
     const { workspace, stateDir, id, name, timezone } = bootConfig.agent;
     const plugins = cfg.plugins.map((current) => {
@@ -443,7 +466,11 @@ export class OodaDaemon {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
       runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
       service: next.service, update: next.update,
+      identities: next.identities, toolPolicies: next.toolPolicies, toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
+    validateToolPolicyConfig(applied);
+    const candidatePolicy = this.policyResolver(applied, identities);
+    candidatePolicy.validateCatalog();
     const reloaded: string[] = [];
     const failedPlugins: string[] = [];
     for (const [i, plugin] of plugins.entries()) {
@@ -478,10 +505,13 @@ export class OodaDaemon {
       (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section]));
     const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
     Object.assign(cfg, applied);
+    this.identities = identities;
+    this.configFingerprint = configFingerprint;
+    this.engine.updateToolPolicy(this.policyResolver());
+    for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
     this.restartRequired = restartRequired;
     this.failedPlugins = failedPlugins;
-    this.configFingerprint = configFingerprint;
     this.watchConfig();
     return { reloaded, restartRequired: [...restartRequired], failedPlugins: [...failedPlugins] };
   }
@@ -492,19 +522,38 @@ export class OodaDaemon {
       this.closeConfigWatcher();
       return;
     }
-    if (this.configWatcher) return;
-    this.configWatcher = watch(path.dirname(configPath), { persistent: false }, (_event, filename) => {
-      if (filename !== null && filename !== path.basename(configPath)) return;
-      clearTimeout(this.reloadTimer);
-      this.reloadTimer = setTimeout(() => {
-        this.pendingWatchReload = true;
-        this.flushWatchReload();
-      }, this.cfg.config.reloadDebounceMs).unref();
-    });
-    this.configWatcher.on("error", (err) => {
-      this.closeConfigWatcher();
-      console.warn("[config] watcher failed:", err);
-    });
+    const directories = new Map<string, Set<string>>();
+    for (let watched of [configPath, ...this.identities.watchPaths]) {
+      // The optional default identity file and its directory may not exist yet.
+      while (!existsSync(path.dirname(watched))) watched = path.dirname(watched);
+      const dir = path.dirname(watched);
+      const names = directories.get(dir) ?? new Set<string>();
+      names.add(path.basename(watched));
+      directories.set(dir, names);
+    }
+    for (const [dir, entry] of this.configWatchers) {
+      if (!directories.has(dir)) { entry.watcher.close(); this.configWatchers.delete(dir); }
+    }
+    for (const [dir, names] of directories) {
+      const existing = this.configWatchers.get(dir);
+      if (existing) { existing.names = names; continue; }
+      try {
+        const watcher = watch(dir, { persistent: false }, (_event, filename) => {
+          if (filename !== null && !this.configWatchers.get(dir)?.names.has(filename)) return;
+          clearTimeout(this.reloadTimer);
+          this.reloadTimer = setTimeout(() => {
+            this.pendingWatchReload = true;
+            this.flushWatchReload();
+          }, this.cfg.config.reloadDebounceMs).unref();
+        });
+        this.configWatchers.set(dir, { watcher, names });
+        watcher.on("error", (err) => {
+          watcher.close();
+          this.configWatchers.delete(dir);
+          console.warn("[config] watcher failed:", err);
+        });
+      } catch (err) { console.warn("[config] watcher failed:", err); }
+    }
   }
 
   private flushWatchReload(): void {
@@ -518,8 +567,8 @@ export class OodaDaemon {
 
   private closeConfigWatcher(): void {
     clearTimeout(this.reloadTimer);
-    this.configWatcher?.close();
-    this.configWatcher = undefined;
+    for (const { watcher } of this.configWatchers.values()) watcher.close();
+    this.configWatchers.clear();
   }
 
   private async configurePiSpillCleanup(): Promise<void> {
@@ -546,6 +595,7 @@ export class OodaDaemon {
     };
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
+    validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
     this.db.sweepInterruptedOnBoot();
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
@@ -566,6 +616,9 @@ export class OodaDaemon {
       finally { this.stopStartingService = undefined; }
     }
     checkStopping();
+    const policy = this.policyResolver();
+    policy.validateCatalog();
+    for (const warning of policy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (this.options.localOnly) return { apiPort: null, apiSocket: null };
     for (const medium of this.mediums.values()) {
       checkStopping();

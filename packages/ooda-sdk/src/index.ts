@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 4;
+export const OODA_PLUGIN_API_MINOR = 5;
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 
@@ -102,6 +102,15 @@ export interface Principal {
    * and other ingress is external_untrusted. Plugin-supplied ingress tiers are ignored. */
   trustTier?: TrustTier;
   isBot?: boolean;
+  /** Sender's home workspace, not the plugin installation's workspace. */
+  workspaceId?: string;
+  isGuest?: boolean;
+  /** Absent means unverified on external surfaces. */
+  senderVerified?: boolean;
+  /** Resolved by core at execution; ignored on ingress. */
+  personId?: string;
+  /** Resolved by core at execution; ignored on ingress. */
+  groups?: string[];
 }
 
 // ---------------------------------------------------------------------------
@@ -147,6 +156,25 @@ export interface ToolCallContext {
   workspace: string;
   signal?: AbortSignal;
 }
+
+export interface ToolGuardDecision {
+  allow: boolean;
+  reason?: string;
+}
+
+export interface ToolGuardContext {
+  toolName: string;
+  pluginId: string;
+  params: Record<string, unknown>;
+  ctx: ToolCallContext;
+  policyName?: string;
+  guarded: boolean;
+  isOwner: boolean;
+  /** The current user request, when available; never the assembled system prompt. */
+  userPrompt?: string;
+}
+
+export type ToolGuard = (input: ToolGuardContext) => ToolGuardDecision | void | Promise<ToolGuardDecision | void>;
 
 export interface OodaTool {
   name: string;
@@ -428,7 +456,8 @@ export interface OodaRunner {
   /** Current model used when a turn does not select one, if known before dispatch. */
   readonly defaultModel?: string;
   runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult>;
-  steer(sessionId: string, text: string): Promise<boolean>;
+  /** Recheck canDeliver immediately before consuming a queued correction. */
+  steer(sessionId: string, text: string, canDeliver?: () => boolean): Promise<boolean>;
   steerMailbox?(sessionId: string, mailbox: MailboxSteer): boolean | Promise<boolean>;
   abort(sessionId: string): Promise<boolean>;
   dispose(): Promise<void>;
@@ -768,6 +797,9 @@ export interface OodaHostContext {
   /** Subscribe to terminal completion of ephemeral runs (subagents & isolated cron runs) for resource cleanup (SDK 1.1). */
   onEphemeralSessionEnded?(listener: (ev: EphemeralSessionEndedEvent) => void | Promise<void>): () => void;
 
+  /** Register a pre-execution guard. Older hosts may not support this hook. */
+  registerToolGuard?(guard: ToolGuard): () => void;
+
 }
 
 export type OodaHost = OodaHostContext;
@@ -785,7 +817,7 @@ export type ToolResultTransform = (
 
 export interface OodaPluginApi {
   readonly host: OodaHostContext;
-  registerTool(tool: OodaTool): void;
+  registerTool(tool: OodaTool, provenance?: { mcpServer?: string }): void;
   registerToolResultTransform?(transform: ToolResultTransform): () => void;
   registerMedium(medium: OodaMedium): void;
   registerRunner(runner: OodaRunner): void;

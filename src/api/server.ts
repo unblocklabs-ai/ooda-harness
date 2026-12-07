@@ -14,10 +14,12 @@ import type { StateDb } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorResolutionSchema } from "../subagents/tools.ts";
+import type { ToolCatalogEntry } from "../tools/registry.ts";
 import type { OodaConfig, Principal } from "../types.ts";
 
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
+  toolCatalog?(): ToolCatalogEntry[];
   reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
   quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): {
     ok: true; quiesced: true; leaseMs: number; leaseToken: string; stopFence?: { pid: number; token: string };
@@ -225,6 +227,7 @@ export class LocalApiServer {
       const { ok, agent, version, pid, uptimeSec } = status;
       return { ok, agent, version, pid, uptimeSec };
     } },
+    "GET /v1/tools/catalog": { handle: () => ({ tools: this.statusProvider.toolCatalog?.() ?? [] }) },
     "GET /v1/ledger": { handle: ({ url }) => ({
       entries: this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" }),
     }) },
@@ -391,16 +394,25 @@ export class LocalApiServer {
       medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
     } : {
       medium: "api",
+      senderVerified: false,
       userId: body.userId ? String(body.userId) : undefined,
       userName: body.userName ? String(body.userName) : undefined,
       channelId: body.channelId ? String(body.channelId) : undefined,
       threadId: body.threadId ? String(body.threadId) : undefined,
       chatType: "internal",
     };
+    const runner = body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined;
+    const model = body.model ? String(body.model) : undefined;
+    // The private socket attests operator access; a request body's userId and lane do not.
+    if (runner || model) {
+      const operator: Principal = cli ? principal : { medium: "cli", userId: "cli", chatType: "direct" };
+      if (!unix || !this.engine.resolveToolPolicy(operator, "cli").isOwner) {
+        throw new HttpError(403, "Only an owner may override the runner or model");
+      }
+    }
     return this.engine.runTurn({
       sessionKey, lane: cli ? "cli" : "api", prompt: cli ? prompt : prompt.trim(), principal,
-      runner: body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined,
-      model: body.model ? String(body.model) : undefined, thinkingLevel, timeoutSec, signal: abort.signal,
+      runner, model, thinkingLevel, timeoutSec, signal: abort.signal,
     });
   }
 

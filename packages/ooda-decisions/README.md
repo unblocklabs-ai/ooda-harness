@@ -13,6 +13,20 @@
 
 The default endpoint is `https://codex.unblocklabs.ai/v1/decisions` with `liquid/d1.2-ultra`. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
 
+## Pre-tool guard
+
+On hosts with `registerToolGuard`, the plugin grades calls selected by a tool policy's `guard` list. It works with `exposeTools: false`. Unguarded calls and, by default, owner calls make no decision requests. Guarded calls send a redacted argument and user request preview, tool name and surface metadata to the configured decision endpoint. Redaction is best-effort; choose an endpoint authorized to receive those previews.
+
+| `toolGuard` setting | Default |
+| --- | --- |
+| `enabled` | `true` |
+| `bypassOwners` | `true` |
+| `threshold` | `0.7` minimum confidence the action is legitimate |
+| `timeoutMs` | `1500`; `0` disables the guard deadline |
+| `onError` | `"deny"`; set `"allow"` to proceed on endpoint failure |
+| `maxPreviewChars` | `8000` per preview; `0` is unlimited |
+| `redactKeys` | Credential, environment, and binary-data field names; override to tune |
+
 ## Output shield
 
 The plugin registers a result transform on hosts that support it. By default it does **not** send tool output over the network. It saves exact text locally and shows verbatim head/tail excerpts and, for process logs, the first failure blocks that fit. If saving fails, the original result is returned.

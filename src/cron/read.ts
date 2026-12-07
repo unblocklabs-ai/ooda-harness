@@ -1,11 +1,55 @@
 import fs from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
-import { openReadOnly, sqlLimit, textOrNull, type Row } from "../store/records.ts";
-import type { CronJob, CronJobRecord, CronRunRecord } from "../types.ts";
+import { inspectReadOnly, openReadOnly, sqlLimit, textOrNull, type Row } from "../store/records.ts";
+import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
+import type { CronJob, CronJobRecord, CronRunRecord, OodaConfig } from "../types.ts";
 
 export const HEARTBEAT_CRON_ID = "builtin:heartbeat";
 export type CronJobInstance = CronJobRecord & { readonly instanceId: string };
 export type CronRunScope = string | readonly (string | Pick<CronJobInstance, "id" | "instanceId">)[];
+
+export function cronPolicyInput(job: Pick<CronJob, "payloadKind" | "policyName" | "creatorPrincipal">) {
+  const lane = job.payloadKind === "heartbeat" ? "heartbeat" : "cron";
+  const creator = job.creatorPrincipal;
+  const authority: ToolAuthority = {
+    principal: creator?.principal ?? { medium: lane, chatType: "internal" },
+    lane: job.policyName === undefined ? creator?.lane ?? lane : lane,
+    policyName: job.policyName ?? creator?.policyName,
+  };
+  const constraints = [...creator?.constraints ?? []];
+  if (job.policyName !== undefined && creator && !(creator.lane === "cli" && creator.principal.medium === "cli")) {
+    // A named policy narrows creator authority; only local operator adoption stands on its own.
+    const { constraints: _inherited, ...source } = creator;
+    constraints.push(source);
+  }
+  return { authority, constraints };
+}
+
+export function validateCronPolicyReferences(cfg: OodaConfig, jobs: CronJob[]): void {
+  for (const job of jobs) {
+    if (job.policyName !== undefined) requireToolPolicy(cfg, job.policyName, `cron job ${job.id}`);
+    if (job.creatorPrincipal?.policyName !== undefined) requireToolPolicy(cfg, job.creatorPrincipal.policyName, `cron job ${job.id} creator`);
+    for (const constraint of job.creatorPrincipal?.constraints ?? []) {
+      if (constraint.policyName !== undefined) requireToolPolicy(cfg, constraint.policyName, `cron job ${job.id} creator constraint`);
+    }
+  }
+}
+
+export function capCronPolicy(job: CronJob, grant: EffectiveToolPolicy, strict: boolean): EffectiveToolPolicy {
+  // Legacy jobs carry no trustworthy authorization once a policy is enabled.
+  const toolCap = job.toolCap ?? (strict && job.policyName === undefined ? [] : undefined);
+  const allowed = toolCap === undefined ? grant.allowed : new Set(toolCap.filter((name) => grant.allowed.has(name)));
+  return { ...grant, allowed, guarded: new Set([...grant.guarded, ...job.guardTools ?? []].filter((name) => allowed.has(name))) };
+}
+
+export function readCronAuthority(row: Row): Pick<CronJob, "policyName" | "toolCap" | "guardTools" | "creatorPrincipal"> {
+  return {
+    ...(typeof row.policy_name === "string" && { policyName: row.policy_name }),
+    ...(typeof row.tool_cap_json === "string" && { toolCap: JSON.parse(row.tool_cap_json) }),
+    ...(typeof row.guard_tools_json === "string" && { guardTools: JSON.parse(row.guard_tools_json) }),
+    ...(typeof row.creator_principal_json === "string" && { creatorPrincipal: JSON.parse(row.creator_principal_json) }),
+  };
+}
 
 export function queryCronRuns(db: DatabaseSync, scope?: CronRunScope, limit = 50): CronRunRecord[] {
   const runColumns = db.prepare("PRAGMA table_info(cron_runs)").all();
@@ -41,18 +85,20 @@ export function readCronRuns(file: string, jobId: string | undefined, limit: num
 }
 
 // Offline readers do not open StateDb, which owns schema migration.
-export function readCronJobs(file: string): CronJob[] {
+export function readCronJobs(file: string, { inspect = false } = {}): CronJob[] {
   if (!fs.existsSync(file)) return [];
+  const read = (db: DatabaseSync) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cron_jobs'").get()
+    ? db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all().map(readCronJob) : [];
+  if (inspect) return inspectReadOnly(file, read);
   const db = openReadOnly(file);
-  try {
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cron_jobs'").get()) return [];
-    return db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all().map(readCronJob);
-  } finally { db.close(); }
+  try { return read(db); }
+  finally { db.close(); }
 }
 
 function readCronJob(row: Row): CronJob {
   const numberOrNull = (key: string) => row[key] == null ? null : Number(row[key]);
   return {
+    ...readCronAuthority(row),
     id: String(row.id), name: String(row.name), enabled: Number(row.enabled) === 1,
     scheduleKind: row.schedule_kind as CronJob["scheduleKind"], scheduleExpr: String(row.schedule_expr),
     timezone: String(row.timezone), payloadKind: row.payload_kind as CronJob["payloadKind"], payloadText: String(row.payload_text),

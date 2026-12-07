@@ -28,6 +28,7 @@ export const outboundIntentIndexes = `
 
 // Additive v1 DDL stays outside the baseline used to inspect older snapshots.
 export const cronOwnershipColumns = { cron_jobs: "instance_id", cron_runs: "job_instance_id" } as const;
+export const cronAuthorityColumns = ["policy_name", "tool_cap_json", "guard_tools_json", "creator_principal_json"] as const;
 export const cronOwnershipIndexes = `CREATE INDEX IF NOT EXISTS idx_cron_runs_job_instance
   ON cron_runs(job_id, job_instance_id, started_at DESC)`;
 

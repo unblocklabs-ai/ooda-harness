@@ -72,9 +72,14 @@ async function triggerExec(args: Extract<TriggerMessage, { id: number }>["args"]
   }
 }
 
+type TriggerCommand = Awaited<ReturnType<typeof triggerExec>>;
+type TriggerCommandResult = { result: TriggerCommand } | { error: unknown };
+type DispatchTriggerExec = (params: Record<string, unknown>, signal: AbortSignal,
+  execute: () => Promise<TriggerCommandResult>) => Promise<TriggerCommandResult>;
+
 export async function runTrigger(
   script: string, trigger: { state: Record<string, unknown>; jobId: string; now: number },
-  workspace: string, timeoutSec: number, shutdown: AbortSignal, killGraceMs: number,
+  workspace: string, timeoutSec: number, shutdown: AbortSignal, killGraceMs: number, dispatchExec?: DispatchTriggerExec,
 ): Promise<TriggerResult> {
   shutdown.throwIfAborted();
   const scope = new AbortController();
@@ -94,10 +99,13 @@ export async function runTrigger(
         else if ("error" in message) reject(new Error(message.error));
         else {
           const { id, args } = message;
-          const task = triggerExec(args, workspace, timer.signal, killGraceMs).then(
-            (result) => { if (!timer.signal.aborted) running.postMessage({ id, result }); },
-            (err: unknown) => { if (!timer.signal.aborted) running.postMessage({ id, error: errorMessage(err) }); },
-          );
+          const execute = () => triggerExec(args, workspace, timer.signal, killGraceMs)
+            .then((result) => ({ result }), (error: unknown) => ({ error }));
+          const task = (dispatchExec ? dispatchExec({ command: args?.command, cwd: args?.cwd, timeoutSeconds: args?.timeoutSeconds },
+            timer.signal, execute) : execute()).then((outcome) => {
+            if (!timer.signal.aborted) running.postMessage("result" in outcome
+              ? { id, result: outcome.result } : { id, error: errorMessage(outcome.error) });
+          });
           commands.add(task);
           void task.then(() => commands.delete(task), reject);
         }

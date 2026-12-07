@@ -6,6 +6,14 @@ import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, to
 import { orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 
+const names = {
+  spawn: "spawn_orchestrator", status: "orchestrator_status", message: "message_orchestrator",
+  terminate: "terminate_orchestrator", resolve: "resolve_orchestrator", progress: "report_progress",
+  worker: "sessions_spawn", subagents: "subagents", sessions: "sessions_list", history: "sessions_history",
+  send: "sessions_send", search: "sessions_search", sessionStatus: "session_status",
+} as const;
+export const subagentToolNames = Object.values(names);
+
 function tool<T extends TObject>(
   name: string, description: string, parameters: T,
   execute: (params: Static<T>, ctx: ToolCallContext, raw: Record<string, unknown>) => Promise<ToolExecutionResult> | ToolExecutionResult,
@@ -75,7 +83,7 @@ export function createSubagentAndSessionTools(
   }
 
   return [
-    tool("spawn_orchestrator", "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context) or during an internal wake.", Type.Object({
+    tool(names.spawn, "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context) or during an internal wake.", Type.Object({
       fork: Type.Optional(Type.Boolean({ default: true })),
       focus: Type.Optional(text), objective: Type.Optional(text), context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
@@ -90,7 +98,7 @@ export function createSubagentAndSessionTools(
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
-    tool("orchestrator_status", "Inspect your orchestrators and their active workers.", Type.Object({
+    tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({
       runId: Type.Optional(text),
     }), ({ runId }, ctx) => result({ orchestrators: subagents.getStatus(ctx.sessionId, runId) }), Type.Object({
       orchestrators: Type.Array(Type.Object({
@@ -98,36 +106,37 @@ export function createSubagentAndSessionTools(
         workers: Type.Array(childSummary),
       })),
     })),
-    tool("message_orchestrator", "Accept a correction or follow-up into the orchestrator mailbox. Queued does not mean the model has read it.", Type.Object({
+    tool(names.message, "Accept a correction or follow-up into the orchestrator mailbox. Queued does not mean the model has read it.", Type.Object({
       runId: text, message: text,
-    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true)), Type.Object(delivery)),
-    tool("terminate_orchestrator", "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
+    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true, ctx)), Type.Object(delivery)),
+    tool(names.terminate, "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
       runId: text, reason: Type.Optional(text),
     }), ({ runId, reason }, ctx) => result({
-      terminated: true, killedCount: subagents.terminate(ctx.sessionId, runId, reason),
+      terminated: true, killedCount: subagents.terminate(ctx.sessionId, runId, reason, ctx),
     }), Type.Object({ terminated: Type.Literal(true), killedCount: count })),
-    tool("resolve_orchestrator", "Clear one of your orchestrators from the unresolved ledger without stopping or restarting it.", Type.Object({
+    tool(names.resolve, "Clear one of your orchestrators from the unresolved ledger without stopping or restarting it.", Type.Object({
       runId: text, resolution: Type.Optional(orchestratorResolutionSchema), note: Type.Optional(Type.String()),
-    }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note)),
+    }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note, ctx)),
     Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText })),
-    tool("report_progress", "Update live progress without waking your parent.", Type.Object({
+    tool(names.progress, "Update live progress without waking your parent.", Type.Object({
       phase: text, summary: text,
     }), ({ phase, summary }, ctx) => {
       if (ctx.lane !== "subagent") return fail("report_progress is only available in a subagent turn");
       subagents.reportProgress(ctx.sessionId, phase, summary);
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })),
-    tool("sessions_spawn", "Start an isolated background agent.", Type.Object({
+    tool(names.worker, "Start an isolated background agent.", Type.Object({
       task: Type.String(), label: Type.Optional(text), model: Type.Optional(text),
-      backend: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
+      backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
       const { runId, childSessionId, status } = subagents.spawn({
-        ...params, fork: false, parentSessionId: ctx.sessionId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
+        ...params, backend: params.backend ?? params.runner, fork: false, parentSessionId: ctx.sessionId,
+        parentRunId: ctx.runId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
-    tool("subagents", "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Completion, steering, or cancellation wakes you. Omit runIds to wait for all active children. Steer accepts messages into a mailbox; queued does not mean read.", Type.Object({
+    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Completion, steering, or cancellation wakes you. Omit runIds to wait for all active children. Steer accepts messages into a mailbox; queued does not mean read.", Type.Object({
       action: Type.Union([Type.Literal("list"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("steer"), Type.Literal("kill")]),
       runId: Type.Optional(text), text: Type.Optional(text),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
@@ -152,14 +161,14 @@ export function createSubagentAndSessionTools(
       if (!runId) return fail("runId is required");
       if (action === "steer") {
         if (!text?.trim()) return fail("Steering requires nonempty text");
-        const receipt = await subagents.message(runId, text, ctx.sessionId);
+        const receipt = await subagents.message(runId, text, ctx.sessionId, false, ctx);
         return result({ steered: receipt.delivered, ...receipt });
       }
       const child = subagents.get(runId);
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
       switch (action) {
         case "status": return result({ child });
-        case "kill": return subagents.kill(runId) ? result({ killed: true }) : fail("Child is not running");
+        case "kill": return subagents.kill(runId, ctx) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({
       child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childRecord)),
@@ -170,26 +179,28 @@ export function createSubagentAndSessionTools(
       parentMessages: Type.Optional(Type.Array(text)),
       completed: Type.Optional(Type.Array(childSummary)), stillRunning: Type.Optional(Type.Array(childSummary)),
     })),
-    tool("sessions_list", "List recent sessions and whether a turn is active.", Type.Object({
+    tool(names.sessions, "List recent sessions and whether a turn is active.", Type.Object({
       channel: Type.Optional(text), limit,
     }), ({ channel, limit }) => result({
       sessions: db.listSessions({ limit, medium: channel }).map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })),
     })),
-    tool("sessions_history", "Read recent canonical events on the active session branch.", Type.Object({
+    tool(names.history, "Read recent canonical events on the active session branch.", Type.Object({
       ...targetFields, limit,
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
+      subagents.assertSessionAccess(ctx, session);
       const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? cfg.subagents.historyDefaultLimit ?? 50 })?.events ?? [];
       return result({ sessionId: session.sessionId, entries: events });
     }),
-    tool("sessions_send", "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
+    tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
       mode: Type.Optional(Type.Union([Type.Literal("prompt"), Type.Literal("steer")])),
     }), async (params, ctx) => {
       if (!params.sessionId && !params.sessionKey) return fail("sessionId or sessionKey is required");
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
+      subagents.assertSessionAccess(ctx, session);
       const prompt = params.text ?? params.message;
       if (!prompt?.trim()) return fail("text is required");
       if (session.status === "archived") return fail("Target session is archived");
@@ -203,25 +214,26 @@ export function createSubagentAndSessionTools(
         }
       }
       if (params.mode === "steer") {
-        return await engine.steer(session.sessionId, prompt)
+        const canDeliver = subagents.assertSessionControl(ctx, session.sessionId, "sessions_send");
+        return await engine.steer(session.sessionId, prompt, undefined, canDeliver)
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
       // Never hold the calling turn open while the target's keyed queue drains.
-      void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.parentTurnOptions(session.sessionId),
+      void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
         principal: ctx.principal }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
       return result({ sessionId: session.sessionId, status: "queued" });
     }),
-    tool("sessions_search", "Search session metadata and active transcript text.", Type.Object({
+    tool(names.search, "Search session metadata and active transcript text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,
     }), async ({ query, channel, limit = 20 }) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return fail("query is required");
       return result({ results: db.searchSessions(needle, channel, limit) });
     }),
-    tool("session_status", "Inspect a session's backend, model, active state, and child count.", Type.Object(targetFields),
+    tool(names.sessionStatus, "Inspect a session's backend, model, active state, and child count.", Type.Object(targetFields),
       async (params, ctx) => {
         const session = target(params, ctx);
         if (!session) return fail("Session not found");

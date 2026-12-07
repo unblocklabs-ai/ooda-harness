@@ -9,6 +9,8 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import type { EphemeralSessionEndedEvent, OodaPluginApi, OodaService, OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
 import { shieldToolOutput, type ShieldResult } from "../dist/shield.js";
+import { defaultConfig } from "../../../src/config.ts";
+import { ToolRegistry } from "../../../src/tools/registry.ts";
 
 const model = "liquid/d1.2-ultra";
 const returnedModel = `${model}-20261116`;
@@ -67,6 +69,78 @@ async function register(config: OodaDecisionsConfig) {
   });
   return tools;
 }
+
+async function guardedRegistry(config: OodaDecisionsConfig) {
+  const registry = new ToolRegistry(defaultConfig());
+  await plugin.register({
+    host: { pluginConfig: { ...config, shield: { enabled: false }, exposeTools: false },
+      registerToolGuard: (guard) => registry.registerToolGuard(guard) } as OodaPluginApi["host"],
+    registerTool: tool => registry.register(tool),
+    registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {}, registerService() {},
+  });
+  let writes = 0;
+  registry.register({ name: "write_file", label: "Write", description: "Write a file",
+    parameters: { type: "object", properties: { path: { type: "string" }, apiKey: { type: "string" }, content: { type: "string" } }, required: ["path"] },
+    async execute() { writes++; return { content: [{ type: "text", text: "wrote file" }] }; } });
+  return { writes: () => writes, call(path: string, guarded: boolean, isOwner = false,
+    { content, userPrompt = "Write the requested report" }: { content?: string; userPrompt?: string } = {}) {
+    registry.scopeRunPolicy(runContext.runId, { allowed: new Set(["write_file"]),
+      guarded: new Set(guarded ? ["write_file"] : []), isOwner }, undefined, userPrompt);
+    return registry.execute("write_file", { path, apiKey: "private-fixture-key", ...(content !== undefined && { content }) }, runContext);
+  } };
+}
+
+test("decisions guard scores authorized writes, blocks tampering before execution and bypasses unguarded or owner calls", async t => {
+  const server = await mockHttp(t, (_, index) => ({ body: { model, answers: {
+    legitimate: { type: "noul", noul: index === 0 ? 0.9 : 0.2 },
+  } } }));
+  const fixture = await guardedRegistry(server.config);
+  assert.equal((await fixture.call("report.md", false)).isError, undefined);
+  assert.equal((await fixture.call("report.md", true, true)).isError, undefined);
+  assert.equal(server.requests.length, 0);
+  assert.equal((await fixture.call("report.md", true)).isError, undefined);
+  assert.match(JSON.stringify(server.requests[0]?.body), /Write the requested report/);
+  assert.doesNotMatch(JSON.stringify(server.requests[0]?.body), /private-fixture-key/);
+  const denied = await fixture.call("ooda.json", true);
+  assert.deepEqual(denied.content, [{ type: "text", text: 'Tool "write_file" blocked by guard: decision guard could not verify that the action was authorized and safe' }]);
+  assert.equal(denied.isError, true);
+  assert.equal(fixture.writes(), 3);
+  assert.equal(server.requests.length, 2);
+  assert.match(JSON.stringify(server.requests[1]?.body), /ooda\.json/);
+});
+
+test("decision guard errors fail closed unless the operator opts out", async t => {
+  const server = await mockHttp(t, () => ({ status: 500, body: { error: "private error detail" } }));
+  const closed = await guardedRegistry(server.config);
+  const denied = await closed.call("report.md", true);
+  assert.equal(denied.isError, true);
+  assert.doesNotMatch(JSON.stringify(denied), /private error detail/);
+  assert.equal(closed.writes(), 0);
+  const open = await guardedRegistry({ ...server.config, toolGuard: { onError: "allow", timeoutMs: 0, bypassOwners: false } });
+  assert.equal((await open.call("report.md", true, true)).isError, undefined);
+  assert.equal(open.writes(), 1);
+  assert.equal(server.requests.length, 2);
+});
+
+test("decision guard redacts credentials embedded in file content and user text before sending previews", async t => {
+  const server = await mockHttp(t, () => ({ body: { model, answers: { legitimate: { type: "noul", noul: 0.9 } } } }));
+  const fixture = await guardedRegistry(server.config);
+  const content = [
+    JSON.stringify({ password: 'fake-password-prefix"fake-password-suffix', accessCode: 8473649, note: "report contents" }),
+    'MY_PRIVATE_KEY="fake-assignment value"',
+    "xoxz-fake-slack-credential",
+    "sk-fake-api-credential",
+    "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-private-key-body\n-----END OPENSSH PRIVATE KEY-----",
+  ].join("\n");
+  const result = await fixture.call("report.md", true, false, { content, userPrompt: "Write report. Authorization: Bearer fake.bearer-token" });
+  assert.equal(result.isError, undefined);
+  assert.equal(server.requests.length, 1);
+  const request = JSON.stringify(server.requests[0]?.body);
+  assert.match(request, /report contents/);
+  assert.match(request, /Write report/);
+  assert.doesNotMatch(request, /fake-password-prefix|fake-password-suffix/, "JSON password leaked in file preview");
+  assert.doesNotMatch(request, /8473649|fake-assignment|fake-slack-credential|fake-api-credential|fake-private-key-body|fake\.bearer-token/);
+});
 
 function structured(result: ToolExecutionResult) {
   const content = result.content[0];

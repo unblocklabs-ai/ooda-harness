@@ -8,6 +8,8 @@ import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
+import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
+import { validateToolPolicyConfig } from "./tool-policy.ts";
 
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
 type ConfigPreset = typeof configPresets[number];
@@ -350,11 +352,17 @@ const subagentProfileSchema = Type.Object({
   runner: Type.Optional(nonempty), provider: Type.Optional(nonempty), model: Type.Optional(nonempty),
   thinkingLevel: Type.Optional(thinkingLevelSchema), codemode: Type.Optional(Type.Partial(codemodeSchema)),
   toolsAllow: Type.Optional(strings), toolsDeny: Type.Optional(strings),
+  toolsGuard: Type.Optional(strings), toolPolicy: Type.Optional(nonempty),
   timeoutSec: Type.Optional(seconds), systemPrompt: Type.Optional(Type.String()),
   bootstrapFiles: Type.Optional(Type.Array(profileBootstrapFileSchema)),
   directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 const reloadableSchemas = {
+  identities: Type.Optional(Type.Object({ files: Type.Optional(Type.Array(nonempty, { maxItems: 2 })), owner: Type.Optional(strings) }, { additionalProperties: false })),
+  toolPolicies: Type.Optional(Type.Record(nonempty, Type.Object({ allow: strings, deny: Type.Optional(strings),
+    guard: Type.Optional(strings), allowUnenforcedRunners: Type.Optional(Type.Boolean()) }, { additionalProperties: false }))),
+  toolAccess: Type.Optional(Type.Array(Type.Object({ who: Type.Optional(strings), where: Type.Optional(strings), policy: nonempty }, { additionalProperties: false }))),
+  surfaceCeilings: Type.Optional(Type.Array(Type.Object({ where: strings, policy: nonempty }, { additionalProperties: false }))),
   config: Type.Object({
     hotReload: Type.Boolean(),
     reloadDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
@@ -426,13 +434,13 @@ const reloadableSchemas = {
     admin: strings,
   }),
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
-    port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String() }),
+    port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String(), policyName: Type.Optional(nonempty) }),
   service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt }),
   update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
-    triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt,
+    triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, policyName: Type.Optional(nonempty),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
-      targetChannel: nullableString, targetMedium: nullableString }) }),
+      targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty) }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
     defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt, statusPreviewChars: nonnegativeInt,
@@ -610,7 +618,9 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   applyEnv(cfg);
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
-    if (!Check(schema, cfg[section as keyof typeof reloadableSchemas])) throw new Error(`Invalid ooda config section: ${section}`);
+    const value = cfg[section as keyof typeof reloadableSchemas];
+    if (value === undefined && Type.IsOptional(schema)) continue;
+    if (!Check(schema, value)) throw new Error(`Invalid ooda config section: ${section}`);
   }
   for (const [index, { match }] of (cfg.prompt.modelStyles ?? []).entries()) {
     try {
@@ -622,6 +632,8 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   if (!["127.0.0.1", "::1", "localhost"].includes(cfg.api.host)) throw new Error("API host must be loopback");
   cfg.api.token = cfg.api.token.trim();
   if (new Set(cfg.plugins.map(({ id }) => id)).size !== cfg.plugins.length) throw new Error("Duplicate plugin id");
+  for (const handle of cfg.identities?.owner ?? []) normalizeIdentityHandle(handle);
+  validateToolPolicyConfig(cfg);
   for (const { path: file } of cfg.agent.bootstrapFiles) {
     if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
       throw new Error("agent.bootstrapFiles paths must be relative to the workspace");
@@ -641,6 +653,7 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   cfg.agent.workspace = resolvePath(cfg.agent.workspace);
   cfg.agent.stateDir = resolvePath(cfg.agent.stateDir);
   cfg.agent.skillsDirs = cfg.agent.skillsDirs.map(resolvePath);
+  if (cfg.identities?.files) cfg.identities.files = cfg.identities.files.map(resolvePath);
   if (cfg.api.socketPath) {
     cfg.api.socketPath = resolvePath(cfg.api.socketPath);
   }
@@ -672,40 +685,64 @@ export function isSharedAudience(chatType?: Principal["chatType"]): boolean {
   return chatType === "channel" || chatType === "group";
 }
 
-export function matchesPrincipalList(list: string[], principal: Principal): boolean {
+export function matchesPrincipalList(list: string[], principal: Principal,
+  { kind = "deny", requireVerified = false }: { kind?: "deny" | "legacy" | "identity" | "surface"; requireVerified?: boolean } = {},
+): boolean {
   if (!list || list.length === 0) return false;
+  const canMatchIdentity = kind === "deny" || canMatchGrant(principal, requireVerified);
+  if (kind === "legacy" && !canMatchIdentity) return false;
   for (const entry of list) {
     const rule = entry.trim();
     if (!rule) continue;
     if (rule === "*") return true;
-    if (rule === `${principal.medium}:*`) return true;
-    if (principal.userId && (rule === principal.userId || rule === `${principal.medium}:user:${principal.userId}`)) {
+    if (rule.startsWith("person:")) {
+      if (principal.senderVerified === true && principal.personId === rule.slice(7)) return true;
+      continue;
+    }
+    if (rule.startsWith("group:")) {
+      if (principal.senderVerified === true && principal.groups?.includes(rule.slice(6))) return true;
+      continue;
+    }
+    if (matchesPrincipalHandle(rule, principal, kind === "deny")) return true;
+    if (rule === `${principal.medium}:*` && (kind === "surface" || canMatchIdentity)) return true;
+    if (kind !== "surface" && canMatchIdentity && principal.userId && (rule === principal.userId || rule === `${principal.medium}:user:${principal.userId}`)) {
       return true;
     }
     if (
-      principal.channelId &&
+      kind !== "identity" && (kind === "surface" || canMatchIdentity) && principal.channelId &&
       (rule === principal.channelId ||
         rule === `${principal.medium}:channel:${principal.channelId}` ||
         rule === `${principal.medium}:channel:*`)
     ) {
       return true;
     }
-    if (principal.chatType === "direct" && rule === `${principal.medium}:dm:*`) {
+    if (kind !== "identity" && (kind === "surface" || canMatchIdentity) && principal.chatType === "direct" && rule === `${principal.medium}:dm:*`) {
       return true;
     }
   }
   return false;
 }
 
+function canMatchGrant(principal: Principal, requireVerified: boolean): boolean {
+  return principal.senderVerified === true ||
+    (principal.senderVerified !== false && (!requireVerified || internalIdentityMedia.has(principal.medium)));
+}
+
 function hasPermission(cfg: OodaConfig, principal: Principal, grant: string[] = []): boolean {
-  const { deny, admin } = cfg.permissions;
-  return !matchesPrincipalList(deny, principal) && (
-    matchesPrincipalList(admin, principal) || matchesPrincipalList(grant, principal)
-  );
+  return !matchesPrincipalList(cfg.permissions.deny, principal) &&
+    (isAdminPrincipal(cfg, principal) || matchesPrincipalList(grant, principal, { kind: "legacy", requireVerified: identityGrantsEnabled(cfg) }));
 }
 
 export function isAdminPrincipal(cfg: OodaConfig, principal: Principal): boolean {
-  return hasPermission(cfg, principal);
+  if (matchesPrincipalList(cfg.permissions.deny, principal)) return false;
+  const requireVerified = identityGrantsEnabled(cfg);
+  if (requireVerified && principal.medium === "cli") return true;
+  if (cfg.identities?.owner?.length && principal.senderVerified === true && principal.personId === "_owner") return true;
+  return matchesPrincipalList(cfg.permissions.admin, principal, { kind: "legacy", requireVerified });
+}
+
+function identityGrantsEnabled(cfg: OodaConfig): boolean {
+  return cfg.identities !== undefined || cfg.toolAccess !== undefined || cfg.surfaceCeilings !== undefined;
 }
 
 export function canManageCron(cfg: OodaConfig, principal: Principal): boolean {

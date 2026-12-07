@@ -125,6 +125,24 @@ that database before starting `0.0.3` and migrating it.
   scheduler settings, or listeners require a restart. Plugin options reload only
   when the plugin provides a reload handler.
 
+## Identity and tool access
+
+Tool access is opt-in. With `toolAccess` absent, turns keep their legacy tool access unless assigned an explicit cap or surface ceiling. With it present, the first matching `who`/`where` rule wins; unmatched external turns get no tools. The local Unix-socket CLI is the operator. API, child, heartbeat and cron turns use their own assignments or inherited caps, not the external catch-all.
+
+Set `api.policyName` to assign tools to API turns. It defaults to `full` without `toolAccess` and `none` with it. Runner and model overrides require Unix-socket operator access.
+
+```json
+{
+  "identities": { "owner": ["slack:T_TEAM:U_OWNER"] },
+  "toolPolicies": { "external": { "allow": ["events_search", "write_file"], "guard": ["write_file"] } },
+  "toolAccess": [{ "who": ["group:owner"], "policy": "full" }, { "who": ["*"], "policy": "external" }]
+}
+```
+
+`identities.files` lists version-1 JSON layers relative to `ooda.json` or by absolute path. Explicit layers must exist, belong to the daemon UID, and not be writable by group or other users (`0600` recommended). Only verified sender handles resolve to people or groups. Reload rejects invalid revisions; active and durable child/cron caps can narrow without gaining tools.
+
+Use `ooda identity list`, `ooda identity resolve <handle> [--unverified]`, `ooda tools --handle <handle>` and `ooda doctor` to check access. Guards call registered pre-tool hooks, such as the optional OODA Decisions plugin. Granting `process`, `write_file`, or `edit_file` may confer daemon-level host access even when guarded. Restrictions on tools do not limit automatic memory recall or narrow the data visible through allowed read tools.
+
 ## Cron
 
 `ooda cron test <id> [--persist-state] [--sample-text <text>]` runs the trigger only
@@ -133,6 +151,7 @@ written, including their `exec` calls. The payload never runs, no announcement i
 sent, and trigger state is written only with `--persist-state`. Use a running
 daemon for plugin destination resolution. `--thinking <level|null>` on `cron add`
 or `cron update` overrides the runtime reasoning level for that job; `null` inherits it.
+Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
 ## Plugins
 

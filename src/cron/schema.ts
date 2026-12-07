@@ -33,6 +33,7 @@ export const cronJobFields = Type.Partial(Type.Object({
   deliveryThreadTs: nullableText,
   runner: nullableText,
   model: nullableText,
+  policyName: Type.Union([text, Type.Null()], { description: "Owner-assigned tool policy. Null removes an explicit assignment." }),
   thinking: Type.Union([thinkingLevelSchema, Type.Null()]),
 }, { additionalProperties: false }));
 
@@ -67,6 +68,6 @@ export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobIn
   return sessionTarget === "main" ? `cron:${id}:${instanceId}:main` : sessionTarget;
 }
 
-export function serializeCronJob({ instanceId: _instanceId, ...job }: CronJob & { instanceId?: string }) {
+export function serializeCronJob({ instanceId: _instanceId, creatorPrincipal: _creatorPrincipal, ...job }: CronJob & { instanceId?: string }) {
   return { ...job, deliveryThreadId: job.deliveryThreadTs };
 }

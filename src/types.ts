@@ -1,4 +1,6 @@
 import type { ChildRunInfo, ContextStrategy, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ToolAuthority } from "./tool-policy.ts";
+import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
@@ -30,6 +32,8 @@ export interface SubagentProfileConfig {
   codemode?: Partial<CodemodeConfig>;
   toolsAllow?: string[];
   toolsDeny?: string[];
+  toolsGuard?: string[];
+  toolPolicy?: string;
   timeoutSec?: number; // 0 = unlimited
   systemPrompt?: string;
   bootstrapFiles?: ProfileBootstrapFile[];
@@ -53,6 +57,17 @@ export interface ChildRunTelemetry {
   wakeOnComplete?: boolean;
   turnRunId?: string;
   unconsumedParentMessages?: string[];
+  unconsumedParentMessageAuthors?: (ControlAuthoritySnapshot | null)[];
+  toolCap?: string[];
+  guardTools?: string[];
+  policyName?: string;
+  spawnerPrincipal?: Principal & { isOwner: boolean };
+  spawnerLane?: TurnLane;
+  assignedPolicyName?: string;
+  toolConstraints?: ToolAuthority[];
+  parentToolCap?: string[];
+  parentGuardTools?: string[];
+  parentToolConstraints?: ToolAuthority[];
 }
 
 export const orchestratorResolutions = ["resolved", "dismissed", "retried"] as const;
@@ -122,11 +137,13 @@ export interface PermissionsConfig {
 
 export interface CronConfig {
   enabled: boolean;
+  policyName?: string;
   pollIntervalMs: number;
   triggerTimeoutSec: number; // 0 = unlimited
   commandMaxOutputChars: number; // 0 = unlimited
   heartbeat: {
     enabled: boolean;
+    policyName?: string;
     everySec: number;
     file: string;
     targetChannel: string | null;
@@ -171,9 +188,27 @@ export interface ApiConfig {
   port: number;
   socketPath: string | null;
   token: string;
+  policyName?: string;
+}
+
+export interface ToolPolicyConfig {
+  allow: string[];
+  deny?: string[];
+  guard?: string[];
+  allowUnenforcedRunners?: boolean;
+}
+
+export interface ToolAccessRule {
+  who?: string[];
+  where?: string[];
+  policy: string;
 }
 
 export interface OodaConfig {
+  identities?: { files?: string[]; owner?: string[] };
+  toolPolicies?: Record<string, ToolPolicyConfig>;
+  toolAccess?: ToolAccessRule[];
+  surfaceCeilings?: Array<{ where: string[]; policy: string }>;
   config: {
     hotReload: boolean;
     reloadDebounceMs: number;
@@ -288,6 +323,11 @@ export interface CronJobRecord extends CronJobSpec {
   thinking: ThinkingLevel | null;
   createdBy: string | null;
   ownerPluginId: string | null;
+  /** Opt-in authority, bound to this job's incarnation. An empty cap is not legacy. */
+  policyName?: string;
+  toolCap?: string[];
+  guardTools?: string[];
+  creatorPrincipal?: ToolAuthority & { constraints?: ToolAuthority[] };
   createdAt: number;
   updatedAt: number;
   lastRunAt: number | null;

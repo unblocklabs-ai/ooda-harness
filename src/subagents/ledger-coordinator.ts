@@ -3,6 +3,7 @@ import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import type { StateDb } from "../store/db.ts";
 import { isLedgerOrchestrator } from "../store/ledger.ts";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OodaConfig, Principal } from "../types.ts";
+import { childCeiling, dominatesToolAuthority, intersectTools, readAuthoritySnapshot, unionTools, uniqueAuthorities } from "./tool-authority.ts";
 
 export type Deliver = (medium: string, target: MediumDeliveryTarget, text: string,
   source: Pick<RunnerTurnResult, "sessionId" | "runId">) => Promise<{ messageId?: string } | undefined>;
@@ -84,7 +85,8 @@ export class LedgerCoordinator {
       const userId = entry.telemetry?.parentUserId;
       // Missing origin is never evidence that two runs share an initiator.
       const key = userId?.trim() && medium !== null
-        ? JSON.stringify([parentSessionId, medium, { accountId }, channelId, threadId, userId])
+        ? JSON.stringify([parentSessionId, medium, { accountId }, channelId, threadId, userId,
+          ...(entry.telemetry?.spawnerPrincipal ? [childCeiling(entry.telemetry, true)] : [])])
         : JSON.stringify([entry.runId]);
       const group = groups.get(key);
       if (group) group.push(entry);
@@ -117,11 +119,8 @@ export class LedgerCoordinator {
   }
 
   scheduleCompletion(child: ChildRunRecord, principal: Principal): void {
-    const { label, runId, status, resultText, error } = child;
-    const notice = `Internal child completion:\n${JSON.stringify({
-      label, runId, status, resultText, error, unconsumedParentMessages: child.telemetry?.unconsumedParentMessages,
-    })}`;
-    const prompt = [completionDirective, this.options.cfg.subagents.wakePrompt ?? wakePrompt, notice].filter(Boolean).join("\n\n");
+    const { runId } = child;
+    const prompt = [completionDirective, this.options.cfg.subagents.wakePrompt ?? wakePrompt].filter(Boolean).join("\n\n");
     const wake = this.runParentWake(child, "child_completion", prompt, "Background agent finished", principal).then((result) => {
       if (!result || !isLedgerOrchestrator(child)) return;
       if (result.delivered || (result.silent && this.hasCommittedChildDelivery(child))) {
@@ -167,8 +166,40 @@ export class LedgerCoordinator {
       };
     }
     const options = parentTurnOptions(parent.sessionId);
+    const wake = childCeiling(child.telemetry, true);
+    // A worker can narrow the parent's saved authority but cannot replace it with
+    // the synthetic wake sender or a different conversation participant.
+    const inherited = wake.capToolNames === undefined ? {} : {
+      capToolNames: intersectTools(wake.capToolNames, options?.capToolNames),
+      guardToolNames: unionTools(wake.guardToolNames, options?.guardToolNames),
+      toolAuthority: wake.toolAuthority,
+      toolConstraints: uniqueAuthorities([...wake.toolConstraints ?? [], options?.toolAuthority, ...options?.toolConstraints ?? []]),
+    };
+    if (internalWake === "child_completion") {
+      const { label, runId, status, resultText, error, telemetry } = child;
+      const unconsumedParentMessages: string[] = [];
+      const texts = telemetry?.unconsumedParentMessages;
+      const authors = telemetry?.unconsumedParentMessageAuthors;
+      if (Array.isArray(texts) && Array.isArray(authors) && texts.length === authors.length &&
+          inherited.capToolNames !== undefined && inherited.toolAuthority) {
+        const current = engine.resolveToolAuthority(inherited.toolAuthority, inherited.toolConstraints);
+        // Use the durable ceiling, not just today's narrower grant: this wake may wait in a session queue.
+        const target = {
+          allowed: new Set(inherited.capToolNames), guarded: new Set(inherited.guardToolNames),
+          isOwner: telemetry?.spawnerPrincipal?.isOwner !== false || current.isOwner,
+        };
+        for (const [index, text] of texts.entries()) {
+          const author = readAuthoritySnapshot(authors[index]);
+          if (typeof text === "string" && author && dominatesToolAuthority(author, target)) unconsumedParentMessages.push(text);
+        }
+      }
+      prompt += `\n\nInternal child completion:\n${JSON.stringify({
+        label, runId, status, resultText, error, ...(unconsumedParentMessages.length > 0 && { unconsumedParentMessages }),
+      })}`;
+    }
     const result = await engine.runTurn({
       ...options,
+      ...inherited,
       sessionKey: parent.sessionKey, lane: parent.lane,
       expectedSessionId: parent.sessionId, signal: this.abort.signal,
       principal: { ...principal, messageId: undefined, isBot: true }, displayText, prompt, cleanUserText: "",

@@ -21,7 +21,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     name: string, kind: string, expr: string, "payload-kind": string, payload: string,
       delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
     trigger: string, "trigger-script": string, "trigger-on-error": string, timeout: string, "timeout-sec": string,
-    timezone: string, "session-target": string, runner: string, model: string,
+    timezone: string, "session-target": string, runner: string, model: string, policy: string,
     enabled: { type: "boolean" }, disabled: { type: "boolean" },
   } }) : undefined;
   if (sub === "runs") {
@@ -73,6 +73,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     timeoutSec,
     enabled: values.disabled ? false : values.enabled, timezone: values.timezone, sessionTarget: values["session-target"],
     runner: nullable(values.runner), model: nullable(values.model),
+    policyName: nullable(values.policy),
     thinking: values.thinking === "null" ? null : cliChoice("thinking", values.thinking, thinkingLevels),
     createdBy: sub === "add" ? process.env.USER ?? "cli" : undefined,
   }) : undefined;
@@ -91,6 +92,13 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     if (sub === "run") {
       await daemon.start();
       return printJson(await daemon.cron.runNow(jobId));
+    }
+    // A persisted cap must use the same catalog as an online edit, including service-registered tools.
+    const policyEnabled = config.toolAccess !== undefined || job?.policyName != null || config.cron.policyName !== undefined ||
+      (jobId && readCronJobs(stateDbPath(config)).some((candidate) => candidate.id === jobId && (candidate.toolCap !== undefined || candidate.policyName !== undefined)));
+    if (policyEnabled && (job || sub === "test")) {
+      await daemon.start();
+      return printJson(job ? serializeCronJob(daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
     }
     const release = job || testOptions.persistState ? daemon.db.acquireDaemonLock() : undefined;
     try {

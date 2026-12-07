@@ -10,12 +10,13 @@ import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isSilentSentinel } from "../core/sentinels.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
-import { HEARTBEAT_CRON_ID, queryCronRuns, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
+import { rawPrincipal } from "../identities.ts";
+import { HEARTBEAT_CRON_ID, queryCronRuns, readCronAuthority, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
 import * as ledger from "./ledger.ts";
 import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
 import type { Row } from "./records.ts";
-import { childLedgerColumns, cronOwnershipColumns, cronOwnershipIndexes, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
+import { childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
@@ -318,6 +319,10 @@ export class StateDb {
         this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
       }
     }
+    const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
+    for (const column of cronAuthorityColumns) {
+      if (!cronColumns.has(column)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${column} TEXT`);
+    }
     // Older run rows have no provable owner, even when their timestamp overlaps a current job.
     this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
     this.db.prepare("UPDATE cron_runs SET job_instance_id = ? WHERE job_id = ? AND job_instance_id IS NULL")
@@ -446,12 +451,16 @@ export class StateDb {
 
       const session = this.getOrCreateSession(input, parentSessionId);
       const lane = input.lane ?? session.lane;
-      const { medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot } = input.principal;
+      const { medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot,
+        workspaceId, isGuest, senderVerified } = input.principal;
       const principal: Principal = {
         medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot,
-        trustTier: cfg && isAdminPrincipal(cfg, input.principal) ? "trusted_operator"
-          : internalLanes.has(lane) ? "internal" : "external_untrusted",
+        workspaceId: typeof workspaceId === "string" ? workspaceId : undefined,
+        isGuest: typeof isGuest === "boolean" ? isGuest : undefined,
+        senderVerified: typeof senderVerified === "boolean" ? senderVerified : undefined,
       };
+      principal.trustTier = cfg && isAdminPrincipal(cfg, principal) ? "trusted_operator"
+        : internalLanes.has(lane) ? "internal" : "external_untrusted";
 
       const display = input.displayText ?? input.prompt;
       const event = this.insertEvent(session.sessionId, {
@@ -898,8 +907,9 @@ export class StateDb {
           payload_kind, payload_text, session_target, delivery_mode,
           delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
           created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
-          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking, instance_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking, instance_id,
+          policy_name, tool_cap_json, guard_tools_json, creator_principal_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -924,7 +934,11 @@ export class StateDb {
           trigger_on_error = excluded.trigger_on_error,
           trigger_state_json = excluded.trigger_state_json,
           timeout_sec = excluded.timeout_sec,
-          thinking = excluded.thinking
+          thinking = excluded.thinking,
+          policy_name = excluded.policy_name,
+          tool_cap_json = excluded.tool_cap_json,
+          guard_tools_json = excluded.guard_tools_json,
+          creator_principal_json = COALESCE(cron_jobs.creator_principal_json, excluded.creator_principal_json)
         RETURNING *`,
       )
       .get(
@@ -957,6 +971,13 @@ export class StateDb {
         job.timeoutSec ?? null,
         job.thinking,
         randomUUID(),
+        job.policyName ?? null,
+        job.toolCap === undefined ? null : JSON.stringify(job.toolCap),
+        job.guardTools === undefined ? null : JSON.stringify(job.guardTools),
+        job.creatorPrincipal === undefined ? null : JSON.stringify({
+          lane: job.creatorPrincipal.lane, principal: rawPrincipal(job.creatorPrincipal.principal), policyName: job.creatorPrincipal.policyName,
+          constraints: job.creatorPrincipal.constraints?.map(({ lane, policyName, principal }) => ({ lane, policyName, principal: rawPrincipal(principal) })),
+        }),
       )!;
     return this.mapCronJobRecord(row);
   }
@@ -1059,6 +1080,7 @@ export class StateDb {
 
   private mapCronJobRecord(row: Row): CronJobInstance {
     return {
+      ...readCronAuthority(row),
       id: String(row.id),
       instanceId: String(row.instance_id),
       name: String(row.name),

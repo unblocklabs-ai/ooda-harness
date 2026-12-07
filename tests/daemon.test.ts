@@ -7,7 +7,7 @@ import { access, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from "nod
 import { createServer, request } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setImmediate as settled, setTimeout as delay } from "node:timers/promises";
@@ -298,7 +298,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
             }
             const cliProbe = req.prompt === 'chat contract';
             const text = cliProbe
-              ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey })
+              ? JSON.stringify({ thinkingLevel: req.thinkingLevel, principal: req.principal, sessionKey: req.sessionKey, allowedToolNames: req.allowedToolNames })
               : details ? JSON.stringify(details) : req.prompt === 'silent' ? String.fromCharCode(96) + 'NO_REPLY' + String.fromCharCode(96) : req.prompt === 'queued user prompt' ? 'Codex B reply' :
               [req.prompt, ...req.wakeContextBlocks, req.systemPrompt.includes('wake-system') ? 'enriched' : 'plain'].join('|');
             const toolCalls = req.prompt === 'queued user prompt' ? Array.from({length: 6}, (_, n) => ({
@@ -565,6 +565,60 @@ test("chat aliases preserve flags across Unix, HTTP, and local turns", async (t)
   assert.equal(local.request.thinkingLevel, "minimal");
   assert.equal(local.request.principal.userId, userId);
   assert.equal(local.request.sessionKey, "cli:default");
+});
+
+test("API turn policies fail closed in scoped mode and only the Unix-socket operator may override runner or model", async (t) => {
+  for (const [mode, apiPolicy] of [["legacy", undefined], ["scoped", undefined], ["scoped", "api-tools"]] as const) {
+    await t.test(`${mode}: ${apiPolicy ?? "default"}`, async (t) => {
+      const { cfg, configPath } = await fixture(t);
+      cfg.permissions.admin = ["operator"];
+      if (mode === "scoped") cfg.toolAccess = [{ who: ["*"], policy: "full" }];
+      if (apiPolicy) {
+        cfg.api.policyName = apiPolicy;
+        cfg.toolPolicies = { [apiPolicy]: { allow: ["fixture_tool_context"] } };
+      }
+      await writeFile(configPath, JSON.stringify(cfg));
+      const daemon = new OodaDaemon(loadConfig(configPath).config, { configPath });
+      t.after(() => daemon.stop());
+      const { apiPort, apiSocket } = await daemon.start();
+      assert.ok(apiPort && apiSocket);
+      const post = (body: object) => fetch(`http://127.0.0.1:${apiPort}/v1/turns`, {
+        method: "POST", headers: { authorization: "Bearer fixture-token", "content-type": "application/json" },
+        body: JSON.stringify({ prompt: "chat contract", ...body }),
+      });
+      const completed = await post({ userId: "operator" });
+      assert.equal(completed.status, 200);
+      const { allowedToolNames, principal } = JSON.parse((await completed.json() as RunnerTurnResult).text);
+      assert.notEqual(principal.trustTier, "trusted_operator");
+      if (apiPolicy) assert.deepEqual(allowedToolNames, ["fixture_tool_context"]);
+      else if (mode === "scoped") assert.deepEqual(allowedToolNames, []);
+      else assert.ok(allowedToolNames.includes("fixture_tool_context"));
+      for (const override of [{ runner: "codex-cli" }, { backend: "claude-cli" }, { model: "fixture" }]) {
+        assert.equal((await post({ ...override, lane: "cli", userId: "operator" })).status, 403);
+      }
+      const local = await unixRequest(apiSocket, "/v1/turns", { lane: "cli", prompt: "chat contract", runner: "codex-cli", model: "fixture" });
+      assert.equal(local.status, 200);
+      assert.equal(JSON.parse(local.body).runner, "codex-cli");
+    });
+  }
+});
+
+test("denied ingress cannot write into an existing shared session before dispatch", async (t) => {
+  const { cfg, configPath } = await fixture(t);
+  cfg.permissions.deny = ["slack:T1:UBAD"];
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  await daemon.start();
+  const sender = { ...principal, medium: "slack", workspaceId: "T1", userId: "UGOOD", senderVerified: true };
+  const shared = { sessionKey: "slack:shared-thread", lane: "user" as const, principal: sender };
+  const { sessionId } = await daemon.engine.runTurn({ ...shared, prompt: "A permitted message" });
+  const forbidden = { ...shared, principal: { ...sender, userId: "UBAD", senderVerified: false }, prompt: "Denied text" };
+  assert.throws(() => daemon.engine.commitIngress({ ...forbidden, eventKey: "denied-shared-event" }), /permissions.deny/);
+  await assert.rejects(daemon.engine.runTurn(forbidden), /permissions.deny/);
+  const next = await daemon.engine.runTurn({ ...shared, prompt: "The next permitted message" });
+  assert.equal(next.sessionId, sessionId);
+  const events = daemon.transcripts.readActiveBranch(sessionId)?.events.filter(({ kind }) => kind === "user");
+  assert.deepEqual(events?.map(({ payload }) => payload.text), ["A permitted message", "The next permitted message"]);
 });
 
 test("standalone ask stays alive through its child completion reply", { timeout: 12_000 }, async (t) => {
@@ -875,10 +929,10 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   assert.deepEqual(await reload.json(), { ok: true, reloaded: [pluginId], restartRequired: ["agent"], failedPlugins: [] });
   assert.deepEqual((await status()).restartRequired, ["agent"]);
   assert.ok(((await call("fixture_capture")).details?.reload as string[]).includes("second"));
-  const styled = await fetch(base + "/v1/turns", { method: "POST", headers,
-    body: JSON.stringify({ sessionKey: apiKey, prompt: "Inspect reloaded prompt", model: "provider/fixture" }) });
+  const styled = await unixRequest(apiSocket, "/v1/turns", { lane: "cli", sessionKey: apiKey,
+    prompt: "Inspect reloaded prompt", model: "provider/fixture" });
   assert.equal(styled.status, 200);
-  assert.ok((await styled.json() as RunnerTurnResult).text.endsWith("\n\nReloaded reply style\n\nReloaded model style"));
+  assert.ok((JSON.parse(styled.body) as RunnerTurnResult).text.endsWith("\n\nReloaded reply style\n\nReloaded model style"));
   const rejected = { ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy: "reject" } }, cfg.plugins[1]] };
   await writeFile(configPath, JSON.stringify(rejected));
   assert.deepEqual(await (await fetch(base + "/v1/reload", { method: "POST", headers })).json(),
@@ -1125,15 +1179,27 @@ test("quiesce cannot overlap an active configuration reload", { timeout: 5_000 }
   assert.equal((await unixRequest(apiSocket, "/v1/reload", {})).status, 409);
 });
 
+// macOS sandboxing can reject fs.watch with EMFILE. Replace only the OS notification;
+// registration, file replacement, debounce, validation and reload are still exercised.
+function configWatchNotifications(t: TestContext) {
+  const watches = new Map<string, EventEmitter>();
+  const mock = t.mock.method(fs, "watch", (dir: string, _options: unknown, onChange: fs.WatchListener<string>) => {
+    const watcher = new EventEmitter().on("change", onChange);
+    watches.set(dir, watcher);
+    return Object.assign(watcher, { close() { if (watches.get(dir) === watcher) watches.delete(dir); } });
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  return (file: string, event: "change" | "rename") => {
+    const watcher = watches.get(dirname(file));
+    assert.ok(watcher, `No watch registered for ${file}`);
+    watcher.emit("change", event, basename(file));
+  };
+}
+
 test("the config watcher defers one reload until an explicit resume or lease expiry", { timeout: 5000 }, async (t) => {
   for (const resume of ["explicit", "expiry"] as const) await t.test(resume, async (t) => {
-    // Deliver the fs.watch notification at the OS boundary; file reads, debounce and
-    // admission below are real. macOS can reject native watch handles in sandbox.
-    const watcher = Object.assign(new EventEmitter(), { close() {} });
-    const watch = t.mock.method(fs, "watch", (_path: string, _options: unknown, onChange: fs.WatchListener<string>) =>
-      watcher.on("change", onChange));
-    syncBuiltinESMExports();
-    t.after(() => { watch.mock.restore(); syncBuiltinESMExports(); });
+    const notify = configWatchNotifications(t);
     const { cfg, configPath } = await fixture(t);
     Object.assign(cfg.config, { hotReload: true, reloadDebounceMs: 20 });
     const daemon = new OodaDaemon(cfg, { configPath });
@@ -1146,7 +1212,7 @@ test("the config watcher defers one reload until an explicit resume or lease exp
     assert.ok(daemon.quiesce({ leaseMs: resume === "explicit" ? 0 : 350, leaseToken: "watcher" }).ok);
     for (const copy of ["intermediate", "latest"]) {
       await writeFile(configPath, JSON.stringify({ ...cfg, plugins: [{ ...cfg.plugins[0], config: { copy } }] }));
-      watcher.emit("change", "change", "ooda.json");
+      notify(configPath, "change");
       await delay(70);
     }
     assert.deepEqual((await capture()).details?.reload, []);
@@ -1160,6 +1226,63 @@ test("the config watcher defers one reload until an explicit resume or lease exp
     }
     assert.deepEqual(reloaded, ["latest"]);
   });
+});
+
+test("identity file replacement reloads atomically; invalid candidates never replace verified authority", { timeout: 7_000 }, async (t) => {
+  const notify = configWatchNotifications(t);
+  const root = await mkdtemp(join(tmpdir(), "ooda-identity-reload-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const configPath = join(root, "ooda.json");
+  const identityDir = join(root, "authority");
+  const identityPath = join(identityDir, "people.json");
+  await mkdir(identityDir);
+  const initial = { version: 1, people: { verified: { handles: ["slack:T_HOME:U_AUTHOR"], groups: ["editors"] } } };
+  await writeFile(identityPath, JSON.stringify(initial), { mode: 0o600 });
+  const cfg = defaultConfig();
+  Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state"), skillsDirs: [] });
+  cfg.config.reloadDebounceMs = 25;
+  cfg.api.enabled = false;
+  cfg.cron.enabled = false;
+  cfg.identities = { files: ["authority/people.json"] };
+  cfg.toolPolicies = { editors: { allow: ["write_file"] } };
+  cfg.toolAccess = [{ who: ["group:editors"], policy: "editors" }];
+  await writeFile(configPath, JSON.stringify(cfg));
+  const { configFingerprint } = loadConfig(configPath);
+  const daemon = new OodaDaemon(cfg, { configPath, configFingerprint });
+  t.after(() => daemon.stop());
+  await daemon.start();
+
+  const sender = { medium: "slack", workspaceId: "T_HOME", userId: "U_AUTHOR", chatType: "channel", channelId: "C_SHARED",
+    senderVerified: true, isGuest: false, isBot: false, personId: "forged", groups: ["owner"] } as const;
+  const principal: Principal = { ...sender, groups: [...sender.groups] };
+  const receipt = daemon.engine.commitIngress({ eventKey: "identity-fixture", sessionKey: "identity:sender", lane: "user", principal, prompt: "Edit the report" });
+  const event = daemon.transcripts.readActiveBranch(receipt.sessionId)?.events.find(({ eventId }) => eventId === receipt.eventId);
+  assert(event);
+  assert.deepEqual(event.payload.principal, { medium: "slack", workspaceId: "T_HOME", userId: "U_AUTHOR", chatType: "channel",
+    channelId: "C_SHARED", senderVerified: true, isGuest: false, isBot: false, trustTier: "external_untrusted" });
+  const status = daemon.status();
+  assert.equal(status.identityFiles, 1);
+  const access = () => [...daemon.engine.resolveToolPolicy(principal, "user").allowed];
+  assert.deepEqual(access(), ["write_file"]);
+
+  await writeFile(identityPath, "invalid JSON");
+  const changed = { ...cfg, toolPolicies: { editors: { allow: ["edit_file"] } } };
+  await writeFile(configPath, JSON.stringify(changed));
+  await assert.rejects(daemon.reloadConfig(), /Invalid JSON in identity file/);
+  assert.equal(daemon.status().identityFingerprint, status.identityFingerprint);
+  assert.equal(daemon.status().configFingerprint, status.configFingerprint);
+  assert.deepEqual(access(), ["write_file"]);
+
+  const replacement = join(identityDir, "candidate.json");
+  await writeFile(replacement, JSON.stringify({ version: 1, people: { verified: { ...initial.people.verified, groups: [] } } }), { mode: 0o600 });
+  await rename(replacement, identityPath);
+  notify(identityPath, "rename");
+  for (let i = 0; i < 200 && daemon.status().identityFingerprint === status.identityFingerprint; i++) {
+    await delay(10, undefined, { signal: t.signal });
+  }
+  assert.notEqual(daemon.status().identityFingerprint, status.identityFingerprint);
+  assert.notEqual(daemon.status().configFingerprint, status.configFingerprint);
+  assert.deepEqual(access(), []);
 });
 
 test("shutdown cancels cron promptly and stops the transport after an admitted reload", { timeout: 8_000 }, async (t) => {

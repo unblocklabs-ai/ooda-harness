@@ -253,6 +253,47 @@ test("duplicate ingress and failed turn observations use the selected runner mod
   assert.equal(failed?.kind === "turn" && failed.model, model);
 });
 
+test("full owner turns admit CLI workers without requiring lane-ineligible tools", async (t) => {
+  const { cfg, engine, start, subagents } = await fixture(t, "pi");
+  const owner = { medium: "slack", workspaceId: "T1", userId: "UOWNER", senderVerified: true, chatType: "direct" } as const;
+  cfg.permissions.admin = ["slack:T1:UOWNER"];
+  cfg.toolAccess = [{ who: ["slack:T1:UOWNER"], policy: "full" }];
+  const dispatches: string[] = [];
+  const makeRunner = (id: string, enforcesHarnessToolList: boolean, respond: (req: RunnerTurnRequest) => Promise<string>): OodaRunner => ({
+    id, capabilities: { supportsFreshFrame: true, supportsNativeResume: false, supportsLiveSteer: false,
+      supportsImages: false, enforcesHarnessToolList },
+    async runTurn(req) {
+      return { runId: req.runId, sessionId: req.sessionId, runner: id, model: "fixture", text: await respond(req), durationMs: 0 };
+    },
+    async steer() { return false; }, async abort() { return false; }, async dispose() {},
+  });
+  const ids = ["codex-cli", "claude-cli"];
+  for (const id of ids) engine.registerRunner(makeRunner(id, false, async ({ lane }) => {
+    dispatches.push(`${lane}:${id}`);
+    return "worker completed";
+  }));
+  engine.registerRunner(makeRunner("spawn-fixture", true, async (req) => {
+    const children = [];
+    for (const id of ids) {
+      const result = await engine.executeTool("sessions_spawn", { task: id, runner: id, wakeOnComplete: false }, req);
+      assert.equal(result.isError, undefined, JSON.stringify(result.content));
+      children.push(result.structuredContent?.runId);
+    }
+    return JSON.stringify(children);
+  }));
+  await start();
+  const parent = await engine.runTurn({ lane: "user", sessionKey: "owner:spawn", principal: owner, prompt: "Spawn both", runner: "spawn-fixture" });
+  for (const id of JSON.parse(parent.text) as string[]) {
+    const child = await subagents.wait(id);
+    assert.equal(child?.status, "completed", child?.error ?? undefined);
+  }
+  const cli = { medium: "cli", chatType: "direct" } as const;
+  await engine.runTurn({ lane: "cli", sessionKey: "cli:no-sink", principal: cli, prompt: "CLI full", runner: "codex-cli" });
+  cfg.subagents.enabled = false;
+  await engine.runTurn({ lane: "user", sessionKey: "owner:disabled", principal: owner, prompt: "Subagents disabled", runner: "claude-cli" });
+  assert.deepEqual(dispatches.sort(), ["cli:codex-cli", "subagent:claude-cli", "subagent:codex-cli", "user:claude-cli"]);
+});
+
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {
   const { tools, calls, dir } = await fixture(t, "claude-cli");
   const context = { agentId: "ooda", sessionId: "s", sessionKey: "key", conversationId: "c", runId: "r", lane: "api", principal, workspace: dir } satisfies ToolCallContext;
@@ -2453,6 +2494,79 @@ test("Pi fences a live branch rewrite before executing the stale model's tool ca
   assert.equal(db.getBackendHandle(sessionId, "pi"), null);
 });
 
+test("reload applies revocation and new guards to stale Pi declarations, nested codemode and host calls", { timeout: 12_000 }, async (t) => {
+  const configDir = await mkdtemp(join(tmpdir(), "ooda-live-policy-"));
+  t.after(() => rm(configDir, { recursive: true, force: true }));
+  const configPath = join(configDir, "ooda.json");
+  const { cfg, engine, tools, calls, daemon, start } = await fixture(t, "pi", "lookup", { configPath, localOnly: true });
+  cfg.toolAccess = [{ who: ["*"], policy: "external" }];
+  cfg.toolPolicies = { external: { allow: ["lookup", "slack_probe", "mcp_probe"] } };
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "on", inlineBudget: 1 };
+  const executions: string[] = [];
+  for (const [name, pluginId, mcpServer] of [
+    ["slack_probe", "ooda-slack", undefined], ["mcp_probe", "ooda-mcp", "docs"], ["forbidden_probe", "other", undefined],
+  ] as const) tools.register({ name, label: name, description: name, parameters: { type: "object" }, async execute() {
+    executions.push(name);
+    return { content: [{ type: "text", text: name }] };
+  } }, { pluginId, mcpServer });
+  const guarded: Array<[string, boolean]> = [];
+  const rewrite = async (allow: string[], guard: string[] = []) => {
+    await writeFile(configPath, JSON.stringify({ ...cfg, toolPolicies: { external: { allow, guard } } }));
+    await daemon.reloadConfig();
+  };
+  tools.registerToolGuard(async ({ toolName, ctx }) => {
+    guarded.push([toolName, ctx.isCodemodeNested === true]);
+    if (toolName === "mcp_probe") {
+      await rewrite([]);
+      return { allow: true };
+    }
+    return { allow: false, reason: "fixture not approved" };
+  });
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async (request) => {
+    wire.push(request);
+    switch (wire.length) {
+      case 1: {
+        const description = request.tools.find(({ name }) => name === "codemode")?.description;
+        assert.match(description ?? "", /Available in codemode: core\(lookup\), mcp:docs\(mcp_probe\), ooda-slack\(slack_probe\)/);
+        assert.doesNotMatch(description ?? "", /forbidden_probe/);
+        await rewrite(["slack_probe", "mcp_probe"], ["slack_probe"]);
+        const [{ runId }] = engine.listActiveTurns();
+        const host = await engine.executeTool("lookup", { key: "host" }, { runId });
+        assert.equal(host.isError, true);
+        return { name: "lookup", args: { key: "direct" } };
+      }
+      case 2: return { name: "codemode", args: { code: 'return await tools.lookup({ key: "nested" });' } };
+      case 3: return { name: "codemode", args: { code: "return await tools.slack_probe({});" } };
+      case 4: return { name: "codemode", args: { code: "return await tools.mcp_probe({});" } };
+      case 5: {
+        await rewrite(["mcp_probe"], ["mcp_probe"]);
+        const [{ runId }] = engine.listActiveTurns();
+        const host = await engine.executeTool("mcp_probe", {}, { runId });
+        assert.deepEqual(host.content, [{ type: "text", text: "Tool not available: mcp_probe" }]);
+        return "Done";
+      }
+      case 6:
+        assert.deepEqual(request.tools ?? [], [], "a zero-tool turn must not expose the codemode wrapper");
+        return "No tools";
+      default: return "Done";
+    }
+  }));
+  await writeFile(configPath, JSON.stringify(cfg));
+  await start();
+  const result = await engine.runTurn({ sessionKey: "slack:policy", lane: "user", prompt: "Look up the report",
+    principal: { medium: "slack", userId: "U_REPORT", workspaceId: "T_LOCAL", senderVerified: true, chatType: "direct" } });
+  assert.equal(result.text, "Done");
+  assert.deepEqual(calls, []);
+  assert.deepEqual(executions, ["mcp_probe"]);
+  assert.deepEqual(guarded, [["slack_probe", true], ["mcp_probe", false]]);
+  assert.match(JSON.stringify(wire[1].input), /Tool not available: lookup/);
+  assert.match(JSON.stringify(wire[3].input), /blocked by guard: fixture not approved/);
+  const empty = await engine.runTurn({ sessionKey: "slack:no-access", lane: "user", prompt: "No tool grant",
+    principal: { medium: "slack", chatType: "direct" } });
+  assert.equal(empty.text, "No tools");
+});
+
 test("Pi projects recent screenshots, suppresses consecutive duplicates and retains original SQLite bytes", { timeout: 10_000 }, async (t) => {
   for (const maxRetainedImages of [2, 0]) await t.test(`maxRetainedImages=${maxRetainedImages}`, async (t) => {
     const { cfg, db, engine, tools, start } = await fixture(t, "pi");
@@ -2508,6 +2622,38 @@ test("codemode-only retains nested image-only screenshots on the outer native en
   assert.deepEqual(entries.find(({ message }) => message?.toolName === "codemode")?.oodaOriginalImages,
     [{ type: "image", mimeType: "image/png", data: png }]);
   assert.ok(!JSON.stringify(wire[1]).includes(png), "audit-only images must not be injected into script output");
+});
+
+test("legacy worker profiles expose no codemode for an empty allow list and retain wildcard tools", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, start, subagents } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "only";
+  cfg.subagents.profiles = { empty: { toolsAllow: [] }, wildcard: { toolsAllow: ["*"] } };
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => { wire.push(request); return "Done"; }));
+  await start();
+  const parent = db.ensureSession({ sessionKey: "legacy:workers", principal });
+  for (const profile of ["empty", "wildcard"]) {
+    const child = subagents.spawn({ parentSessionId: parent.sessionId, principal, task: profile, profile, wakeOnComplete: false });
+    assert.equal((await subagents.wait(child.runId))?.status, "completed");
+  }
+  assert.deepEqual(wire[0].tools ?? [], []);
+  assert.ok(wire[1].tools.some(({ name }) => name === "codemode"));
+});
+
+test("a guarded Pi tool does not dispatch when no guard is registered", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, calls, start } = await fixture(t, "pi");
+  cfg.toolPolicies = { guarded: { allow: ["lookup"], guard: ["lookup"] } };
+  cfg.toolAccess = [{ who: ["*"], policy: "guarded" }];
+  const wire: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    wire.push(request);
+    return wire.length === 1 ? { name: "lookup", args: { key: "denial probe" } } : "Done";
+  }));
+  await start();
+  const result = await engine.runTurn({ lane: "user", sessionKey: "guard:missing", principal, prompt: "Look it up" });
+  assert.equal(result.text, "Done");
+  assert.match(JSON.stringify(wire[1].input), /lookup.*is guarded by policy, but no tool guard is registered/);
+  assert.deepEqual(calls, []);
 });
 
 test("codemode-only offers direct file and skill tools and keeps large output by default", { timeout: 10_000 }, async (t) => {
@@ -3054,6 +3200,59 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   assert.equal(subagents.get(runId)?.telemetry?.unconsumedParentMessages, undefined);
   assert.equal(postedWait?.wakeReason, "completed");
   assert.deepEqual(postedWait?.parentMessages, []);
+});
+
+test("Pi drops a queued sessions_send steer if the sender is revoked before delivery", { timeout: 10_000 }, async (t) => {
+  const configDir = await mkdtemp(join(tmpdir(), "ooda-steer-policy-"));
+  t.after(() => rm(configDir, { recursive: true, force: true }));
+  const configPath = join(configDir, "ooda.json");
+  const { cfg, db, daemon, engine, tools, start, transcripts } = await fixture(t, "pi", "lookup", { configPath, localOnly: true });
+  cfg.config.hotReload = false;
+  cfg.runtime.codemode.mode = "off";
+  cfg.toolPolicies = { shared: { allow: ["sessions_send", "lookup"] } };
+  cfg.toolAccess = [{ who: ["*"], policy: "shared" }];
+  const entered = piGate();
+  const release = piGate();
+  const retained = "A still-authorized sender correction";
+  const revoked = "A revoked sender correction";
+  const requests: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async (request) => {
+    requests.push(request);
+    if (requests.length === 1) {
+      entered.release();
+      await release.done;
+      return "First answer";
+    }
+    return "Corrected answer";
+  }));
+  await start();
+  const slack = { medium: "slack", chatType: "channel", channelId: "C1", workspaceId: "T1", threadId: "1",
+    senderVerified: true, userId: "UTARGET" } as const;
+  const turn = engine.runTurn({ sessionKey: "pi:revoked-steer", lane: "user", principal: slack, prompt: "Hold for corrections" });
+  try {
+    await Promise.race([entered.done, turn.then(() => assert.fail("target turn exited before the steers"))]);
+    const target = db.getSessionByKey("pi:revoked-steer")!;
+    const send = async (userId: string, text: string) => {
+      const principal = { ...slack, userId };
+      const session = db.ensureSession({ sessionKey: "sender:" + userId, lane: "user", principal });
+      const ctx: ToolCallContext = { runId: "sender:" + userId, agentId: cfg.agent.id, lane: "user", principal, workspace: cfg.agent.workspace,
+        sessionId: session.sessionId, sessionKey: session.sessionKey, conversationId: session.conversationId };
+      const result = await tools.execute("sessions_send", { sessionId: target.sessionId, mode: "steer", text }, ctx);
+      assert.equal(result.details?.status, "steered", JSON.stringify(result.content));
+    };
+    await send("UREVOKED", revoked);
+    await send("URETAINED", retained);
+    await writeFile(configPath, JSON.stringify({
+      ...cfg, toolAccess: [{ who: ["slack:T1:UREVOKED"], policy: "none" }, ...cfg.toolAccess!],
+    }));
+    await daemon.reloadConfig();
+  } finally { release.release(); }
+  const result = await turn;
+  assert.equal(result.text, "Corrected answer");
+  assert.equal(requests.length, 2);
+  assert.ok(JSON.stringify(requests[1].input).includes(retained));
+  assert.ok(!JSON.stringify(requests[1].input).includes(revoked));
+  assert.ok(!JSON.stringify(transcripts.readActiveBranch(result.sessionId)).includes(revoked));
 });
 
 test("sessions_send wakes a parked root Pi wait and the next provider request sees the correction once", { timeout: 10_000 }, async (t) => {

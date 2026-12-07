@@ -201,7 +201,7 @@ class McpManager {
     const aliases = tools.filter(({ base }) => counts.get(base) !== 1 || occupied.has(base));
     const publish = (name: string, { namespace, generation, remote }: typeof tools[number]) => {
       occupied.add(name);
-      try { this.api.registerTool(wrapTool(() => this.connect(namespace), generation, name, remote)); }
+      try { this.api.registerTool(wrapTool(() => this.connect(namespace), generation, name, remote), { mcpServer: namespace }); }
       catch (error) { this.warn(namespace, error); }
     };
     for (const tool of tools) {

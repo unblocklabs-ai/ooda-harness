@@ -37,6 +37,7 @@ interface ActiveTurn {
   session?: AgentSession;
   mailbox?: Pick<MailboxSteer, "peek" | "acknowledge">;
   queuedSteers: Set<object>;
+  authorizedSteers: { text: string; canDeliver: () => boolean }[];
   closing: boolean;
   terminalCause?: { kind: "stall"; cause: StreamIdleError } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
@@ -132,7 +133,7 @@ export class PiRunner implements OodaRunner {
     if (this.active.has(req.sessionId)) throw new Error(`Pi turn already active for ${req.sessionId}`);
     const controller = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
-    const turn: ActiveTurn = { controller, signal, mailbox: req.parentMailbox, queuedSteers: new Set(), closing: false,
+    const turn: ActiveTurn = { controller, signal, mailbox: req.parentMailbox, queuedSteers: new Set(), authorizedSteers: [], closing: false,
       done: Promise.resolve().then(() => this.execute(req, turn)) };
     this.active.set(req.sessionId, turn);
     try {
@@ -196,6 +197,7 @@ export class PiRunner implements OodaRunner {
       const settingsManager = SettingsManager.inMemory();
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
       const availableTools = this.tools.list(req.allowedToolNames);
+      const hasCodemodeTools = () => availableTools.some(({ name }) => this.tools.runAllows(req.runId, name));
       let mailboxRevision = req.parentMailbox?.revision();
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
       const beforeTool = (wait = false) => {
@@ -204,16 +206,21 @@ export class PiRunner implements OodaRunner {
         if (this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) throw new Error("Session branch changed during the turn");
         // A direct wait can drain the inbox while other calls are still running. A
         // revision change stays pending until the model can see the wait result.
-        if (turn.queuedSteers.size || (!wait && (turn.mailbox?.peek().length || req.parentMailbox?.revision() !== mailboxRevision))) {
+        if (turn.queuedSteers.size || turn.authorizedSteers.some(({ canDeliver }) => canDeliver()) ||
+            (!wait && (turn.mailbox?.peek().length || req.parentMailbox?.revision() !== mailboxRevision))) {
           throw new Error("Tool deferred for pending steering. Reassess the action after reading the correction.");
         }
       };
       const profileWorkers = req.codemodeOverride?.maxWorkers;
-      const codemodeFactory = codemode.mode === "off" ? undefined : codemodeExtension(codemode.mode, codemode,
-        agent.stateDir, req.sessionId, beforeTool,
+      const codemodeFactory = codemode.mode === "off" || !hasCodemodeTools() ? undefined : codemodeExtension(codemode.mode, codemode,
+        agent.stateDir, req.sessionId, () => {
+          beforeTool();
+          if (!hasCodemodeTools()) throw new Error("No tools are available in codemode for this run");
+        },
         profileWorkers && profileWorkers > 0 ? (toolSignal) => this.reserveCodemodeSlot(
           req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
-        ) : undefined);
+        ) : undefined,
+        (name) => this.tools.runAllows(req.runId, name) ? this.tools.source(name) : undefined);
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -502,9 +509,16 @@ export class PiRunner implements OodaRunner {
         switch (event.type) {
           case "turn_end": {
             completedResultKeys.clear();
+            if (turn.terminalCause || signal.aborted) break;
+            for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
+              if (!canDeliver()) continue;
+              const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
+              turn.queuedSteers.add(message);
+              modelSession.agent.steer(message);
+            }
             // Direct waits get first claim; otherwise project the remaining inbox in order.
             const mailbox = turn.mailbox;
-            if (!mailbox || mailboxDelivery || turn.terminalCause || signal.aborted) break;
+            if (!mailbox || mailboxDelivery) break;
             const pending = mailbox.peek();
             if (pending.length) {
               const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
@@ -644,10 +658,15 @@ export class PiRunner implements OodaRunner {
     }
   }
 
-  async steer(sessionId: string, text: string): Promise<boolean> {
+  async steer(sessionId: string, text: string, canDeliver?: () => boolean): Promise<boolean> {
     const turn = this.active.get(sessionId);
     const session = turn?.session;
     if (!session || session.isIdle || turn.closing || turn.terminalCause || turn.signal.aborted) return false;
+    if (canDeliver) {
+      if (!canDeliver()) return false;
+      turn.authorizedSteers.push({ text, canDeliver });
+      return true;
+    }
     // Queue plain harness input synchronously. AgentSession.steer awaits input hooks before enqueueing.
     const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
     turn.queuedSteers.add(message);

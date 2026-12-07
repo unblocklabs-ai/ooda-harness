@@ -12,12 +12,15 @@ const lazy = <K extends string>(load: () => Promise<Record<K, Command>>, key: K)
 const chat = lazy(() => import("./cli/commands/chat.ts"), "chat");
 const data = () => import("./cli/commands/data.ts");
 const lifecycle = () => import("./cli/commands/lifecycle.ts");
+const authority = () => import("./cli/commands/authority.ts");
 const commands = new Map<string, Command>(Object.entries({
   doctor, status, version, init, "init-config": init, chat, ask: chat, agent: chat,
   backup: lazy(data, "backup"), restore: lazy(data, "restore"),
   start: lazy(lifecycle, "start"), stop: lazy(lifecycle, "stop"), restart: lazy(lifecycle, "restart"),
   reload: lazy(lifecycle, "reload"), logs: lazy(lifecycle, "logs"), service: lazy(lifecycle, "service"),
   config: lazy(() => import("./cli/commands/config.ts"), "configCommand"),
+  identity: lazy(authority, "identity"),
+  tools: lazy(authority, "tools"),
   cron: lazy(() => import("./cli/commands/cron.ts"), "cron"),
   ledger: lazy(() => import("./cli/commands/ledger.ts"), "ledger"),
   plugin: lazy(() => import("./cli/commands/plugin.ts"), "plugin"),
@@ -41,6 +44,8 @@ function help(json: boolean): void {
   update status | update --rollback | update --discard-staged
   plugin list|add|remove|enable|disable|update
   config path|validate|get|set|unset
+  identity list | resolve <handle> [--unverified]
+  tools [--handle <handle> | --person <id> | --cron <id> | --profile <name>]
   sessions list|show|tail|abort
   backup [dest] | restore <file>
   chat|ask|agent [options] <prompt>

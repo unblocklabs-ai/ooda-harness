@@ -15,6 +15,8 @@ import {
   removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
   type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldScoring,
 } from "./shield.js";
+import { createToolGuard, toolGuardOptions, type ToolGuardConfig } from "./tool-guard.js";
+export type { ToolGuardConfig } from "./tool-guard.js";
 
 export { isDenseStructuredOrArt, resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
 export type { OutputShieldConfig, ShieldInput, ShieldResult, ShieldScoring } from "./shield.js";
@@ -29,6 +31,7 @@ export interface OodaDecisionsConfig {
   maxRetries?: number;
   exposeTools?: boolean;
   shield?: Partial<OutputShieldConfig>;
+  toolGuard?: Partial<ToolGuardConfig>;
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
@@ -46,6 +49,7 @@ const configOptions = z.object({
   maxRetries: z.number().int().nonnegative().default(2),
   exposeTools: z.boolean().default(true),
   shield: z.unknown().optional(),
+  toolGuard: toolGuardOptions.default(() => toolGuardOptions.parse({})),
   preDispatchRetryAfterOrigins: z.array(z.string()).optional(),
 });
 
@@ -392,6 +396,7 @@ export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
     const { options, decisionConfig, shieldConfig } = setup(api.host.pluginConfig);
+    if (options.toolGuard.enabled) api.host.registerToolGuard?.(createToolGuard(options.toolGuard, decisionConfig));
     if (shieldConfig.enabled && api.registerToolResultTransform) registerShield(api, shieldConfig, decisionConfig);
     if (!options.exposeTools) return;
 

@@ -40,6 +40,7 @@ const pinnedTools = [
 
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
+  source?: (name: string) => string | undefined,
 ): ExtensionFactory {
   const directTools = new Set(config.directTools);
   const load = createCodemodeExtension({
@@ -51,13 +52,29 @@ export function codemodeExtension(
       pi.registerTool({
         ...tool,
         prepareLoadout(loadout) {
-          const changes = tool.prepareLoadout?.(loadout);
+          const callable = new Map(loadout.callable.flatMap(({ name }) => {
+            if (name === "codemode") return [];
+            const provenance = source ? source(name) : "core";
+            return provenance === undefined ? [] : [[name, provenance] as const];
+          }));
+          const changes = tool.prepareLoadout?.({ ...loadout,
+            callable: loadout.callable.filter(({ name }) => callable.has(name)),
+          });
           const descriptions = changes?.descriptions;
-          const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && loadout.callable.some((entry) => entry.name === name))
+          const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && callable.has(name))
             .map(([, signature]) => signature);
+          const groups = new Map<string, string[]>();
+          for (const name of [...callable.keys()].sort()) {
+            const provenance = callable.get(name)!;
+            const names = groups.get(provenance) ?? [];
+            names.push(name);
+            groups.set(provenance, names);
+          }
+          const menu = [...groups.keys()].sort().map((key) => `${key}(${groups.get(key)!.join(", ")})`).join(", ");
           return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)),
-            descriptions: pinned.length && descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
-              "\n\nPinned: " + pinned.join("\n") } : descriptions,
+            descriptions: descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
+              (pinned.length ? "\n\nPinned: " + pinned.join("\n") : "") +
+              (menu ? "\n\nAvailable in codemode: " + menu : "") } : descriptions,
           };
         },
         async execute(id, params, signal, update, ctx) {

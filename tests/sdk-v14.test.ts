@@ -29,10 +29,11 @@ async function plugin(root: string, id: string, entry: string, extra: Record<str
 
 test("plugin loader checks minimum minor and confines declared skill directories", async (t) => {
   const root = await workspace(t);
+  const futureMinor = OODA_PLUGIN_API_MINOR + 1;
   const { pkg, config, writeManifest } = await plugin(root, "probe", "export default { register() {} };", {
-    minSdkMinor: OODA_PLUGIN_API_MINOR + 1,
+    minSdkMinor: futureMinor,
   });
-  await assert.rejects(inspectPlugin(config, root), /probe.*requires OODA SDK minor 5.*host provides minor 4/);
+  await assert.rejects(inspectPlugin(config, root), new RegExp(`probe.*requires OODA SDK minor ${futureMinor}.*host provides minor ${OODA_PLUGIN_API_MINOR}`));
   await writeManifest({ minSdkMinor: 3 });
   assert.equal((await inspectPlugin(config, root)).manifest.minSdkMinor, 3);
   await symlink(root, join(pkg, "escape"));
@@ -295,8 +296,8 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
     assert.ok(tools.includes("events_list") && tools.includes("sessions_list"));
     if (id === child?.childSessionId) {
       assert.deepEqual(tools, childReply.tools);
-      assert.ok(!tools.includes("web_search"));
     }
+    if (id === child?.childSessionId || id === childReply.cronSessionId) assert.ok(!tools.includes("web_search"));
   }
 
   const reload = async (prefix: string) => {

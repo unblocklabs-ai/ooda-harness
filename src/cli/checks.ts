@@ -3,10 +3,14 @@ import path from "node:path";
 import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "./authored.ts";
 import { errorMessage } from "../core/errors.ts";
+import { readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
+import { loadIdentities } from "../identities.ts";
 import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
+import { ToolPolicyResolver } from "../tool-policy.ts";
 import { checkBin, daemonStatus, serviceFor } from "./host.ts";
+import { inspectToolCatalog } from "./tool-catalog.ts";
 
 type Check = { id: string; status: "pass" | "warn" | "fail"; detail: string; fix?: string };
 
@@ -64,6 +68,17 @@ export async function doctorReport(configPath: string, preflight: boolean) {
       ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
   };
   if (config) {
+    try {
+      const identities = loadIdentities(config, configPath);
+      const catalog = await inspectToolCatalog(config, preflight).catch(() => inspectToolCatalog(config, true));
+      const resolver = new ToolPolicyResolver(config, identities, () => catalog.tools);
+      if (catalog.complete) resolver.validateCatalog();
+      const warnings = resolver.diagnostics(catalog.complete);
+      checks.push({ id: "identity-and-tool-policy", status: warnings.length ? "warn" : "pass", detail: warnings.length
+        ? warnings.join("\n") : `${identities.identityFiles.length} identity file(s); ${catalog.source} tool catalog checked` });
+    } catch (err) {
+      checks.push({ id: "identity-and-tool-policy", status: "fail", detail: errorMessage(err) });
+    }
     const failures: string[] = [];
     for (const plugin of plugins) {
       try { await inspectPlugin(plugin, path.dirname(configPath)); }
@@ -73,6 +88,7 @@ export async function doctorReport(configPath: string, preflight: boolean) {
       detail: failures.length ? failures.join("\n") : `${plugins.length} enabled plugins checked` });
     const dbPath = stateDbPath(config);
     const dbCheck = preflight ? "sqlite-schema" : "sqlite-integrity";
+    let inspectCronPolicies = false;
     try {
       const inspection = preflight ? undefined : StateDb.inspectDatabase(dbPath);
       const version = inspection ? inspection.schemaVersion : StateDb.inspectSchema(dbPath);
@@ -81,8 +97,13 @@ export async function doctorReport(configPath: string, preflight: boolean) {
       const detail = invalid && inspection ? inspection.error ?? inspection.quickCheck?.detail ?? "Not an OODA database"
         : version === null ? "No database yet" : `Schema ${version} (supports up to ${CURRENT_SCHEMA_VERSION})`;
       checks.push({ id: dbCheck, status: invalid ? "fail" : "pass", detail });
+      inspectCronPolicies = !invalid && version !== null;
     } catch (err) {
       checks.push({ id: dbCheck, status: "fail", detail: `${dbPath}: ${errorMessage(err)}` });
+    }
+    if (inspectCronPolicies) {
+      try { validateCronPolicyReferences(config, readCronJobs(dbPath, { inspect: true })); }
+      catch (err) { checks.push({ id: "cron-tool-policy", status: "fail", detail: errorMessage(err) }); }
     }
     if (!preflight) {
       checks.push(checkService(config, configPath));

@@ -66,7 +66,8 @@ async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof Su
   }, bus);
   registry.registerMany(createCronTools(scheduler, cfg));
   registry.registerMany(createSubagentAndSessionTools(subagents, engine, transcripts, cfg));
-  const principal = { medium: "slack", channelId: "C1", threadId: "102.1", userId: "alice", chatType: "channel" } as const;
+  const principal = { medium: "slack", workspaceId: "T1", senderVerified: true, channelId: "C1", threadId: "102.1",
+    userId: "alice", chatType: "channel" } as const;
   const parent = db.ensureSession({ sessionKey: "slack:C1:102.1", principal, title: "Launch planning" });
   const ctx: ToolCallContext = { sessionId: parent.sessionId, sessionKey: parent.sessionKey,
     runId: "parent-turn", workspace, principal, agentId: cfg.agent.id, lane: "user", conversationId: parent.conversationId };
