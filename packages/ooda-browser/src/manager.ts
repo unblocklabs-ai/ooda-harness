@@ -25,11 +25,15 @@ const budgetDefaults = {
   maxDiagnosticPreviewChars: 512,
 };
 
+export type ScreenshotFormat = "png" | "jpeg";
+
 interface BrowserConfig extends Record<keyof typeof budgetDefaults, number> {
   mode: "managed-main" | "attach";
   defaultProfile: string;
   executablePath?: string;
   headless: boolean;
+  screenshotFormat: ScreenshotFormat;
+  screenshotQuality: number;
   profiles: Record<string, { userDataDir?: string; cdpPort?: number; cdpUrl?: string }>;
 }
 
@@ -46,9 +50,13 @@ function optionalString(value: unknown, name: string): string | undefined {
 }
 
 function parseConfig(input: Record<string, unknown>): BrowserConfig {
-  const { mode = "managed-main", headless = false } = input;
+  const { mode = "managed-main", headless = false, screenshotFormat = "png", screenshotQuality = 82 } = input;
   if (mode !== "managed-main" && mode !== "attach") throw new Error("Invalid browser mode");
   if (typeof headless !== "boolean") throw new Error("Invalid browser headless setting");
+  if (screenshotFormat !== "png" && screenshotFormat !== "jpeg") throw new Error("Invalid browser screenshotFormat");
+  if (typeof screenshotQuality !== "number" || !Number.isSafeInteger(screenshotQuality) || screenshotQuality < 1 || screenshotQuality > 100) {
+    throw new Error("Invalid browser screenshotQuality");
+  }
   const profiles = Object.fromEntries(Object.entries(object(input.profiles)).map(([name, value]) => {
     const { cdpPort, cdpUrl, userDataDir } = object(value);
     if (cdpPort != null && typeof cdpPort !== "number") throw new Error(`Invalid CDP port for browser profile ${name}`);
@@ -64,7 +72,16 @@ function parseConfig(input: Record<string, unknown>): BrowserConfig {
     }
     budgets[key] = value;
   }
-  return { ...budgets, mode, headless, defaultProfile: optionalString(input.defaultProfile, "defaultProfile") ?? "main", executablePath: optionalString(input.executablePath, "executablePath"), profiles };
+  return {
+    ...budgets,
+    mode,
+    headless,
+    screenshotFormat,
+    screenshotQuality,
+    defaultProfile: optionalString(input.defaultProfile, "defaultProfile") ?? "main",
+    executablePath: optionalString(input.executablePath, "executablePath"),
+    profiles,
+  };
 }
 
 function expandHome(input: string): string {
@@ -351,13 +368,14 @@ interface SavedDownload {
   failure?: string;
 }
 
-interface BrowserTab {
+export interface BrowserTab {
   kind: "live" | "closing" | "closeFailed" | "retired";
   id: string;
   owner: string;
   page: Page;
   refKey: string;
   revision: number;
+  revisionListeners: Set<() => void>;
   lifetime: AbortController;
   latestRefs: Set<string>;
   snapshotBaselines: Map<string | undefined, string>;
@@ -412,7 +430,7 @@ function describeDialog(dialog?: Dialog) {
   return dialog ? { type: dialog.type(), message: dialog.message(), defaultValue: dialog.defaultValue() } : null;
 }
 
-function dialogPending(id: string): Error {
+export function dialogPending(id: string): Error {
   return new Error(`Browser dialog pending in tab ${id}; use action "dialog" to handle it`);
 }
 
@@ -471,6 +489,8 @@ export class BrowserManager {
   }
 
   get actionTimeoutMs(): number { return this.cfg.actionTimeoutMs; }
+  get screenshotFormat(): ScreenshotFormat { return this.cfg.screenshotFormat; }
+  get screenshotQuality(): number { return this.cfg.screenshotQuality; }
 
   private async settle<T>(work: Promise<T>): Promise<T | undefined> {
     const { settleTimeoutMs } = this.cfg;
@@ -492,6 +512,7 @@ export class BrowserManager {
       try {
         db.exec(`
           PRAGMA busy_timeout = 5000;
+          PRAGMA journal_mode = WAL;
           CREATE TABLE IF NOT EXISTS browser_state (
             profile TEXT PRIMARY KEY NOT NULL,
             pid INTEGER,
@@ -807,7 +828,7 @@ export class BrowserManager {
 
   private track(profile: BrowserProfile, connection: Connection, id: string, page: Page, owner: string): BrowserTab {
     const tab: BrowserTab = {
-      kind: "live", id, page, owner, revision: 0, lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
+      kind: "live", id, page, owner, revision: 0, revisionListeners: new Set(), lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
       messages: [], downloads: [],
       refKey: `t${this.refNamespace}.${connection.epoch}.${this.nextTab++}`,
     };
@@ -820,6 +841,9 @@ export class BrowserManager {
       tab.revision++;
       tab.latestRefs.clear();
       tab.snapshotBaselines.clear();
+      for (const listener of [...tab.revisionListeners]) {
+        try { listener(); } catch { /* ignore listener errors */ }
+      }
     };
     page.on("framenavigated", invalidateRefs);
     page.on("framedetached", invalidateRefs);
@@ -1096,6 +1120,75 @@ export class BrowserManager {
       if (tab.revision !== Number(match[2]) || !tab.latestRefs.has(pwRef)) throw stale();
       return run(tab, actionSignal, pwRef);
     });
+  }
+
+  async withTabBatch<T>(
+    owner: string,
+    name: string | undefined,
+    id: string | undefined,
+    refs: readonly string[],
+    signal: AbortSignal | undefined,
+    run: (tab: BrowserTab, stepSignal: AbortSignal, validateRef: (ref: string) => string) => Promise<T>,
+  ): Promise<T> {
+    const connection = await this.connectionFor(this.profile(name), signal);
+    this.requireOpenOwner(owner);
+    let resolvedTab: BrowserTab | undefined = id !== undefined ? this.select(connection, owner, id) : undefined;
+    for (const ref of refs) {
+      const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
+      const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
+      const matched = match && [...connection.tabs.values()].find(
+        (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === match[1],
+      );
+      if (matched?.kind !== "live" || !match) throw stale();
+      if (matched.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
+      if (resolvedTab === undefined) {
+        resolvedTab = matched;
+      } else if (matched.id !== resolvedTab.id) {
+        throw new Error(`Browser ref ${ref} belongs to a different tab than ${resolvedTab.id}`);
+      }
+    }
+    const tab = resolvedTab ?? this.select(connection, owner, undefined);
+    const validateRef = (ref: string): string => {
+      const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
+      const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
+      if (!match) throw stale();
+      if (tab.refKey !== match[1]) {
+        const other = [...connection.tabs.values()].find(
+          (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === match[1],
+        );
+        if (other?.kind === "live") {
+          if (other.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
+          throw new Error(`Browser ref ${ref} belongs to a different tab than ${tab.id}`);
+        }
+        throw stale();
+      }
+      const pwRef = match[3];
+      if (tab.revision !== Number(match[2]) || !tab.latestRefs.has(pwRef)) throw stale();
+      return pwRef;
+    };
+    const interrupt = new AbortController();
+    const stepSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, ...(signal ? [signal] : [])]);
+    // Pre-start caller cancellation aborts queue admission; once inside the lane,
+    // the batch loop observes stepSignal and returns exact completed-prefix receipts.
+    let started = false;
+    const queueCancel = new AbortController();
+    const onCallerAbort = () => { if (!started) queueCancel.abort(signal?.reason); };
+    if (signal) {
+      if (signal.aborted) queueCancel.abort(signal.reason);
+      else signal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+    const queueSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, queueCancel.signal]);
+    try {
+      return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async () => {
+        started = true;
+        signal?.removeEventListener("abort", onCallerAbort);
+        tab.interrupt = interrupt;
+        try { return await run(tab, stepSignal, validateRef); }
+        finally { tab.interrupt = undefined; }
+      }, queueSignal);
+    } finally {
+      signal?.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   async focus(owner: string, id?: string, name?: string, signal?: AbortSignal) {

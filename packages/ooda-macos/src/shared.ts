@@ -2,7 +2,7 @@ import { workspaceOutput } from "./capture-output.ts";
 import type { MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
 import { isProtectedOwner, parseRunningApps } from "./desktop.ts";
-import type { CaptureFrame, CapturedScreen, FrameStore, LogicalBounds, MacDriver, Transport, UiReadout } from "./driver.ts";
+import type { CaptureFrame, CapturedScreen, CaptureOptions, FrameStore, MacDriver, Transport, UiReadout } from "./driver.ts";
 
 export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (!app) return;
@@ -134,16 +134,9 @@ export async function captureAndRecord(
   driver: MacDriver,
   config: MacosConfig,
   frames: FrameStore,
-  opts: {
-    mode?: "frontmost" | "window" | "screen" | "region";
-    app?: string;
-    pid?: number;
-    windowId?: number;
-    screenIndex?: number;
-    region?: LogicalBounds;
+  opts: Omit<CaptureOptions, "output"> & {
     savePath?: string;
     workspace?: string;
-    via?: Transport;
   },
   signal?: AbortSignal,
 ): Promise<{ captured: CapturedScreen; protectedAuth: boolean; savedPath?: string }> {
@@ -164,6 +157,7 @@ export async function captureAndRecord(
       screenIndex: opts.screenIndex,
       region: opts.region,
       output,
+      ...(opts.observedFrontmost !== undefined ? { observedFrontmost: opts.observedFrontmost } : {}),
       ...viaOpt(opts.via),
     }, signal);
   } catch (err) {

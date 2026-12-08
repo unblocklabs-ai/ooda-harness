@@ -1,7 +1,28 @@
 {
   "id": "ooda-browser",
   "name": "OODA Browser",
-  "version": "0.0.17",
+  "version": "0.0.18",
   "sdkApiVersion": 1,
-  "entry": "./dist/index.js"
+  "entry": "./dist/index.js",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "screenshotFormat": {
+        "type": "string",
+        "enum": [
+          "png",
+          "jpeg"
+        ],
+        "default": "png",
+        "description": "Default screenshot image format when not specified per call."
+      },
+      "screenshotQuality": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 100,
+        "default": 82,
+        "description": "Default JPEG screenshot quality (1-100) when format is jpeg."
+      }
+    }
+  }
 }

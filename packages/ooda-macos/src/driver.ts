@@ -5,6 +5,7 @@ import path from "node:path";
 import type { MacosConfig, ScreenshotFormat } from "./config.ts";
 import { captureBytes, type WorkspaceOutput } from "./capture-output.ts";
 import { sleep, startDeadline } from "./deadline.ts";
+import type { FrontmostInfo } from "./desktop.ts";
 import { PeekabooError } from "./errors.ts";
 import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts";
 
@@ -22,6 +23,7 @@ export interface CaptureFrame {
   mode: "frontmost" | "window" | "screen" | "region";
   app?: string;
   bundleId?: string;
+  pid?: number;
   windowId?: number;
   windowTitle?: string;
   screenIndex?: number;
@@ -81,6 +83,8 @@ export interface CaptureOptions {
   region?: LogicalBounds;
   output?: WorkspaceOutput;
   via?: Transport;
+  /** A probe made by the caller for this capture only (null means no active app was observed). */
+  observedFrontmost?: FrontmostInfo | null;
 }
 
 export interface ClickOptions {
@@ -286,7 +290,7 @@ async function readImageHeaderDims(filePath: string, signal?: AbortSignal): Prom
   }
 }
 
-function parseLogicalBounds(raw: unknown): LogicalBounds | undefined {
+export function parseLogicalBounds(raw: unknown): LogicalBounds | undefined {
   if (Array.isArray(raw) && raw.length === 2 && Array.isArray(raw[0]) && Array.isArray(raw[1])) {
     const x = num(raw[0][0]);
     const y = num(raw[0][1]);
@@ -324,7 +328,11 @@ async function downscaleWithSips(filePath: string, maxDim: number, config: Macos
   await auxiliaryOutput("/usr/bin/sips", ["-Z", String(maxDim), filePath], config, signal);
 }
 
-/** Convert/downscale an in-memory PNG with `sips` (macOS only). Returns the PNG unchanged when no work is needed. */
+function needsDownscale(dims: { width: number; height: number }, maxDim: number): boolean {
+  return maxDim > 0 && Math.max(dims.width, dims.height) > maxDim;
+}
+
+/** Convert/downscale an in-memory PNG with `sips` (macOS only). Returns the input on failure. */
 async function convertPngWithSips(
   png: Buffer,
   dims: { width: number; height: number },
@@ -332,11 +340,11 @@ async function convertPngWithSips(
   signal?: AbortSignal,
 ): Promise<VncProcessedImage> {
   const toJpeg = config.screenshotFormat === "jpg";
-  const resize = config.screenshotMaxDim > 0 && Math.max(dims.width, dims.height) > config.screenshotMaxDim;
+  const resize = needsDownscale(dims, config.screenshotMaxDim);
   const unchanged: VncProcessedImage = { bytes: png, mimeType: "image/png", ...dims };
-  if (process.platform !== "darwin" || (!toJpeg && !resize)) return unchanged;
-  const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-macos-vnc-"));
+  let dir: string | undefined;
   try {
+    dir = await mkdtemp(path.join(os.tmpdir(), "ooda-macos-vnc-"));
     const src = path.join(dir, "vnc.png");
     const out = path.join(dir, toJpeg ? "out.jpg" : "out.png");
     await writeFile(src, png, { mode: 0o600 });
@@ -350,7 +358,7 @@ async function convertPngWithSips(
     if (signal?.aborted) throw err;
     return unchanged; // Best effort: a lossless PNG is always a valid fallback.
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    if (dir) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   }
 }
 
@@ -522,6 +530,7 @@ export class PeekabooDriver implements MacDriver {
   private readonly config: MacosConfig;
   private resolvedNoRemote?: boolean;
   private resolvingRemote?: Promise<boolean>;
+  private appSwitchSupportsForeground = true;
   private vncClient?: VncClient;
 
   constructor(config: MacosConfig) {
@@ -538,6 +547,8 @@ export class PeekabooDriver implements MacDriver {
     if (!this.config.vnc.enabled || this.config.vnc.mode === "off") return undefined;
     return new VncClient(this.config.vnc, {
       resolveDisplay: (signal) => this.sharedDisplayBounds(signal),
+      shouldTranscode: (dims) => process.platform === "darwin"
+        && (this.config.screenshotFormat === "jpg" || needsDownscale(dims, this.config.screenshotMaxDim)),
       processImage: (png, dims, signal) => convertPngWithSips(png, dims, this.config, signal),
     });
   }
@@ -670,6 +681,7 @@ export class PeekabooDriver implements MacDriver {
     logicalBounds: LogicalBounds;
     app?: string;
     bundleId?: string;
+    pid?: number;
     windowId?: number;
     windowTitle?: string;
     screenIndex?: number;
@@ -706,13 +718,19 @@ export class PeekabooDriver implements MacDriver {
     let pid = opts.pid;
 
     if (!app && pid === undefined) {
-      const rawApps = await this.listApps(signal).catch(() => undefined);
-      const list = Array.isArray(asRecord(rawApps)?.apps) ? (asRecord(rawApps)!.apps as unknown[]) : [];
-      const active = list.map(asRecord).find((a) => bool(a?.is_active ?? a?.isActive) === true);
-      if (!active) return undefined;
-      app = str(active.name);
-      bundleId = str(active.bundle_id ?? active.bundleId);
-      pid = num(active.pid);
+      if (opts.observedFrontmost !== undefined) {
+        app = opts.observedFrontmost?.app;
+        bundleId = opts.observedFrontmost?.bundleId;
+        pid = opts.observedFrontmost?.pid;
+      } else {
+        const rawApps = await this.listApps(signal);
+        const list = asRecord(rawApps)?.apps;
+        const active = Array.isArray(list) && list.map(asRecord).find((a) => bool(a?.is_active ?? a?.isActive) === true);
+        if (!active) return undefined;
+        app = str(active.name);
+        bundleId = str(active.bundle_id ?? active.bundleId);
+        pid = num(active.pid);
+      }
     }
 
     if (!app && pid === undefined) return undefined;
@@ -743,10 +761,12 @@ export class PeekabooDriver implements MacDriver {
     // WindowServer may have drawn a floating dialog even if no eligible backing window exists.
     if (!bounds) return "screen";
 
+    const owner = asRecord(asRecord(rawWin)?.target_application_info);
     return {
       logicalBounds: bounds,
-      app: app ?? str(asRecord(asRecord(rawWin)?.target_application_info)?.app_name),
-      bundleId: bundleId ?? str(asRecord(asRecord(rawWin)?.target_application_info)?.bundle_id),
+      app: str(owner?.app_name ?? owner?.name) ?? app,
+      bundleId: str(owner?.bundle_id ?? owner?.bundleId) ?? bundleId,
+      pid: num(chosen?.pid ?? chosen?.owner_pid) ?? num(owner?.pid) ?? pid,
       windowId: num(chosen?.window_id ?? chosen?.windowId),
       windowTitle: str(chosen?.window_title ?? chosen?.title),
     };
@@ -820,6 +840,7 @@ export class PeekabooDriver implements MacDriver {
                 mode,
                 ...(target.app ? { app: target.app } : {}),
                 ...(target.bundleId ? { bundleId: target.bundleId } : {}),
+                ...(target.pid !== undefined ? { pid: target.pid } : {}),
                 ...(target.windowId !== undefined ? { windowId: target.windowId } : {}),
                 ...(target.windowTitle ? { windowTitle: target.windowTitle } : {}),
                 ...(target.screenIndex !== undefined ? { screenIndex: target.screenIndex } : {}),
@@ -897,9 +918,15 @@ export class PeekabooDriver implements MacDriver {
       ?? parseLogicalBounds(target?.bounds)
       ?? { x: 0, y: 0, width: imageWidth, height: imageHeight };
 
-    const app = str(state?.frontmost_application_name) ?? str(data.application_name) ?? (screenFallback ? undefined : opts.app);
-    const bundleId = str(state?.frontmost_bundle_identifier);
     const windowId = screenFallback ? undefined : num(firstFile?.window_id ?? target?.window_id ?? data.window_id) ?? opts.windowId;
+    // Discovery preceded capture. Use its owner metadata only when the captured window ID agrees.
+    const owner = windowId !== undefined && requestedTarget && requestedTarget !== "screen" && requestedTarget.windowId === windowId
+      ? requestedTarget : undefined;
+    const frontIsTarget = windowId === undefined || num(state?.frontmost_window_id) === windowId;
+    const app = owner?.app ?? str(data.application_name) ?? (screenFallback ? undefined : opts.app)
+      ?? (frontIsTarget ? str(state?.frontmost_application_name) : undefined);
+    const bundleId = owner?.bundleId ?? (frontIsTarget ? str(state?.frontmost_bundle_identifier) : undefined);
+    const pid = windowId !== undefined ? num(target?.pid ?? target?.owner_pid) ?? owner?.pid : undefined;
     const windowTitle = screenFallback ? undefined : str(firstFile?.window_title ?? data.window_title);
 
     const frame: CaptureFrame = {
@@ -907,6 +934,7 @@ export class PeekabooDriver implements MacDriver {
       mode,
       ...(app ? { app } : {}),
       ...(bundleId ? { bundleId } : {}),
+      ...(pid !== undefined ? { pid } : {}),
       ...(windowId !== undefined ? { windowId } : {}),
       ...(windowTitle ? { windowTitle } : {}),
       ...(num(coords?.screen_index) !== undefined ? { screenIndex: num(coords?.screen_index) } : {}),
@@ -1025,8 +1053,20 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async appFocus(app: string, signal?: AbortSignal): Promise<unknown> {
+    const args = ["app", "switch", ...flagOpt("--to", app)];
     try {
-      return await this.run(["app", "switch", ...flagOpt("--to", app), "--foreground", "--verify"], signal);
+      if (this.appSwitchSupportsForeground) {
+        try {
+          return await this.run([...args, "--foreground", "--verify"], signal);
+        } catch (err) {
+          if (isAbortLike(err, signal) || !(err instanceof PeekabooError)
+            || !/\bunknown option[:\s]+['"]?--foreground(?=$|[\s'".,])/i.test(err.message)) {
+            throw err;
+          }
+          this.appSwitchSupportsForeground = false;
+        }
+      }
+      return await this.run([...args, "--verify"], signal);
     } catch (err) {
       if (isAbortLike(err, signal)) throw err;
       if (err instanceof PeekabooError && err.code === "TIMEOUT") throw err;

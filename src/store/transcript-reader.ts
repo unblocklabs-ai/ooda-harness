@@ -92,17 +92,45 @@ export class OodaTranscriptReader implements TranscriptContract {
   findActiveIngress(
     sessionId: string, prompt: string, principal: Principal, eventId?: string,
   ): CanonicalEvent | undefined {
-    const leaf = this.getSession(sessionId)?.activeLeafEventId ?? null;
-    const row = eventId !== undefined
-      ? this.db.prepare(`${ACTIVE_BRANCH} WHERE e.event_id = ? AND e.kind = 'user'
-        AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0`).get(sessionId, leaf, 0, eventId)
-      : this.db.prepare(`${ACTIVE_BRANCH} WHERE e.kind = 'user' AND e.sender_id IS ?
-      AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
-      AND CASE WHEN ? IS NULL THEN json_extract(e.payload_json, '$.prompt') = ?
-               ELSE json_extract(e.payload_json, '$.messageId') = ? END
-      ORDER BY b.depth LIMIT 1`).get(sessionId, leaf, 0,
-      principal.userId ?? null, principal.messageId ?? null, prompt, principal.messageId ?? null);
-    return row ? mapEvent(row) : undefined;
+    return this.snapshot(() => {
+      const leaf = this.getSession(sessionId)?.activeLeafEventId ?? null;
+      if (leaf === null) return undefined;
+      if (eventId !== undefined) {
+        const candidate = this.db.prepare(`SELECT seq FROM events
+          WHERE session_id = ? AND event_id = ? AND kind = 'user'
+            AND coalesce(json_extract(visibility_json, '$.isSynthetic'), 0) = 0`).get(sessionId, eventId);
+        if (!candidate) return undefined;
+        const row = this.db.prepare(`${ACTIVE_BRANCH} WHERE e.event_id = ?`)
+          .get(sessionId, leaf, Number(candidate.seq), eventId);
+        return row ? mapEvent(row) : undefined;
+      }
+      const match = `e.kind = 'user' AND e.sender_id IS $senderId
+        AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
+        AND CASE WHEN $messageId IS NULL THEN json_extract(e.payload_json, '$.prompt') = $prompt
+                 ELSE json_extract(e.payload_json, '$.messageId') = $messageId END`;
+      const row = this.db.prepare(`WITH RECURSIVE branch(event_id, parent_event_id, seq, depth, matched, hits) AS (
+        SELECT e.event_id, e.parent_event_id, e.seq, 0,
+          CASE WHEN ${match} THEN 1 ELSE 0 END,
+          CASE WHEN ${match} THEN 1 ELSE 0 END
+        FROM events e
+        WHERE e.session_id = $sessionId AND e.event_id = $leaf
+        UNION ALL
+        SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1,
+          CASE WHEN ${match} THEN 1 ELSE 0 END,
+          b.hits + CASE WHEN ${match} THEN 1 ELSE 0 END
+        FROM branch b JOIN events e ON e.event_id = b.parent_event_id
+        WHERE b.hits < 1 AND e.seq < b.seq AND e.seq >= 0
+      )
+      SELECT e.* FROM branch b JOIN events e USING (event_id)
+      WHERE b.matched = 1 ORDER BY b.depth ASC LIMIT 1`).get({
+        $sessionId: sessionId,
+        $leaf: leaf,
+        $senderId: principal.userId ?? null,
+        $messageId: principal.messageId ?? null,
+        $prompt: prompt,
+      });
+      return row ? mapEvent(row) : undefined;
+    });
   }
 
   readActiveBranch(sessionId: string, opts: {
@@ -117,11 +145,34 @@ export class OodaTranscriptReader implements TranscriptContract {
       const maxSeq = this.leafSeq(leaf);
       const start = opts.fromSeq ?? 0;
       const visible = opts.forContext ? VISIBLE : "";
-      const rows = leaf === null ? [] : this.db.prepare(`${ACTIVE_BRANCH_CTE}
-        SELECT b.event_id FROM branch b JOIN events e USING (event_id)
-        WHERE b.seq >= ?${visible} AND (? IS NULL OR e.kind != 'user' OR b.seq < ?)
-        ORDER BY b.depth ${opts.tail ? "ASC" : "DESC"} LIMIT ?`)
-        .iterate(sessionId, leaf, start, start, opts.beforeUserSeq ?? null, opts.beforeUserSeq ?? null, sqlLimit(opts.limit));
+      const limit = opts.limit ?? 0;
+      const beforeUserSeq = opts.beforeUserSeq ?? null;
+      const rows = leaf === null ? [] : opts.tail && Number.isSafeInteger(limit) && limit > 0
+        ? this.db.prepare(`WITH RECURSIVE branch(event_id, parent_event_id, seq, depth, matched, hits) AS (
+          SELECT e.event_id, e.parent_event_id, e.seq, 0,
+            CASE WHEN e.seq >= $start AND ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END,
+            CASE WHEN e.seq >= $start AND ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END
+          FROM events e
+          WHERE e.session_id = $sessionId AND e.event_id = $leaf
+          UNION ALL
+          SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1,
+            CASE WHEN ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END,
+            b.hits + CASE WHEN ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END
+          FROM branch b JOIN events e ON e.event_id = b.parent_event_id
+          WHERE b.hits < $limit AND e.seq < b.seq AND e.seq >= $start
+        )
+        SELECT event_id FROM branch WHERE matched = 1 ORDER BY depth ASC LIMIT $limit`).iterate({
+          $sessionId: sessionId,
+          $leaf: leaf,
+          $start: start,
+          $beforeUserSeq: beforeUserSeq,
+          $limit: limit,
+        })
+        : this.db.prepare(`${ACTIVE_BRANCH_CTE}
+          SELECT b.event_id FROM branch b JOIN events e USING (event_id)
+          WHERE b.seq >= ?${visible} AND (? IS NULL OR e.kind != 'user' OR b.seq < ?)
+          ORDER BY b.depth ${opts.tail ? "ASC" : "DESC"} LIMIT ?`)
+          .iterate(sessionId, leaf, start, start, beforeUserSeq, beforeUserSeq, sqlLimit(opts.limit));
       const readEvent = this.branchEventReader();
       const events = Array.from(rows, ({ event_id }) => readEvent(String(event_id)));
       if (opts.tail) events.reverse();

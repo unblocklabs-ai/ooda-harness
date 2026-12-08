@@ -155,11 +155,13 @@ export function defaultConfig(): OodaConfig {
         codexHome: null,
         approvalPolicy: "never",
         sandboxMode: "danger-full-access",
+        idleTimeoutSec: 600,
       },
     },
     prompt: { fleetFetchTimeoutMs: 5_000, fleetCacheTtlMs: 300_000, fleetErrorBackoffMs: 30_000 },
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
-      webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20,
+      webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, webFetchMaxDownloadBytes: 10_485_760,
+      killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20, webSearchTimeoutSec: 15,
       readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760 },
     plugins: [],
     permissions: {
@@ -427,7 +429,7 @@ const reloadableSchemas = {
     }),
     codexCli: Type.Object({
       command: Type.String(), model: Type.String(), codexHome: nullableString, approvalPolicy: Type.String(),
-      sandboxMode: Type.String(), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+      sandboxMode: Type.String(), idleTimeoutSec: Type.Optional(seconds), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
     }),
   }),
   prompt: Type.Object({
@@ -438,7 +440,8 @@ const reloadableSchemas = {
   tools: Type.Object({
     processRetentionChars: nonnegativeInt, webSearchDefaultCount: nonnegativeInt, webSearchMaxCount: nonnegativeInt,
     processRunTimeoutSec: seconds, processLogTailChars: nonnegativeInt, webFetchMaxChars: nonnegativeInt,
-    webFetchTimeoutSec: seconds, killGraceMs: nonnegativeInt,
+    webFetchTimeoutSec: seconds, webFetchMaxDownloadBytes: Type.Optional(nonnegativeInt),
+    killGraceMs: nonnegativeInt, webSearchTimeoutSec: Type.Optional(seconds),
     readFileMaxChars: Type.Optional(nonnegativeInt), readFileMaxBytes: Type.Optional(nonnegativeInt),
     readFileMaxImageBytes: Type.Optional(nonnegativeInt),
   }),

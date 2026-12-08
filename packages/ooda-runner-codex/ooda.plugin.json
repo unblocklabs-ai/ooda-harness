@@ -1,7 +1,18 @@
 {
   "id": "ooda-runner-codex",
   "name": "OODA Codex runner",
-  "version": "0.0.17",
+  "version": "0.0.18",
   "sdkApiVersion": 1,
-  "entry": "./dist/index.js"
+  "entry": "./dist/index.js",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "idleTimeoutSec": {
+        "type": "number",
+        "minimum": 0,
+        "default": 600,
+        "description": "Post-turn/start idle watchdog timeout in seconds (0 = off). Pauses while an OODA host tool call or Codex-native command/tool item is actively executing."
+      }
+    }
+  }
 }

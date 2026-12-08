@@ -24,6 +24,7 @@ import {
   type CapturedScreen,
   type ClickOptions,
   type DragOptions,
+  type LogicalBounds,
   type MacDriver,
   type ScrollOptions,
   type Transport,
@@ -83,12 +84,26 @@ class FakeDriver implements MacDriver {
     mode: "frontmost",
     app: "Microsoft Excel",
     bundleId: "com.microsoft.Excel",
+    pid: 101,
     windowId: 500,
     windowTitle: "Book1",
     logicalBounds: { x: 100, y: 50, width: 2000, height: 1000 },
     imageWidth: 1000,
     imageHeight: 500,
   };
+
+  setActiveWindow(windowId: number, bounds = this.nextFrame.logicalBounds!) {
+    this.windowsByApp.set("Microsoft Excel", {
+      target_application_info: { name: "Microsoft Excel", pid: 101 },
+      windows: [
+        { window_id: 500, is_key: windowId === 500, bounds: windowId === 500 ? bounds : this.nextFrame.logicalBounds },
+        { window_id: 501, is_key: windowId === 501, bounds },
+      ],
+    });
+  }
+
+  constructor() { this.setActiveWindow(500); }
+
   failFrontmostCapture = false;
   failOnStep?: { method: string; error: Error };
 
@@ -122,6 +137,7 @@ class FakeDriver implements MacDriver {
         mode: opts.mode ?? this.nextFrame.mode ?? "frontmost",
         app: this.nextFrame.app,
         bundleId: this.nextFrame.bundleId,
+        pid: this.nextFrame.pid,
         windowId: this.nextFrame.windowId,
         windowTitle: this.nextFrame.windowTitle,
         logicalBounds: this.nextFrame.logicalBounds ?? { x: 0, y: 0, width: imageWidth, height: imageHeight },
@@ -158,8 +174,9 @@ class FakeDriver implements MacDriver {
   async listApps() { this.calls.push({ method: "listApps", args: null }); return this.appsData; }
   async listWindows(target: { app?: string; pid?: number }) {
     this.calls.push({ method: "listWindows", args: target });
-    if (target.app && this.windowsErrorByApp.has(target.app)) throw this.windowsErrorByApp.get(target.app);
-    return (target.app && this.windowsByApp.get(target.app)) ?? { windows: [] };
+    const app = target.app ?? (target.pid === 101 ? "Microsoft Excel" : undefined);
+    if (app && this.windowsErrorByApp.has(app)) throw this.windowsErrorByApp.get(app);
+    return (app && this.windowsByApp.get(app)) ?? { windows: [] };
   }
   async listDialog() {
     this.calls.push({ method: "listDialog", args: null });
@@ -492,7 +509,7 @@ describe("Simple Computer Use v2 tools", () => {
     await lease.dispose();
   });
 
-  it("macos_act maps click coordinates from FrameStore and stops on target_changed", async () => {
+  it("macos_act maps coordinates and probes focus only once before its first click", async () => {
     const { driver, byName, lease } = setup();
     // Capture frame for Excel: bounds (100, 50, 2000x1000), image 1000x500 -> scale 2x
     await byName.get("macos_screen")!.execute({}, makeCtx());
@@ -504,6 +521,7 @@ describe("Simple Computer Use v2 tools", () => {
     assert.equal(parseToolPayload(okRes).payload.ok, true);
     const clickCall = driver.calls.find((c) => c.method === "clickGlobal");
     assert.deepEqual(clickCall?.args, { x: 100 + 500, y: 50 + 200, button: "left", count: 2 });
+    assert.equal(driver.calls.slice(0, driver.calls.indexOf(clickCall!)).filter((c) => c.method === "listApps").length, 1);
 
     // Now simulate Chrome stealing focus before the next click on Excel's frame f1!
     driver.appsData = {
@@ -514,11 +532,137 @@ describe("Simple Computer Use v2 tools", () => {
     }, makeCtx());
     const parsed = parseToolPayload(stopped);
     assert.equal(stopped.isError, true);
-    assert.equal(parsed.payload.stopReason, "target_changed");
+    assert.equal(parsed.payload.stopReason, "WINDOW_CHANGED");
     assert.equal(parsed.payload.completed, 0);
     // Did NOT dispatch a second click!
     assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, 1);
     await lease.dispose();
+  });
+
+  it("macos_act rechecks the active window after a key step switches to a same-app decoy", async (t) => {
+    const { driver, byName, lease } = setup({ vnc: resolveVncConfig({ enabled: true }) });
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    const before = parseToolPayload(await byName.get("macos_screen")!.execute({}, ctx)).payload.frame;
+    const press = driver.pressKeys.bind(driver);
+    driver.pressKeys = async (keys, opts) => {
+      const result = await press(keys, opts);
+      driver.setActiveWindow(501);
+      return result;
+    };
+    driver.calls = [];
+    const result = await byName.get("macos_act")!.execute({
+      steps: [{ kind: "key", keys: "cmd+`" }, { kind: "click", x: 250, y: 100, frameId: before.frameId }],
+    }, ctx);
+    const { payload } = parseToolPayload(result);
+    assert.equal(result.isError, true);
+    assert.equal(payload.stopReason, "WINDOW_CHANGED");
+    assert.equal(payload.completed, 1);
+    assert.equal(payload.steps[1].mutationDispatched, false);
+    assert.deepEqual(payload.steps[1].detail, {
+      dispatched: false,
+      previous: { app: "Microsoft Excel", pid: 101, windowId: 500, bounds: before.logicalBounds },
+      current: { app: "Microsoft Excel", pid: 101, windowId: 501, bounds: before.logicalBounds },
+    });
+    assert.deepEqual(driver.calls.slice(0, 3).map((c) => c.method), ["listApps", "pressKeys", "listApps"]);
+    assert.ok(!driver.calls.some((c) => c.method === "clickGlobal"));
+  });
+
+  it("macos_act refuses ID-less window frames but accepts screen coordinates", async (t) => {
+    const { driver, byName, lease } = setup();
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    driver.nextFrame.windowId = undefined;
+    for (const mode of ["window", "frontmost", "screen"]) {
+      await t.test(mode, async () => {
+        const { payload: { frame } } = parseToolPayload(await byName.get("macos_screen")!.execute({ mode }, ctx));
+        assert.equal(frame.mode, mode);
+        driver.calls = [];
+        const { payload } = parseToolPayload(await byName.get("macos_act")!.execute({
+          steps: [{ kind: "click", x: 10, y: 10, frameId: frame.frameId }],
+          screenshot: false,
+        }, ctx));
+        const clicks = driver.calls.filter((c) => c.method === "clickGlobal");
+        if (mode === "window" || mode === "frontmost") {
+          assert.equal(payload.stopReason, "WINDOW_UNVERIFIABLE");
+          assert.equal(payload.steps[0].detail.dispatched, false);
+          assert.equal(clicks.length, 0);
+        } else {
+          assert.equal(payload.ok, true);
+          assert.equal(clicks.length, 1);
+        }
+      });
+    }
+  });
+
+  it("macos_act verifies windows in capture order and requires active evidence from incomplete inventories", async (t) => {
+    const { driver, byName, lease } = setup();
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    const { payload: { frame } } = parseToolPayload(await byName.get("macos_screen")!.execute({ mode: "window" }, ctx));
+    const bounds = driver.nextFrame.logicalBounds!;
+    const target = { window_id: 500, is_on_screen: true, bounds };
+    const decoy = { ...target, window_id: 501 };
+    const cases = [
+      { name: "key wins over frontmost", windows: [{ ...decoy, is_frontmost: true }, { ...target, is_key: true }] },
+      { name: "frontmost wins without a key window", windows: [decoy, { ...target, is_frontmost: true }] },
+      { name: "exact onscreen ID without active flags", windows: [decoy, target], inventory: { inventory_completeness: "complete" } },
+      { name: "same-app key decoy", windows: [target, { ...decoy, is_key: true }], code: "WINDOW_CHANGED" },
+      { name: "same-app frontmost decoy", windows: [target, { ...decoy, is_frontmost: true }], code: "WINDOW_CHANGED" },
+      { name: "ambiguous key windows", windows: [{ ...target, is_key: true }, { ...decoy, is_key: true }], code: "WINDOW_CHANGED" },
+      { name: "exact ID moved", windows: [{ ...target, bounds: { ...bounds, x: bounds.x + 10 } }], code: "WINDOW_MOVED" },
+      { name: "partial inventory without an active window", windows: [target], inventory: { inventory_completeness: "partial" }, code: "WINDOW_CHANGED", hint: true },
+      { name: "partial inventory with the unique key window", windows: [{ ...target, is_key: true }], inventory: { inventory_completeness: "partial" } },
+      { name: "legacy incomplete discovery", windows: [target], inventory: { discovery: { isComplete: false } }, code: "WINDOW_CHANGED", hint: true },
+    ];
+    for (const { name, windows, inventory, code, hint } of cases) {
+      await t.test(name, async () => {
+        driver.windowsByApp.set("Microsoft Excel", { windows, ...inventory });
+        driver.calls = [];
+        const { payload } = parseToolPayload(await byName.get("macos_act")!.execute({
+          steps: [{ kind: "click", x: 10, y: 10, frameId: frame.frameId }],
+          screenshot: false,
+        }, ctx));
+        assert.equal(payload.stopReason, code);
+        assert.equal(payload.ok, code === undefined);
+        assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, code ? 0 : 1);
+        if (code) assert.equal(payload.steps[0].detail.dispatched, false);
+        if (hint) assert.match(payload.message, /recapture or use mode: 'screen'/i);
+      });
+    }
+  });
+
+  it("macos_act checks the latest frame for an explicit scroll at (0, 0)", async (t) => {
+    const { driver, byName, lease } = setup();
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    await byName.get("macos_screen")!.execute({}, ctx);
+    driver.setActiveWindow(501);
+    const { payload } = parseToolPayload(await byName.get("macos_act")!.execute({
+      steps: [{ kind: "scroll", direction: "down", x: 0, y: 0 }],
+    }, ctx));
+    assert.equal(payload.stopReason, "WINDOW_CHANGED");
+    assert.equal(payload.steps[0].detail.dispatched, false);
+    assert.ok(!driver.calls.some((c) => c.method === "scrollGlobal"));
+  });
+
+  it("macos_act reports a pre-switch frame before checking its old window", async (t) => {
+    const { driver, byName, lease } = setup();
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    const { payload: { frame } } = parseToolPayload(await byName.get("macos_screen")!.execute({}, ctx));
+    const focus = driver.appFocus.bind(driver);
+    driver.appFocus = async (app) => {
+      const result = await focus(app);
+      driver.appsData = { apps: [{ name: app, pid: 202, is_active: true }] };
+      return result;
+    };
+    const { payload } = parseToolPayload(await byName.get("macos_act")!.execute({
+      steps: [{ kind: "focus_app", app: "Google Chrome" }, { kind: "click", x: 10, y: 10, frameId: frame.frameId }],
+    }, ctx));
+    assert.equal(payload.stopReason, "stale_frame_after_app_switch");
+    assert.equal(payload.completed, 1);
+    assert.ok(!driver.calls.some((c) => c.method === "clickGlobal"));
   });
 
   it("macos_act stops immediately on protected_auth and preserves partial receipts on errors", async () => {
@@ -664,11 +808,15 @@ describe("Simple Computer Use v2 tools", () => {
     assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 720, y: 450, button: "left", count: 1, via: "vnc" });
     assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["hunter2", "vnc"], ["otp-123", "vnc"]]);
 
-    // (b2) An explicit via:'vnc' batch is delivered over VNC even when it references the old Excel frame.
+    // Explicit VNC selects the transport, but cannot bypass a stale window target.
     driver.calls = [];
-    const explicit = await act.execute({ via: "vnc", steps: [{ kind: "click", x: 250, y: 100, frameId: excel.payload.frame.frameId }, { kind: "type", value: "pw" }] }, makeCtx());
+    const stale = await act.execute({ via: "vnc", steps: [{ kind: "click", x: 250, y: 100, frameId: excel.payload.frame.frameId }] }, makeCtx());
+    assert.equal(parseToolPayload(stale).payload.stopReason, "WINDOW_CHANGED");
+    assert.deepEqual(inputCalls(), []);
+
+    const explicit = await act.execute({ via: "vnc", steps: [{ kind: "click", x: 720, y: 450, frameId: promptFrame }, { kind: "type", value: "pw" }] }, makeCtx());
     assert.equal(explicit.isError, undefined, JSON.stringify(parseToolPayload(explicit).payload));
-    assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 600, y: 250, button: "left", count: 1, via: "vnc" });
+    assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 720, y: 450, button: "left", count: 1, via: "vnc" });
     assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["pw", "vnc"]]);
     await lease.dispose();
   });
@@ -735,6 +883,80 @@ describe("Simple Computer Use v2 tools", () => {
 });
 
 describe("PeekabooDriver subprocess & plugin registration", () => {
+  it("uses the 4.9.11 app switch flags and caches the 4.0.0 foreground rejection", async (t) => {
+    for (const version of ["4.9.11", "4.0.0"]) {
+      await t.test(version, async (t) => {
+        const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-pb-switch-"));
+        t.after(() => rm(dir, { recursive: true, force: true }));
+        const stub = path.join(dir, "peekaboo");
+        const invocations = path.join(dir, "argv.jsonl");
+        const modern = version === "4.9.11";
+        await writeFile(stub, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(invocations)}, JSON.stringify(args) + "\\n");
+if (args.includes("--foreground") !== ${modern}) {
+  console.error(${JSON.stringify(modern ? "Error: Missing required option '--foreground'" : "Error: Unknown option '--foreground'")});
+  process.exit(1);
+}
+console.log(JSON.stringify({ success: true, data: { focused: true } }));
+`, { mode: 0o755 });
+        const driver = new PeekabooDriver(resolveMacosConfig({ peekabooPath: stub, remoteMode: "bridge" }));
+        await driver.appFocus("Microsoft Excel");
+        await driver.appFocus("Finder");
+        const switchArgs = (app: string, foreground: boolean) =>
+          ["app", "switch", "--to", app, ...(foreground ? ["--foreground"] : []), "--verify", "--json"];
+        assert.deepEqual((await readFile(invocations, "utf8")).trim().split("\n").map((line) => JSON.parse(line)), [
+          switchArgs("Microsoft Excel", true),
+          ...(!modern ? [switchArgs("Microsoft Excel", false)] : []),
+          switchArgs("Finder", modern),
+        ]);
+      });
+    }
+  });
+
+  it("reuses the VNC-fallback probe within a capture but observes focus afresh on the next capture", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-pb-focus-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const stub = path.join(dir, "peekaboo");
+    const shot = makePng(120, 80);
+    await writeFile(stub, `#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] !== "see") process.exit(1);
+const id = Number(readFileSync(${JSON.stringify(path.join(dir, "active"))}, "utf8"));
+writeFileSync(args[args.indexOf("--path") + 1], Buffer.from("${shot.toString("hex")}", "hex"));
+console.log(JSON.stringify({ success: true, data: { window_id: id, application_name: "Editor",
+  observations: [{ coordinates: { logical_bounds: { x: 25, y: 50, width: 120, height: 80 } } }] } }));
+`, { mode: 0o755 });
+    const config = resolveMacosConfig({ peekabooPath: stub, remoteMode: "bridge", screenshotFormat: "png", vnc: { enabled: true } });
+    const driver = new PeekabooDriver(config);
+    t.after(() => driver.dispose());
+    let pid = 101;
+    let appProbes = 0;
+    driver.listApps = async () => {
+      appProbes++;
+      return { apps: [{ name: "Editor", pid, is_active: true }] };
+    };
+    driver.listWindows = async (target) => {
+      assert.equal(target.pid, pid);
+      return { windows: [{ window_id: pid + 1000, is_key: true, bounds: { x: 25, y: 50, width: 120, height: 80 } }] };
+    };
+    const frames = new FrameStore();
+    const lease = new DesktopLease();
+    t.after(() => lease.dispose());
+    const tool = createMacosExecTool({ driver, config, getFrames: () => frames, getLease: () => lease });
+    for (const nextPid of [101, 202]) {
+      pid = nextPid;
+      await writeFile(path.join(dir, "active"), String(pid + 1000));
+      const oldProbes = appProbes;
+      const { payload } = parseToolPayload(await tool.execute({ code: "return await display();" }, makeCtx(dir)));
+      assert.equal(payload.ok, true, JSON.stringify(payload));
+      assert.equal(appProbes - oldProbes, 1);
+      assert.equal(payload.result.pid, pid);
+      assert.equal(payload.result.windowId, pid + 1000);
+    }
+  });
+
   it("captures the full screen when the requested window has no usable onscreen bounds", async (t) => {
     const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-pb-offscreen-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
@@ -956,6 +1178,79 @@ describe("macos_exec persistent code-CUA REPL", () => {
     return { config, driver, frameRegistry, lease, runtime, tool };
   }
 
+  it("macos_exec preserves Enter dispatch when a subsequent click is stale", async (t) => {
+    const { driver, lease, tool } = setupExec();
+    t.after(() => lease.dispose());
+    const press = driver.pressKeys.bind(driver);
+    driver.pressKeys = async (keys, opts) => {
+      const result = await press(keys, opts);
+      driver.setActiveWindow(501);
+      return result;
+    };
+    const { payload } = parseToolPayload(await tool.execute({
+      code: `const frame = await display({ mode: "window" });
+        await key("Return");
+        await click(10, 10, { frameId: frame.frameId });`,
+    }, makeCtx()));
+    assert.equal(payload.code, "WINDOW_CHANGED");
+    assert.equal(payload.actions, 1);
+    assert.equal(payload.dispatched, false);
+    assert.equal(payload.mutationDispatched, true);
+    assert.equal(payload.retrySafe, false);
+    assert.doesNotMatch(payload.error, /no input was sent/i);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pressKeys" || c.method === "clickGlobal"), [
+      { method: "pressKeys", args: { keys: ["Return"], opts: undefined } },
+    ]);
+  });
+
+  it("macos_exec refuses stale geometry for pointer actions and clicks correctly after recapture", async (t) => {
+    const { driver, lease, tool } = setupExec();
+    t.after(() => lease.dispose());
+    const ctx = makeCtx();
+    const display = async () => parseToolPayload(await tool.execute({ code: "return await display({ mode: 'window' });" }, ctx)).payload.result;
+    const before = await display();
+    const bounds: LogicalBounds = { x: -100, y: 200, width: 1600, height: 1000 };
+    driver.setActiveWindow(500, bounds);
+    const opts = JSON.stringify({ frameId: before.frameId });
+    for (const code of [
+      `await click(250, 100, ${opts})`,
+      `await doubleClick(250, 100, ${opts})`,
+      `await rightClick(250, 100, ${opts})`,
+      `await drag(250, 100, 500, 200, ${opts})`,
+      `await scroll("down", 2, { x: 250, y: 100, frameId: ${JSON.stringify(before.frameId)} })`,
+    ]) {
+      const { payload } = parseToolPayload(await tool.execute({ code }, ctx));
+      assert.equal(payload.code, "WINDOW_MOVED", code);
+      assert.equal(payload.actions, 0);
+      assert.equal(payload.dispatched, false);
+      assert.deepEqual(payload.previous.bounds, before.logicalBounds);
+      assert.deepEqual(payload.current.bounds, bounds);
+      assert.match(payload.error, /recapture/i);
+    }
+    const pointerCalls = () => driver.calls.filter((c) => ["clickGlobal", "dragGlobal", "scrollGlobal"].includes(c.method));
+    assert.deepEqual(pointerCalls(), []);
+
+    driver.nextFrame.logicalBounds = bounds;
+    const fresh = await display();
+    const listWindows = driver.listWindows.bind(driver);
+    driver.listWindows = async (target) => {
+      const result = await listWindows(target);
+      await delay(1); // Let an overlapping worker RPC arrive while the check is still in flight.
+      return result;
+    };
+    const { payload } = parseToolPayload(await tool.execute({
+      code: `return await Promise.all([
+        click(250, 100, { frameId: ${JSON.stringify(fresh.frameId)} }), focus("Finder")
+      ]);`,
+    }, ctx));
+    assert.equal(payload.ok, true);
+    assert.deepEqual(pointerCalls().map((c) => c.args), [
+      { x: 300, y: 400, button: "left", count: 1, modifiers: undefined },
+    ]);
+    assert.deepEqual(driver.calls.filter((c) => ["clickGlobal", "appFocus"].includes(c.method)).map((c) => c.method),
+      ["clickGlobal", "appFocus"]);
+  });
+
   it("persists state across turns, runs waitFor, maps click pixels, and returns displayed screenshots", async () => {
     const { lease, tool } = setupExec();
     const res1 = await tool.execute({
@@ -1096,27 +1391,27 @@ describe("macos_exec persistent code-CUA REPL", () => {
 
   it("isolates FrameStore per session so session B cannot hijack session A's latest frame", async () => {
     const { driver, lease, tool } = setupExec();
-    driver.nextFrame = {
-      mode: "frontmost",
-      app: "Microsoft Excel",
-      logicalBounds: { x: 100, y: 50, width: 2000, height: 1000 },
-      imageWidth: 1000,
-      imageHeight: 500,
-    };
-    await tool.execute({ code: `await display();` }, makeCtx("/tmp", "sess-A"));
+    const a = makeCtx("/tmp", "sess-A");
+    const b = makeCtx("/tmp", "sess-B");
+    const captureA = await tool.execute({ code: "return await display();" }, a);
+    assert.equal(parseToolPayload(captureA).payload.result.windowId, 500);
 
     driver.nextFrame = {
-      mode: "frontmost",
       app: "Google Chrome",
+      bundleId: "com.google.Chrome",
+      pid: 202,
+      windowId: 600,
       logicalBounds: { x: 3440, y: 0, width: 1920, height: 1080 },
       imageWidth: 960,
       imageHeight: 540,
     };
-    await tool.execute({ code: `await display();` }, makeCtx("/tmp", "sess-B"));
+    const captureB = await tool.execute({ code: 'return await display({ app: "Google Chrome" });' }, b);
+    assert.equal(parseToolPayload(captureB).payload.result.windowId, 600);
 
     // Session A clicking without frameId MUST still map against Session A's Excel frame!
-    const resA = await tool.execute({ code: `return await click(250, 100);` }, makeCtx("/tmp", "sess-A"));
-    assert.deepEqual(parseToolPayload(resA).payload.result.globalXY, [600, 250]);
+    const { payload } = parseToolPayload(await tool.execute({ code: "return await click(250, 100);" }, a));
+    assert.equal(payload.ok, true, payload.error);
+    assert.deepEqual(payload.result.globalXY, [600, 250]);
     await lease.dispose();
   });
 
@@ -1239,10 +1534,17 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.ok(blind.headers.every((h) => /source=vnc \| protectedAuth=true/.test(h)));
     const guardFrame = blind.payload.frames.at(-1).frameId as string;
 
-    // (b) Explicit via:'vnc' in the same situation is delivered over Screen Sharing.
+    // Explicit via:'vnc' does not waive the window check; the observed screen frame still works.
     driver.calls = [];
+    const stale = parseToolPayload(await tool.execute({
+      code: `await click(500, 250, { frameId: ${JSON.stringify(excelFrame)}, via: "vnc" });`,
+    }, makeCtx("/tmp", "vnc-c")));
+    assert.equal(stale.payload.code, "WINDOW_CHANGED");
+    assert.equal(stale.payload.dispatched, false);
+    assert.ok(!driver.calls.some((c) => c.method === "clickGlobal"));
+
     const explicit = parseToolPayload(await tool.execute({
-      code: `await click(500, 250, { frameId: ${JSON.stringify(excelFrame)}, via: "vnc" }); await fileDialog("/tmp/x.txt", { submit: false, via: "vnc" }); return "ok";`,
+      code: `await click(720, 450, { frameId: ${JSON.stringify(guardFrame)}, via: "vnc" }); await fileDialog("/tmp/x.txt", { submit: false, via: "vnc" }); return "ok";`,
     }, makeCtx("/tmp", "vnc-c")));
     assert.equal(explicit.payload.ok, true, JSON.stringify(explicit.payload));
     assert.equal((driver.calls.find((c) => c.method === "clickGlobal")?.args as ClickOptions).via, "vnc");

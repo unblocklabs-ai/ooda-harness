@@ -3,7 +3,7 @@ import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { Check } from "typebox/value";
+import { Check, Errors } from "typebox/value";
 import { defineOodaPlugin, isSilentReply, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
 import type { OodaHostContext, OodaPluginManifest, OodaRunner, OodaToolDescriptor, RunnerRecordedToolCall, RunnerTurnRequest, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
@@ -20,6 +20,301 @@ function nonnegativeInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): numb
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
 }
 
+function nonnegativeNumber(value: unknown, max = Math.floor(Number.MAX_SAFE_INTEGER / 1_000)): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max ? value : undefined;
+}
+
+function isPlainSchema(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function resolveLocalRef(root: Record<string, unknown>, ref: string): Record<string, unknown> | undefined {
+  if (!ref.startsWith("#/")) return undefined;
+  let current: unknown = root;
+  for (const rawSeg of ref.slice(2).split("/")) {
+    const seg = rawSeg.replaceAll("~1", "/").replaceAll("~0", "~");
+    if (!isPlainSchema(current) || !Object.hasOwn(current, seg)) return undefined;
+    current = current[seg];
+  }
+  return isPlainSchema(current) ? current : undefined;
+}
+
+function expandSchemaNodes(root: Record<string, unknown>, initial: unknown[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  const seen = new Set<unknown>();
+  const stack = [...initial];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!isPlainSchema(node) || seen.has(node)) continue;
+    seen.add(node);
+    if (typeof node.$ref === "string" && node.$ref.startsWith("#/")) {
+      const resolved = resolveLocalRef(root, node.$ref);
+      if (resolved) stack.push(resolved);
+    }
+    for (const key of ["allOf", "anyOf", "oneOf"] as const) {
+      const branches = node[key];
+      if (Array.isArray(branches)) {
+        for (const branch of branches) stack.push(branch);
+      }
+    }
+    out.push(node);
+  }
+  return out;
+}
+
+function isArraySchema(node: Record<string, unknown>): boolean {
+  return node.type === "array"
+    || (Array.isArray(node.type) && node.type.includes("array"))
+    || Array.isArray(node.prefixItems)
+    || (node.items !== undefined && typeof node.items === "object" && node.items !== null);
+}
+
+function decodePointerSegments(instancePath: string): string[] {
+  if (!instancePath || instancePath === "/") return [];
+  const stripped = instancePath.startsWith("/") ? instancePath.slice(1) : instancePath;
+  return stripped.split("/").map((seg) => seg.replaceAll("~1", "/").replaceAll("~0", "~"));
+}
+
+function redactInstancePath(
+  rootSchema: Record<string, unknown>,
+  rawPath: string,
+  rawInput: unknown,
+): string {
+  const segments = decodePointerSegments(rawPath);
+  if (!segments.length) return "";
+  let candidates: Record<string, unknown>[] = [rootSchema];
+  let currentVal: unknown = rawInput;
+  const safeSegments: string[] = [];
+
+  for (const segment of segments) {
+    const expanded = expandSchemaNodes(rootSchema, candidates);
+    const isCanonicalIndex = /^(?:0|[1-9]\d*)$/.test(segment);
+
+    if (isCanonicalIndex && Array.isArray(currentVal)) {
+      const index = Number(segment);
+      const nextFromArray: unknown[] = [];
+      let matchedArray = false;
+      for (const node of expanded) {
+        if (!isArraySchema(node)) continue;
+        matchedArray = true;
+        if (Array.isArray(node.prefixItems) && index < node.prefixItems.length) {
+          nextFromArray.push(node.prefixItems[index]);
+        } else if (Array.isArray(node.items) && index < node.items.length) {
+          nextFromArray.push(node.items[index]);
+        } else if (isPlainSchema(node.items)) {
+          nextFromArray.push(node.items);
+        } else if (isPlainSchema(node.additionalItems)) {
+          nextFromArray.push(node.additionalItems);
+        }
+      }
+      if (matchedArray) {
+        safeSegments.push(segment);
+        candidates = expandSchemaNodes(rootSchema, nextFromArray);
+        currentVal = currentVal[index];
+        continue;
+      }
+    }
+
+    const nextFromProps: unknown[] = [];
+    let matchedProp = false;
+    for (const node of expanded) {
+      const props = node.properties;
+      if (isPlainSchema(props) && Object.hasOwn(props, segment)) {
+        matchedProp = true;
+        nextFromProps.push(props[segment]);
+      }
+    }
+    if (matchedProp) {
+      safeSegments.push(segment);
+      candidates = expandSchemaNodes(rootSchema, nextFromProps);
+      currentVal = isPlainSchema(currentVal) && Object.hasOwn(currentVal, segment) ? currentVal[segment] : undefined;
+      continue;
+    }
+
+    // Undeclared property, map key (including numeric map keys), or patternProperties key: redact as "*".
+    safeSegments.push("*");
+    const nextFromDynamic: unknown[] = [];
+    for (const node of expanded) {
+      if (isPlainSchema(node.additionalProperties)) {
+        nextFromDynamic.push(node.additionalProperties);
+      }
+      if (isPlainSchema(node.patternProperties)) {
+        for (const [pattern, sub] of Object.entries(node.patternProperties)) {
+          try {
+            if (new RegExp(pattern).test(segment)) nextFromDynamic.push(sub);
+          } catch { /* ignore invalid regex */ }
+        }
+      }
+    }
+    candidates = expandSchemaNodes(rootSchema, nextFromDynamic);
+    currentVal = isPlainSchema(currentVal) && Object.hasOwn(currentVal, segment) ? currentVal[segment] : undefined;
+  }
+
+  return safeSegments.join(".");
+}
+
+function formatSchemaLiteral(value: unknown): string {
+  return typeof value === "string" ? JSON.stringify(value) : String(value);
+}
+
+function formatValidationIssue(
+  rootSchema: Record<string, unknown>,
+  rawInput: unknown,
+  issue: {
+    keyword?: string;
+    schemaPath?: string;
+    instancePath?: string;
+    message?: string;
+    params?: Record<string, unknown>;
+  },
+): string | undefined {
+  // Skip redundant inner additionalProperties false-schema marker when the parent reports additionalProperties.
+  if (issue.keyword === "boolean" && issue.message === "schema is false") return undefined;
+  const rawPath = typeof issue.instancePath === "string" ? issue.instancePath : "";
+  const safePath = redactInstancePath(rootSchema, rawPath, rawInput);
+  const fieldPath = safePath || "$";
+  const prefix = safePath ? `${safePath}: ` : "";
+  const params = isPlainSchema(issue.params) ? issue.params : undefined;
+
+  switch (issue.keyword) {
+    case "required": {
+      if (Array.isArray(params?.requiredProperties) && params.requiredProperties.length) {
+        const missing = params.requiredProperties.filter((prop): prop is string => typeof prop === "string");
+        if (missing.length) {
+          return `${prefix}missing required ${missing.length === 1 ? "field" : "fields"} ${missing.join(", ")}`;
+        }
+      }
+      return `${prefix}missing required field`;
+    }
+    case "additionalProperties": {
+      // Never echo raw undeclared/map property names from params.additionalProperties.
+      const targetNode = typeof issue.schemaPath === "string"
+        ? (issue.schemaPath === "#" ? rootSchema : resolveLocalRef(rootSchema, issue.schemaPath))
+        : undefined;
+      if (targetNode && isPlainSchema(targetNode.additionalProperties)) {
+        return `${prefix}has invalid additional property value`;
+      }
+      return `${prefix}unexpected additional properties`;
+    }
+    case "propertyNames":
+      // Never echo raw property names from params.propertyNames or issue.message.
+      return `${prefix}has invalid property name`;
+    case "type": {
+      const expected = params?.type;
+      if (typeof expected === "string") return `${fieldPath}: must be ${expected}`;
+      if (Array.isArray(expected) && expected.every((entry): entry is string => typeof entry === "string")) {
+        return `${fieldPath}: must be ${expected.join(" or ")}`;
+      }
+      return `${fieldPath}: invalid type`;
+    }
+    case "enum": {
+      if (Array.isArray(params?.allowedValues) && params.allowedValues.length) {
+        const allowed = params.allowedValues.map(formatSchemaLiteral).join(", ");
+        return `${fieldPath}: must be one of [${allowed}]`;
+      }
+      return `${fieldPath}: must match an allowed value`;
+    }
+    case "const":
+      return params && Object.hasOwn(params, "allowedValue")
+        ? `${fieldPath}: must equal ${formatSchemaLiteral(params.allowedValue)}`
+        : `${fieldPath}: must match constant value`;
+    case "minimum":
+    case "maximum":
+    case "exclusiveMinimum":
+    case "exclusiveMaximum": {
+      const cmp = typeof params?.comparison === "string" ? params.comparison : undefined;
+      const limit = typeof params?.limit === "number" ? params.limit : undefined;
+      if (cmp && limit !== undefined) return `${fieldPath}: must be ${cmp} ${limit}`;
+      return `${fieldPath}: out of range`;
+    }
+    case "multipleOf":
+      return typeof params?.multipleOf === "number"
+        ? `${fieldPath}: must be a multiple of ${params.multipleOf}`
+        : `${fieldPath}: invalid multiple`;
+    case "minLength":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at least ${params.limit} characters`
+        : `${fieldPath}: too short`;
+    case "maxLength":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at most ${params.limit} characters`
+        : `${fieldPath}: too long`;
+    case "pattern":
+      return typeof params?.pattern === "string"
+        ? `${fieldPath}: must match pattern ${JSON.stringify(params.pattern)}`
+        : `${fieldPath}: invalid format`;
+    case "format":
+      return typeof params?.format === "string"
+        ? `${fieldPath}: must match format ${JSON.stringify(params.format)}`
+        : `${fieldPath}: invalid format`;
+    case "minItems":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at least ${params.limit} items`
+        : `${fieldPath}: too few items`;
+    case "maxItems":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at most ${params.limit} items`
+        : `${fieldPath}: too many items`;
+    case "uniqueItems":
+      return `${fieldPath}: must not have duplicate items`;
+    case "minProperties":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at least ${params.limit} properties`
+        : `${fieldPath}: too few properties`;
+    case "maxProperties":
+      return typeof params?.limit === "number"
+        ? `${fieldPath}: must have at most ${params.limit} properties`
+        : `${fieldPath}: too many properties`;
+    case "dependentRequired": {
+      const deps = Array.isArray(params?.dependencies)
+        ? params.dependencies.filter((dep): dep is string => typeof dep === "string")
+        : [];
+      return deps.length
+        ? `${prefix}missing required ${deps.length === 1 ? "field" : "fields"} ${deps.join(", ")}`
+        : `${prefix}missing dependent required field`;
+    }
+    case "anyOf":
+      return `${fieldPath}: must match at least one allowed schema`;
+    case "oneOf":
+      return `${fieldPath}: must match exactly one allowed schema`;
+    case "not":
+      return `${fieldPath}: must not match disallowed schema`;
+    case "contains":
+    case "minContains":
+    case "maxContains":
+      return `${fieldPath}: must contain a matching item`;
+    default:
+      return `${fieldPath}: invalid value`;
+  }
+}
+
+export function formatInvalidToolArguments(
+  name: string,
+  schema: OodaToolDescriptor["parameters"],
+  raw: unknown,
+): string {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return `Invalid arguments for ${name}: arguments must be an object`;
+  }
+  const rootSchema = isPlainSchema(schema) ? schema : {};
+  const issues: string[] = [];
+  const seen = new Set<string>();
+  for (const err of Errors(schema, raw)) {
+    const formatted = formatValidationIssue(rootSchema, raw, err as {
+      keyword?: string;
+      schemaPath?: string;
+      instancePath?: string;
+      message?: string;
+      params?: Record<string, unknown>;
+    });
+    if (!formatted || seen.has(formatted)) continue;
+    seen.add(formatted);
+    issues.push(formatted);
+  }
+  if (!issues.length) return `Invalid arguments for ${name}`;
+  return `Invalid arguments for ${name}: ${issues.join("; ")}`;
+}
+
 function settings({ pluginConfig: config }: OodaHostContext) {
   return {
     command: textSetting(config.command, "codex"),
@@ -30,6 +325,7 @@ function settings({ pluginConfig: config }: OodaHostContext) {
     allowAdditionalPermissions: config.allowAdditionalPermissions === true,
     killGraceMs: nonnegativeInteger(config.killGraceMs, MAX_TIMER_MS) ?? 1_250,
     rpcTimeoutMs: nonnegativeInteger(config.rpcTimeoutMs, MAX_TIMER_MS) ?? 30_000,
+    idleTimeoutSec: nonnegativeNumber(config.idleTimeoutSec) ?? 600,
     stderrMaxChars: nonnegativeInteger(config.stderrMaxChars) ?? 4096,
     computerUseServers: Array.isArray(config.computerUseServers)
       ? config.computerUseServers.filter((server): server is string => typeof server === "string")
@@ -135,6 +431,10 @@ class AppServer {
         fail(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  allocateId(): number {
+    return ++this.nextId;
   }
 
   write(message: Record<string, unknown>): void {
@@ -346,13 +646,20 @@ class CodexCliRunner implements OodaRunner {
     const endedTools = new Set<string>();
     let turn: Turn | undefined;
     let cancelInterrupt: (() => void) | undefined;
+    let cancelIdle: (() => void) | undefined;
+    let activeHostTools = 0;
     let peerShutdown: Promise<void> | undefined;
     const stopPeer = (): Promise<void> => peerShutdown ??= peer.close();
+    const clearIdleWatchdog = () => {
+      cancelIdle?.();
+      cancelIdle = undefined;
+    };
     let settle!: (error?: Error, interrupted?: boolean) => void;
     const completion = new Promise<boolean>((resolve, reject) => {
       settle = (error, interrupted) => {
         if (turn?.phase === "terminal") return;
         turn = { phase: "terminal" };
+        clearIdleWatchdog();
         stopPeer();
         toolAbort.abort();
         if (error && !signal.aborted) reject(error);
@@ -360,21 +667,45 @@ class CodexCliRunner implements OodaRunner {
       };
     });
     const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
+    const hasActiveToolWork = () => activeHostTools > 0 || nativeTools.size > 0;
+    const refreshIdleWatchdog = () => {
+      clearIdleWatchdog();
+      if (!(cfg.idleTimeoutSec > 0) || turn?.phase !== "running" || hasActiveToolWork() || signal.aborted) return;
+      cancelIdle = startTimer(Math.min(cfg.idleTimeoutSec * 1_000, Number.MAX_SAFE_INTEGER), () => {
+        const current = turn;
+        if (current?.phase !== "running" || hasActiveToolWork() || signal.aborted) return;
+        this.host.logger.warn("Codex CLI turn idle timeout", { runId: req.runId, idleTimeoutSec: cfg.idleTimeoutSec });
+        try {
+          peer.write({
+            id: peer.allocateId(),
+            method: "turn/interrupt",
+            params: { threadId: current.threadId, turnId: current.turnId },
+          });
+        } catch { /* Peer may already be closing or broken. */ }
+        settle(new Error(`Codex turn stalled for ${cfg.idleTimeoutSec}s`));
+      });
+    };
 
     const toolFailure = (text: string) => ({ success: false, contentItems: [{ type: "inputText", text }] });
     const callTool = async (callId: string, wireName: string, raw: unknown) => {
       const tool = registry.get(wireName);
-      if (!tool) return toolFailure(`Unknown tool: ${wireName}`);
+      if (!tool) {
+        refreshIdleWatchdog();
+        return toolFailure(`Unknown tool: ${wireName}`);
+      }
       const { name } = tool;
-      // Reject malformed RPC input before emitting a tool event or invoking the host.
+      // Reject malformed RPC input before emitting a tool event or invoking the host (strictly after authorization).
       if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !Check(tool.parameters, raw)) {
-        return toolFailure(`Invalid ${name} arguments`);
+        refreshIdleWatchdog();
+        return toolFailure(formatInvalidToolArguments(name, tool.parameters, raw));
       }
       const args = object(raw);
       const time = Date.now();
       let isError: boolean;
       let resultText: string;
       let contentItems;
+      activeHostTools++;
+      refreshIdleWatchdog();
       try {
         req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
         toolSignal.throwIfAborted();
@@ -388,6 +719,9 @@ class CodexCliRunner implements OodaRunner {
         isError = true;
         resultText = String(error);
         contentItems = toolFailure(resultText).contentItems;
+      } finally {
+        activeHostTools--;
+        refreshIdleWatchdog();
       }
       const durationMs = Date.now() - time;
       tracker.toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError, durationMs });
@@ -440,6 +774,7 @@ class CodexCliRunner implements OodaRunner {
       turn = current.phase === "starting"
         ? { phase: "interrupting", threadId: current.threadId, provisionalEvents: current.provisionalEvents }
         : { phase: "interrupting", threadId: current.threadId, turnId };
+      clearIdleWatchdog();
       toolAbort.abort();
       cancelInterrupt = startTimer(1_500, () => settle());
       if (turnId) sendInterrupt(current.threadId, turnId);
@@ -478,6 +813,7 @@ class CodexCliRunner implements OodaRunner {
           const content = allowed ? (field ? { [field]: true } : {}) : null;
           peer.write({ id, result: { action: allowed ? "accept" : "decline", content, _meta: null } });
         } else peer.write({ id, error: { code: -32601, message: "Unsupported request" } });
+        if (inTurnOrNullTurn) refreshIdleWatchdog();
         return;
       }
       const { callId, tool, namespace } = params;
@@ -536,9 +872,14 @@ class CodexCliRunner implements OodaRunner {
         return;
       }
       if (id !== undefined) return handleRequest(id, method, params);
-      if (notification && (current?.phase === "running" || current?.phase === "interrupting") &&
+      if ((current?.phase === "running" || current?.phase === "interrupting") &&
         params.threadId === current.threadId && typeof eventTurn === "string" && eventTurn === current.turnId) {
-        handleNotification(method, params);
+        if (notification) {
+          handleNotification(method, params);
+          if (turn?.phase === "running") refreshIdleWatchdog();
+        } else if (current.phase === "running") {
+          refreshIdleWatchdog();
+        }
       }
     };
     const peer = new AppServer(cfg, workspace, (message) => {
@@ -621,6 +962,7 @@ class CodexCliRunner implements OodaRunner {
         }
         for (const event of provisional) receiveTurnEvent(event);
         if (current.phase === "interrupting" && !isTerminal()) sendInterrupt(id, turnId);
+        else if (turn?.phase === "running") refreshIdleWatchdog();
       });
       return completion;
     };
@@ -641,6 +983,7 @@ class CodexCliRunner implements OodaRunner {
         aborted = await Promise.race([completion, ...(isTerminal() ? [] : [start()])]);
       } finally {
         turn = { phase: "terminal" };
+        clearIdleWatchdog();
         toolAbort.abort();
         signal.removeEventListener("abort", interrupt);
         cancelInterrupt?.();

@@ -386,7 +386,7 @@ function pngChunk(type: string, data: Buffer): Buffer {
 const deflateAsync = promisify(zlib.deflate);
 
 /** Encode 8-bit RGBA pixels (row-major, width*height*4 bytes) as a PNG. Compression runs on the libuv threadpool. */
-export async function encodePng(rgba: Uint8Array, width: number, height: number): Promise<Buffer> {
+export async function encodePng(rgba: Uint8Array, width: number, height: number, { level = 6 }: { level?: number } = {}): Promise<Buffer> {
   if (width <= 0 || height <= 0 || rgba.length !== width * height * 4) throw new RangeError("invalid RGBA buffer dimensions");
   const stride = width * 4;
   const raw = Buffer.allocUnsafe((stride + 1) * height);
@@ -400,7 +400,7 @@ export async function encodePng(rgba: Uint8Array, width: number, height: number)
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 6; // color type RGBA
-  const idat = await deflateAsync(raw);
+  const idat = await deflateAsync(raw, { level });
   return Buffer.concat([
     PNG_SIGNATURE,
     pngChunk("IHDR", ihdr),
@@ -932,6 +932,8 @@ export interface VncClientOptions {
   resolveDisplay?: (signal: AbortSignal) => Promise<VncDisplayInfo | undefined>;
   /** Optional post-processing of the encoded PNG (e.g. `sips` JPEG conversion / downscale on macOS). */
   processImage?: (png: Buffer, dims: { width: number; height: number }, signal?: AbortSignal) => Promise<VncProcessedImage>;
+  /** If provided, processImage only runs for these dimensions and receives a fast, uncompressed PNG. */
+  shouldTranscode?: (dims: { width: number; height: number }) => boolean;
   /** Environment used to resolve usernameEnv/passwordEnv (defaults to process.env). */
   env?: NodeJS.ProcessEnv;
 }
@@ -1032,28 +1034,36 @@ export class VncClient {
       };
     });
 
-    let bytes = await encodePng(shot.rgba, shot.width, shot.height);
-    let mimeType: "image/png" | "image/jpeg" = "image/png";
-    let imageWidth = shot.width;
-    let imageHeight = shot.height;
-    if (this.options.processImage) {
-      const processed = await this.options.processImage(bytes, { width: shot.width, height: shot.height }, signal);
-      ({ bytes, mimeType, width: imageWidth, height: imageHeight } = processed);
+    const dims = { width: shot.width, height: shot.height };
+    const { processImage, shouldTranscode } = this.options;
+    const transcode = Boolean(processImage && shouldTranscode?.(dims));
+    const compressionLevel = transcode ? 0 : undefined;
+    signal?.throwIfAborted();
+    const png = await encodePng(shot.rgba, shot.width, shot.height, { level: compressionLevel });
+    let image: VncProcessedImage = { bytes: png, mimeType: "image/png", ...dims };
+    if (processImage && (!shouldTranscode || transcode)) {
+      signal?.throwIfAborted();
+      image = await processImage(png, dims, signal);
+      // If conversion failed, compress the same pixels for the final lossless PNG.
+      if (transcode && image.bytes === png) {
+        image = { bytes: await encodePng(shot.rgba, shot.width, shot.height), mimeType: "image/png", ...dims };
+      }
     }
+    signal?.throwIfAborted();
     return {
       frame: {
         frameId: "",
         mode: opts.region ? "region" : "screen",
         scaleFactor: shot.scaleFactor,
         logicalBounds: shot.logicalBounds,
-        imageWidth,
-        imageHeight,
+        imageWidth: image.width,
+        imageHeight: image.height,
         capturedAt: Date.now(),
         composited: true,
         source: "vnc",
       },
-      bytes,
-      mimeType,
+      bytes: image.bytes,
+      mimeType: image.mimeType,
     };
   }
 

@@ -120,6 +120,7 @@ export interface CodexCliConfig {
   codexHome: string | null;
   approvalPolicy: string;
   sandboxMode: string;
+  idleTimeoutSec?: number; // 0 = off
   configOverrides?: Record<string, unknown>;
 }
 
@@ -263,9 +264,11 @@ export interface OodaConfig {
     processLogTailChars: number;
     webFetchMaxChars: number;
     webFetchTimeoutSec: number;
+    webFetchMaxDownloadBytes?: number; // 0 = unlimited
     killGraceMs: number;
     webSearchDefaultCount: number;
     webSearchMaxCount: number;
+    webSearchTimeoutSec?: number; // 0 = unlimited
     readFileMaxChars?: number; // 0 = unlimited
     readFileMaxBytes?: number; // 0 = unlimited
     readFileMaxImageBytes?: number; // 0 = unlimited

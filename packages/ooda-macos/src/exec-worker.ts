@@ -3,8 +3,9 @@ import vm from "node:vm";
 import { parentPort, workerData } from "node:worker_threads";
 import type { MacosConfig } from "./config.ts";
 import { startDeadline } from "./deadline.ts";
+import type { WindowFrameError } from "./errors.ts";
 
-export interface ScriptError {
+export interface ScriptError extends Partial<WindowFrameError["detail"]> {
   message: string;
   code?: string;
   retrySafe?: boolean;

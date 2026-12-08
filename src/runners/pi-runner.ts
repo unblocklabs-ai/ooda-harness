@@ -1,7 +1,7 @@
 import {
   buildSessionProjection, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
 import { isSilentReply } from "../core/sentinels.ts";
+import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
@@ -25,7 +26,7 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
-const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
+const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
 
 const HEX = "0123456789abcdefABCDEF";
 const ESCAPED_HEX_WHITESPACE = new Set(["0020", "0009", "000a", "000d"]);
@@ -330,6 +331,8 @@ export class PiRunner implements OodaRunner {
       const settingsManager = SettingsManager.inMemory();
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
       const availableTools = this.tools.list(req.allowedToolNames);
+      // Registered and callable, but never declared to the model or listed in codemode.
+      const deferredTools = redundantCronAliases(availableTools.map(({ name }) => name));
       const hasCodemodeTools = () => availableTools.some(({ name }) => this.tools.runAllows(req.runId, name));
       let mailboxRevision = req.parentMailbox?.revision();
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
@@ -511,11 +514,19 @@ export class PiRunner implements OodaRunner {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
           }, ...projected.slice(afterPrompt)] };
         });
+        // Provenance namespaces ("core", a plugin ID, or "mcp:<server>") back codemode's describeNamespace()
+        // and searchTools({ namespace }), and let its inline catalog share the budget fairly across them.
+        const namespaces = new Map<string, ToolNamespace>();
         for (const tool of availableTools) {
+          const source = this.tools.source(tool.name);
+          let namespace = namespaces.get(source);
+          if (!namespace) namespaces.set(source, namespace = { name: source });
           pi.registerTool({
             name: tool.name, label: tool.label, description: tool.description,
             parameters: Type.Unsafe<Record<string, unknown>>(tool.parameters),
             outputSchema: tool.outputSchema && Type.Unsafe(tool.outputSchema),
+            namespace,
+            ...(deferredTools.has(tool.name) && { exposure: "deferred" as const }),
             execute: async (toolCallId, args, toolSignal) => {
               // NestedToolCallRunner emits start (including the exact caller id)
               // before invoking the same registered execute callback as a direct call.
@@ -565,7 +576,7 @@ export class PiRunner implements OodaRunner {
         if (codemodeFactory) {
           configurePiCodemodeWorkers(settings.codemode.maxWorkers);
           // Keep script tools active; prepareLoadout hides all but the configured direct declarations.
-          created.setActiveToolsByName([...availableTools.map(({ name }) => name), "codemode"]);
+          created.setActiveToolsByName([...availableTools.flatMap(({ name }) => deferredTools.has(name) ? [] : [name]), "codemode"]);
         }
         if (situated) created.setAutoCompactionEnabled(false);
         return created;

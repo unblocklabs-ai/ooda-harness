@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type {
   CanonicalEvent, DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
-  MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerTurnResult,
+  MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult,
   ToolCallContext, TurnEvent, TurnLane, WakeContext, WakeContribution, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
-import type { StateDb, TurnCommitRequest } from "../store/db.ts";
+import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { childCeiling, childProfileCeiling, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
@@ -531,21 +531,42 @@ export class OodaEngine {
       const handle = candidate?.nativeHandleId && candidate.rewriteGeneration === snapshot.rewriteGeneration
         && candidate.coveredThroughSeq < ingressSeq ? candidate : null;
       const recentEvents = snapshot.events;
+      // Setup runs concurrently. If one part fails, the others must not outlive the turn.
+      const setupAbort = new AbortController();
+      const setupSignal = AbortSignal.any([signal, setupAbort.signal]);
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
-        prompt, principal, recentEvents, deadlineMs: 0, signal,
+        prompt, principal, recentEvents, deadlineMs: 0, signal: setupSignal,
         ingressEventId: ingress.eventId, internalWake, cleanUserText,
         allowedToolNames, originPrincipal: input.originPrincipal,
       };
-      const contributions = await Promise.all([...this.contributors.values()]
-        .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
-        .map((item) => wake(item, wakeContext)));
-      signal.throwIfAborted();
       const inherited = input.inheritedSystemPrompt;
       // The sender authorizes the turn; the conversation limits what it can see.
       const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
+      const contributorsPromise = Promise.all([...this.contributors.values()]
+        .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
+        .map((item) => wake(item, wakeContext)));
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
-      const base = inherited ?? await buildSystemPrompt(cfg, bootstrapPrincipal, undefined, lane, signal, input.bootstrapFiles);
+      const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
+        ? Promise.resolve(inherited)
+        : buildSystemPrompt(cfg, bootstrapPrincipal, undefined, lane, setupSignal, input.bootstrapFiles);
+      const taskBootstrapPromise = inherited && ingressSeq === 1
+        ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
+          [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
+        : Promise.resolve(undefined);
+      const setup = [contributorsPromise, basePromptPromise, taskBootstrapPromise] as const;
+      let contributions: Awaited<typeof contributorsPromise>;
+      let base: Awaited<typeof basePromptPromise>;
+      let taskBootstrap: Awaited<typeof taskBootstrapPromise>;
+      try {
+        [contributions, base, taskBootstrap] = await Promise.all(setup);
+      } catch (err) {
+        // Cancel the still-running parts and let them settle before the turn is torn down.
+        setupAbort.abort(err);
+        await Promise.allSettled(setup);
+        throw err;
+      }
+      signal.throwIfAborted();
       // Invariant per main session, across user turns and internal wakes alike: toggling it would move
       // every later byte of the system prompt and bust its cached prefix. Its own wording limits it to
       // new user requests, and spawn_orchestrator separately refuses objective-less internal wakes.
@@ -556,9 +577,6 @@ export class OodaEngine {
         ...styleDirectives(cfg, model),
       ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
       const systemPrompt = [base.text, delegate ? mainDelegation : undefined, ...additions].filter(Boolean).join("\n\n");
-      const taskBootstrap = inherited && ingressSeq === 1 && await readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
-        [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths);
-      signal.throwIfAborted();
       active.systemPrompt = { text: systemPrompt, bootstrapPaths: base.bootstrapPaths,
         additions: [...(inherited?.additions ?? []), ...additions] };
       const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
@@ -585,15 +603,23 @@ export class OodaEngine {
         },
       });
       let commitRequest = commit(req);
+      const runRunner = async (request: RunnerTurnRequest): Promise<RunnerTurnResult> => {
+        try {
+          return await runner.runTurn(commitsOwnTranscript ? commitRequest : request);
+        } catch (err) {
+          if (!commitsOwnTranscript) this.persistPartialToolCalls(commitRequest, runner.id, err);
+          throw err;
+        }
+      };
       try {
-        result = await runner.runTurn(commitsOwnTranscript ? commitRequest : req);
+        result = await runRunner(req);
       } catch (err) {
         const missing = (err as { code?: unknown } | null)?.code === "MISSING_NATIVE_HANDLE";
         if (!req.nativeHandleId || !missing || active.toolCalled || outputStarted || signal.aborted) throw err;
         this.db.clearBackendHandle(sessionId, runner.id);
         const fresh = { ...req, nativeHandleId: undefined, coveredThroughSeq: undefined };
         commitRequest = commit(fresh);
-        result = await runner.runTurn(commitsOwnTranscript ? commitRequest : fresh);
+        result = await runRunner(fresh);
       }
       if (result.runner !== runner.id) throw new Error(`Runner returned a different id: ${result.runner}`);
       if (signal.aborted && !result.aborted) result = { ...result, aborted: true };
@@ -640,6 +666,38 @@ export class OodaEngine {
         kind: "turn", phase: "end", ...turn, model: result?.model ?? model, isError: error !== undefined,
         aborted: result ? result.aborted : signal.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
       });
+    }
+  }
+
+  /**
+   * A runner that fails mid-turn may already have run host tools (e.g. Codex's post-ack idle watchdog).
+   * Record those completed calls on the turn's branch so the next turn sees their effects. This does not
+   * finish the turn: no assistant reply, no backend handle, and the ingress still settles as interrupted.
+   */
+  private persistPartialToolCalls(req: TurnCommitRequest, runnerId: string, err: unknown): void {
+    const partial = err && typeof err === "object" ? (err as { partialToolCalls?: unknown }).partialToolCalls : undefined;
+    if (!Array.isArray(partial) || !partial.length) return;
+    const events: CanonicalEventInput[] = [];
+    for (const call of partial as Partial<RunnerRecordedToolCall>[]) {
+      if (!call || typeof call.toolCallId !== "string" || typeof call.toolName !== "string") continue;
+      const { toolCallId, toolName } = call;
+      const key = `turn:${req.runId}:partial:${toolCallId}`;
+      events.push(
+        { kind: "tool_call", role: "assistant", runId: req.runId, idempotencyKey: `${key}:call`,
+          payload: { toolCallId, toolName, args: call.args ?? {} }, searchableText: toolName },
+        { kind: "tool_result", role: "tool", trustTier: "tool_output", visibility: { sourceTool: toolName },
+          runId: req.runId, idempotencyKey: `${key}:result`,
+          payload: { toolCallId, toolName, text: String(call.resultText ?? ""), isError: call.isError === true,
+            durationMs: call.durationMs, runner: runnerId, partial: true } },
+      );
+    }
+    if (!events.length || !req.commitContext) return;
+    try {
+      // Fenced on the turn's branch generation: a rewind or edit during the turn drops them.
+      this.db.journalPiStep(req, req.commitContext.rewriteGeneration, { header: undefined, entries: [], events });
+    } catch (persistError) {
+      console.warn("[turn failed] could not record partial tool calls", { sessionId: req.sessionId, runId: req.runId,
+        error: errorMessage(persistError) });
     }
   }
 

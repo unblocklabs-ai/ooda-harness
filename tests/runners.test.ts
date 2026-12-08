@@ -2580,6 +2580,8 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   assert.deepEqual(executions, ["mcp_probe"]);
   assert.deepEqual(guarded, [["slack_probe", true], ["mcp_probe", true], ["mcp_probe", false]]);
   assert.match(JSON.stringify(wire[1].input), /Tool not available: lookup/);
+  // Scripts only see tools the run allows now: the revoked tool is neither discoverable nor callable.
+  assert.match(JSON.stringify(wire[2].input), /tools\.lookup does not exist/);
   assert.match(JSON.stringify(wire[3].input), /blocked by guard: fixture not approved/);
   await new Promise<void>((resolve) => setImmediate(resolve));
   const registryActions = actions.filter(({ toolName }) => toolName !== "codemode");
@@ -2587,7 +2589,6 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
     [toolName, disposition, blockSource, toolProvenance, guarded]), [
     ["lookup", "blocked", "policy", "plugin:core", false],
     ["forbidden_probe", "blocked", "policy", "plugin:other", false],
-    ["lookup", "blocked", "policy", "plugin:core", false],
     ["lookup", "blocked", "policy", "plugin:core", false],
     ["slack_probe", "blocked", "guard", "plugin:ooda-slack", true],
     ["mcp_probe", "executed", undefined, "mcp:docs", true],

@@ -10,6 +10,16 @@ import type { CronScheduler } from "./scheduler.ts";
 
 export const cronToolNames = ["cron", "automations"] as const;
 
+/**
+ * Aliases a runner should not present to the model: `automations` shares `cron`'s implementation
+ * and schema, so when a run may use both, declaring both only repeats the schema. The alias stays
+ * registered and dispatchable, and a grant of `automations` alone still presents it.
+ */
+export function redundantCronAliases(names: Iterable<string>): Set<string> {
+  const granted = new Set(names);
+  return granted.has(cronToolNames[0]) && granted.has(cronToolNames[1]) ? new Set([cronToolNames[1]]) : new Set();
+}
+
 const text = Type.String({ minLength: 1 });
 const parameters = Type.Object({
   action: Type.Union([

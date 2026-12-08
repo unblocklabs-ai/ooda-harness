@@ -18,6 +18,7 @@ import {
   VncClient,
   desDecryptBlock,
   desEncryptBlock,
+  encodePng,
   isLoopbackHost,
   modifierKeysym,
   parseChord,
@@ -439,6 +440,23 @@ describe("Screen Sharing (RFB 3.8) authentication", () => {
 });
 
 describe("Screen Sharing framebuffer capture", () => {
+  it("encodes stored PNGs without changing RGBA pixels or dimensions", async () => {
+    const width = 128;
+    const height = 129;
+    const rgba = Buffer.from(Array.from({ length: width * height * 4 }, (_, i) => i % 256));
+    const stored = await encodePng(rgba, width, height, { level: 0 });
+    const compressed = await encodePng(rgba, width, height);
+    assert.ok(stored.length > rgba.length && compressed.length < rgba.length);
+    const decoded = decodePng(stored);
+    assert.deepEqual([decoded.width, decoded.height], [width, height]);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const offset = (y * width + x) * 4;
+        assert.deepEqual(decoded.pixel(x, y), [...rgba.subarray(offset, offset + 4)]);
+      }
+    }
+  });
+
   it("decodes Raw, CopyRect, persistent Zlib, skips Bell/ServerCutText, and handles DesktopSize resize", async (t) => {
     const base2 = (x: number, y: number): RGB => [200 - x * 30, 5 + x * 7 + y * 3, 17 + y * 40];
     const server = await startServer(t, {
@@ -837,6 +855,26 @@ if (args[0] === "window" && args[1] === "list") {
     assert.deepEqual([shot.bytes[0], shot.bytes[1]], [0xff, 0xd8]);
     assert.deepEqual([shot.frame.imageWidth, shot.frame.imageHeight], [32, 24]);
     assert.deepEqual(shot.frame.logicalBounds, { x: 0, y: 0, width: 64, height: 48 });
+  });
+
+  it("returns a compressed lossless VNC frame when sips fails", { skip: process.platform !== "darwin" }, async (t) => {
+    const width = 64;
+    const height = 48;
+    const rgb: RGB = [44, 55, 66];
+    const server = await startServer(t, { securityTypes: [2], expectPassword: "pw", width, height, onUpdateRequest: rawResponder(solid(rgb)) });
+    // sips reports its input and output paths on stdout, exceeding the auxiliary subprocess budget.
+    const driver = new PeekabooDriver(driverConfig(server.port, { mode: "always" }, {
+      screenshotFormat: "jpg", screenshotMaxDim: 32, maxBufferBytes: 1,
+    }));
+    t.after(() => driver.dispose());
+    const shot = await driver.captureFrame({});
+    assert.equal(shot.mimeType, "image/png");
+    assert.deepEqual([shot.frame.imageWidth, shot.frame.imageHeight], [width, height]);
+    assert.deepEqual(shot.frame.logicalBounds, { x: 0, y: 0, width, height });
+    assert.ok(shot.bytes.length < width * height, "returned PNG must be compressed");
+    const png = decodePng(shot.bytes);
+    assert.deepEqual([png.width, png.height], [width, height]);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) assert.deepEqual(png.pixel(x, y), [...rgb, 255]);
   });
 });
 

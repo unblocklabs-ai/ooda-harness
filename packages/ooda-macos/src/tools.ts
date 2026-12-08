@@ -1,8 +1,9 @@
 import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import { vncActive, type MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
-import { getFrontmostState, inspectDesktop, isProtectedOwner } from "./desktop.ts";
+import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame } from "./desktop.ts";
 import type { DesktopLease } from "./desktop-lease.ts";
+import { WindowFrameError } from "./errors.ts";
 import {
   PeekabooError,
   asRecord,
@@ -136,6 +137,10 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
     if (requested && requested !== "auto") return requested;
     return protectedAuth && vnc ? "vnc" : undefined;
   };
+  const probeCaptureFront = (signal?: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal).catch((err: unknown) => {
+    if (signal?.aborted) throw err;
+    return null;
+  });
 
   const desktopTool: OodaTool = {
     name: "macos_desktop",
@@ -228,13 +233,13 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
 
           const preFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
           // With Screen Sharing enabled, a protected prompt no longer blocks: observe it over VNC instead.
-          const captureVia = protectedVia(preFront?.protectedAuth);
+          let captureVia = protectedVia(preFront?.protectedAuth);
           if (preFront?.protectedAuth && !captureVia) {
             const { captured } = await captureAndRecord(
               deps.driver,
               deps.config,
               frames,
-              { mode: deps.config.defaultCaptureMode },
+              { mode: deps.config.defaultCaptureMode, observedFrontmost: preFront },
               leaseSignal,
             );
             return screenToolResult(captured, true, {
@@ -263,18 +268,22 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           }
 
           try {
+            // A focus/launch can change the active app. Only reuse observations made after it.
+            const observedFrontmost = vnc && !captureVia && deps.config.vnc.mode === "fallback" && deps.config.defaultCaptureMode === "frontmost"
+              ? await probeCaptureFront(leaseSignal) : undefined;
+            captureVia ??= protectedVia(observedFrontmost?.protectedAuth);
             const { captured, protectedAuth } = await captureAndRecord(
               deps.driver,
               deps.config,
               frames,
-              { mode: deps.config.defaultCaptureMode, ...viaOpt(captureVia) },
+              { mode: deps.config.defaultCaptureMode, observedFrontmost, ...viaOpt(captureVia) },
               leaseSignal,
             );
             return screenToolResult(captured, protectedAuth || Boolean(captureVia), {
               ok: true,
               action,
               app: targetApp,
-              ...(captureVia ? { transport: captureVia, protectedAuthPrompt: preFront?.app } : {}),
+              ...(captureVia ? { transport: captureVia, protectedAuthPrompt: (observedFrontmost ?? preFront)?.app } : {}),
               frame: captured.frame,
             });
           } catch (capErr) {
@@ -318,23 +327,19 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
       const savePath = str(params.savePath);
       const frames = deps.getFrames(ctx.sessionId);
       let via = protectedVia(false, requestedVia);
-      let protectedPrompt = false;
       // Screen Sharing frames carry no app/bundle, so probe the prompt state whenever VNC may be used (fallback auto
       // routing, mode "always", or explicit via:'vnc') to keep the protectedAuth header accurate.
-      if (vnc && via !== "peekaboo") {
-        protectedPrompt = isProtectedOwner(deps.config.protectedAuthApps, app)
-          || Boolean((await getFrontmostState(deps.driver, deps.config, ctx.signal).catch((err: unknown) => {
-            if (ctx.signal?.aborted) throw err;
-            return null;
-          }))?.protectedAuth);
-        via ??= protectedVia(protectedPrompt);
-      }
+      const vncMayCapture = vnc && via !== "peekaboo";
+      const protectedTarget = vncMayCapture && isProtectedOwner(deps.config.protectedAuthApps, app);
+      const observedFrontmost = vncMayCapture && !protectedTarget ? await probeCaptureFront(ctx.signal) : undefined;
+      const protectedPrompt = protectedTarget || Boolean(observedFrontmost?.protectedAuth);
+      via ??= protectedVia(protectedPrompt);
 
       const { captured, protectedAuth, savedPath } = await captureAndRecord(
         deps.driver,
         deps.config,
         frames,
-        { mode, app, pid, windowId, screenIndex, savePath, workspace: ctx.workspace, ...viaOpt(via) },
+        { mode, app, pid, windowId, screenIndex, savePath, workspace: ctx.workspace, observedFrontmost, ...viaOpt(via) },
         ctx.signal,
       );
       return screenToolResult(captured, protectedAuth || protectedPrompt, {
@@ -530,15 +535,17 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
               "Inspect the attached Screen Sharing screenshot, then act on its frameId (or pass via:'vnc') to operate the prompt.");
           };
 
+          const initialFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
+          const frontBeforeStep = (index: number) => index === 0 ? initialFront : getFrontmostState(deps.driver, deps.config, leaseSignal);
+
           /** Frontmost probe for frame-less input steps (key/type/paste/file_dialog) while Screen Sharing is enabled. */
           const gateInput = async (stepIndex: number): Promise<boolean> => {
             if (!vnc) return true;
-            const front = await getFrontmostState(deps.driver, deps.config, leaseSignal);
+            const front = await frontBeforeStep(stepIndex);
             return gateProtected(front, frames.latest(), stepIndex,
               (app) => `Protected macOS auth/permission prompt (${app}) is frontmost before step ${stepIndex}.`);
           };
 
-          const initialFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
           promptSinceStart = Boolean(initialFront?.protectedAuth);
           promptActive = promptSinceStart;
           if (initialFront?.protectedAuth && (!vnc || via === "peekaboo")) {
@@ -549,24 +556,20 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           } else {
             protectedSeen ||= promptSinceStart;
             const ensureFrameTargetValid = async (frame: CaptureFrame, stepIndex: number): Promise<boolean> => {
+              const front = await frontBeforeStep(stepIndex);
+              if (frame.source === "vnc" && vnc && via !== "peekaboo") via = "vnc";
+              if (!gateProtected(front, frame, stepIndex,
+                (app) => `Protected macOS auth/permission prompt (${app}) took focus before step ${stepIndex}.`)) {
+                return false;
+              }
               if (switchedAppInBatch) {
                 stopReason = "stale_frame_after_app_switch";
                 stopMessage = `Step ${stepIndex} tried to use coordinates from pre-switch frame ${frame.frameId}. Inspect the fresh screenshot first.`;
                 stoppedAt = stepIndex;
                 return false;
               }
-              const front = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-              if (frame.source === "vnc" && vnc && via !== "peekaboo") via = "vnc";
-              if (!gateProtected(front, frame, stepIndex,
-                (app) => `Protected macOS auth/permission prompt (${app}) took focus before step ${stepIndex}.`)) {
-                return false;
-              }
-              // A protected prompt we are allowed to operate (over VNC) floats above the app: no target_changed stop.
-              if (!front?.protectedAuth && frame.mode !== "screen" && frame.mode !== "region" && frame.app && front?.app && front.app.toLowerCase() !== frame.app.toLowerCase()) {
-                stopReason = "target_changed";
-                stopMessage = `Expected frontmost app "${frame.app}" (frame ${frame.frameId}) before step ${stepIndex}, but "${front.app}" is frontmost.`;
-                stoppedAt = stepIndex;
-                return false;
+              if (isWindowFrame(frame)) {
+                await assertWindowFrameCurrent(deps.driver, frame, front, leaseSignal);
               }
               return true;
             };
@@ -634,7 +637,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                   let usedFrameId: string | undefined;
                   const sx = num(rec.x);
                   const sy = num(rec.y);
-                  if (sx !== undefined && sy !== undefined && (sx > 0 || sy > 0 || Boolean(str(rec.frameId)))) {
+                  if (sx !== undefined && sy !== undefined) {
                     const resolved = frames.resolvePoint(sx, sy, str(rec.frameId));
                     if (!(await ensureFrameTargetValid(resolved.frame, i))) {
                       receipts.push({ index: i, kind, ok: false, error: stopMessage });
@@ -698,6 +701,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                   kind,
                   ok: false,
                   error: msg,
+                  ...(err instanceof WindowFrameError ? { detail: err.detail } : {}),
                   ...(isPb && err.retrySafe !== undefined ? { retrySafe: err.retrySafe } : {}),
                   ...(isPb && err.mutationDispatched !== undefined ? { mutationDispatched: err.mutationDispatched } : {}),
                 });
@@ -728,19 +732,18 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           try {
             if (settleMs > 0) await sleep(settleMs, leaseSignal);
             // A prompt may have appeared during the batch: observe it over Screen Sharing.
-            if (vnc && !via && !captureVia && deps.config.vnc.mode === "fallback") {
-              const front = await getFrontmostState(deps.driver, deps.config, leaseSignal).catch(() => null);
-              if (front?.protectedAuth) {
-                protectedSeen = true;
-                captureVia = "vnc";
-                summary.transport = "vnc";
-              }
+            const observedFrontmost = vnc && !via && !captureVia && deps.config.vnc.mode === "fallback"
+              ? await probeCaptureFront(leaseSignal) : undefined;
+            if (observedFrontmost?.protectedAuth) {
+              protectedSeen = true;
+              captureVia = "vnc";
+              summary.transport = "vnc";
             }
             const { captured, protectedAuth } = await captureAndRecord(
               deps.driver,
               deps.config,
               frames,
-              { mode: deps.config.defaultCaptureMode, ...viaOpt(captureVia ?? via) },
+              { mode: deps.config.defaultCaptureMode, observedFrontmost, ...viaOpt(captureVia ?? via) },
               leaseSignal,
             );
             summary.frame = captured.frame;

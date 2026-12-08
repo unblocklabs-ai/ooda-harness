@@ -196,6 +196,7 @@ export function codemodeExtension(
   const load = createCodemodeExtension({
     mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
   });
+  const allows = (name: string) => !source || source(name) !== undefined;
   return (pi) => load({
     ...pi,
     registerTool(tool) {
@@ -207,22 +208,33 @@ export function codemodeExtension(
             const provenance = source ? source(name) : "core";
             return provenance === undefined ? [] : [[name, provenance] as const];
           }));
+          const declared = new Set(loadout.declared.map(({ name }) => name));
+          // In "only" mode configured direct tools keep their own declarations. Listing them in the
+          // inline catalog too would send each schema twice and spend the budget meant for script-only tools.
+          const direct = mode === "only"
+            ? [...callable.keys()].filter((name) => directTools.has(name) && declared.has(name)).sort() : [];
           const changes = tool.prepareLoadout?.({ ...loadout,
-            callable: loadout.callable.filter(({ name }) => callable.has(name)),
+            callable: loadout.callable.filter(({ name }) => callable.has(name) && !direct.includes(name)),
           });
           const descriptions = changes?.descriptions;
           const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && callable.has(name))
             .map(([, signature]) => signature);
           const groups = new Map<string, string[]>();
-          for (const name of [...callable.keys()].sort()) {
+          // Deferred tools (aliases such as `automations` beside `cron`) stay callable but are never listed.
+          for (const name of [...callable.keys()].sort()) if (loadout.getExposure(name) !== "deferred") {
             const provenance = callable.get(name)!;
             const names = groups.get(provenance) ?? [];
             names.push(name);
             groups.set(provenance, names);
           }
           const menu = [...groups.keys()].sort().map((key) => `${key}(${groups.get(key)!.join(", ")})`).join(", ");
-          return { ...changes, hiddenDeclarations: changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)),
+          // A tool the run no longer allows must not reappear as a direct declaration.
+          const denied = mode === "only"
+            ? loadout.callable.filter(({ name }) => name !== "codemode" && declared.has(name) && !callable.has(name)).map(({ name }) => name) : [];
+          return { ...changes,
+            hiddenDeclarations: [...changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) ?? [], ...denied],
             descriptions: descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
+              (direct.length ? `\n\nDirect tools are also callable in scripts as tools.<name>(args), with the arguments of their own declarations: ${direct.join(", ")}` : "") +
               (pinned.length ? "\n\nPinned: " + pinned.join("\n") : "") +
               (menu ? "\n\nAvailable in codemode: " + menu : "") } : descriptions,
           };
@@ -246,10 +258,22 @@ export function codemodeExtension(
             beforeExecute();
             // The same deadline covers both profile admission and Pi's worker pool.
             const directive = JSON.stringify({ max_output_tokens: budget });
-            const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
+            // The directive replaces the model's own @options line, or else is one extra line above its code.
+            const shift = code.startsWith("\n") ? 0 : 1;
+            const script = `// @options: ${directive}${shift ? "\n" : ""}${code}`;
+            // Scripts see (in ALL_TOOLS, searchTools, describeTool, describeNamespace) and call only the
+            // tools the run allows now, so a tool revoked mid-run cannot be discovered from a script.
+            // Copy the descriptors: Pi's context getters must stay lazy.
+            const scoped = ctx && source ? Object.defineProperties({}, {
+              ...Object.getOwnPropertyDescriptors(ctx),
+              tools: { get: () => ctx.tools.filter(({ name }) => allows(name)), enumerable: true, configurable: true },
+            }) as typeof ctx : ctx;
             // Nested screenshots would otherwise reach only the audit log, never the model.
-            const output = withNestedImages(await tool.execute(id, { ...params, code: source }, scriptSignal, update, ctx), nestedImages?.(id));
-            return await compactCodemodeOutput(output, config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
+            const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
+            const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
+              directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
+            return await compactCodemodeOutput(withSyntaxErrorHint(output, script, shift, fileTools ?? []),
+              config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();
             release?.();
@@ -258,6 +282,54 @@ export function codemodeExtension(
       });
     },
   });
+}
+
+const SCRIPT_ERROR = "Script error:\n";
+/** Characters of the offending source line quoted in a syntax hint, centered on the reported column. */
+const SYNTAX_SNIPPET_CHARS = 160;
+
+function sourceSnippet(line: string, column?: number): string {
+  const text = line.trimEnd();
+  if (text.length <= SYNTAX_SNIPPET_CHARS) return JSON.stringify(text.trim());
+  const start = Math.max(0, Math.min((column ?? 1) - 1 - SYNTAX_SNIPPET_CHARS / 2, text.length - SYNTAX_SNIPPET_CHARS));
+  const end = start + SYNTAX_SNIPPET_CHARS;
+  return `${start ? "…" : ""}${JSON.stringify(text.slice(start, end))}${end < text.length ? "…" : ""}`;
+}
+
+/**
+ * Makes a failed script's error actionable. Line numbers in the error are mapped back to the
+ * model's own code (`shift` lines were injected above it), and a SyntaxError gains one hint line:
+ * the offending source line, plus advice for the usual cause, a shell command inside a template
+ * literal. `fileTools` are the direct file tools the run can use instead for multi-line content.
+ * Everything else in the result, including its structure, is unchanged.
+ */
+export function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shift: number,
+  fileTools: readonly string[]): AgentToolResult<T> {
+  if (!output.isError) return output;
+  const index = output.content.findLastIndex((part) => part.type === "text" && part.text.includes(SCRIPT_ERROR));
+  if (index < 0) return output;
+  const part = output.content[index] as { type: "text"; text: string };
+  const at = part.text.lastIndexOf(SCRIPT_ERROR) + SCRIPT_ERROR.length;
+  const error = part.text.slice(at).replace(/\bcodemode\.js:(\d+)/g, (match, line: string) =>
+    Number(line) > shift ? `codemode.js:${Number(line) - shift}` : match);
+  let hint = "";
+  if (error.startsWith("SyntaxError")) {
+    // A parse failure's first frame is the script itself; a runtime one (JSON.parse) is called from it.
+    const parse = /^SyntaxError[^\n]*\n\s*at codemode\.js:(\d+)(?::(\d+))?/.exec(error);
+    const frame = parse ?? /\(codemode\.js:(\d+)(?::(\d+))?\)/.exec(error);
+    const line = frame ? Number(frame[1]) : undefined;
+    const text = line === undefined ? undefined : script.split("\n")[line + shift - 1];
+    const where = line !== undefined && text !== undefined ? `line ${line} ${sourceSnippet(text, frame?.[2] ? Number(frame[2]) : undefined)}` : "";
+    hint = parse || !frame
+      ? `Hint: ${where ? `${where} does not parse. ` : ""}Tip: use String.raw\`...\` or avoid unescaped backticks/escapes inside shell commands${
+        fileTools.length ? `, or use direct ${fileTools.join("/")} for multi-line code` : ""}.`
+      : `Hint: ${where || "the script"} threw this SyntaxError while running, for example JSON.parse() of text that is not JSON.`;
+  }
+  const text = part.text.slice(0, at) + error + (hint ? `${error.endsWith("\n") ? "" : "\n"}${hint}` : "");
+  if (text === part.text) return output;
+  const content = output.content.slice();
+  content[index] = { ...part, text };
+  return { ...output, content };
 }
 
 function fullOutputPath(details: unknown): string | undefined {

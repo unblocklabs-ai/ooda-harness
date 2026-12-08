@@ -278,8 +278,120 @@ function downloadExtension(mediaType: string, data: Buffer, url: string): string
   return ".bin";
 }
 
-function readableHtml(html: string): string {
-  const tags = /<!--|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
+const namedHtmlEntities: Record<string, string> = Object.assign(Object.create(null), {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  mdash: "\u2014",
+  ndash: "\u2013",
+  rsquo: "\u2019",
+  lsquo: "\u2018",
+  rdquo: "\u201D",
+  ldquo: "\u201C",
+  hellip: "\u2026",
+  copy: "\u00A9",
+  reg: "\u00AE",
+  trade: "\u2122",
+});
+
+export function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec?: string, hex?: string, named?: string) => {
+    if (dec !== undefined) {
+      const code = Number.parseInt(dec, 10);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
+        return String.fromCodePoint(code);
+      }
+      return match;
+    }
+    if (hex !== undefined) {
+      const code = Number.parseInt(hex, 16);
+      if (Number.isFinite(code) && code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
+        return String.fromCodePoint(code);
+      }
+      return match;
+    }
+    if (named !== undefined) {
+      const key = named.toLowerCase();
+      if (Object.hasOwn(namedHtmlEntities, key)) return namedHtmlEntities[key];
+    }
+    return match;
+  });
+}
+
+export function unwrapDuckDuckGoUrl(rawHref: string): string {
+  const decodedHref = decodeHtmlEntities(rawHref).trim();
+  let parsed: URL;
+  try {
+    parsed = decodedHref.startsWith("//")
+      ? new URL(`https:${decodedHref}`)
+      : decodedHref.startsWith("/")
+        ? new URL(decodedHref, "https://duckduckgo.com")
+        : new URL(decodedHref);
+  } catch {
+    return decodedHref;
+  }
+  const host = parsed.hostname.toLowerCase();
+  if ((host === "duckduckgo.com" || host.endsWith(".duckduckgo.com")) && parsed.pathname === "/l/") {
+    const target = parsed.searchParams.get("uddg");
+    if (target) return target;
+  }
+  return decodedHref;
+}
+
+function isDuckDuckGoChallenge(html: string): boolean {
+  return /anomaly-modal|anomaly\.js|challenge-form|bots use duckduckgo(?: too)?|complete the following challenge|confirm this search was made by a human|cc=botnet|g-recaptcha|h-captcha|cf-turnstile|<form\b[^>]*captcha|\b(?:id|class|name)\s*=\s*["'][^"']*captcha/i.test(html);
+}
+
+async function readResponseBytes(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ ok: true; data: Buffer } | { ok: false; bytes: number }> {
+  const contentLength = res.headers.get("content-length");
+  if (maxBytes > 0 && contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      await res.body?.cancel().catch(() => undefined);
+      return { ok: false, bytes: declared };
+    }
+  }
+  if (!res.body) {
+    signal.throwIfAborted();
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (maxBytes > 0 && buf.length > maxBytes) return { ok: false, bytes: buf.length };
+    return { ok: true, data: buf };
+  }
+  const reader = res.body.getReader();
+  const onAbort = () => { void reader.cancel(signal.reason).catch(() => undefined); };
+  signal.addEventListener("abort", onAbort, { once: true });
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      signal.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (maxBytes > 0 && total > maxBytes) {
+        await reader.cancel().catch(() => undefined);
+        return { ok: false, bytes: total };
+      }
+      chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+    }
+    signal.throwIfAborted();
+    return { ok: true, data: Buffer.concat(chunks, total) };
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+    reader.releaseLock();
+  }
+}
+
+export function readableHtml(html: string): string {
+  const tags = /<!--|<!doctype\b[^>]*>|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
   const skipped = /<\/(script|style|noscript|svg|nav|footer)\s*>/gi;
   const omit = new Set(["script", "style", "noscript", "svg", "nav", "footer"]);
   const block = /^(?:p|div|li|tr|section|article|main|aside|blockquote|pre|h[1-6]|br|hr)$/;
@@ -291,7 +403,7 @@ function readableHtml(html: string): string {
     if (tag[0] === "<!--") {
       const end = html.indexOf("-->", cursor);
       cursor = end < 0 ? html.length : end + 3;
-    } else {
+    } else if (tag[2]) {
       const name = tag[2].toLowerCase();
       if (!tag[1] && omit.has(name) && !tag[0].endsWith("/>")) {
         skipped.lastIndex = cursor;
@@ -303,7 +415,7 @@ function readableHtml(html: string): string {
     }
     tags.lastIndex = cursor;
   }
-  return parts.join("").concat(html.slice(cursor)).replace(/[ \t\f\v]+/g, " ")
+  return decodeHtmlEntities(parts.join("").concat(html.slice(cursor))).replace(/[ \t\f\v]+/g, " ")
     .replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
@@ -333,7 +445,15 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
         const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
         const response = { ok: res.ok, status: res.status, url, contentType,
           ...(!res.ok && { blocked: [401, 403, 429].includes(res.status) }) };
-        const data = Buffer.from(await res.arrayBuffer());
+        const maxDownloadBytes = cfg.tools.webFetchMaxDownloadBytes ?? 10_485_760;
+        const bodyResult = await readResponseBytes(res, maxDownloadBytes, timer.signal);
+        if (!bodyResult.ok) {
+          return failure(
+            `Web fetch response exceeded webFetchMaxDownloadBytes (${bodyResult.bytes} > ${maxDownloadBytes} bytes). ` +
+            `Increase tools.webFetchMaxDownloadBytes or set it to 0 for unlimited.`,
+          );
+        }
+        const { data } = bodyResult;
         const textual = !mediaType || mediaType.startsWith("text/") || mediaType.endsWith("+json")
           || mediaType.endsWith("+xml") || textualApplicationTypes.has(mediaType);
         let raw: string | undefined;
@@ -390,41 +510,75 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
         ? params.count : webSearchDefaultCount;
       const count = webSearchMaxCount ? Math.min(requested || webSearchMaxCount, webSearchMaxCount) : requested;
       const braveKey = process.env.BRAVE_API_KEY;
-      if (braveKey) {
-        const u = new URL("https://api.search.brave.com/res/v1/web/search");
+      const timeoutSec = cfg.tools.webSearchTimeoutSec ?? 15;
+      const timer = deadline(timeoutSec, "Web search", ...(ctx.signal ? [ctx.signal] : []));
+      try {
+        if (braveKey) {
+          const u = new URL("https://api.search.brave.com/res/v1/web/search");
+          u.searchParams.set("q", query);
+          // Brave's single-request API maximum is 20, independent of the local ceiling.
+          const braveCount = Math.min(count || 20, 20);
+          u.searchParams.set("count", String(braveCount));
+          const res = await fetch(u, {
+            headers: { Accept: "application/json", "X-Subscription-Token": braveKey },
+            signal: timer.signal,
+          });
+          if (!res.ok) return failure(`Brave search error: HTTP ${res.status}`);
+          const json = (await res.json()) as {
+            web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
+          };
+          const rows = (json.web?.results ?? []).slice(0, braveCount);
+          const results = rows.map(({ title, url, description }) => ({ title: title ?? "", url: url ?? "", snippet: description ?? "" }));
+          const items = rows.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
+          return { content: [{ type: "text", text: items.join("\n\n") || "No results." }],
+            structuredContent: { query, count: results.length, results } };
+        }
+        const u = new URL("https://html.duckduckgo.com/html/");
         u.searchParams.set("q", query);
-        // Brave's single-request API maximum is 20, independent of the local ceiling.
-        const braveCount = Math.min(count || 20, 20);
-        u.searchParams.set("count", String(braveCount));
         const res = await fetch(u, {
-          headers: { Accept: "application/json", "X-Subscription-Token": braveKey },
-          signal: ctx.signal,
+          headers: { "user-agent": "Mozilla/5.0 ooda-harness/0.1" },
+          signal: timer.signal,
         });
-        if (!res.ok) return failure(`Brave search error: HTTP ${res.status}`);
-        const json = (await res.json()) as {
-          web?: { results?: Array<{ title?: string; url?: string; description?: string }> };
-        };
-        const rows = (json.web?.results ?? []).slice(0, braveCount);
-        const results = rows.map(({ title, url, description }) => ({ title: title ?? "", url: url ?? "", snippet: description ?? "" }));
-        const items = rows.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}\n   ${r.description ?? ""}`);
-        return { content: [{ type: "text", text: items.join("\n\n") || "No results." }],
-          structuredContent: { query, count: results.length, results } };
+        if (!res.ok || res.status === 202) {
+          await res.body?.cancel().catch(() => undefined);
+          return failure(
+            res.status === 202 || res.status === 403 || res.status === 429
+              ? `DuckDuckGo search rate-limited / HTTP ${res.status}`
+              : `DuckDuckGo search error: HTTP ${res.status}`,
+          );
+        }
+        const html = await res.text();
+        const anchorMatches = [...html.matchAll(/<a\b([^>]*\bclass="[^"]*\bresult__a\b[^"]*"[^>]*)>([\s\S]*?)<\/a>/gi)];
+        const parsedResults: Array<{ title: string; url: string; snippet: string }> = [];
+        for (let i = 0; i < anchorMatches.length; i++) {
+          if (count && parsedResults.length >= count) break;
+          const m = anchorMatches[i];
+          const hrefMatch = /\bhref="([^"]+)"/i.exec(m[1]);
+          if (!hrefMatch) continue;
+          const title = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+          const url = unwrapDuckDuckGoUrl(hrefMatch[1]);
+          const blockStart = (m.index ?? 0) + m[0].length;
+          const blockEnd = anchorMatches[i + 1]?.index ?? html.length;
+          const block = html.slice(blockStart, blockEnd);
+          const snippetMatch = /<(?:a|div|span)\b[^>]*\bclass="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(block);
+          const snippet = snippetMatch
+            ? decodeHtmlEntities(snippetMatch[1].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim()
+            : "";
+          parsedResults.push({ title, url, snippet });
+        }
+        if (parsedResults.length === 0 && isDuckDuckGoChallenge(html)) {
+          return failure(`DuckDuckGo search rate-limited / HTTP ${res.status} (captcha/bot challenge)`);
+        }
+        const lines = parsedResults.map(({ title, url, snippet }, i) =>
+          snippet ? `${i + 1}. ${title}\n   ${url}\n   ${snippet}` : `${i + 1}. ${title}\n   ${url}`);
+        return { content: [{ type: "text", text: lines.join("\n\n") || "No results found." }],
+          structuredContent: { query, count: parsedResults.length, results: parsedResults } };
+      } catch (error) {
+        if (timer.timedOut()) return failure(`Web search timed out after ${timeoutSec}s`);
+        throw error;
+      } finally {
+        timer.clear();
       }
-      const u = new URL("https://html.duckduckgo.com/html/");
-      u.searchParams.set("q", query);
-      const res = await fetch(u, {
-        headers: { "user-agent": "Mozilla/5.0 ooda-harness/0.1" },
-        signal: ctx.signal,
-      });
-      const html = await res.text();
-      const matches = [...html.matchAll(/<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi)].slice(
-        0,
-        count || undefined,
-      );
-      const results = matches.map((m) => ({ title: m[2].replace(/<[^>]+>/g, "").trim(), url: m[1], snippet: "" }));
-      const lines = results.map(({ title, url }, i) => `${i + 1}. ${title}\n   ${url}`);
-      return { content: [{ type: "text", text: lines.join("\n\n") || "No results found." }],
-        structuredContent: { query, count: results.length, results } };
     },
   };
 

@@ -183,6 +183,7 @@ export class StateDb {
   private readonly db: DatabaseSync;
   private readonly bus?: HarnessEventBus;
   private readonly file: fs.Stats;
+  private readonly knownPiMeta = new Set<string>();
 
   constructor(dbPath: string, bus?: HarnessEventBus, { deferMigrate = false, allowUnresolvedRestore = false } = {}) {
     this.bus = bus;
@@ -357,17 +358,19 @@ export class StateDb {
     if (!upgraded) this.db.exec("DELETE FROM backend_handles");
   }
 
-  private write<T>(transaction: (committed: TranscriptCommitEvent[]) => T): T {
+  private write<T>(transaction: (committed: TranscriptCommitEvent[], onCommit: (fn: () => void) => void) => T): T {
     const committed: TranscriptCommitEvent[] = [];
+    const afterCommit: Array<() => void> = [];
     this.db.exec("BEGIN IMMEDIATE");
     let result: T;
     try {
-      result = transaction(committed);
+      result = transaction(committed, (fn) => afterCommit.push(fn));
       this.db.exec("COMMIT");
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
     }
+    for (const fn of afterCommit) fn();
     for (const event of committed) this.bus?.emit("transcript.committed", event);
     return result;
   }
@@ -641,10 +644,10 @@ export class StateDb {
   }
 
   forkPiSession(parentSessionId: string, forkLeafId: string, child: SessionInput) {
-    return this.write(() => this.copyPiFork(parentSessionId, child, { leafId: forkLeafId }));
+    return this.write((_, onCommit) => this.copyPiFork(parentSessionId, child, { leafId: forkLeafId }, onCommit));
   }
 
-  private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt }: PiFork) {
+  private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt }: PiFork, onCommit?: (fn: () => void) => void) {
     const ancestry = piAncestry("VALUES (?)");
     const parent = this.db.prepare(`${ancestry}
       SELECT header_json FROM pi_session_meta WHERE session_id = ? AND EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`)
@@ -656,6 +659,7 @@ export class StateDb {
     this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
       VALUES (?, json_set(?, '$.id', ?, '$.forked', json('true'), '$.forkBaseLeafId', ?, '$.oodaForkPrompt', json(?)), NULL, ?)`)
       .run(childSessionId, parent.header_json, childSessionId, leafId, JSON.stringify(prompt ?? null), Date.now());
+    onCommit?.(() => this.knownPiMeta.add(childSessionId));
     // Retain audit bytes and compaction anchors, stripping the parent wake payloads.
     this.db.prepare(`${ancestry}
       INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json)
@@ -681,8 +685,8 @@ export class StateDb {
   createChildRun(input: SessionInput, run: Omit<ChildRunRecord, "childSessionId"> & { telemetry: ChildRunTelemetry },
     allowFresh: boolean, fork?: PiFork,
   ) {
-    return this.write(() => {
-      const forked = fork ? this.copyPiFork(run.parentSessionId, input, fork) : null;
+    return this.write((_, onCommit) => {
+      const forked = fork ? this.copyPiFork(run.parentSessionId, input, fork, onCommit) : null;
       if (!forked && !allowFresh) throw new Error("An explicit task is required when no Pi conversation can be forked");
       const session = forked ?? this.getOrCreateSession(input, run.parentSessionId);
       const telemetry = { ...run.telemetry, ...(forked && { forked: true }) };
@@ -726,10 +730,20 @@ export class StateDb {
     }
   }
 
-  private appendPiEntries(sessionId: string, { header, entries }: Pick<PiSessionDelta, "header" | "entries">): void {
+  private appendPiEntries(
+    sessionId: string,
+    { header, entries }: Pick<PiSessionDelta, "header" | "entries">,
+    onCommit: (fn: () => void) => void,
+  ): void {
     if (!entries.length) return;
-    this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
-      VALUES (?, ?, NULL, ?) ON CONFLICT(session_id) DO NOTHING`).run(sessionId, JSON.stringify(header), Date.now());
+    if (!this.knownPiMeta.has(sessionId)) {
+      const hasMeta = this.db.prepare("SELECT 1 FROM pi_session_meta WHERE session_id = ?").get(sessionId);
+      if (!hasMeta) {
+        this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
+          VALUES (?, ?, NULL, ?) ON CONFLICT(session_id) DO NOTHING`).run(sessionId, JSON.stringify(header), Date.now());
+      }
+      onCommit(() => this.knownPiMeta.add(sessionId));
+    }
     let nextSeq = Number(this.db.prepare("SELECT MAX(entry_seq) AS seq FROM pi_entries WHERE session_id = ?").get(sessionId)?.seq ?? 0) + 1;
     const insert = this.db.prepare(`INSERT INTO pi_entries (session_id, entry_seq, entry_id, entry_json) VALUES (?, ?, ?, ?)
       ON CONFLICT(session_id, entry_id) DO NOTHING`);
@@ -741,15 +755,19 @@ export class StateDb {
   journalPiStep(req: TurnCommitRequest, generation: string,
     pi: Pick<PiSessionDelta, "header" | "entries" | "events">, replacedResultIds: readonly string[] = [],
   ): void {
-    this.write((committed) => {
+    this.write((committed, onCommit) => {
       this.assertTurnBranch(req.sessionId, generation);
-      this.appendPiEntries(req.sessionId, pi);
+      this.appendPiEntries(req.sessionId, pi, onCommit);
       if (replacedResultIds.length) {
         const remove = this.db.prepare("DELETE FROM pi_entries WHERE session_id = ? AND entry_id = ?");
         for (const id of replacedResultIds) remove.run(req.sessionId, id);
       }
-      for (const event of pi.events ?? []) {
+      const events = pi.events;
+      if (!events?.length) return;
+      const findExisting = this.db.prepare("SELECT event_id FROM events WHERE session_id = ? AND idempotency_key = ?");
+      for (const event of events) {
         if (!event.idempotencyKey) throw new Error("Pi journal event requires a stable key");
+        if (findExisting.get(req.sessionId, event.idempotencyKey)) continue;
         this.insertEvent(req.sessionId, event, committed);
       }
     });
@@ -757,12 +775,12 @@ export class StateDb {
 
   finishTurn(req: TurnCommitRequest, result: RunnerTurnResult, pi?: PiSessionDelta): void {
     if (req.sessionId !== result.sessionId || req.runId !== result.runId) throw new Error("Runner result does not match turn");
-    this.write((committed) => {
+    this.write((committed, onCommit) => {
       const { commitContext } = req;
       this.assertTurnBranch(req.sessionId, commitContext?.rewriteGeneration ?? pi?.rewriteGeneration);
       const aborted = result.aborted || req.signal?.aborted;
       if (pi) {
-        this.appendPiEntries(req.sessionId, pi);
+        this.appendPiEntries(req.sessionId, pi, onCommit);
         if (req.contextStrategy === "append" && !aborted && result.nativeHandleId) {
           this.db.prepare("UPDATE pi_session_meta SET active_leaf_id = ?, updated_at = ? WHERE session_id = ?")
             .run(pi.activeLeafId, Date.now(), req.sessionId);
@@ -772,10 +790,19 @@ export class StateDb {
       const events = pi?.events ?? this.turnEvents(result);
       const represented = new Set(commitContext?.representedEventIds);
       if (commitContext) represented.add(commitContext.ingressEventId);
-      for (const [index, event] of events.entries()) {
-        represented.add(this.insertEvent(req.sessionId, {
-          ...event, runId: result.runId, idempotencyKey: event.idempotencyKey ?? `turn:${result.runId}:${index}`,
-        }, committed).eventId);
+      if (events.length) {
+        const findExisting = this.db.prepare("SELECT event_id FROM events WHERE session_id = ? AND idempotency_key = ?");
+        for (const [index, event] of events.entries()) {
+          const idempotencyKey = event.idempotencyKey ?? `turn:${result.runId}:${index}`;
+          const existing = findExisting.get(req.sessionId, idempotencyKey);
+          if (existing) {
+            represented.add(String(existing.event_id));
+            continue;
+          }
+          represented.add(this.insertEvent(req.sessionId, {
+            ...event, runId: result.runId, idempotencyKey,
+          }, committed).eventId);
+        }
       }
       if (req.contextStrategy === "situated" || result.nativeHandleId === null) {
         this.clearBackendHandle(req.sessionId, result.runner);

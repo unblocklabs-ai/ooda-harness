@@ -3,6 +3,16 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { mapEvent, openReadOnly } from "../store/records.ts";
 
 const publicTables = new Set(["conversations", "sessions", "events", "events_fts"]);
+const EVENTS_QUERY_SCHEMA = [
+  "events(event_id, session_id, seq, parent_event_id, run_id, kind, role, sender_id, sender_name, trust_tier, visibility_json, payload_json, searchable_text, occurred_at, observed_at, idempotency_key)",
+  "sessions(session_id, session_key, conversation_id, lane, parent_session_id, active_leaf_event_id, rewrite_generation, status, title, created_at, updated_at)",
+  "conversations(conversation_id, medium, account_id, chat_type, native_channel_id, native_peer_id, thread_id, label, created_at, updated_at)",
+  "events_fts(searchable_text, session_id, event_id, seq)",
+].join("; ");
+const EVENTS_QUERY_DESCRIPTION =
+  `Run one read-only SELECT over conversations, sessions, events, or events_fts. ` +
+  `Columns (snake_case): ${EVENTS_QUERY_SCHEMA}. ` +
+  `Example: SELECT seq, role, sender_name, searchable_text, payload_json FROM events WHERE session_id = '...' ORDER BY seq DESC LIMIT 20`;
 const sqlTokens = /--[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|'(?:[^']|'')*'|"(?:[^"]|"")*"|`(?:[^`]|``)*`|\[[^\]]*\]|[\p{L}\p{N}_$\u0080-\uFFFF]+|[^\s]/gu;
 
 function validateQuery(db: DatabaseSync, sql: string): { sql: string; literals: string[] } {
@@ -143,10 +153,16 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
           .all(sessionId, fromSeq, toSeq);
         return { events: rows.map(mapEvent) };
       }),
-    tool("events_query", "Query events", "Run one read-only SELECT over conversations, sessions, events, or events_fts.",
+    tool("events_query", "Query events", EVENTS_QUERY_DESCRIPTION,
       { sql: string, limit }, ["sql"], (params) => {
         const { sql, literals } = validateQuery(db, stringParam(params, "sql"));
-        return queryRows(db.prepare(sql), intParam(params, "limit", 0, 200), literals);
+        const rowLimit = intParam(params, "limit", 0, 200);
+        try {
+          return queryRows(db.prepare(sql), rowLimit, literals);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          throw new Error(`${message}\nAvailable tables & columns: ${EVENTS_QUERY_SCHEMA}`);
+        }
       }),
   ];
   return { tools, close: () => db.close() };
