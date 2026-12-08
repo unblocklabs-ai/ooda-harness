@@ -8,6 +8,7 @@ import {
   auxiliaryOutput,
   num,
   str,
+  windowOnScreen,
   type DisplayInfo,
   type MacDriver,
 } from "./driver.ts";
@@ -49,6 +50,7 @@ interface DesktopPopup {
   pid?: number;
   windowId?: number;
   title?: string;
+  isOnScreen?: boolean;
   protectedAuth: boolean;
 }
 
@@ -191,12 +193,14 @@ function parseOwnerPopups(owner: string, raw: unknown, protectedApps: readonly s
     const windowId = num(win.window_id ?? win.windowId ?? win.id);
     const title = str(win.title ?? win.window_title);
     const pid = num(win.pid) ?? appPid;
+    const isOnScreen = windowOnScreen(win);
     out.push({
       owner: appName,
       ...(bundleId ? { bundleId } : {}),
       ...(pid !== undefined ? { pid } : {}),
       ...(windowId !== undefined ? { windowId } : {}),
       ...(title ? { title } : {}),
+      ...(isOnScreen !== undefined ? { isOnScreen } : {}),
       protectedAuth: isProtectedOwner(protectedApps, appName, bundleId),
     });
   }
@@ -287,30 +291,21 @@ export async function inspectDesktop(
   const { apps, totalInstances, frontmost } = parseRunningApps(rawApps, config.protectedAuthApps);
   const frontmostDialog = parseDialog(rawDialog);
   const osPopups: DesktopPopup[] = [];
-  const seenOwners = new Set<string>();
+  // A protected owner may be present even when window discovery misses its floating prompt.
+  let protectedOwnerPresent = apps.some((app) => isProtectedOwner(config.protectedAuthApps, app.name, app.bundleId));
 
   for (let i = 0; i < ownersToProbe.length; i += 1) {
     const popups = parseOwnerPopups(ownersToProbe[i], rawOwnerWindows[i], config.protectedAuthApps);
     for (const p of popups) {
-      seenOwners.add(p.owner.toLowerCase());
-      osPopups.push(p);
-    }
-  }
-  for (const app of apps) {
-    if (isProtectedOwner(config.protectedAuthApps, app.name, app.bundleId) && !seenOwners.has(app.name.toLowerCase())) {
-      osPopups.push({
-        owner: app.name,
-        ...(app.bundleId ? { bundleId: app.bundleId } : {}),
-        ...(app.pids[0] !== undefined ? { pid: app.pids[0] } : {}),
-        protectedAuth: true,
-      });
+      protectedOwnerPresent ||= p.protectedAuth;
+      if (p.isOnScreen !== false) osPopups.push(p);
     }
   }
 
   const dialogAuth = frontmostDialog
     ? AUTH_TEXT_RE.test([frontmostDialog.title ?? "", ...frontmostDialog.textElements].join(" "))
     : false;
-  const protectedAuth = Boolean(frontmost?.protectedAuth || osPopups.some((p) => p.protectedAuth) || dialogAuth);
+  const protectedAuth = frontmost?.protectedAuth === true || protectedOwnerPresent || dialogAuth;
   const complete = probeErrors.length === 0;
 
   return {
@@ -323,7 +318,7 @@ export async function inspectDesktop(
     frontmostDialog,
     osPopups,
     protectedAuth,
-    hasBlockers: Boolean(frontmostDialog || osPopups.length > 0),
+    hasBlockers: Boolean(frontmost?.protectedAuth || frontmostDialog || osPopups.length > 0),
     complete,
     probeErrors,
   };

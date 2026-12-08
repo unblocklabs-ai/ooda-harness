@@ -10,6 +10,53 @@ interface FileDialogDelaysMs {
   afterSubmit: number;
 }
 
+export type VncMode = "fallback" | "always" | "off";
+export type VncAuth = "auto" | "ard" | "vnc";
+/**
+ * Modifier keysym convention. "apple" (default) matches Apple's built-in Screen Sharing server (screensharingd),
+ * where XK_Alt_L (0xffe9) is Command and XK_Meta_L (0xffe7) is Option. "x11" uses the standard X11 convention
+ * (Meta_L = Command/Super, Alt_L = Option/Alt) for third-party VNC servers.
+ */
+export type VncKeyMapping = "apple" | "x11";
+
+/** Opt-in authenticated localhost Apple Screen Sharing (RFB 3.8) transport. */
+export interface MacosVncConfig {
+  /** Default false (opt-in). */
+  enabled: boolean;
+  /** Default "fallback" when enabled, else "off". "always" routes every capture/input through Screen Sharing. */
+  mode: VncMode;
+  /** Default "127.0.0.1". Non-loopback hosts are refused unless allowRemoteHost is true. */
+  host: string;
+  /** Default false. */
+  allowRemoteHost: boolean;
+  /** Default 5900. */
+  port: number;
+  /** Explicit username; falls back to process.env[usernameEnv], then os.userInfo().username. */
+  username?: string;
+  /** Default "MACOS_VNC_USERNAME". */
+  usernameEnv: string;
+  /** Optional literal password (prefer passwordEnv / passwordFile). Precedence: password > passwordFile > passwordEnv. */
+  password?: string;
+  /** Default "MACOS_VNC_PASSWORD". */
+  passwordEnv: string;
+  /** Optional owner-only (0600) regular file containing the password. Symlinks and group/world-accessible files are refused. */
+  passwordFile?: string;
+  /** Default "auto": Apple ARD (type 30) when username+password are available, else standard VNC (type 2). */
+  auth: VncAuth;
+  /** Per-operation timeout (connect + handshake + capture/input) in ms. Default 15000. 0 = unlimited. */
+  timeoutMs: number;
+  /** Close the idle Screen Sharing connection after this many ms. Default 30000. 0 = keep open until service stop. */
+  idleDisconnectMs: number;
+  /**
+   * Default true: paste() over VNC types text via KeyEvent instead of clipboard Cmd+V (works in secure/password fields).
+   * Only applies while a protected auth prompt is active or when via:'vnc' is explicitly requested; ordinary pastes
+   * (e.g. in mode "always") keep the atomic clipboard Cmd+V path.
+   */
+  pasteViaType: boolean;
+  /** Default "apple" (Apple screensharingd: Alt_L = Command, Meta_L = Option). "x11" for standard X11 VNC servers. */
+  keyMapping: VncKeyMapping;
+}
+
 export interface MacosConfig {
   peekabooPath: string;
   remoteMode: RemoteMode;
@@ -68,6 +115,8 @@ export interface MacosConfig {
   allowedApps: string[];
   deniedApps: string[];
   protectedAuthApps: string[];
+  /** Opt-in authenticated localhost Screen Sharing (RFB 3.8) transport. */
+  vnc: MacosVncConfig;
 }
 
 const DEFAULT_PROTECTED_AUTH_APPS = [
@@ -101,6 +150,48 @@ function posInt(value: unknown, fallback: number): number {
 function strList(value: unknown, fallback: string[] = []): string[] {
   if (!Array.isArray(value)) return [...fallback];
   return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim());
+}
+
+function optStr(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+export function resolveVncConfig(raw: unknown): MacosVncConfig {
+  const cfg = asRecord(raw) ?? {};
+  const enabled = cfg.enabled === true;
+  const mode: VncMode = !enabled
+    ? "off"
+    : cfg.mode === "always" || cfg.mode === "off" || cfg.mode === "fallback"
+      ? cfg.mode
+      : "fallback";
+  const host = typeof cfg.host === "string" && cfg.host.trim() ? cfg.host.trim() : "127.0.0.1";
+  const rawPort = nonNegInt(cfg.port, 5900);
+  const port = rawPort >= 1 && rawPort <= 65_535 ? rawPort : 5900;
+  const username = optStr(typeof cfg.username === "string" ? cfg.username.trim() : undefined);
+  const password = optStr(cfg.password);
+  const passwordFile = optStr(typeof cfg.passwordFile === "string" ? cfg.passwordFile.trim() : undefined);
+  return {
+    enabled,
+    mode,
+    host,
+    allowRemoteHost: cfg.allowRemoteHost === true,
+    port,
+    ...(username ? { username } : {}),
+    usernameEnv: typeof cfg.usernameEnv === "string" && cfg.usernameEnv.trim() ? cfg.usernameEnv.trim() : "MACOS_VNC_USERNAME",
+    ...(password ? { password } : {}),
+    passwordEnv: typeof cfg.passwordEnv === "string" && cfg.passwordEnv.trim() ? cfg.passwordEnv.trim() : "MACOS_VNC_PASSWORD",
+    ...(passwordFile ? { passwordFile } : {}),
+    auth: cfg.auth === "ard" || cfg.auth === "vnc" || cfg.auth === "auto" ? cfg.auth : "auto",
+    timeoutMs: nonNegInt(cfg.timeoutMs, 15_000),
+    idleDisconnectMs: nonNegInt(cfg.idleDisconnectMs, 30_000),
+    pasteViaType: cfg.pasteViaType !== false,
+    keyMapping: cfg.keyMapping === "x11" ? "x11" : "apple",
+  };
+}
+
+/** True when the operator explicitly enabled the Screen Sharing transport. */
+export function vncActive(config: Pick<MacosConfig, "vnc">): boolean {
+  return config.vnc.enabled && config.vnc.mode !== "off";
 }
 
 export function resolveMacosConfig(raw: unknown): MacosConfig {
@@ -164,5 +255,6 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
     protectedAuthApps: cfg.protectedAuthApps !== undefined
       ? strList(cfg.protectedAuthApps)
       : [...DEFAULT_PROTECTED_AUTH_APPS],
+    vnc: resolveVncConfig(cfg.vnc),
   };
 }

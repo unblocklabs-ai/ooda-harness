@@ -1,7 +1,7 @@
 import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import type { MacosConfig } from "./config.ts";
+import { vncActive, type MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
-import { getFrontmostState, inspectDesktop } from "./desktop.ts";
+import { getFrontmostState, inspectDesktop, isProtectedOwner } from "./desktop.ts";
 import type { DesktopLease } from "./desktop-lease.ts";
 import {
   PeekabooError,
@@ -12,16 +12,28 @@ import {
   type CapturedScreen,
   type FrameStore,
   type MacDriver,
+  type Transport,
 } from "./driver.ts";
 import {
   captureAndRecord,
   checkAppPolicy,
   filterUiReadout,
   formatFrameHeader,
+  parseTransport,
+  pasteTypesOverVnc,
+  pasteWithTransport,
   quitWithIdentity,
   runFileDialog,
   splitKeys,
+  viaOpt,
 } from "./shared.ts";
+
+/** Appended to tool descriptions when the operator enabled the localhost Screen Sharing transport. */
+export const VNC_TOOL_NOTE =
+  " Localhost Screen Sharing (VNC) is enabled: protected macOS system/Keychain/SecurityAgent dialogs and floating sheets " +
+  "can be observed and operated through it (frames tagged source=vnc; input on those frames is routed over Screen Sharing automatically). " +
+  "Input is never sent blindly into a prompt you have not seen: if one appears, the call stops (protected_auth) and returns a source=vnc screenshot of it; " +
+  "act on that frameId (or pass via:'vnc') to operate the prompt. Pass via:'peekaboo' to opt out.";
 
 export interface MacosToolsDeps {
   driver: MacDriver;
@@ -117,11 +129,20 @@ function parseDragEnd(rec: Record<string, unknown>, idx: number): { toX: number;
 }
 
 export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
+  const vnc = vncActive(deps.config);
+  const vncNote = vnc ? VNC_TOOL_NOTE : "";
+  /** Route through Screen Sharing when a protected auth prompt is active and the operator enabled VNC. */
+  const protectedVia = (protectedAuth: boolean | undefined, requested?: Transport): Transport | undefined => {
+    if (requested && requested !== "auto") return requested;
+    return protectedAuth && vnc ? "vnc" : undefined;
+  };
+
   const desktopTool: OodaTool = {
     name: "macos_desktop",
     label: "macOS Desktop",
     description:
-      "Read-only snapshot of everything currently open on the macOS desktop: total unique apps, total app instances, duplicate/multi-instance apps with exact PIDs, connected displays, frontmost app, active frontmost dialog, OS-level popups/alerts, and protected auth prompts.",
+      "Read-only snapshot of everything currently open on the macOS desktop: total unique apps, total app instances, duplicate/multi-instance apps with exact PIDs, connected displays, frontmost app, active frontmost dialog, OS-level popups/alerts, and protected auth prompts." +
+      vncNote,
     parameters: {
       type: "object",
       properties: {
@@ -137,7 +158,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           deps.driver,
           deps.config,
           frames,
-          { mode: "screen", screenIndex: nonNegInt(params.screenIndex) },
+          { mode: "screen", screenIndex: nonNegInt(params.screenIndex), ...viaOpt(protectedVia(snapshot.protectedAuth)) },
           ctx.signal,
         );
         return screenToolResult(captured, snapshot.protectedAuth || protectedAuth, { ...snapshot, frame: captured.frame });
@@ -206,7 +227,9 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           const targetApp = reqString(app, "app");
 
           const preFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-          if (preFront?.protectedAuth) {
+          // With Screen Sharing enabled, a protected prompt no longer blocks: observe it over VNC instead.
+          const captureVia = protectedVia(preFront?.protectedAuth);
+          if (preFront?.protectedAuth && !captureVia) {
             const { captured } = await captureAndRecord(
               deps.driver,
               deps.config,
@@ -244,13 +267,14 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
               deps.driver,
               deps.config,
               frames,
-              { mode: deps.config.defaultCaptureMode },
+              { mode: deps.config.defaultCaptureMode, ...viaOpt(captureVia) },
               leaseSignal,
             );
-            return screenToolResult(captured, protectedAuth, {
+            return screenToolResult(captured, protectedAuth || Boolean(captureVia), {
               ok: true,
               action,
               app: targetApp,
+              ...(captureVia ? { transport: captureVia, protectedAuthPrompt: preFront?.app } : {}),
               frame: captured.frame,
             });
           } catch (capErr) {
@@ -275,9 +299,15 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
         windowId: { type: "number", description: "Exact CoreGraphics window ID (implies mode='window')." },
         screenIndex: { type: "number", description: "Display index for mode='screen' (defaults to primary display)." },
         savePath: { type: "string", description: "Optional workspace-relative path to save a copy of the screenshot." },
+        via: {
+          type: "string",
+          enum: ["auto", "peekaboo", "vnc"],
+          description: "Capture transport (default auto). 'vnc' uses localhost Screen Sharing when enabled in config.",
+        },
       },
     },
     async execute(params, ctx) {
+      const requestedVia = parseTransport(params.via);
       const mode = params.mode === "frontmost" || params.mode === "window" || params.mode === "screen"
         ? params.mode
         : undefined;
@@ -287,15 +317,27 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
       const screenIndex = nonNegInt(params.screenIndex);
       const savePath = str(params.savePath);
       const frames = deps.getFrames(ctx.sessionId);
+      let via = protectedVia(false, requestedVia);
+      let protectedPrompt = false;
+      // Screen Sharing frames carry no app/bundle, so probe the prompt state whenever VNC may be used (fallback auto
+      // routing, mode "always", or explicit via:'vnc') to keep the protectedAuth header accurate.
+      if (vnc && via !== "peekaboo") {
+        protectedPrompt = isProtectedOwner(deps.config.protectedAuthApps, app)
+          || Boolean((await getFrontmostState(deps.driver, deps.config, ctx.signal).catch((err: unknown) => {
+            if (ctx.signal?.aborted) throw err;
+            return null;
+          }))?.protectedAuth);
+        via ??= protectedVia(protectedPrompt);
+      }
 
       const { captured, protectedAuth, savedPath } = await captureAndRecord(
         deps.driver,
         deps.config,
         frames,
-        { mode, app, pid, windowId, screenIndex, savePath, workspace: ctx.workspace },
+        { mode, app, pid, windowId, screenIndex, savePath, workspace: ctx.workspace, ...viaOpt(via) },
         ctx.signal,
       );
-      return screenToolResult(captured, protectedAuth, {
+      return screenToolResult(captured, protectedAuth || protectedPrompt, {
         ok: true,
         frame: captured.frame,
         ...(savedPath ? { savedPath } : {}),
@@ -310,7 +352,8 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
       "Execute one GUI action or an ordered batch of deterministic macOS GUI steps under one automatic desktop lock, then return ONE post-action screenshot + state header. " +
       "Batch deterministic steps (focus_app, key, paste, type, file_dialog, wait) in ONE call instead of spending multiple turns. " +
       "All click/double_click/right_click/drag/scroll (x, y) coordinates are exact image pixels from the most recent screenshot (or explicit frameId). " +
-      "Use kind='paste' for bulk text/TSV/formulas and kind='file_dialog' for Save/Open sheets.",
+      "Use kind='paste' for bulk text/TSV/formulas and kind='file_dialog' for Save/Open sheets." +
+      vncNote,
     parameters: {
       type: "object",
       required: ["steps"],
@@ -341,12 +384,18 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
         },
         screenshot: { type: "boolean", description: "Return a post-action screenshot (default true)." },
         settleMs: { type: "number", description: "Optional post-action settle delay override in ms (0 = skip)." },
+        via: {
+          type: "string",
+          enum: ["auto", "peekaboo", "vnc"],
+          description: "Input/capture transport for every step (default auto). 'vnc' uses localhost Screen Sharing when enabled in config.",
+        },
       },
     },
     async execute(params, ctx) {
       if (!Array.isArray(params.steps) || params.steps.length === 0) {
         throw new Error("steps must be a non-empty array");
       }
+      const requestedVia = parseTransport(params.via);
       const rawSteps = params.steps.map((s, i) => {
         const rec = asRecord(s);
         if (!rec) throw new Error(`steps[${i}] must be an object`);
@@ -425,13 +474,80 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           let stopMessage: string | undefined;
           let stoppedAt: number | undefined;
           let switchedAppInBatch = false;
+          const explicitVnc = requestedVia === "vnc";
+          // Explicit transport wins; otherwise acting on a source=vnc frame switches input to Screen Sharing.
+          let via: Transport | undefined = requestedVia && requestedVia !== "auto" ? requestedVia : undefined;
+          /** Transport for the post-action screenshot when it must differ from the input transport. */
+          let captureVia: Transport | undefined;
+          let protectedSeen = false;
+          /** Latest frontmost probe saw a protected auth prompt. */
+          let promptActive = false;
+          /** The current prompt was already frontmost when this batch started (so the model may have seen it). */
+          let promptSinceStart = false;
+          /** A step in this batch acted on a source=vnc frame while the current prompt was up. */
+          let promptConfirmed = false;
+          const viaDetail = () => (via === "vnc" ? { via } : {});
+
+          /**
+           * Gate a step against a protected auth prompt (SecurityAgent & co). Input is only delivered into a prompt the
+           * model has actually seen: an explicit via:'vnc' batch, or a step acting on a source=vnc frame of a prompt
+           * that was already up when the batch started. Anything else is a blind pre-prompt step: stop BEFORE sending
+           * input and return a Screen Sharing screenshot of the prompt instead.
+           */
+          const gateProtected = (
+            front: { protectedAuth: boolean; app?: string } | null | undefined,
+            frame: CaptureFrame | undefined,
+            stepIndex: number,
+            describe: (app: string) => string,
+          ): boolean => {
+            if (!front?.protectedAuth) {
+              promptActive = false;
+              promptSinceStart = false;
+              promptConfirmed = false;
+              return true;
+            }
+            protectedSeen = true;
+            promptActive = true;
+            const app = front.app ?? "unknown";
+            const stop = (message: string): false => {
+              stopReason = "protected_auth";
+              stopMessage = message;
+              stoppedAt = stepIndex;
+              return false;
+            };
+            if (!vnc || via === "peekaboo") return stop(describe(app));
+            if (explicitVnc || promptConfirmed) {
+              via = "vnc";
+              return true;
+            }
+            if (promptSinceStart && frame?.source === "vnc") {
+              promptConfirmed = true;
+              via = "vnc";
+              return true;
+            }
+            captureVia = "vnc";
+            return stop(`${describe(app)} No input was sent: the step targeted ${frame ? `${frame.source === "vnc" ? "Screen Sharing" : "non-Screen-Sharing"} frame ${frame.frameId}` : "no frame"} captured before this prompt was observed. ` +
+              "Inspect the attached Screen Sharing screenshot, then act on its frameId (or pass via:'vnc') to operate the prompt.");
+          };
+
+          /** Frontmost probe for frame-less input steps (key/type/paste/file_dialog) while Screen Sharing is enabled. */
+          const gateInput = async (stepIndex: number): Promise<boolean> => {
+            if (!vnc) return true;
+            const front = await getFrontmostState(deps.driver, deps.config, leaseSignal);
+            return gateProtected(front, frames.latest(), stepIndex,
+              (app) => `Protected macOS auth/permission prompt (${app}) is frontmost before step ${stepIndex}.`);
+          };
 
           const initialFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-          if (initialFront?.protectedAuth) {
+          promptSinceStart = Boolean(initialFront?.protectedAuth);
+          promptActive = promptSinceStart;
+          if (initialFront?.protectedAuth && (!vnc || via === "peekaboo")) {
+            protectedSeen = true;
             stopReason = "protected_auth";
             stopMessage = `Protected macOS auth/permission prompt (${initialFront.app}) is frontmost.`;
             stoppedAt = 0;
           } else {
+            protectedSeen ||= promptSinceStart;
             const ensureFrameTargetValid = async (frame: CaptureFrame, stepIndex: number): Promise<boolean> => {
               if (switchedAppInBatch) {
                 stopReason = "stale_frame_after_app_switch";
@@ -440,13 +556,13 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                 return false;
               }
               const front = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-              if (front?.protectedAuth) {
-                stopReason = "protected_auth";
-                stopMessage = `Protected macOS auth/permission prompt (${front.app}) took focus before step ${stepIndex}.`;
-                stoppedAt = stepIndex;
+              if (frame.source === "vnc" && vnc && via !== "peekaboo") via = "vnc";
+              if (!gateProtected(front, frame, stepIndex,
+                (app) => `Protected macOS auth/permission prompt (${app}) took focus before step ${stepIndex}.`)) {
                 return false;
               }
-              if (frame.mode !== "screen" && frame.mode !== "region" && frame.app && front?.app && front.app.toLowerCase() !== frame.app.toLowerCase()) {
+              // A protected prompt we are allowed to operate (over VNC) floats above the app: no target_changed stop.
+              if (!front?.protectedAuth && frame.mode !== "screen" && frame.mode !== "region" && frame.app && front?.app && front.app.toLowerCase() !== frame.app.toLowerCase()) {
                 stopReason = "target_changed";
                 stopMessage = `Expected frontmost app "${frame.app}" (frame ${frame.frameId}) before step ${stepIndex}, but "${front.app}" is frontmost.`;
                 stoppedAt = stepIndex;
@@ -464,14 +580,12 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                   await deps.driver.appFocus(app, leaseSignal);
                   switchedAppInBatch = true;
                   const postFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-                  if (postFront?.protectedAuth) {
-                    stopReason = "protected_auth";
-                    stopMessage = `Protected macOS auth/permission prompt (${postFront.app}) appeared after focusing "${app}".`;
-                    stoppedAt = i;
+                  if (!gateProtected(postFront, frames.latest(), i,
+                    (name) => `Protected macOS auth/permission prompt (${name}) appeared after focusing "${app}".`)) {
                     receipts.push({ index: i, kind, ok: false, error: stopMessage });
                     break;
                   }
-                  receipts.push({ index: i, kind, ok: true, detail: { app, frontmost: postFront?.app } });
+                  receipts.push({ index: i, kind, ok: true, detail: { app, frontmost: postFront?.app, ...(postFront?.protectedAuth ? { protectedAuth: true } : {}) } });
                 } else if (kind === "click" || kind === "double_click" || kind === "right_click") {
                   const { frame, globalX, globalY } = frames.resolvePoint(
                     reqNumber(rec.x, "x"),
@@ -484,12 +598,12 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                   }
                   const button = kind === "right_click" ? "right" : (rec.button === "right" || rec.button === "middle" ? rec.button : "left");
                   const count = kind === "double_click" ? 2 : (rec.count === 2 || rec.count === 3 ? rec.count : 1);
-                  await deps.driver.clickGlobal({ x: globalX, y: globalY, button, count }, leaseSignal);
+                  await deps.driver.clickGlobal({ x: globalX, y: globalY, button, count, ...viaOpt(via) }, leaseSignal);
                   receipts.push({
                     index: i,
                     kind,
                     ok: true,
-                    detail: { frameId: frame.frameId, imageXY: [rec.x, rec.y], globalXY: [globalX, globalY], button, count },
+                    detail: { frameId: frame.frameId, imageXY: [rec.x, rec.y], globalXY: [globalX, globalY], button, count, ...viaDetail() },
                   });
                 } else if (kind === "drag") {
                   const frameId = str(rec.frameId);
@@ -506,12 +620,13 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                     toX: to.globalX,
                     toY: to.globalY,
                     durationMs: posInt(rec.n) ?? posInt(rec.durationMs),
+                    ...viaOpt(via),
                   }, leaseSignal);
                   receipts.push({
                     index: i,
                     kind,
                     ok: true,
-                    detail: { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY] },
+                    detail: { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...viaDetail() },
                   });
                 } else if (kind === "scroll") {
                   let globalX: number | undefined;
@@ -528,33 +643,45 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                     globalX = resolved.globalX;
                     globalY = resolved.globalY;
                     usedFrameId = resolved.frame.frameId;
+                  } else if (!(await gateInput(i))) {
+                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                    break;
                   }
                   const direction = stepStr(rec, "value", "direction") as "up" | "down" | "left" | "right";
                   const amount = posInt(rec.n) ?? posInt(rec.amount) ?? deps.config.defaultScrollAmount;
-                  await deps.driver.scrollGlobal({ direction, amount, x: globalX, y: globalY }, leaseSignal);
+                  await deps.driver.scrollGlobal({ direction, amount, x: globalX, y: globalY, ...viaOpt(via) }, leaseSignal);
                   receipts.push({
                     index: i,
                     kind,
                     ok: true,
-                    detail: { direction, amount, ...(usedFrameId ? { frameId: usedFrameId, globalXY: [globalX, globalY] } : {}) },
+                    detail: { direction, amount, ...(usedFrameId ? { frameId: usedFrameId, globalXY: [globalX, globalY] } : {}), ...viaDetail() },
                   });
-                } else if (kind === "key") {
-                  const keys = splitKeys(reqString(stepStr(rec, "value", "keys"), "value"));
-                  await deps.driver.pressKeys(keys, undefined, leaseSignal);
-                  receipts.push({ index: i, kind, ok: true, detail: { keys } });
-                } else if (kind === "type") {
-                  const text = typeof rec.value === "string" ? rec.value : String(rec.text);
-                  await deps.driver.typeText(text, leaseSignal);
-                  receipts.push({ index: i, kind, ok: true, detail: { chars: text.length } });
-                } else if (kind === "paste") {
-                  const text = typeof rec.value === "string" ? rec.value : String(rec.text);
-                  await deps.driver.pasteText(text, leaseSignal);
-                  receipts.push({ index: i, kind, ok: true, detail: { chars: text.length } });
-                } else if (kind === "file_dialog") {
-                  const targetPath = reqString(stepStr(rec, "value", "path"), "value");
-                  const submit = rec.submit !== false;
-                  const detail = await runFileDialog(deps.driver, deps.config, targetPath, submit, leaseSignal);
-                  receipts.push({ index: i, kind, ok: true, detail });
+                } else if (kind === "key" || kind === "type" || kind === "paste" || kind === "file_dialog") {
+                  if (!(await gateInput(i))) {
+                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                    break;
+                  }
+                  if (kind === "key") {
+                    const keys = splitKeys(reqString(stepStr(rec, "value", "keys"), "value"));
+                    await deps.driver.pressKeys(keys, via ? { via } : undefined, leaseSignal);
+                    receipts.push({ index: i, kind, ok: true, detail: { keys, ...viaDetail() } });
+                  } else if (kind === "type") {
+                    const text = typeof rec.value === "string" ? rec.value : String(rec.text);
+                    if (via) await deps.driver.typeText(text, leaseSignal, { via });
+                    else await deps.driver.typeText(text, leaseSignal);
+                    receipts.push({ index: i, kind, ok: true, detail: { chars: text.length, ...viaDetail() } });
+                  } else if (kind === "paste") {
+                    const text = typeof rec.value === "string" ? rec.value : String(rec.text);
+                    const typed = pasteTypesOverVnc(deps.config, via, explicitVnc || promptActive);
+                    await pasteWithTransport(deps.driver, deps.config, text, via, leaseSignal, typed);
+                    receipts.push({ index: i, kind, ok: true, detail: { chars: text.length, ...viaDetail(), ...(typed ? { typed: true } : {}) } });
+                  } else {
+                    const targetPath = reqString(stepStr(rec, "value", "path"), "value");
+                    const submit = rec.submit !== false;
+                    const typed = pasteTypesOverVnc(deps.config, via, explicitVnc || promptActive);
+                    const detail = await runFileDialog(deps.driver, deps.config, targetPath, submit, leaseSignal, via, typed);
+                    receipts.push({ index: i, kind, ok: true, detail: { ...detail, ...viaDetail() } });
+                  }
                 } else if (kind === "wait") {
                   const ms = resolveWaitMs(rec)!;
                   if (ms > 0) await sleep(ms, leaseSignal);
@@ -588,6 +715,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
             ...(stoppedAt !== undefined ? { stoppedAt } : {}),
             ...(stopReason ? { stopReason } : {}),
             ...(stopMessage ? { message: stopMessage } : {}),
+            ...(via === "vnc" || captureVia === "vnc" ? { transport: "vnc" } : {}),
             steps: receipts,
           };
 
@@ -599,15 +727,24 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           const settleMs = explicitSettle !== undefined ? explicitSettle : deps.config.postActionSettleMs;
           try {
             if (settleMs > 0) await sleep(settleMs, leaseSignal);
+            // A prompt may have appeared during the batch: observe it over Screen Sharing.
+            if (vnc && !via && !captureVia && deps.config.vnc.mode === "fallback") {
+              const front = await getFrontmostState(deps.driver, deps.config, leaseSignal).catch(() => null);
+              if (front?.protectedAuth) {
+                protectedSeen = true;
+                captureVia = "vnc";
+                summary.transport = "vnc";
+              }
+            }
             const { captured, protectedAuth } = await captureAndRecord(
               deps.driver,
               deps.config,
               frames,
-              { mode: deps.config.defaultCaptureMode },
+              { mode: deps.config.defaultCaptureMode, ...viaOpt(captureVia ?? via) },
               leaseSignal,
             );
             summary.frame = captured.frame;
-            return screenToolResult(captured, protectedAuth || stopReason === "protected_auth", summary, !allOk);
+            return screenToolResult(captured, protectedAuth || protectedSeen || stopReason === "protected_auth", summary, !allOk);
           } catch (capErr) {
             // Preserve step receipts even if the post-action screenshot fails.
             summary.screenshotError = capErr instanceof Error ? capErr.message : String(capErr);

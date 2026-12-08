@@ -2,7 +2,7 @@ import { workspaceOutput } from "./capture-output.ts";
 import type { MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
 import { isProtectedOwner, parseRunningApps } from "./desktop.ts";
-import type { CaptureFrame, CapturedScreen, FrameStore, LogicalBounds, MacDriver, UiReadout } from "./driver.ts";
+import type { CaptureFrame, CapturedScreen, FrameStore, LogicalBounds, MacDriver, Transport, UiReadout } from "./driver.ts";
 
 export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (!app) return;
@@ -30,6 +30,7 @@ export function formatFrameHeader(frame: CaptureFrame, protectedAuth: boolean): 
     winPart,
     `bounds=(${b.x},${b.y} ${b.width}x${b.height})`,
     `composited=${Boolean(frame.composited)}`,
+    ...(frame.source === "vnc" ? ["source=vnc"] : []),
     `protectedAuth=${protectedAuth}]`,
   ].join(" | ");
 }
@@ -41,22 +42,60 @@ export function splitKeys(raw: string | string[]): string[] {
   return parts;
 }
 
+/** Validate a model-supplied transport selector. */
+export function parseTransport(value: unknown, field = "via"): Transport | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (value === "auto" || value === "peekaboo" || value === "vnc") return value;
+  throw new Error(`${field} must be "auto", "peekaboo", or "vnc"`);
+}
+
+/** Driver option fragment for an explicit transport (omitted entirely for auto so call shapes stay unchanged). */
+export function viaOpt(via?: Transport): { via?: Transport } {
+  return via && via !== "auto" ? { via } : {};
+}
+
+/**
+ * Whether a paste routed over Screen Sharing should be typed as KeyEvents (`vnc.pasteViaType`) instead of clipboard
+ * Cmd+V. Only while a protected auth prompt is active or via:'vnc' was explicitly requested: secure fields block the
+ * clipboard, but ordinary pastes (e.g. in mode "always") keep the atomic, layout-independent clipboard path.
+ */
+export function pasteTypesOverVnc(config: MacosConfig, via: Transport | undefined, protectedOrExplicit: boolean): boolean {
+  return via === "vnc" && config.vnc.pasteViaType && protectedOrExplicit;
+}
+
+/** Paste text over the resolved transport; `typeOverVnc` (see pasteTypesOverVnc) selects KeyEvent typing over VNC. */
+export function pasteWithTransport(
+  driver: MacDriver,
+  config: MacosConfig,
+  text: string,
+  via: Transport | undefined,
+  signal?: AbortSignal,
+  typeOverVnc = via === "vnc" && config.vnc.pasteViaType,
+): Promise<unknown> {
+  if (via === "vnc" && typeOverVnc) return driver.typeText(text, signal, { via });
+  if (via === "vnc") return driver.pasteText(text, signal, { via, typeOverVnc: false });
+  return via && via !== "auto" ? driver.pasteText(text, signal, { via }) : driver.pasteText(text, signal);
+}
+
 export async function runFileDialog(
   driver: MacDriver,
   config: MacosConfig,
   targetPath: string,
   submit: boolean,
   signal?: AbortSignal,
+  via?: Transport,
+  typeOverVnc?: boolean,
 ): Promise<{ path: string; submit: boolean }> {
   const d = config.fileDialogDelaysMs;
-  await driver.pressKeys(["cmd+shift+g"], undefined, signal);
+  const keyOpts = via && via !== "auto" ? { via } : undefined;
+  await driver.pressKeys(["cmd+shift+g"], keyOpts, signal);
   if (d.open > 0) await sleep(d.open, signal);
-  await driver.pasteText(targetPath, signal);
+  await pasteWithTransport(driver, config, targetPath, via, signal, typeOverVnc);
   if (d.afterPaste > 0) await sleep(d.afterPaste, signal);
-  await driver.pressKeys(["Return"], undefined, signal);
+  await driver.pressKeys(["Return"], keyOpts, signal);
   if (submit) {
     if (d.beforeSubmit > 0) await sleep(d.beforeSubmit, signal);
-    await driver.pressKeys(["Return"], undefined, signal);
+    await driver.pressKeys(["Return"], keyOpts, signal);
     if (d.afterSubmit > 0) await sleep(d.afterSubmit, signal);
   }
   return { path: targetPath, submit };
@@ -104,6 +143,7 @@ export async function captureAndRecord(
     region?: LogicalBounds;
     savePath?: string;
     workspace?: string;
+    via?: Transport;
   },
   signal?: AbortSignal,
 ): Promise<{ captured: CapturedScreen; protectedAuth: boolean; savedPath?: string }> {
@@ -124,6 +164,7 @@ export async function captureAndRecord(
       screenIndex: opts.screenIndex,
       region: opts.region,
       output,
+      ...viaOpt(opts.via),
     }, signal);
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -132,7 +173,7 @@ export async function captureAndRecord(
       ? "region"
       : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : config.defaultCaptureMode);
     if (effMode === "frontmost" && !opts.app && opts.windowId === undefined && opts.pid === undefined) {
-      captured = await driver.captureFrame({ mode: "screen", output }, signal);
+      captured = await driver.captureFrame({ mode: "screen", output, ...viaOpt(opts.via) }, signal);
     } else {
       throw err;
     }

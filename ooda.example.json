@@ -59,7 +59,26 @@
   },
   "plugins": [
     { "id": "ooda-browser", "package": "@unblocklabs/ooda-browser" },
-    { "id": "ooda-macos", "package": "@unblocklabs/ooda-macos", "enabled": false },
+    {
+      "id": "ooda-macos",
+      "package": "@unblocklabs/ooda-macos",
+      "enabled": false,
+      "config": {
+        "vnc": {
+          "enabled": false,
+          "mode": "fallback",
+          "host": "127.0.0.1",
+          "port": 5900,
+          "auth": "auto",
+          "usernameEnv": "MACOS_VNC_USERNAME",
+          "passwordEnv": "MACOS_VNC_PASSWORD",
+          "timeoutMs": 15000,
+          "idleDisconnectMs": 30000,
+          "pasteViaType": true,
+          "keyMapping": "apple"
+        }
+      }
+    },
     { "id": "ooda-runner-codex", "package": "@unblocklabs/ooda-runner-codex" },
     { "id": "ooda-runner-claude", "package": "@unblocklabs/ooda-runner-claude" },
     { "id": "ooda-mcp", "package": "@unblocklabs/ooda-mcp", "config": { "servers": {} } },

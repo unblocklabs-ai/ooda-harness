@@ -6,7 +6,8 @@ import { PeekabooDriver, SessionFrameRegistry } from "./driver.ts";
 import { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
 import { createMacosTools } from "./tools.ts";
 
-export { resolveMacosConfig } from "./config.ts";
+export { resolveMacosConfig, resolveVncConfig } from "./config.ts";
+export type { MacosConfig, MacosVncConfig } from "./config.ts";
 export { inspectDesktop } from "./desktop.ts";
 export { DesktopLease } from "./desktop-lease.ts";
 export {
@@ -17,7 +18,9 @@ export {
   imageDimensions,
   parseUiReadout,
 } from "./driver.ts";
-export type { CaptureFrame, CapturedScreen, DisplayInfo, MacDriver, UiElement, UiReadout } from "./driver.ts";
+export type { CaptureFrame, CapturedScreen, DisplayInfo, MacDriver, Transport, UiElement, UiReadout } from "./driver.ts";
+export { VncClient } from "./vnc.ts";
+export type { VncClientOptions } from "./vnc.ts";
 export { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
 export { createMacosTools } from "./tools.ts";
 
@@ -57,7 +60,14 @@ export default defineOodaPlugin({
         lease = active;
       },
       async stop() {
-        if (!lease) return stopping;
+        // Always drop the Screen Sharing session; it reconnects lazily if the service starts again.
+        const disposeTransport = Promise.resolve().then(() => driver.dispose?.()).catch((err: unknown) => {
+          host.logger.warn(`ooda-macos: Screen Sharing dispose failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
+        if (!lease) {
+          await disposeTransport;
+          return stopping;
+        }
         const active = lease;
         lease = undefined;
         const detach = unsubscribe;
@@ -66,7 +76,7 @@ export default defineOodaPlugin({
         frameRegistry.clearAll();
         stopping = Promise.resolve().then(() => active.dispose()).finally(() => { stopping = undefined; });
         detach?.();
-        await stopping;
+        await Promise.all([stopping, disposeTransport]);
       },
     });
 

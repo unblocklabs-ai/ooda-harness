@@ -1,8 +1,8 @@
 import { Worker } from "node:worker_threads";
 import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import type { MacosConfig } from "./config.ts";
+import { vncActive, type MacosConfig } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
-import { getFrontmostState, inspectDesktop, parseRunningApps } from "./desktop.ts";
+import { getFrontmostState, inspectDesktop, isProtectedOwner, parseRunningApps } from "./desktop.ts";
 import type { DesktopLease } from "./desktop-lease.ts";
 import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
 import {
@@ -15,16 +15,24 @@ import {
   type CapturedScreen,
   type FrameStore,
   type MacDriver,
+  type Transport,
 } from "./driver.ts";
 import {
   captureAndRecord,
   checkAppPolicy,
   filterUiReadout,
   formatFrameHeader,
+  parseTransport,
+  pasteTypesOverVnc,
+  pasteWithTransport,
   quitWithIdentity,
   runFileDialog,
   splitKeys,
+  viaOpt,
 } from "./shared.ts";
+import { VNC_TOOL_NOTE } from "./tools.ts";
+
+type ViaOpt = { via?: Transport };
 
 export interface MacosExecDeps {
   driver: MacDriver;
@@ -113,6 +121,7 @@ export class MacosExecRuntime {
 }
 
 export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExecRuntime()): OodaTool {
+  const vnc = vncActive(deps.config);
   return {
     name: "macos_exec",
     label: "macOS Exec",
@@ -121,9 +130,14 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
       "Combine multiple actions, loops, polling (`waitFor`), and conditional recovery in ONE turn, calling `await display()` whenever you want to inspect pixels.\n" +
       "Available async globals:\n" +
       "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds }` and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups); `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, maxElements? }); `log(...args)`.\n" +
-      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?)` (Cmd+Shift+G + paste + Return), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
+      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?, opts?)` (Cmd+Shift+G + paste + Return; or `fileDialog(path, { submit?, via? })`), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
       "- Speed tip: prefer `waitFor(() => ...)` checking window title / dialog / UI text over long blind `sleep(3000+)` calls.\n" +
-      "- Persistence: store JSON-serializable values on `state` across turns. If you mutate without calling `display()` afterwards (or on error), one final screenshot is attached automatically.",
+      "- Persistence: store JSON-serializable values on `state` across turns. If you mutate without calling `display()` afterwards (or on error), one final screenshot is attached automatically." +
+      (vnc
+        ? "\n- Screen Sharing: `display`, `click`, `doubleClick`, `rightClick`, `drag`, `scroll`, `key`, `type`, `paste`, and `fileDialog` accept `via: 'auto'|'peekaboo'|'vnc'` " +
+          "(in the options object; for doubleClick/rightClick pass `{ frameId?, via? }`, for key/type/paste/fileDialog a trailing `{ via }`). " +
+          "Under auto, input aimed at a non-Screen-Sharing frame while a protected prompt is up throws PROTECTED_AUTH (nothing sent) with a source=vnc screenshot attached." + VNC_TOOL_NOTE
+        : ""),
     parameters: {
       type: "object",
       required: ["code"],
@@ -154,7 +168,93 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           const displayed: Array<{ captured: CapturedScreen; protectedAuth: boolean }> = [];
           let mutatedSinceLastDisplay = false;
           let actionCount = 0;
+          let lastVia: Transport | undefined;
+          let desktopProtectedAuth = false;
           const guardActive = () => execSignal.throwIfAborted();
+
+          /** Screen Sharing frames captured by the blind-input guard in THIS invocation (not yet seen by the model). */
+          const guardFrameIds = new Set<string>();
+
+          const requireVncEnabled = (explicit: Transport | undefined) => {
+            if (explicit === "vnc" && !vnc) {
+              throw new PeekabooError("Screen Sharing (vnc) transport is not enabled; set vnc.enabled in the ooda-macos config", {
+                code: "VNC_DISABLED", retrySafe: false, mutationDispatched: false,
+              });
+            }
+          };
+          const probeFront = (signal: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal).catch((err: unknown) => {
+            if (signal.aborted) throw err;
+            return null;
+          });
+
+          /**
+           * Transport for display() and the final auto-capture. Explicit via wins. Under auto with VNC enabled:
+           * mode "always" -> vnc; mode "fallback" -> vnc when the latest frame is a source=vnc frame (final capture),
+           * when targeting a protectedAuthApps app, or when desktop()/the frontmost probe reports a protected prompt,
+           * so the model sees the real prompt pixels.
+           */
+          const resolveCaptureVia = async (
+            requested: unknown,
+            hint: { app?: string; latestFrame?: boolean } = {},
+            signal: AbortSignal = execSignal,
+          ): Promise<{ via?: Transport; protectedAuth: boolean }> => {
+            const explicit = parseTransport(requested);
+            requireVncEnabled(explicit);
+            if (explicit === "vnc" || explicit === "peekaboo") return { via: explicit, protectedAuth: false };
+            if (!vnc) return { protectedAuth: false };
+            if (deps.config.vnc.mode === "always") return { via: "vnc", protectedAuth: false };
+            if (hint.latestFrame && frames.latest()?.source === "vnc") return { via: "vnc", protectedAuth: false };
+            if (hint.app && isProtectedOwner(deps.config.protectedAuthApps, hint.app)) return { via: "vnc", protectedAuth: true };
+            if (desktopProtectedAuth) return { via: "vnc", protectedAuth: true };
+            const front = await probeFront(signal);
+            return front?.protectedAuth ? { via: "vnc", protectedAuth: true } : { protectedAuth: false };
+          };
+
+          /**
+           * Transport for one pointer/keyboard action. Explicit via wins. Under auto with VNC enabled, input goes over
+           * Screen Sharing in mode "always" or when it targets a source=vnc frame (i.e. the model has seen the prompt).
+           * If a protected prompt is active and the action targets anything else, nothing is sent: a fresh Screen
+           * Sharing screenshot of the prompt is attached and a PROTECTED_AUTH error is thrown instead of typing blindly.
+           */
+          const resolveActionVia = async (
+            requested: unknown,
+            what: string,
+            frame: CaptureFrame | undefined,
+            opts: { needProtected?: boolean } = {},
+          ): Promise<{ via?: Transport; protectedAuth: boolean; explicit: boolean }> => {
+            const explicit = parseTransport(requested);
+            requireVncEnabled(explicit);
+            if (explicit === "vnc" || explicit === "peekaboo") return { via: explicit, protectedAuth: false, explicit: true };
+            if (!vnc) return { protectedAuth: false, explicit: false };
+            const seenVncFrame = frame?.source === "vnc" && !guardFrameIds.has(frame.frameId);
+            if (deps.config.vnc.mode === "always" || seenVncFrame) {
+              const protectedAuth = opts.needProtected ? desktopProtectedAuth || Boolean((await probeFront(execSignal))?.protectedAuth) : false;
+              return { via: "vnc", protectedAuth, explicit: false };
+            }
+            const front = desktopProtectedAuth ? undefined : await probeFront(execSignal);
+            if (!desktopProtectedAuth && !front?.protectedAuth) return { protectedAuth: false, explicit: false };
+            let shot: CaptureFrame | undefined;
+            let shotError: string | undefined;
+            try {
+              shot = await captureOne({ mode: "screen", via: "vnc" }, execSignal, true);
+              guardFrameIds.add(shot.frameId);
+            } catch (err) {
+              if (execSignal.aborted) throw err;
+              shotError = err instanceof Error ? err.message : String(err);
+            }
+            const target = frame ? `${frame.source === "vnc" ? "unconfirmed Screen Sharing" : "non-Screen-Sharing"} frame ${frame.frameId}` : "no frame";
+            throw new PeekabooError(
+              `Protected macOS auth/permission prompt${front?.app ? ` (${front.app})` : ""} is active; refusing to send ${what} via:'auto' targeting ${target}. No input was sent. ` +
+                (shot
+                  ? `Inspect the attached Screen Sharing screenshot (frame ${shot.frameId}) and act on that frameId in your next call, or pass via:'vnc' explicitly.`
+                  : `Screen Sharing capture failed (${shotError}); capture the prompt with display({ via: 'vnc' }) first, or pass via:'vnc' explicitly.`),
+              { code: "PROTECTED_AUTH", retrySafe: true, mutationDispatched: false },
+            );
+          };
+          const noteVia = (via?: Transport) => {
+            lastVia = via;
+            return via === "vnc" ? { via } : {};
+          };
 
           const captureOne = async (opts: {
             mode?: "frontmost" | "window" | "screen" | "region";
@@ -164,7 +264,8 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             screenIndex?: number;
             region?: { x: number; y: number; width: number; height: number };
             savePath?: string;
-          } = {}, capSignal: AbortSignal = execSignal): Promise<CaptureFrame> => {
+            via?: Transport;
+          } = {}, capSignal: AbortSignal = execSignal, knownProtected = false): Promise<CaptureFrame> => {
             capSignal.throwIfAborted();
             const { captured, protectedAuth } = await captureAndRecord(
               deps.driver,
@@ -173,7 +274,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               { ...opts, workspace: ctx.workspace },
               capSignal,
             );
-            displayed.push({ captured, protectedAuth });
+            displayed.push({ captured, protectedAuth: protectedAuth || knownProtected });
             mutatedSinceLastDisplay = false;
             return captured.frame;
           };
@@ -184,13 +285,17 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           };
 
           const actions = {
-            display: (opts?: Parameters<typeof captureOne>[0]) => {
+            display: async (opts: Parameters<typeof captureOne>[0] = {}) => {
               guardActive();
-              return captureOne(opts, execSignal);
+              const { via, protectedAuth } = await resolveCaptureVia(opts.via, { app: opts.app });
+              const { via: _requested, ...rest } = opts;
+              return captureOne({ ...rest, ...viaOpt(via) }, execSignal, protectedAuth);
             },
             desktop: async () => {
               guardActive();
-              return inspectDesktop(deps.driver, deps.config, execSignal);
+              const snapshot = await inspectDesktop(deps.driver, deps.config, execSignal);
+              desktopProtectedAuth = snapshot.protectedAuth;
+              return snapshot;
             },
             apps: async () => {
               guardActive();
@@ -245,9 +350,10 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               markMutated();
               return quitWithIdentity(deps.driver, deps.config, opts, execSignal);
             },
-            click: async (x: number, y: number, opts: { frameId?: string; button?: "left" | "right" | "middle"; count?: 1 | 2 | 3; modifiers?: string[] } = {}) => {
+            click: async (x: number, y: number, opts: { frameId?: string; button?: "left" | "right" | "middle"; count?: 1 | 2 | 3; modifiers?: string[] } & ViaOpt = {}) => {
               guardActive();
               const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
+              const { via } = await resolveActionVia(opts.via, "click", frame);
               markMutated();
               await deps.driver.clickGlobal({
                 x: globalX,
@@ -255,27 +361,33 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
                 button: opts.button ?? "left",
                 count: opts.count ?? 1,
                 modifiers: opts.modifiers,
+                ...viaOpt(via),
               }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
             },
-            doubleClick: async (x: number, y: number, frameId?: string) => {
+            doubleClick: async (x: number, y: number, frameIdOrOpts?: string | ({ frameId?: string } & ViaOpt)) => {
               guardActive();
-              const { frame, globalX, globalY } = frames.resolvePoint(x, y, frameId);
+              const opts = typeof frameIdOrOpts === "object" && frameIdOrOpts !== null ? frameIdOrOpts : { frameId: frameIdOrOpts };
+              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
+              const { via } = await resolveActionVia(opts.via, "doubleClick", frame);
               markMutated();
-              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "left", count: 2 }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "left", count: 2, ...viaOpt(via) }, execSignal);
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
             },
-            rightClick: async (x: number, y: number, frameId?: string) => {
+            rightClick: async (x: number, y: number, frameIdOrOpts?: string | ({ frameId?: string } & ViaOpt)) => {
               guardActive();
-              const { frame, globalX, globalY } = frames.resolvePoint(x, y, frameId);
+              const opts = typeof frameIdOrOpts === "object" && frameIdOrOpts !== null ? frameIdOrOpts : { frameId: frameIdOrOpts };
+              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
+              const { via } = await resolveActionVia(opts.via, "rightClick", frame);
               markMutated();
-              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "right", count: 1 }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "right", count: 1, ...viaOpt(via) }, execSignal);
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
             },
-            drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } = {}) => {
+            drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } & ViaOpt = {}) => {
               guardActive();
               const from = frames.resolvePoint(fromX, fromY, opts.frameId);
               const to = frames.resolvePoint(toX, toY, from.frame.frameId);
+              const { via } = await resolveActionVia(opts.via, "drag", from.frame);
               markMutated();
               await deps.driver.dragGlobal({
                 fromX: from.globalX,
@@ -284,13 +396,15 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
                 toY: to.globalY,
                 durationMs: opts.durationMs,
                 modifiers: opts.modifiers,
+                ...viaOpt(via),
               }, execSignal);
-              return { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY] };
+              return { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...noteVia(via) };
             },
-            scroll: async (direction: "up" | "down" | "left" | "right", amount?: number, opts: { x?: number; y?: number; frameId?: string } = {}) => {
+            scroll: async (direction: "up" | "down" | "left" | "right", amount?: number, opts: { x?: number; y?: number; frameId?: string } & ViaOpt = {}) => {
               guardActive();
               let gx: number | undefined;
               let gy: number | undefined;
+              let frame: CaptureFrame | undefined;
               if (opts.x !== undefined || opts.y !== undefined) {
                 if (opts.x === undefined || opts.y === undefined) {
                   throw new Error("scroll() requires both x and y when positioning");
@@ -298,37 +412,51 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
                 const resolved = frames.resolvePoint(opts.x, opts.y, opts.frameId);
                 gx = resolved.globalX;
                 gy = resolved.globalY;
+                frame = resolved.frame;
               }
               const ticks = amount ?? deps.config.defaultScrollAmount;
+              const { via } = await resolveActionVia(opts.via, "scroll", frame ?? frames.latest());
               markMutated();
-              await deps.driver.scrollGlobal({ direction, amount: ticks, x: gx, y: gy }, execSignal);
-              return { direction, amount: ticks };
+              await deps.driver.scrollGlobal({ direction, amount: ticks, x: gx, y: gy, ...viaOpt(via) }, execSignal);
+              return { direction, amount: ticks, ...noteVia(via) };
             },
-            key: async (chords: string | string[], opts?: { delayMs?: number; holdMs?: number }) => {
+            key: async (chords: string | string[], opts?: { delayMs?: number; holdMs?: number } & ViaOpt) => {
               guardActive();
               const keys = splitKeys(chords);
+              const { via } = await resolveActionVia(opts?.via, "key", frames.latest());
+              const { via: _requested, ...timing } = opts ?? {};
               markMutated();
-              await deps.driver.pressKeys(keys, opts, execSignal);
-              return { keys };
+              const keyOpts = opts === undefined && !viaOpt(via).via ? undefined : { ...timing, ...viaOpt(via) };
+              await deps.driver.pressKeys(keys, keyOpts, execSignal);
+              return { keys, ...noteVia(via) };
             },
-            type: async (text: string) => {
+            type: async (text: string, opts?: ViaOpt) => {
               guardActive();
+              const { via } = await resolveActionVia(opts?.via, "type", frames.latest());
               markMutated();
-              await deps.driver.typeText(String(text), execSignal);
-              return { chars: String(text).length };
+              if (viaOpt(via).via) await deps.driver.typeText(String(text), execSignal, viaOpt(via));
+              else await deps.driver.typeText(String(text), execSignal);
+              return { chars: String(text).length, ...noteVia(via) };
             },
-            paste: async (text: string) => {
+            paste: async (text: string, opts?: ViaOpt) => {
               guardActive();
+              const { via, protectedAuth, explicit } = await resolveActionVia(opts?.via, "paste", frames.latest(), { needProtected: true });
+              const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
               markMutated();
-              await deps.driver.pasteText(String(text), execSignal);
-              return { chars: String(text).length };
+              await pasteWithTransport(deps.driver, deps.config, String(text), via, execSignal, typed);
+              return { chars: String(text).length, ...noteVia(via), ...(typed ? { typed: true } : {}) };
             },
-            fileDialog: async (targetPath: string, submit = true) => {
+            fileDialog: async (targetPath: string, submitOrOpts: boolean | ({ submit?: boolean } & ViaOpt) = true, maybeOpts?: ViaOpt) => {
               guardActive();
               const p = str(targetPath);
               if (!p) throw new Error("fileDialog(path) requires a non-empty path");
+              const opts = typeof submitOrOpts === "object" && submitOrOpts !== null ? submitOrOpts : { ...maybeOpts, submit: submitOrOpts };
+              const submit = opts.submit !== false;
+              const { via, protectedAuth, explicit } = await resolveActionVia(opts.via, "fileDialog", frames.latest(), { needProtected: true });
+              const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
               markMutated();
-              return runFileDialog(deps.driver, deps.config, p, submit, execSignal);
+              const detail = await runFileDialog(deps.driver, deps.config, p, submit, execSignal, via, typed);
+              return { ...detail, ...noteVia(via) };
             },
             sleep: async (ms: number) => {
               guardActive();
@@ -361,7 +489,8 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               if (deps.config.postActionSettleMs > 0) {
                 await sleep(deps.config.postActionSettleMs, leaseSignal);
               }
-              await captureOne({ mode: ok ? deps.config.defaultCaptureMode : "screen" }, leaseSignal);
+              const finalVia = lastVia === "vnc" ? { via: "vnc" as const, protectedAuth: false } : await resolveCaptureVia(undefined, { latestFrame: true }, leaseSignal);
+              await captureOne({ mode: ok ? deps.config.defaultCaptureMode : "screen", ...viaOpt(finalVia.via) }, leaseSignal, finalVia.protectedAuth);
             } catch {
               // Best-effort post-capture; preserve script result/error.
             }

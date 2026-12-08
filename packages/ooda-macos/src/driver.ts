@@ -1,8 +1,14 @@
 import { spawn } from "node:child_process";
-import { open } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { MacosConfig, ScreenshotFormat } from "./config.ts";
 import { captureBytes, type WorkspaceOutput } from "./capture-output.ts";
 import { sleep, startDeadline } from "./deadline.ts";
+import { PeekabooError } from "./errors.ts";
+import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts";
+
+export { PeekabooError };
 
 export interface LogicalBounds {
   x: number;
@@ -25,7 +31,12 @@ export interface CaptureFrame {
   imageHeight: number;
   capturedAt: number;
   composited?: boolean;
+  /** Which transport produced the pixels. Absent on frames from older/mock drivers (treated as "peekaboo"). */
+  source?: "peekaboo" | "vnc";
 }
+
+/** Capture/input transport selector. "auto" lets config + protected-auth detection decide. */
+export type Transport = "auto" | "peekaboo" | "vnc";
 
 export interface CapturedScreen {
   frame: CaptureFrame;
@@ -69,6 +80,7 @@ export interface CaptureOptions {
   screenIndex?: number;
   region?: LogicalBounds;
   output?: WorkspaceOutput;
+  via?: Transport;
 }
 
 export interface ClickOptions {
@@ -77,6 +89,7 @@ export interface ClickOptions {
   button?: "left" | "right" | "middle";
   count?: 1 | 2 | 3;
   modifiers?: string[];
+  via?: Transport;
 }
 
 export interface DragOptions {
@@ -86,6 +99,7 @@ export interface DragOptions {
   toY: number;
   durationMs?: number;
   modifiers?: string[];
+  via?: Transport;
 }
 
 export interface ScrollOptions {
@@ -93,6 +107,13 @@ export interface ScrollOptions {
   amount?: number;
   x?: number;
   y?: number;
+  via?: Transport;
+}
+
+export interface KeyOptions {
+  delayMs?: number;
+  holdMs?: number;
+  via?: Transport;
 }
 
 export interface AppQuitOptions {
@@ -107,9 +128,13 @@ export interface MacDriver {
   clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown>;
   dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown>;
   scrollGlobal(opts: ScrollOptions, signal?: AbortSignal): Promise<unknown>;
-  pressKeys(keys: string[], opts?: { delayMs?: number; holdMs?: number }, signal?: AbortSignal): Promise<unknown>;
-  typeText(text: string, signal?: AbortSignal): Promise<unknown>;
-  pasteText(text: string, signal?: AbortSignal): Promise<unknown>;
+  pressKeys(keys: string[], opts?: KeyOptions, signal?: AbortSignal): Promise<unknown>;
+  typeText(text: string, signal?: AbortSignal, opts?: { via?: Transport }): Promise<unknown>;
+  /**
+   * Paste text. Over Screen Sharing, `typeOverVnc` (default: explicit via:'vnc' && vnc.pasteViaType) types it as
+   * KeyEvents instead of clipboard Cmd+V; pass `typeOverVnc: false` to force the clipboard path over VNC.
+   */
+  pasteText(text: string, signal?: AbortSignal, opts?: { via?: Transport; typeOverVnc?: boolean }): Promise<unknown>;
   appFocus(app: string, signal?: AbortSignal): Promise<unknown>;
   appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }, signal?: AbortSignal): Promise<unknown>;
   appQuit(opts: AppQuitOptions, signal?: AbortSignal): Promise<unknown>;
@@ -118,25 +143,8 @@ export interface MacDriver {
   listDialog(signal?: AbortSignal): Promise<unknown>;
   listScreens?(signal?: AbortSignal): Promise<DisplayInfo[]>;
   readUi(opts: { app?: string; pid?: number; windowId?: number }, signal?: AbortSignal): Promise<UiReadout>;
-}
-
-export class PeekabooError extends Error {
-  readonly code?: string;
-  readonly exitCode?: number | null;
-  readonly retrySafe?: boolean;
-  readonly mutationDispatched?: boolean;
-
-  constructor(
-    message: string,
-    info: { code?: string; exitCode?: number | null; retrySafe?: boolean; mutationDispatched?: boolean } = {},
-  ) {
-    super(message);
-    this.name = "PeekabooError";
-    this.code = info.code;
-    this.exitCode = info.exitCode;
-    this.retrySafe = info.retrySafe;
-    this.mutationDispatched = info.mutationDispatched;
-  }
+  /** Release transport resources (e.g. the Screen Sharing session). Optional for mock drivers. */
+  dispose?(): Promise<void> | void;
 }
 
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -153,6 +161,13 @@ export function num(value: unknown): number | undefined {
 
 export function bool(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
+}
+
+export function windowOnScreen(window: Record<string, unknown>): boolean | undefined {
+  if (window.is_on_screen === false || window.isOnScreen === false || window.isMinimized === true || window.is_minimized === true) {
+    return false;
+  }
+  return bool(window.is_on_screen) ?? bool(window.isOnScreen);
 }
 
 /** Format CLI option cleanly, using `--flag=value` when value starts with `-` so Peekaboo doesn't misparse it as a flag. */
@@ -309,6 +324,36 @@ async function downscaleWithSips(filePath: string, maxDim: number, config: Macos
   await auxiliaryOutput("/usr/bin/sips", ["-Z", String(maxDim), filePath], config, signal);
 }
 
+/** Convert/downscale an in-memory PNG with `sips` (macOS only). Returns the PNG unchanged when no work is needed. */
+async function convertPngWithSips(
+  png: Buffer,
+  dims: { width: number; height: number },
+  config: MacosConfig,
+  signal?: AbortSignal,
+): Promise<VncProcessedImage> {
+  const toJpeg = config.screenshotFormat === "jpg";
+  const resize = config.screenshotMaxDim > 0 && Math.max(dims.width, dims.height) > config.screenshotMaxDim;
+  const unchanged: VncProcessedImage = { bytes: png, mimeType: "image/png", ...dims };
+  if (process.platform !== "darwin" || (!toJpeg && !resize)) return unchanged;
+  const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-macos-vnc-"));
+  try {
+    const src = path.join(dir, "vnc.png");
+    const out = path.join(dir, toJpeg ? "out.jpg" : "out.png");
+    await writeFile(src, png, { mode: 0o600 });
+    const args = [...(toJpeg ? ["-s", "format", "jpeg"] : []), ...(resize ? ["-Z", String(config.screenshotMaxDim)] : []), src, "--out", out];
+    await auxiliaryOutput("/usr/bin/sips", args, config, signal);
+    const bytes = await readFile(out);
+    const finalDims = imageDimensions(bytes);
+    if (!finalDims) return unchanged;
+    return { bytes, mimeType: toJpeg ? "image/jpeg" : "image/png", ...finalDims };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return unchanged; // Best effort: a lossless PNG is always a valid fallback.
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 function readClipboardText(config: MacosConfig, signal?: AbortSignal): Promise<string | undefined> {
   return auxiliaryOutput("/usr/bin/pbpaste", [], config, signal).catch(() => undefined);
 }
@@ -457,13 +502,101 @@ export function parseUiReadout(raw: unknown): UiReadout {
   };
 }
 
+/** Bounding box (global logical points) of every display, with the largest known backing scale factor. */
+export function unionDisplayBounds(displays: DisplayInfo[]): VncDisplayInfo | undefined {
+  const valid = displays.filter((d) => [d.bounds.x, d.bounds.y, d.bounds.width, d.bounds.height].every(Number.isFinite)
+    && d.bounds.width > 0 && d.bounds.height > 0);
+  if (!valid.length) return undefined;
+  const x0 = Math.min(...valid.map((d) => d.bounds.x));
+  const y0 = Math.min(...valid.map((d) => d.bounds.y));
+  const x1 = Math.max(...valid.map((d) => d.bounds.x + d.bounds.width));
+  const y1 = Math.max(...valid.map((d) => d.bounds.y + d.bounds.height));
+  const scales = valid.map((d) => d.scaleFactor).filter((f): f is number => f !== undefined && Number.isFinite(f) && f > 0);
+  return {
+    bounds: { x: x0, y: y0, width: x1 - x0, height: y1 - y0 },
+    ...(scales.length ? { scaleFactor: Math.max(...scales) } : {}),
+  };
+}
+
 export class PeekabooDriver implements MacDriver {
   private readonly config: MacosConfig;
   private resolvedNoRemote?: boolean;
   private resolvingRemote?: Promise<boolean>;
+  private vncClient?: VncClient;
 
   constructor(config: MacosConfig) {
     this.config = config;
+    this.vncClient = this.createVncClient();
+  }
+
+  /** Opt-in authenticated localhost Screen Sharing transport (only when vnc.enabled && vnc.mode !== "off"). */
+  get vnc(): VncClient | undefined {
+    return this.vncClient;
+  }
+
+  private createVncClient(): VncClient | undefined {
+    if (!this.config.vnc.enabled || this.config.vnc.mode === "off") return undefined;
+    return new VncClient(this.config.vnc, {
+      resolveDisplay: (signal) => this.sharedDisplayBounds(signal),
+      processImage: (png, dims, signal) => convertPngWithSips(png, dims, this.config, signal),
+    });
+  }
+
+  /**
+   * Close the Screen Sharing session, if any. The disposed client rejects anything still queued on it (no reconnect
+   * after disposal); a fresh client takes its place so the transport works again if the service restarts.
+   * Safe to call repeatedly.
+   */
+  async dispose(): Promise<void> {
+    const old = this.vncClient;
+    if (!old) return;
+    this.vncClient = this.createVncClient();
+    await old.dispose();
+  }
+
+  /** Decide whether an operation goes over Screen Sharing. Throws when VNC is explicitly requested but disabled. */
+  private routeVnc(via?: Transport): VncClient | undefined {
+    if (via === "vnc") {
+      if (!this.vnc) {
+        throw new PeekabooError("Screen Sharing (vnc) transport is not enabled; set vnc.enabled in the ooda-macos config", {
+          code: "VNC_DISABLED",
+          retrySafe: false,
+          mutationDispatched: false,
+        });
+      }
+      return this.vnc;
+    }
+    if (via === "peekaboo" || !this.vnc) return undefined;
+    return this.config.vnc.mode === "always" ? this.vnc : undefined;
+  }
+
+  /** In "fallback" mode, offscreen/unshareable windows and failed Peekaboo captures fall back to Screen Sharing. */
+  private vncFallback(via?: Transport): VncClient | undefined {
+    return this.vnc && via !== "peekaboo" && this.config.vnc.mode === "fallback" ? this.vnc : undefined;
+  }
+
+  /**
+   * Logical bounds of the Screen Sharing framebuffer: Apple Screen Sharing shares the union of ALL attached displays
+   * (global coordinates, possibly negative origins), not just the primary one.
+   */
+  private async sharedDisplayBounds(signal: AbortSignal): Promise<VncDisplayInfo | undefined> {
+    return unionDisplayBounds(await this.listScreens(signal));
+  }
+
+  private async captureViaVnc(vnc: VncClient, opts: CaptureOptions, signal?: AbortSignal): Promise<CapturedScreen> {
+    const region = opts.region && opts.region.width > 0 && opts.region.height > 0 ? opts.region : undefined;
+    if (!opts.output) return vnc.captureScreen({ region }, signal);
+    const { observation } = await captureBytes(
+      async (filePath) => {
+        const shot = await vnc.captureScreen({ region }, signal);
+        await writeFile(filePath, shot.bytes, { mode: 0o600 });
+        return shot;
+      },
+      signal ?? new AbortController().signal,
+      opts.output,
+      ".png",
+    );
+    return observation;
   }
 
   /** Probe local TCC grants once without tying the shared cache to any single caller's abort signal. */
@@ -541,7 +674,7 @@ export class PeekabooDriver implements MacDriver {
     windowTitle?: string;
     screenIndex?: number;
     scaleFactor?: number;
-  } | undefined> {
+  } | "screen" | undefined> {
     if (mode === "region") {
       return opts.region && opts.region.width > 0 && opts.region.height > 0
         ? { logicalBounds: opts.region }
@@ -584,26 +717,31 @@ export class PeekabooDriver implements MacDriver {
 
     if (!app && pid === undefined) return undefined;
     const rawWin = await this.listWindows(pid !== undefined ? { pid } : { app }, signal).catch(() => undefined);
-    const winList = Array.isArray(asRecord(rawWin)?.windows) ? (asRecord(rawWin)!.windows as unknown[]) : [];
-    const parsedWins = winList
-      .map((w) => asRecord(w))
-      .filter((w): w is Record<string, unknown> => Boolean(w && parseLogicalBounds(w.bounds)));
+    const winList = asRecord(rawWin)?.windows;
+    if (!Array.isArray(winList)) return undefined;
+    const parsedWins = winList.map(asRecord).filter((w) => w !== undefined);
+    const eligible = parsedWins.filter((w) =>
+      windowOnScreen(w) !== false && (num(w.layer) ?? 0) === 0 && parseLogicalBounds(w.bounds));
 
     let chosen: Record<string, unknown> | undefined;
     if (opts.windowId !== undefined) {
-      // Never silently fall back to a different window when an explicit windowId was requested.
-      chosen = parsedWins.find((w) => num(w.window_id ?? w.windowId) === opts.windowId);
-      if (!chosen) return undefined;
+      const exact = parsedWins.find((w) => num(w.window_id ?? w.windowId) === opts.windowId);
+      if (!exact) {
+        // With no owner selector, discovery only searched the frontmost app. Let Peekaboo resolve the ID.
+        return (opts.app || opts.pid !== undefined) && !eligible.length ? "screen" : undefined;
+      }
+      chosen = eligible.includes(exact) ? exact : undefined;
     } else {
-      chosen = parsedWins.find((w) => bool(w.is_key) === true && bool(w.is_on_screen) !== false)
-        ?? parsedWins.find((w) => bool(w.is_frontmost) === true && bool(w.is_on_screen) !== false)
-        ?? parsedWins.find((w) => bool(w.is_on_screen) === true && str(w.subrole) === "AXStandardWindow")
-        ?? parsedWins.find((w) => bool(w.is_on_screen) === true)
-        ?? parsedWins[0];
+      chosen = eligible.find((w) => w.is_key === true)
+        ?? eligible.find((w) => w.is_frontmost === true)
+        ?? eligible.find((w) => windowOnScreen(w) === true && w.subrole === "AXStandardWindow")
+        ?? eligible.find((w) => windowOnScreen(w) === true)
+        ?? eligible[0];
     }
 
     const bounds = chosen ? parseLogicalBounds(chosen.bounds) : undefined;
-    if (!bounds) return undefined;
+    // WindowServer may have drawn a floating dialog even if no eligible backing window exists.
+    if (!bounds) return "screen";
 
     return {
       logicalBounds: bounds,
@@ -615,22 +753,49 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async captureFrame(opts: CaptureOptions, signal?: AbortSignal): Promise<CapturedScreen> {
+    const direct = this.routeVnc(opts.via);
+    if (direct) return this.captureViaVnc(direct, opts, signal);
+    const fallback = this.vncFallback(opts.via);
+    let captured: CapturedScreen | "vnc";
+    try {
+      captured = await this.captureWithPeekaboo(opts, signal, Boolean(fallback));
+    } catch (err) {
+      if (!fallback || isAbortLike(err, signal)) throw err;
+      if (err instanceof Error && /workspace-relative|Could not publish macOS capture/i.test(err.message)) throw err;
+      if (err instanceof PeekabooError && err.code === "INVALID_SCREEN") throw err;
+      captured = "vnc";
+    }
+    if (captured !== "vnc") return captured;
+    // Offscreen/unshareable target or failed Peekaboo capture: Screen Sharing sees the true composited display.
+    return this.captureViaVnc(fallback!, opts, signal);
+  }
+
+  /** Returns "vnc" when the target window is offscreen/unshareable and a Screen Sharing hand-off is allowed. */
+  private async captureWithPeekaboo(opts: CaptureOptions, signal?: AbortSignal, vncHandoff = false): Promise<CapturedScreen | "vnc"> {
     const format: ScreenshotFormat = this.config.screenshotFormat;
     const ext = format === "png" ? ".png" : ".jpg";
     const mimeType = format === "png" ? "image/png" : "image/jpeg";
-    const mode: "frontmost" | "window" | "screen" | "region" = opts.region
+    let mode: "frontmost" | "window" | "screen" | "region" = opts.region
       ? "region"
       : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : this.config.defaultCaptureMode);
 
+    const local = process.platform === "darwin" && await this.useNoRemote(signal);
+    const resolveTarget = (targetMode: CaptureFrame["mode"]) => this.resolveCompositedTarget(opts, targetMode, signal).catch((err) => {
+      if (isAbortLike(err, signal)) throw err;
+      if (err instanceof PeekabooError && err.code === "INVALID_SCREEN") throw err;
+      return undefined;
+    });
+    const requestedTarget = local || mode === "frontmost" || mode === "window" ? await resolveTarget(mode) : undefined;
+    signal?.throwIfAborted();
+    const screenFallback = requestedTarget === "screen";
+    if (screenFallback) mode = "screen";
+    if (screenFallback && vncHandoff) return "vnc";
+
     // Prefer WindowServer composited capture (`screencapture -R`) when local permissions are available:
     // ~125ms AND preserves modals, Save/Open sheets, dropdowns, and OS alerts floating over the window.
-    if (process.platform === "darwin" && await this.useNoRemote(signal)) {
-      const target = await this.resolveCompositedTarget(opts, mode, signal).catch((err) => {
-        if (isAbortLike(err, signal)) throw err;
-        if (err instanceof PeekabooError && err.code === "INVALID_SCREEN") throw err;
-        return undefined;
-      });
-      if (target) {
+    if (local) {
+      const target = screenFallback ? await resolveTarget("screen") : requestedTarget;
+      if (target && target !== "screen") {
         try {
           const { bytes } = await captureBytes(
             async (filePath) => {
@@ -664,6 +829,7 @@ export class PeekabooDriver implements MacDriver {
                 imageHeight: finalDims.height,
                 capturedAt: Date.now(),
                 composited: true,
+                source: "peekaboo",
               },
               bytes,
               mimeType,
@@ -731,10 +897,10 @@ export class PeekabooDriver implements MacDriver {
       ?? parseLogicalBounds(target?.bounds)
       ?? { x: 0, y: 0, width: imageWidth, height: imageHeight };
 
-    const app = str(state?.frontmost_application_name) ?? str(data.application_name) ?? opts.app;
+    const app = str(state?.frontmost_application_name) ?? str(data.application_name) ?? (screenFallback ? undefined : opts.app);
     const bundleId = str(state?.frontmost_bundle_identifier);
-    const windowId = num(firstFile?.window_id ?? target?.window_id ?? data.window_id) ?? opts.windowId;
-    const windowTitle = str(firstFile?.window_title ?? data.window_title);
+    const windowId = screenFallback ? undefined : num(firstFile?.window_id ?? target?.window_id ?? data.window_id) ?? opts.windowId;
+    const windowTitle = screenFallback ? undefined : str(firstFile?.window_title ?? data.window_title);
 
     const frame: CaptureFrame = {
       frameId: "",
@@ -750,12 +916,15 @@ export class PeekabooDriver implements MacDriver {
       imageHeight,
       capturedAt: Date.now(),
       composited: mode === "screen" || mode === "region",
+      source: "peekaboo",
     };
 
     return { frame, bytes, mimeType };
   }
 
-  clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown> {
+  async clickGlobal(opts: ClickOptions, signal?: AbortSignal): Promise<unknown> {
+    const vnc = this.routeVnc(opts.via);
+    if (vnc) return vnc.click(opts.x, opts.y, { button: opts.button, count: opts.count, modifiers: opts.modifiers }, signal);
     const args = [
       "click",
       ...flagOpt("--at", `${Math.round(opts.x)},${Math.round(opts.y)}`),
@@ -771,7 +940,9 @@ export class PeekabooDriver implements MacDriver {
     return this.run(args, signal);
   }
 
-  dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown> {
+  async dragGlobal(opts: DragOptions, signal?: AbortSignal): Promise<unknown> {
+    const vnc = this.routeVnc(opts.via);
+    if (vnc) return vnc.drag(opts.fromX, opts.fromY, opts.toX, opts.toY, { durationMs: opts.durationMs, modifiers: opts.modifiers }, signal);
     const args = [
       "drag",
       ...flagOpt("--from", `${Math.round(opts.fromX)},${Math.round(opts.fromY)}`),
@@ -785,6 +956,8 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async scrollGlobal(opts: ScrollOptions, signal?: AbortSignal): Promise<unknown> {
+    const vnc = this.routeVnc(opts.via);
+    if (vnc) return vnc.scroll(opts.x, opts.y, opts.direction, opts.amount ?? this.config.defaultScrollAmount, signal);
     if (opts.x !== undefined && opts.y !== undefined) {
       await this.run([
         "move",
@@ -803,7 +976,9 @@ export class PeekabooDriver implements MacDriver {
     return this.run(args, signal);
   }
 
-  pressKeys(keys: string[], opts: { delayMs?: number; holdMs?: number } = {}, signal?: AbortSignal): Promise<unknown> {
+  async pressKeys(keys: string[], opts: KeyOptions = {}, signal?: AbortSignal): Promise<unknown> {
+    const vnc = this.routeVnc(opts.via);
+    if (vnc) return vnc.key(keys, { delayMs: opts.delayMs, holdMs: opts.holdMs }, signal);
     const args = ["press", "--foreground", "--input-strategy", "synthOnly"];
     if (opts.delayMs !== undefined) args.push("--delay", String(Math.round(opts.delayMs)));
     if (opts.holdMs !== undefined) args.push("--hold", String(Math.round(opts.holdMs)));
@@ -811,7 +986,9 @@ export class PeekabooDriver implements MacDriver {
     return this.run(args, signal);
   }
 
-  typeText(text: string, signal?: AbortSignal): Promise<unknown> {
+  async typeText(text: string, signal?: AbortSignal, opts: { via?: Transport } = {}): Promise<unknown> {
+    const vnc = this.routeVnc(opts.via);
+    if (vnc) return vnc.type(text, signal);
     return this.run([
       "type",
       ...flagOpt("--text", text),
@@ -821,15 +998,21 @@ export class PeekabooDriver implements MacDriver {
     ], signal);
   }
 
-  async pasteText(text: string, signal?: AbortSignal): Promise<unknown> {
+  async pasteText(text: string, signal?: AbortSignal, opts: { via?: Transport; typeOverVnc?: boolean } = {}): Promise<unknown> {
     signal?.throwIfAborted();
+    const vnc = this.routeVnc(opts.via);
+    // Typing works in secure/password fields where clipboard paste is blocked, but it is slower and not atomic, so
+    // only do it when explicitly routed over Screen Sharing (protected prompt / via:'vnc'), never merely because
+    // mode "always" sends all input over VNC.
+    const typeOverVnc = opts.typeOverVnc ?? (opts.via === "vnc" && this.config.vnc.pasteViaType);
+    if (vnc && typeOverVnc) return vnc.type(text, signal);
     if (process.platform !== "darwin") {
       throw new PeekabooError("Clipboard paste requires macOS", { code: "UNSUPPORTED_PLATFORM", retrySafe: false, mutationDispatched: false });
     }
     const prior = this.config.restoreClipboard ? await readClipboardText(this.config, signal) : undefined;
     await writeClipboardText(text, this.config, signal);
     try {
-      const res = await this.pressKeys(["cmd+v"], undefined, signal);
+      const res = await this.pressKeys(["cmd+v"], vnc ? { via: "vnc" } : undefined, signal);
       if (this.config.pasteSettleMs > 0) await sleep(this.config.pasteSettleMs, signal);
       return res;
     } finally {

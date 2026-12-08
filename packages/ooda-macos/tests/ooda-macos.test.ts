@@ -8,7 +8,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { OodaPluginApi, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { workspaceOutput } from "../src/capture-output.ts";
-import { resolveMacosConfig, type MacosConfig } from "../src/config.ts";
+import { resolveMacosConfig, resolveVncConfig, type MacosConfig } from "../src/config.ts";
 import { inspectDesktop } from "../src/desktop.ts";
 import { DesktopLease } from "../src/desktop-lease.ts";
 import {
@@ -26,6 +26,7 @@ import {
   type DragOptions,
   type MacDriver,
   type ScrollOptions,
+  type Transport,
   type UiReadout,
 } from "../src/driver.ts";
 import plugin, { MacosExecRuntime, createMacosExecTool } from "../src/index.ts";
@@ -57,7 +58,7 @@ function makeJpeg(width: number, height: number): Buffer {
 }
 
 class FakeDriver implements MacDriver {
-  calls: Array<{ method: string; args: unknown }> = [];
+  calls: Array<{ method: string; args: unknown; via?: Transport }> = [];
   appsData: unknown = {
     apps: [
       { name: "Microsoft Excel", bundle_id: "com.microsoft.Excel", pid: 101, process_start_identity_decimal: "9001", is_active: true, is_hidden: false },
@@ -92,12 +93,29 @@ class FakeDriver implements MacDriver {
   failOnStep?: { method: string; error: Error };
 
   async captureFrame(opts: CaptureOptions): Promise<CapturedScreen> {
-    this.calls.push({ method: "captureFrame", args: opts });
+    this.calls.push({ method: "captureFrame", args: opts, ...(opts.via ? { via: opts.via } : {}) });
     if (this.failFrontmostCapture && (opts.mode ?? "frontmost") === "frontmost") {
       throw new PeekabooError("No frontmost window");
     }
     const imageWidth = this.nextFrame.imageWidth ?? 1000;
     const imageHeight = this.nextFrame.imageHeight ?? 500;
+    if (opts.via === "vnc") {
+      // Screen Sharing sees the whole composited display (system sheets included), not one app window.
+      return {
+        frame: {
+          frameId: "",
+          mode: opts.region ? "region" : "screen",
+          logicalBounds: { x: 0, y: 0, width: 1440, height: 900 },
+          imageWidth: 1440,
+          imageHeight: 900,
+          capturedAt: Date.now(),
+          composited: true,
+          source: "vnc",
+        },
+        bytes: makePng(1440, 900),
+        mimeType: "image/png",
+      };
+    }
     return {
       frame: {
         frameId: "",
@@ -124,8 +142,16 @@ class FakeDriver implements MacDriver {
   async dragGlobal(opts: DragOptions) { this.calls.push({ method: "dragGlobal", args: opts }); this.maybeFail("dragGlobal"); return { ok: true }; }
   async scrollGlobal(opts: ScrollOptions) { this.calls.push({ method: "scrollGlobal", args: opts }); this.maybeFail("scrollGlobal"); return { ok: true }; }
   async pressKeys(keys: string[], opts?: { delayMs?: number; holdMs?: number }) { this.calls.push({ method: "pressKeys", args: { keys, opts } }); this.maybeFail("pressKeys"); return { ok: true }; }
-  async typeText(text: string) { this.calls.push({ method: "typeText", args: text }); this.maybeFail("typeText"); return { ok: true }; }
-  async pasteText(text: string) { this.calls.push({ method: "pasteText", args: text }); this.maybeFail("pasteText"); return { ok: true }; }
+  async typeText(text: string, _signal?: AbortSignal, opts?: { via?: Transport }) {
+    this.calls.push({ method: "typeText", args: text, ...(opts?.via ? { via: opts.via } : {}) });
+    this.maybeFail("typeText");
+    return { ok: true };
+  }
+  async pasteText(text: string, _signal?: AbortSignal, opts?: { via?: Transport }) {
+    this.calls.push({ method: "pasteText", args: text, ...(opts?.via ? { via: opts.via } : {}) });
+    this.maybeFail("pasteText");
+    return { ok: true };
+  }
   async appFocus(app: string) { this.calls.push({ method: "appFocus", args: app }); this.maybeFail("appFocus"); return { ok: true }; }
   async appLaunch(opts: { app: string; openPaths?: string[]; newInstance?: boolean }) { this.calls.push({ method: "appLaunch", args: opts }); return { ok: true }; }
   async appQuit(opts: AppQuitOptions) { this.calls.push({ method: "appQuit", args: opts }); return { ok: true }; }
@@ -187,6 +213,28 @@ describe("config & image utilities", () => {
     assert.equal(def.screenshotMaxDim, 1440);
     assert.equal(def.maxUiElements, 0);
     assert.ok(def.protectedAuthApps.includes("SecurityAgent"));
+    assert.deepEqual(def.vnc, {
+      enabled: false,
+      mode: "off",
+      host: "127.0.0.1",
+      allowRemoteHost: false,
+      port: 5900,
+      usernameEnv: "MACOS_VNC_USERNAME",
+      passwordEnv: "MACOS_VNC_PASSWORD",
+      auth: "auto",
+      timeoutMs: 15_000,
+      idleDisconnectMs: 30_000,
+      pasteViaType: true,
+      keyMapping: "apple",
+    });
+    assert.equal(resolveVncConfig({ enabled: true, keyMapping: "x11" }).keyMapping, "x11");
+    assert.equal(resolveVncConfig({ enabled: true, keyMapping: "bogus" }).keyMapping, "apple");
+    assert.equal(resolveVncConfig({ enabled: true }).mode, "fallback");
+    assert.equal(resolveVncConfig({ enabled: true, mode: "always", timeoutMs: 0, idleDisconnectMs: 0 }).mode, "always");
+    assert.equal(resolveVncConfig({ enabled: true, timeoutMs: 0 }).timeoutMs, 0);
+    assert.equal(resolveVncConfig({ enabled: false, mode: "always" }).mode, "off");
+    assert.equal(resolveVncConfig({ enabled: true, port: 70_000, auth: "bogus" }).port, 5900);
+    assert.equal(resolveVncConfig({ enabled: true, auth: "bogus" }).auth, "auto");
 
     const custom = resolveMacosConfig({
       remoteMode: "local",
@@ -293,6 +341,34 @@ describe("DesktopLease serialization", () => {
 });
 
 describe("inspectDesktop fleet diagnostics", () => {
+  it("distinguishes an offscreen backing window from a visible or frontmost SecurityAgent prompt", async () => {
+    const driver = new FakeDriver();
+    const config = resolveMacosConfig(undefined);
+    const securityAgent = { name: "SecurityAgent", pid: 999, is_active: false };
+    const backingWindow = { window_id: 9, is_on_screen: false };
+    driver.appsData = { apps: [securityAgent, { name: "Finder", pid: 500, is_active: true }] };
+    driver.windowsByApp.set("SecurityAgent", { windows: [backingWindow] });
+
+    const background = await inspectDesktop(driver, config);
+    assert.deepEqual(background.osPopups, []);
+    assert.equal(background.hasBlockers, false);
+    // An undiscoverable floating prompt is still possible while the owner is running.
+    assert.equal(background.protectedAuth, true);
+
+    driver.windowsByApp.set("SecurityAgent", { windows: [backingWindow, { window_id: 10, layer: 8, is_on_screen: true }] });
+    const visible = await inspectDesktop(driver, config);
+    assert.deepEqual(visible.osPopups.map(({ windowId, isOnScreen }) => [windowId, isOnScreen]), [[10, true]]);
+    assert.equal(visible.protectedAuth, true);
+    assert.equal(visible.hasBlockers, true);
+
+    driver.windowsByApp.set("SecurityAgent", { windows: [backingWindow] });
+    driver.appsData = { apps: [{ ...securityAgent, is_active: true }] };
+    const frontmost = await inspectDesktop(driver, config);
+    assert.equal(frontmost.frontmost?.protectedAuth, true);
+    assert.equal(frontmost.osPopups[0]?.windowId, undefined);
+    assert.equal(frontmost.hasBlockers, true);
+  });
+
   it("counts multi-instance apps with exact PIDs and surfaces probe errors honestly", async () => {
     const driver = new FakeDriver();
     const config = resolveMacosConfig(undefined);
@@ -476,6 +552,177 @@ describe("Simple Computer Use v2 tools", () => {
     await lease.dispose();
   });
 
+  it("macos_act auto-routes through Screen Sharing when protectedAuth is active and vnc is enabled", async () => {
+    const securityAgent = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    const vnc = resolveVncConfig({ enabled: true });
+    const { driver, byName, lease, config } = setup({ vnc });
+    driver.appsData = securityAgent;
+
+    // macos_screen observes the prompt over VNC.
+    const screen = parseToolPayload(await byName.get("macos_screen")!.execute({}, makeCtx()));
+    assert.equal(screen.payload.frame.source, "vnc");
+    assert.match(screen.header!, /\| source=vnc \| protectedAuth=true\]$/);
+
+    const res = await byName.get("macos_act")!.execute({
+      steps: [
+        { kind: "click", x: 720, y: 450 },
+        { kind: "type", value: "P@ss!123" },
+        { kind: "paste", value: "one-time-token" },
+        { kind: "key", value: "cmd+a return" },
+      ],
+    }, makeCtx());
+    const parsed = parseToolPayload(res);
+    assert.equal(res.isError, undefined);
+    assert.equal(parsed.payload.ok, true);
+    assert.equal(parsed.payload.stopReason, undefined);
+    assert.equal(parsed.payload.transport, "vnc");
+    assert.deepEqual(parsed.payload.steps.map((r: { detail: { via?: string } }) => r.detail.via), ["vnc", "vnc", "vnc", "vnc"]);
+    assert.equal(parsed.payload.steps[2].detail.typed, true);
+    assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 720, y: 450, button: "left", count: 1, via: "vnc" });
+    // pasteViaType: the paste is typed over VNC KeyEvents, never via the clipboard.
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["P@ss!123", "vnc"], ["one-time-token", "vnc"]]);
+    assert.equal(driver.calls.filter((c) => c.method === "pasteText").length, 0);
+    assert.deepEqual(driver.calls.find((c) => c.method === "pressKeys")?.args, { keys: ["cmd+a", "return"], opts: { via: "vnc" } });
+    // Post-action screenshot also comes from Screen Sharing.
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc", "vnc"]);
+    assert.equal(parsed.payload.frame.source, "vnc");
+    assert.match(parsed.header!, /source=vnc \| protectedAuth=true/);
+
+    // pasteViaType=false keeps clipboard paste but still over Screen Sharing.
+    config.vnc = { ...vnc, pasteViaType: false };
+    await byName.get("macos_act")!.execute({ steps: [{ kind: "paste", value: "tok" }] }, makeCtx());
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pasteText").map((c) => [c.args, c.via]), [["tok", "vnc"]]);
+
+    // Explicit via='peekaboo' opts out and keeps the protected_auth stop.
+    const optOut = await byName.get("macos_act")!.execute({ via: "peekaboo", steps: [{ kind: "key", value: "Return" }] }, makeCtx());
+    assert.equal(optOut.isError, true);
+    assert.equal(parseToolPayload(optOut).payload.stopReason, "protected_auth");
+    await lease.dispose();
+  });
+
+  it("macos_act stops a blind pre-prompt batch with a VNC screenshot instead of typing into a surprise prompt", async () => {
+    const securityAgent = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    const { driver, byName, lease } = setup({ vnc: resolveVncConfig({ enabled: true }) });
+    const act = byName.get("macos_act")!;
+    // The model looked at Excel (a Peekaboo frame)...
+    const excel = parseToolPayload(await byName.get("macos_screen")!.execute({}, makeCtx()));
+    assert.equal(excel.payload.frame.source, undefined);
+    const inputCalls = () => driver.calls.filter((c) => ["clickGlobal", "typeText", "pasteText", "pressKeys", "dragGlobal", "scrollGlobal"].includes(c.method));
+
+    // (a1) ...then SecurityAgent took focus BEFORE the batch: clicking/typing on the Excel frame would be blind.
+    driver.appsData = securityAgent;
+    driver.calls = [];
+    const pre = await act.execute({ steps: [{ kind: "click", x: 250, y: 100, frameId: excel.payload.frame.frameId }, { kind: "type", value: "hunter2" }] }, makeCtx());
+    const preParsed = parseToolPayload(pre);
+    assert.equal(pre.isError, true);
+    assert.equal(preParsed.payload.stopReason, "protected_auth");
+    assert.equal(preParsed.payload.stoppedAt, 0);
+    assert.equal(preParsed.payload.completed, 0);
+    assert.match(preParsed.payload.message, /SecurityAgent.*No input was sent/s);
+    assert.equal(inputCalls().length, 0);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc"]);
+    assert.equal(preParsed.payload.frame.source, "vnc");
+    assert.equal(preParsed.payload.transport, "vnc");
+    assert.match(preParsed.header!, /source=vnc \| protectedAuth=true\]$/);
+    assert.equal(preParsed.image?.type, "image");
+
+    // (a2) Frame-less keyboard steps are gated too. The batch starts with Excel frontmost and cmd+s surfaces a prompt
+    // mid-batch: even though the latest frame is a source=vnc frame, it predates THIS prompt, so the type step stops.
+    driver.appsData = { apps: [{ name: "Microsoft Excel", bundle_id: "com.microsoft.Excel", pid: 101, is_active: true }] };
+    const origPress = driver.pressKeys.bind(driver);
+    driver.pressKeys = async (keys, opts) => {
+      const res = await origPress(keys, opts);
+      driver.appsData = securityAgent; // cmd+s surfaced an auth prompt
+      return res;
+    };
+    driver.calls = [];
+    const mid = await act.execute({ steps: [{ kind: "key", value: "cmd+s" }, { kind: "type", value: "hunter2" }, { kind: "key", value: "Return" }] }, makeCtx());
+    driver.pressKeys = origPress;
+    const midParsed = parseToolPayload(mid);
+    assert.equal(mid.isError, true);
+    assert.equal(midParsed.payload.stopReason, "protected_auth");
+    assert.equal(midParsed.payload.stoppedAt, 1);
+    assert.equal(midParsed.payload.completed, 1);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pressKeys").map((c) => c.args), [{ keys: ["cmd+s"], opts: undefined }]);
+    assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc"]);
+    const promptFrame = midParsed.payload.frame.frameId as string;
+    assert.equal(midParsed.payload.frame.source, "vnc");
+
+    // (b1) Acting on the returned source=vnc frame (the model has seen the prompt) routes cleanly over VNC.
+    driver.calls = [];
+    const seen = await act.execute({ steps: [
+      { kind: "click", x: 720, y: 450, frameId: promptFrame },
+      { kind: "type", value: "hunter2" },
+      { kind: "paste", value: "otp-123" },
+      { kind: "key", value: "Return" },
+    ] }, makeCtx());
+    const seenParsed = parseToolPayload(seen);
+    assert.equal(seen.isError, undefined, JSON.stringify(seenParsed.payload));
+    assert.deepEqual(seenParsed.payload.steps.map((r: { detail: { via?: string } }) => r.detail.via), ["vnc", "vnc", "vnc", "vnc"]);
+    assert.equal(seenParsed.payload.steps[2].detail.typed, true);
+    assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 720, y: 450, button: "left", count: 1, via: "vnc" });
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["hunter2", "vnc"], ["otp-123", "vnc"]]);
+
+    // (b2) An explicit via:'vnc' batch is delivered over VNC even when it references the old Excel frame.
+    driver.calls = [];
+    const explicit = await act.execute({ via: "vnc", steps: [{ kind: "click", x: 250, y: 100, frameId: excel.payload.frame.frameId }, { kind: "type", value: "pw" }] }, makeCtx());
+    assert.equal(explicit.isError, undefined, JSON.stringify(parseToolPayload(explicit).payload));
+    assert.deepEqual(driver.calls.find((c) => c.method === "clickGlobal")?.args, { x: 600, y: 250, button: "left", count: 1, via: "vnc" });
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["pw", "vnc"]]);
+    await lease.dispose();
+  });
+
+  it("mode=always: macos_screen reports protectedAuth accurately and plain pastes keep the clipboard path", async () => {
+    const { driver, byName, lease } = setup({ vnc: resolveVncConfig({ enabled: true, mode: "always" }) });
+    driver.appsData = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    // The FakeDriver only returns VNC frames when asked via:'vnc'; the real driver routes "always" itself.
+    const prompt = parseToolPayload(await byName.get("macos_screen")!.execute({ via: "vnc" }, makeCtx()));
+    assert.match(prompt.header!, /protectedAuth=true\]$/);
+
+    driver.appsData = { apps: [{ name: "Microsoft Excel", bundle_id: "com.microsoft.Excel", pid: 101, is_active: true }] };
+    const clear = parseToolPayload(await byName.get("macos_screen")!.execute({ via: "vnc" }, makeCtx()));
+    assert.match(clear.header!, /protectedAuth=false\]$/);
+
+    driver.calls = [];
+    const res = await byName.get("macos_act")!.execute({ steps: [{ kind: "click", x: 10, y: 10 }, { kind: "paste", value: "a\tb" }] }, makeCtx());
+    const parsed = parseToolPayload(res);
+    assert.equal(res.isError, undefined, JSON.stringify(parsed.payload));
+    assert.equal(parsed.payload.steps[1].detail.typed, undefined);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pasteText").map((c) => [c.args, c.via]), [["a\tb", "vnc"]]);
+    assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
+    await lease.dispose();
+  });
+
+  it("macos_act keeps the exact protected_auth stop when vnc is disabled", async () => {
+    const { driver, byName, lease, config } = setup();
+    assert.equal(config.vnc.enabled, false);
+    driver.appsData = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    const res = await byName.get("macos_act")!.execute({ steps: [{ kind: "type", value: "P@ss!123" }] }, makeCtx());
+    const parsed = parseToolPayload(res);
+    assert.equal(res.isError, true);
+    assert.equal(parsed.payload.stopReason, "protected_auth");
+    assert.equal(parsed.payload.transport, undefined);
+    assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
+    assert.equal(driver.calls.filter((c) => c.via !== undefined).length, 0);
+    assert.ok(!byName.get("macos_act")!.description.includes("Screen Sharing"));
+    await lease.dispose();
+  });
+
+  it("macos_app observes a protected prompt over VNC instead of stopping when vnc is enabled", async () => {
+    const { driver, byName, lease } = setup({ vnc: resolveVncConfig({ enabled: true }) });
+    driver.appsData = { apps: [{ name: "SecurityAgent", pid: 999, is_active: true }] };
+    const res = await byName.get("macos_app")!.execute({ action: "focus", app: "Microsoft Excel" }, makeCtx());
+    const parsed = parseToolPayload(res);
+    assert.equal(parsed.payload.ok, true);
+    assert.equal(parsed.payload.transport, "vnc");
+    assert.equal(driver.calls.filter((c) => c.method === "appFocus").length, 1);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc"]);
+    assert.ok(byName.get("macos_desktop")!.description.includes("Screen Sharing"));
+    assert.ok(byName.get("macos_act")!.description.includes("Screen Sharing"));
+    await lease.dispose();
+  });
+
   it("macos_read_ui returns uncapped AX readout with optional query filter", async () => {
     const { byName, lease } = setup();
     const res = await byName.get("macos_read_ui")!.execute({ query: "480.33" }, makeCtx());
@@ -488,6 +735,52 @@ describe("Simple Computer Use v2 tools", () => {
 });
 
 describe("PeekabooDriver subprocess & plugin registration", () => {
+  it("captures the full screen when the requested window has no usable onscreen bounds", async (t) => {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-pb-offscreen-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const stub = path.join(dir, "peekaboo");
+    const shot = makePng(1280, 720);
+    const backing = { window_id: 99, layer: 0, bounds: { x: 0, y: 580, width: 500, height: 500 } };
+    const windows = {
+      SecurityAgent: [{ ...backing, is_on_screen: false }, { ...backing, window_id: 100, layer: 8, is_on_screen: true }],
+      CamelCase: [{ ...backing, isOnScreen: false }],
+      Minimized: [{ ...backing, isMinimized: true }],
+      Exact: [{ ...backing, is_on_screen: false }, { ...backing, window_id: 101, is_on_screen: true }],
+    };
+    await writeFile(stub, `#!/usr/bin/env node
+const { writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const flag = (name) => args[args.indexOf(name) + 1];
+let data;
+if (args[0] === "window" && args[1] === "list") {
+  data = { windows: ${JSON.stringify(windows)}[flag("--app")] };
+} else if (args[0] === "see" && flag("--mode") === "screen" && !args.includes("--app") && !args.includes("--window-id")) {
+  writeFileSync(flag("--path"), Buffer.from("${shot.toString("hex")}", "hex"));
+  data = {};
+} else if (args[0] === "see" && flag("--mode") === "window" && flag("--window-id") === "101") {
+  writeFileSync(flag("--path"), Buffer.from("${shot.toString("hex")}", "hex"));
+  data = { window_id: 101 };
+} else {
+  console.error("Unexpected capture scope: " + args.slice(0, 5).join(" "));
+  process.exit(1);
+}
+console.log(JSON.stringify({ success: true, data }));
+`, { mode: 0o755 });
+
+    const driver = new PeekabooDriver(resolveMacosConfig({ peekabooPath: stub, remoteMode: "bridge", screenshotFormat: "png" }));
+    for (const opts of [{ app: "SecurityAgent" }, { app: "CamelCase" }, { app: "Minimized" }, { app: "Exact", windowId: 99 }]) {
+      const capture = await driver.captureFrame(opts);
+      assert.equal(capture.frame.mode, "screen", opts.app);
+      assert.equal(capture.frame.windowId, undefined, opts.app);
+      assert.equal(capture.frame.app, undefined, opts.app);
+      assert.deepEqual(capture.frame.logicalBounds, { x: 0, y: 0, width: 1280, height: 720 }, opts.app);
+      assert.deepEqual(capture.bytes, shot, opts.app);
+    }
+    const visible = await driver.captureFrame({ app: "Exact", windowId: 101 });
+    assert.equal(visible.frame.mode, "window");
+    assert.equal(visible.frame.windowId, 101);
+  });
+
   it("auto-selects --no-remote when local permissions pass and parses strict envelopes", async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), "ooda-pb-stub-"));
     try {
@@ -842,6 +1135,157 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.equal(parsed.payload.ok, true);
     assert.ok(parsed.payload.logs[0].includes("x".repeat(12000)), "must not truncate 12k string when inspectMaxStringLength=0");
     assert.equal(parsed.images.length, 1, "maxExecImages=1 keeps only the latest image");
+    await lease.dispose();
+  });
+
+  it("macos_exec auto-routes display/input through Screen Sharing on protectedAuth and source=vnc frames", async () => {
+    const { driver, lease, tool } = setupExec({ vnc: resolveVncConfig({ enabled: true }) });
+    assert.match(tool.description, /Screen Sharing/);
+    assert.match(tool.description, /via: 'auto'\|'peekaboo'\|'vnc'/);
+    driver.appsData = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    const res = await tool.execute({
+      code: `
+        const f = await display();
+        const hit = await click(720, 450);
+        await doubleClick(10, 10, { via: "peekaboo" });
+        await rightClick(20, 20, f.frameId);
+        await scroll("down", 2, { x: 100, y: 100 });
+        await type("P@ss!123");
+        const pasted = await paste("secret-token");
+        await key("cmd+a return");
+        return { source: f.source, hitVia: hit.via, pasted };
+      `,
+    }, makeCtx("/tmp", "vnc-a"));
+    const p = parseToolPayload(res);
+    assert.equal(p.payload.ok, true, JSON.stringify(p.payload));
+    assert.deepEqual(p.payload.result, { source: "vnc", hitVia: "vnc", pasted: { chars: 12, via: "vnc", typed: true } });
+    assert.match(p.headers[0], /source=vnc \| protectedAuth=true/);
+    const clicks = driver.calls.filter((c) => c.method === "clickGlobal").map((c) => (c.args as ClickOptions).via);
+    assert.deepEqual(clicks, ["vnc", "peekaboo", "vnc"]);
+    assert.equal((driver.calls.find((c) => c.method === "scrollGlobal")?.args as ScrollOptions).via, "vnc");
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["P@ss!123", "vnc"], ["secret-token", "vnc"]]);
+    assert.equal(driver.calls.filter((c) => c.method === "pasteText").length, 0);
+    assert.deepEqual(driver.calls.find((c) => c.method === "pressKeys")?.args, { keys: ["cmd+a", "return"], opts: { via: "vnc" } });
+    // Auto post-capture after the final mutation also uses Screen Sharing.
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc", "vnc"]);
+
+    // Prompt dismissed: auto routing returns to Peekaboo for fresh non-VNC frames...
+    driver.calls = [];
+    driver.appsData = { apps: [{ name: "Microsoft Excel", pid: 101, is_active: true }] };
+    const back = parseToolPayload(await tool.execute({
+      code: `
+        const f = await display();
+        await click(10, 10, { frameId: f.frameId });
+        const prompt = await display({ app: "SecurityAgent" });
+        const d = await desktop();
+        await key("Return");
+        return { normal: f.source ?? "peekaboo", prompt: prompt.source, desktopProtected: d.protectedAuth };
+      `,
+    }, makeCtx("/tmp", "vnc-a")));
+    assert.equal(back.payload.ok, true, JSON.stringify(back.payload));
+    assert.deepEqual(back.payload.result, { normal: "peekaboo", prompt: "vnc", desktopProtected: false });
+    assert.equal((driver.calls.find((c) => c.method === "clickGlobal")?.args as ClickOptions).via, undefined);
+    // ...but keyboard input right after a VNC frame of the prompt still goes over Screen Sharing.
+    assert.deepEqual(driver.calls.find((c) => c.method === "pressKeys")?.args, { keys: ["Return"], opts: { via: "vnc" } });
+
+    // desktop() reporting a protected prompt while the latest frame is a non-VNC frame: typing under auto would be
+    // blind, so nothing is sent and a fresh Screen Sharing screenshot of the prompt is attached instead.
+    driver.calls = [];
+    driver.appsData = { apps: [{ name: "Microsoft Excel", pid: 101, is_active: true }, { name: "SecurityAgent", pid: 999, is_active: false }] };
+    const viaDesktop = parseToolPayload(await tool.execute({
+      code: `const f = await display({ via: "peekaboo" }); const d = await desktop(); state.d = d.protectedAuth; await type("x");`,
+    }, makeCtx("/tmp", "vnc-b")));
+    assert.equal(viaDesktop.payload.ok, false);
+    assert.equal(viaDesktop.payload.code, "PROTECTED_AUTH");
+    assert.equal(viaDesktop.payload.mutationDispatched, false);
+    assert.equal(viaDesktop.payload.retrySafe, true);
+    assert.match(viaDesktop.payload.error, /No input was sent/);
+    assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["peekaboo", "vnc"]);
+    assert.deepEqual(viaDesktop.payload.frames.map((f: { source?: string }) => f.source ?? "peekaboo"), ["peekaboo", "vnc"]);
+    assert.match(viaDesktop.headers[1], /source=vnc \| protectedAuth=true/);
+    assert.equal(viaDesktop.images.length, 2);
+
+    // Next turn (the model has now seen the prompt): input on the latest = Screen Sharing frame goes over VNC.
+    driver.calls = [];
+    const seen = parseToolPayload(await tool.execute({ code: `await type("x"); return "typed";` }, makeCtx("/tmp", "vnc-b")));
+    assert.equal(seen.payload.ok, true, JSON.stringify(seen.payload));
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => c.via), ["vnc"]);
+    await lease.dispose();
+  });
+
+  it("macos_exec never sends blind auto input into a surprise protected prompt; explicit/seen VNC input works", async () => {
+    const { driver, lease, tool, config } = setupExec({ vnc: resolveVncConfig({ enabled: true }) });
+    const securityAgent = { apps: [{ name: "SecurityAgent", bundle_id: "com.apple.SecurityAgent", pid: 999, is_active: true }] };
+    // Excel frontmost: a normal Peekaboo frame.
+    const first = parseToolPayload(await tool.execute({ code: `const f = await display(); return f.frameId;` }, makeCtx("/tmp", "vnc-c")));
+    const excelFrame = first.payload.result as string;
+
+    // The prompt steals focus; a script still aimed at the pre-prompt Excel frame must not click/type into it, and a
+    // same-script retry on the guard screenshot is still refused (the model has not seen it yet).
+    driver.appsData = securityAgent;
+    driver.calls = [];
+    const blind = parseToolPayload(await tool.execute({
+      code: `
+        try { await click(500, 250, { frameId: ${JSON.stringify(excelFrame)} }); } catch (err) { state.firstError = err.code; }
+        await type("hunter2");
+      `,
+    }, makeCtx("/tmp", "vnc-c")));
+    assert.equal(blind.payload.ok, false);
+    assert.equal(blind.payload.code, "PROTECTED_AUTH");
+    assert.match(blind.payload.error, /SecurityAgent/);
+    assert.equal(driver.calls.filter((c) => ["clickGlobal", "typeText", "pasteText", "pressKeys"].includes(c.method)).length, 0);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc", "vnc"]);
+    assert.ok(blind.headers.every((h) => /source=vnc \| protectedAuth=true/.test(h)));
+    const guardFrame = blind.payload.frames.at(-1).frameId as string;
+
+    // (b) Explicit via:'vnc' in the same situation is delivered over Screen Sharing.
+    driver.calls = [];
+    const explicit = parseToolPayload(await tool.execute({
+      code: `await click(500, 250, { frameId: ${JSON.stringify(excelFrame)}, via: "vnc" }); await fileDialog("/tmp/x.txt", { submit: false, via: "vnc" }); return "ok";`,
+    }, makeCtx("/tmp", "vnc-c")));
+    assert.equal(explicit.payload.ok, true, JSON.stringify(explicit.payload));
+    assert.equal((driver.calls.find((c) => c.method === "clickGlobal")?.args as ClickOptions).via, "vnc");
+    // fileDialog passes via through: Cmd+Shift+G and Return over VNC, path typed (explicit vnc + pasteViaType).
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pressKeys").map((c) => c.args), [
+      { keys: ["cmd+shift+g"], opts: { via: "vnc" } },
+      { keys: ["Return"], opts: { via: "vnc" } },
+    ]);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["/tmp/x.txt", "vnc"]]);
+
+    // (b') Next turn: acting on the (now seen) source=vnc guard frame under auto routes over VNC.
+    driver.calls = [];
+    const confirmed = parseToolPayload(await tool.execute({
+      code: `await click(720, 450, { frameId: ${JSON.stringify(guardFrame)} }); await type("hunter2"); return "ok";`,
+    }, makeCtx("/tmp", "vnc-c")));
+    assert.equal(confirmed.payload.ok, true, JSON.stringify(confirmed.payload));
+    assert.deepEqual(driver.calls.filter((c) => c.method === "clickGlobal").map((c) => (c.args as ClickOptions).via), ["vnc"]);
+    assert.deepEqual(driver.calls.filter((c) => c.method === "typeText").map((c) => [c.args, c.via]), [["hunter2", "vnc"]]);
+
+    // mode "always" without a prompt: paste keeps the atomic clipboard path (over VNC), it is not typed.
+    config.vnc = { ...config.vnc, mode: "always" };
+    driver.appsData = { apps: [{ name: "Microsoft Excel", pid: 101, is_active: true }] };
+    driver.calls = [];
+    const always = parseToolPayload(await tool.execute({ code: `return await paste("a\tb");` }, makeCtx("/tmp", "vnc-c")));
+    assert.equal(always.payload.ok, true, JSON.stringify(always.payload));
+    assert.deepEqual(always.payload.result, { chars: 3, via: "vnc" });
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pasteText").map((c) => [c.args, c.via]), [["a\tb", "vnc"]]);
+    assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
+    await lease.dispose();
+  });
+
+  it("macos_exec keeps Peekaboo routing when vnc is disabled and rejects explicit via='vnc'", async () => {
+    const { driver, lease, tool } = setupExec();
+    assert.doesNotMatch(tool.description, /Screen Sharing/);
+    driver.appsData = { apps: [{ name: "SecurityAgent", pid: 999, is_active: true }] };
+    const res = parseToolPayload(await tool.execute({
+      code: `await display(); await paste("abc"); await click(1, 1, { via: "vnc" });`,
+    }, makeCtx("/tmp", "vnc-off")));
+    assert.equal(res.payload.ok, false);
+    assert.equal(res.payload.code, "VNC_DISABLED");
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pasteText").map((c) => [c.args, c.via]), [["abc", undefined]]);
+    assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, 0);
+    assert.equal(driver.calls.filter((c) => c.via !== undefined).length, 0);
     await lease.dispose();
   });
 
