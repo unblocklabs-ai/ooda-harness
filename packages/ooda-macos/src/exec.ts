@@ -49,7 +49,12 @@ interface SessionState {
 function scriptError(err: unknown): ScriptError {
   return {
     message: err instanceof Error ? err.message : String(err),
-    ...(err instanceof PeekabooError && { code: err.code, retrySafe: err.retrySafe, mutationDispatched: err.mutationDispatched }),
+    ...(err instanceof PeekabooError && {
+      code: err.code,
+      retrySafe: err.retrySafe,
+      mutationDispatched: err.mutationDispatched,
+      ...(err.mutationDispatched === false ? { dispatched: false } : {}),
+    }),
     ...(err instanceof WindowFrameError && err.detail),
   };
 }
@@ -496,8 +501,8 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           const { value: returnValue, error } = outcome;
           const ok = error === undefined;
           const { message: errorMessage, code: errorCode, retrySafe, mutationDispatched, dispatched, previous, current } = error ?? {};
-          // A window guard blocks this operation before it increments actionCount, not any earlier mutations.
-          const partialExecution = dispatched === false && actionCount > 0;
+          // Retry flags describe the whole invocation; dispatched describes only the failed operation.
+          const failedAfterMutation = !ok && actionCount > 0;
 
           // Auto-capture ONE final screenshot if the script mutated after its last display(), or errored without displaying.
           if ((mutatedSinceLastDisplay || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
@@ -524,11 +529,15 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             ...(logs.length ? { logs } : {}),
             ...(errorMessage ? { error: errorMessage } : {}),
             ...(errorCode ? { code: errorCode } : {}),
-            ...(partialExecution ? { retrySafe: false, mutationDispatched: true } : {
+            ...(failedAfterMutation ? { retrySafe: false, mutationDispatched: true } : {
               ...(retrySafe !== undefined ? { retrySafe } : {}),
               ...(mutationDispatched !== undefined ? { mutationDispatched } : {}),
             }),
-            ...(dispatched === false ? { dispatched, previous, current } : {}),
+            ...(dispatched === false ? {
+              dispatched,
+              ...(previous !== undefined ? { previous } : {}),
+              ...(current !== undefined ? { current } : {}),
+            } : {}),
             frames: attached.map((d) => d.captured.frame),
           };
 

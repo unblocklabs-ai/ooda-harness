@@ -24,9 +24,6 @@ function matchesJobScope(tool: RegisteredTool, jobId?: string): boolean {
   return !tool.scopedJobId || tool.scopedJobId === jobId;
 }
 
-/** Validation issues reported per failed call; the rest are counted. */
-const MAX_ARGUMENT_ISSUES = 4;
-
 type SchemaNode = Record<string, unknown>;
 
 function isSchemaNode(value: unknown): value is SchemaNode {
@@ -251,7 +248,8 @@ function expectation(keyword: string, node: SchemaNode | undefined, instance: un
  * `/action must be one of "list", "get"`. Never echoes input: the schema is walked alongside each path, so only
  * declared property names and array indices are shown — record keys, pattern keys, and unexpected properties
  * (all-digit keys included) are `*` — and every expectation is rendered from the schema, never from validator
- * messages. The first {@link MAX_ARGUMENT_ISSUES} issues are listed.
+ * messages. Every issue is listed; the runner's `maxToolErrorChars` bounds what reaches the model. Runner plugins
+ * (Claude bridge, Codex) defer invalid calls to the host, so this is the single diagnostic formatter.
  */
 export function describeInvalidArguments(schema: unknown, value: unknown): string {
   const refs = refTargets(schema);
@@ -266,9 +264,7 @@ export function describeInvalidArguments(schema: unknown, value: unknown): strin
     const expected = expectation(keyword, schemaAt(schema, schemaPath), instanceAt(value, instancePath));
     issues.add(`${redactedPath(schema, refs, value, instancePath)} ${expected}`);
   }
-  const listed = [...issues];
-  return listed.slice(0, MAX_ARGUMENT_ISSUES).join("; ") +
-    (listed.length > MAX_ARGUMENT_ISSUES ? `; and ${listed.length - MAX_ARGUMENT_ISSUES} more` : "");
+  return [...issues].join("; ");
 }
 
 export class ToolRegistry {

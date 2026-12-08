@@ -17,8 +17,8 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, gptStyle, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { isProviderProgress, StreamDegeneracyError, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
-import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
+import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
+import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, stripPiReceivedArguments, withNestedImages } from "../src/runners/pi-history.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -3399,13 +3399,30 @@ test("Pi does not treat raw provider deltas as stream progress, whitespace or sp
 });
 
 test("tool error collapsing bounds argumentsError and error results without touching valid output", () => {
-  const junk = "Expected ',' or '}' after property value in JSON at position 9\n\nReceived arguments:\n{\"code\":\"" + " ".repeat(131_072);
+  const junk = "Expected ',' or '}' after property value in JSON at position 9\n\n{\"code\":\"" + " ".repeat(131_072);
   const bounded = collapseErrorText(junk, 4096);
   assert.ok(bounded.length <= 4096, `${bounded.length}`);
   assert.ok(bounded.startsWith("Expected ',' or '}' after property value in JSON at position 9"));
   assert.match(bounded, new RegExp(`\\[truncated \\d+ of ${junk.length} chars to 4096\\]`));
   assert.equal(collapseErrorText(junk, 0), junk);
   assert.equal(collapseErrorText("short", 4096), "short");
+  // Pi's received-arguments dump goes regardless of length or bound; the validation paths stay.
+  const piError = `Validation failed for tool "lookup":\n  - key: must be string\n\nReceived arguments:\n{\n  "key": 7,\n  "secret": "s3cr3t"\n}`;
+  assert.ok(piError.length < 4096);
+  for (const bound of [4096, 0]) {
+    const stripped = collapseErrorText(piError, bound);
+    assert.ok(!stripped.includes("s3cr3t") && stripped.includes("  - key: must be string"), `bound=${bound}`);
+    assert.equal(stripPiReceivedArguments(stripped), stripped, "idempotent");
+    const content = collapseToolErrorContent([{ type: "text", text: piError }], bound);
+    assert.ok(content && !content[0].text.includes("s3cr3t"));
+    assert.ok(!JSON.stringify(collapseErrorDetails({ message: piError, path: "/x" }, bound)).includes("s3cr3t"));
+    const call = { role: "assistant", content: [{ type: "toolCall", id: "c", name: "lookup", arguments: {}, argumentsError: piError }],
+      api: "openai-responses", provider: "x", model: "y", stopReason: "toolUse", timestamp: 0,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    } as AssistantMessage;
+    assert.ok(!JSON.stringify(collapseToolErrors(call, bound)).includes("s3cr3t"));
+  }
+  assert.equal(collapseToolErrorContent([{ type: "text", text: "plain failure" }], 0), undefined);
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const assistant: AssistantMessage = { role: "assistant", api: "openai-responses", provider: "p", model: "m", usage, stopReason: "toolUse",
     timestamp: 0, content: [{ type: "toolCall", id: "call_1", name: "codemode", arguments: {}, argumentsError: junk },
@@ -3592,17 +3609,17 @@ test("Pi collapses malformed-argument echoes before they reach the model or SQLi
     assert.equal(calls.length, 0);
     const outputs = bodies[2].input.filter(({ type }) => type === "function_call_output").map(({ output }) => String(output));
     assert.equal(outputs.length, 2);
-    if (maxToolErrorChars) {
-      for (const output of outputs) {
-        assert.ok(output.length <= maxToolErrorChars, `${output.length}`);
-        assert.match(output, /\[truncated \d+ of \d+ chars to 4096\]/);
-      }
-      assert.match(outputs[0], /Invalid arguments for tool "lookup"/);
-      assert.match(outputs[1], /Validation failed for tool "lookup"[\s\S]*key/);
-    } else for (const output of outputs) assert.ok(output.includes(garbage));
+    // Pi's received-arguments dump is stripped at any bound, so neither failure echoes the payload;
+    // the parse error and validation paths above it survive.
+    assert.match(outputs[0], /Invalid arguments for tool "lookup": Unterminated string/);
+    assert.match(outputs[1], /Validation failed for tool "lookup"[\s\S]*key/);
+    for (const output of outputs) {
+      assert.ok(!output.includes(garbage) && !output.includes("Received arguments:\n"));
+      if (maxToolErrorChars) assert.ok(output.length <= maxToolErrorChars, `${output.length}`);
+    }
     // Valid arguments are kept verbatim on the replayed call; only the error echo is bounded.
     assert.ok(bodies[2].input.some(({ type, ...item }) => type === "function_call" && JSON.stringify(item).includes(garbage)));
-    assert.ok(result.toolCalls?.every(({ resultText }) => maxToolErrorChars ? resultText.length <= maxToolErrorChars : resultText.includes(garbage)));
+    assert.ok(result.toolCalls?.every(({ resultText }) => !resultText.includes(garbage)));
     const sql = new DatabaseSync(db.dbPath, { readOnly: true });
     try {
       const echoes = (query: string) => (sql.prepare(query).all(result.sessionId) as { text: string }[])
@@ -3613,9 +3630,48 @@ test("Pi collapses malformed-argument echoes before they reach the model or SQLi
         searchable: echoes("SELECT searchable_text AS text FROM events WHERE session_id = ?"),
       };
       // Bounded: only the valid call's own arguments keep the bytes (native entry + canonical tool_call payload).
-      assert.deepEqual(stored, maxToolErrorChars ? { entries: 1, payloads: 1, searchable: 0 }
-        : { entries: stored.entries, payloads: stored.payloads, searchable: stored.searchable });
-      if (!maxToolErrorChars) assert.ok(stored.entries > 1);
+      assert.deepEqual(stored, { entries: 1, payloads: 1, searchable: 0 });
+    } finally { sql.close(); }
+  });
+});
+
+test("Pi strips the raw received-arguments dump from short validation errors on the wire, in results, and in SQLite", { timeout: 15_000 }, async (t) => {
+  const secret = "sk-SENTINEL-7f3a9c";
+  for (const maxToolErrorChars of [4096, 0]) await t.test(`maxToolErrorChars=${maxToolErrorChars}`, async (t) => {
+    const { cfg, db, engine, calls, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    cfg.runtime.maxToolErrorChars = maxToolErrorChars;
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      // `key` must be a string: a short schema failure whose upstream diagnostic echoes `token` verbatim.
+      return bodies.length === 1 ? { name: "lookup", args: { key: { nested: true }, token: secret } } : "Done";
+    }));
+    await start();
+    const events: TurnEvent[] = [];
+    const result = await engine.runTurn({ sessionKey: `pi:received-args-${maxToolErrorChars}`, principal, prompt: "Call it",
+      onEvent: (event) => events.push(event) });
+    assert.equal(result.text, "Done");
+    assert.equal(calls.length, 0);
+    const [output] = bodies[1].input.filter(({ type }) => type === "function_call_output").map(({ output }) => String(output));
+    assert.ok(output.length < 4096, "short enough that no length bound applies");
+    assert.match(output, /Validation failed for tool "lookup"[\s\S]*key/, "the validation paths survive");
+    assert.ok(!output.includes(secret), "wire projection");
+    assert.ok(!output.includes("Received arguments:\n"));
+    assert.ok(result.toolCalls?.length && result.toolCalls.every(({ resultText }) => !resultText.includes(secret)), "tool result");
+    const wire = JSON.stringify(events.filter(({ type }) => type !== "tool_start"));
+    assert.ok(!wire.includes(secret), "streamed tool events");
+    const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+    try {
+      const rows = (query: string) => (sql.prepare(query).all(result.sessionId) as { text: string | null }[]).map(({ text }) => text ?? "");
+      const results = rows(`SELECT entry_json AS text FROM pi_entries WHERE session_id = ?
+        AND json_extract(entry_json, '$.message.role') = 'toolResult'`);
+      assert.ok(results.length >= 1);
+      for (const text of results) assert.ok(!text.includes(secret) && !text.includes("Received arguments:\\n"), "native tool result");
+      const stored = rows("SELECT payload_json AS text FROM events WHERE session_id = ? AND kind = 'tool_result'");
+      assert.ok(stored.length >= 1);
+      for (const text of stored) assert.ok(!text.includes(secret), "canonical tool_result payload");
+      for (const text of rows("SELECT searchable_text AS text FROM events WHERE session_id = ?")) assert.ok(!text.includes(secret));
     } finally { sql.close(); }
   });
 });
@@ -3725,6 +3781,33 @@ test("Pi persists wake context only for private audiences and replays it only to
     assert.equal(index(bodies[4].input, "WAKE<Second turn>"), index(bodies[4].input, "Second turn") + 1);
     assert.equal(index(bodies[4].input, "WAKE<Third turn>"), -1);
     assert.equal(index(bodies[4].input, "WAKE<Fourth turn>"), -1);
+  });
+
+  await t.test("group, sender verification, or person changes drop the prior private wake context", async (t) => {
+    const { engine, bodies, wakeEntries } = await setup(t);
+    const member = { medium: "api", chatType: "direct", userId: "owner", personId: "p1", senderVerified: true,
+      groups: ["finance", "eng"] } as const satisfies Principal;
+    const key = (principal: Principal) => wakeContextPrincipalKey(principal, ["lookup"]);
+    assert.equal(key(member), key({ ...member, groups: ["eng", "finance", "eng"] }), "group order and duplicates are irrelevant");
+    for (const changed of [{ ...member, groups: ["eng"] }, { ...member, senderVerified: false }, { ...member, personId: "p2" }]) {
+      assert.notEqual(key(changed), key(member), JSON.stringify(changed));
+    }
+    // Core resolves person and groups from identity files at execution; simulate a membership change there.
+    let groups = ["finance", "eng"];
+    t.mock.method(engine, "resolvePrincipalIdentity", (principal: Principal) => ({ ...principal, personId: "p1", groups }));
+    const sessionKey = "pi:wake-groups";
+    const verified = { medium: "api", chatType: "direct", userId: "owner", senderVerified: true } as const;
+    await engine.runTurn({ sessionKey, principal: verified, prompt: "Finance turn" });
+    const [stamp] = wakeEntries(sessionKey);
+    // Removed from a group with user, trust tier, and tools unchanged: a new stamp, and no replay.
+    groups = ["eng"];
+    await engine.runTurn({ sessionKey, principal: verified, prompt: "Demoted turn" });
+    assert.ok(index(bodies[1].input, "Finance turn") >= 0, "the conversation itself is still history");
+    assert.equal(index(bodies[1].input, "WAKE<Finance turn>"), -1);
+    assert.equal(index(bodies[1].input, "WAKE<Demoted turn>"), index(bodies[1].input, "Demoted turn") + 1);
+    const stamps = wakeEntries(sessionKey).map(({ details }) => details?.principalKey);
+    assert.equal(stamps.length, 2);
+    assert.notEqual(stamps[1], stamp.details?.principalKey);
   });
 });
 

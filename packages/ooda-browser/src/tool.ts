@@ -202,11 +202,12 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                 refs.push(rawRef);
               }
             }
-            return manager.withTabBatch(owner, profile, id, refs, signal, async (tab, stepSignal, validateRef) => {
+            return manager.withTabBatch(owner, profile, id, refs, signal, async (tab, stepSignal, validateRef, holdLane) => {
               const initialRevision = tab.revision;
               const initialUrl = safePageUrl(tab.page);
               const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url: string }> = [];
               let stoppedReason: string | undefined;
+              let inFlightEffectUnknown = false;
               for (let i = 0; i < requests.length; i++) {
                 const stepReq = requests[i];
                 const stepKind = String(stepReq.kind ?? "unknown");
@@ -236,18 +237,28 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                     break;
                   }
                 }
+                const stepRevision = tab.revision;
+                const stepUrl = safePageUrl(tab.page);
                 const navAbort = new AbortController();
                 const navError = new Error(`Navigation or document change detected during step ${i + 1} (${stepKind})`);
+                const hasDocumentChanged = () => tab.revision !== stepRevision || safePageUrl(tab.page) !== stepUrl;
                 const onRevisionChange = () => {
-                  if (tab.revision !== initialRevision && !navAbort.signal.aborted) {
+                  if (tab.revision !== stepRevision && !navAbort.signal.aborted) {
                     navAbort.abort(navError);
                   }
                 };
                 tab.revisionListeners.add(onRevisionChange);
-                if (tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl) {
+                if (hasDocumentChanged()) {
                   navAbort.abort(navError);
                 }
                 const docBoundSignal = AbortSignal.any([stepSignal, navAbort.signal]);
+                const assertSameDocument = () => {
+                  if (hasDocumentChanged()) {
+                    if (!navAbort.signal.aborted) navAbort.abort(navError);
+                    throw navError;
+                  }
+                  docBoundSignal.throwIfAborted();
+                };
                 try {
                   const outcome = await executeActStep(
                     tab.page,
@@ -255,7 +266,12 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                     stepSignal,
                     manager.actionTimeoutMs,
                     pwRef,
-                    docBoundSignal,
+                    {
+                      docSignal: docBoundSignal,
+                      assertSameDocument,
+                      holdLane,
+                      markInFlightUnknown: () => { inFlightEffectUnknown = true; },
+                    },
                   );
                   const stepResult = {
                     step: i,
@@ -287,12 +303,15 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                   break;
                 }
               }
+              const navigated = tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
               const receipt = {
                 ok: stoppedReason === undefined,
                 completedSteps: results.length,
                 totalSteps: requests.length,
                 results,
                 ...(stoppedReason !== undefined ? { stoppedReason } : {}),
+                ...(inFlightEffectUnknown ? { inFlightEffectUnknown: true } : {}),
+                ...(navigated ? { navigated: true } : {}),
                 url: safePageUrl(tab.page),
               };
               return {
@@ -304,11 +323,11 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
           }
           const request = object(params.request);
           const ref = string(request.ref);
-          const run = ({ page }: { page: Page }, actionSignal: AbortSignal, pwRef?: string) =>
-            act(page, request, actionSignal, manager.actionTimeoutMs, pwRef);
           return ref === undefined
-            ? manager.withTab(owner, profile, id, signal, run)
-            : manager.withRef(owner, profile, id, ref, signal, run);
+            ? manager.withTab(owner, profile, id, signal, ({ page }, actionSignal, holdLane) =>
+              act(page, request, actionSignal, manager.actionTimeoutMs, undefined, holdLane))
+            : manager.withRef(owner, profile, id, ref, signal, ({ page }, actionSignal, pwRef, holdLane) =>
+              act(page, request, actionSignal, manager.actionTimeoutMs, pwRef, holdLane));
         }
         default: throw new Error(`Unknown browser action: ${params.action}`);
       }
@@ -322,20 +341,103 @@ async function saveFile(file: string, data: Buffer, signal: AbortSignal): Promis
   await writeFile(file, data, { signal });
 }
 
+interface ActStepContext {
+  docSignal?: AbortSignal;
+  assertSameDocument?: () => void;
+  holdLane?: (pending: Promise<unknown>) => void;
+  markInFlightUnknown?: () => void;
+}
+
+async function raceSignalAndDeadline<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  timeoutMs: number,
+  onLateResolve?: (value: T) => void,
+): Promise<T> {
+  let completed = false;
+  const guarded = promise.then(
+    (value) => {
+      if (completed) onLateResolve?.(value);
+      return value;
+    },
+    (error) => {
+      throw error;
+    },
+  );
+  // Suppress unhandled rejection if caller abort or local deadline wins before RPC settlement.
+  guarded.catch(() => undefined);
+
+  const raceController = new AbortController();
+  const onSignalAbort = () => raceController.abort(signal.reason);
+  if (signal.aborted) raceController.abort(signal.reason);
+  else signal.addEventListener("abort", onSignalAbort, { once: true });
+
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (timeoutMs > 0) {
+    timer = setTimeout(() => {
+      raceController.abort(new Error(`Timeout ${timeoutMs}ms exceeded`));
+    }, timeoutMs);
+    timer.unref?.();
+  }
+
+  try {
+    const value = await raceAbort(guarded, raceController.signal, () => abortError(raceController.signal));
+    completed = true;
+    return value;
+  } catch (error) {
+    completed = true;
+    throw error;
+  } finally {
+    if (timer) clearTimeout(timer);
+    signal.removeEventListener("abort", onSignalAbort);
+  }
+}
+
+async function runUncancellableRpc<T>(
+  rpc: Promise<T>,
+  signal: AbortSignal,
+  holdLane?: (pending: Promise<unknown>) => void,
+  markInFlightUnknown?: () => void,
+): Promise<T> {
+  let settled = false;
+  const drained = rpc.then(
+    () => { settled = true; },
+    () => { settled = true; },
+  );
+  holdLane?.(drained);
+  let value: T;
+  try {
+    value = await raceAbort(rpc, signal, () => abortError(signal));
+  } catch (error) {
+    if (!settled) markInFlightUnknown?.();
+    throw error;
+  }
+  signal.throwIfAborted();
+  return value;
+}
+
 async function executeActStep(
   page: Page,
   request: Record<string, unknown>,
   signal: AbortSignal,
   actionTimeoutMs: number,
   pwRef?: string,
-  docSignal: AbortSignal = signal,
+  stepCtx: ActStepContext = {},
 ): Promise<{ hasValue: true; value: unknown } | { hasValue: false }> {
-  signal.throwIfAborted();
+  const docSignal = stepCtx.docSignal ?? signal;
+  const checkDoc = () => {
+    signal.throwIfAborted();
+    stepCtx.assertSameDocument?.();
+    docSignal.throwIfAborted();
+  };
+  checkDoc();
   const selector = string(request.selector);
   const timeout = number(request.timeoutMs);
   if (timeout !== undefined && timeout < 0) throw new Error("timeoutMs must be nonnegative");
   const deadlineAt = timeout !== undefined ? Date.now() + timeout : undefined;
-  const remainingTimeout = () => deadlineAt === undefined ? undefined : Math.max(0, deadlineAt - Date.now());
+  const remainingTimeout = () => deadlineAt === undefined
+    ? undefined
+    : (timeout === 0 ? 0 : Math.max(1, deadlineAt - Date.now()));
   const docOptions = { timeout, signal: docSignal };
   const element = () => {
     if (pwRef) return page.getByRef(pwRef);
@@ -344,10 +446,24 @@ async function executeActStep(
   };
   switch (request.kind) {
     case "click":
-      if (docSignal !== signal) {
-        await element().click({ timeout: remainingTimeout(), signal: docSignal, trial: true });
-        docSignal.throwIfAborted();
-        await element().click({ timeout: remainingTimeout(), signal });
+      if (docSignal !== signal || stepCtx.assertSameDocument) {
+        const locator = element();
+        if (typeof locator.elementHandle === "function") {
+          const handle = await locator.elementHandle({ timeout: remainingTimeout(), signal: docSignal });
+          if (!handle) throw new Error("Target element detached before click");
+          try {
+            // Trial and forced dispatch run on the exact same pinned ElementHandle (single selector resolution).
+            await handle.click({ timeout: remainingTimeout(), signal: docSignal, trial: true });
+            checkDoc();
+            await handle.click({ timeout: remainingTimeout(), signal, force: true });
+          } finally {
+            void handle.dispose().catch(() => undefined);
+          }
+        } else {
+          await locator.click({ timeout: remainingTimeout(), signal: docSignal, trial: true });
+          checkDoc();
+          await locator.click({ timeout: remainingTimeout(), signal, force: true });
+        }
       } else {
         await element().click(docOptions);
       }
@@ -355,9 +471,8 @@ async function executeActStep(
     case "clickCoords": {
       const x = number(request.x), y = number(request.y);
       if (x === undefined || y === undefined) throw new Error("x and y are required");
-      docSignal.throwIfAborted();
-      await raceAbort(page.mouse.click(x, y), signal, () => abortError(signal));
-      signal.throwIfAborted();
+      checkDoc();
+      await runUncancellableRpc(page.mouse.click(x, y), signal, stepCtx.holdLane, stepCtx.markInFlightUnknown);
       break;
     }
     case "type": await element().pressSequentially(required(request.text, "text"), docOptions); break;
@@ -365,17 +480,32 @@ async function executeActStep(
     case "press": {
       const key = required(request.key, "key");
       if (pwRef || selector) {
-        if (docSignal !== signal) {
-          await element().waitFor({ state: "visible", timeout: remainingTimeout(), signal: docSignal });
-          docSignal.throwIfAborted();
-          await element().press(key, { timeout: remainingTimeout(), signal });
+        if (docSignal !== signal || stepCtx.assertSameDocument) {
+          const locator = element();
+          await locator.waitFor({ state: "visible", timeout: remainingTimeout(), signal: docSignal });
+          if (typeof locator.focus === "function") {
+            await locator.focus({ timeout: remainingTimeout(), signal: docSignal });
+          }
+          checkDoc();
+          if (typeof locator.elementHandle === "function") {
+            const handle = await locator.elementHandle({ timeout: remainingTimeout(), signal: docSignal });
+            if (!handle) throw new Error("Target element detached before press");
+            try {
+              checkDoc();
+              await handle.press(key, { timeout: remainingTimeout(), signal });
+            } finally {
+              void handle.dispose().catch(() => undefined);
+            }
+          } else {
+            checkDoc();
+            await locator.press(key, { timeout: remainingTimeout(), signal });
+          }
         } else {
           await element().press(key, docOptions);
         }
       } else {
-        docSignal.throwIfAborted();
-        await raceAbort(page.keyboard.press(key), signal, () => abortError(signal));
-        signal.throwIfAborted();
+        checkDoc();
+        await runUncancellableRpc(page.keyboard.press(key), signal, stepCtx.holdLane, stepCtx.markInFlightUnknown);
       }
       break;
     }
@@ -397,24 +527,137 @@ async function executeActStep(
     case "evaluate": {
       // A truthy wrapper makes this a single evaluation even for undefined/false/zero results.
       const expression = `(${required(request.fn, "fn")}\n)`;
-      const handle = await page.waitForFunction(async (source) => {
-        const value: unknown = globalThis.eval(source);
-        return [await (typeof value === 'function' ? value() : value)];
-      }, expression, { signal, timeout: timeout ?? actionTimeoutMs });
+      checkDoc();
+      const evalTimeout = timeout ?? actionTimeoutMs;
+      const evalDeadlineAt = evalTimeout > 0 ? Date.now() + evalTimeout : undefined;
+      const evalRemainingMs = () => {
+        if (evalDeadlineAt === undefined) return 0;
+        const remaining = evalDeadlineAt - Date.now();
+        if (remaining <= 0) throw new Error(`Timeout ${evalTimeout}ms exceeded`);
+        return remaining;
+      };
+      const disposeLater = (lateHandle: { dispose?: () => Promise<void> } | null | undefined) => {
+        if (lateHandle && typeof lateHandle.dispose === "function") {
+          void lateHandle.dispose().catch(() => undefined);
+        }
+      };
+      // Acquire a JSHandle for the current document via waitForFunction + client-side deadline/signal
+      // race so acquisition, evaluation, and jsonValue readback ALL strictly honor timeoutMs, caller
+      // abort, dialog interrupts, and document revision changes (even when Playwright 1.65.2 stalls on
+      // a newly-busy renderer). Pinning the subsequent waitForFunction to docHandle prevents Playwright
+      // from reacquiring a replacement document's execution context on navigation, while a 50ms
+      // revision-abort grace lets an in-flight synchronous history.pushState() return value settle and
+      // still cancels never-settling evaluations/readbacks promptly on unrelated SPA navigations.
+      if (docSignal !== signal || stepCtx.assertSameDocument) {
+        const docRemaining = evalRemainingMs();
+        const docHandle = await raceSignalAndDeadline(
+          page.waitForFunction(() => document, undefined, { signal: docSignal, timeout: docRemaining }),
+          docSignal,
+          docRemaining,
+          disposeLater,
+        );
+        try {
+          checkDoc();
+          const evalController = new AbortController();
+          let docAbortTimer: ReturnType<typeof setTimeout> | undefined;
+          const onCallerAbort = () => {
+            if (docAbortTimer) {
+              clearTimeout(docAbortTimer);
+              docAbortTimer = undefined;
+            }
+            evalController.abort(signal.reason);
+          };
+          const onDocAbort = () => {
+            if (signal.aborted) {
+              onCallerAbort();
+              return;
+            }
+            if (!docAbortTimer) {
+              docAbortTimer = setTimeout(() => {
+                docAbortTimer = undefined;
+                evalController.abort(docSignal.reason);
+              }, 50);
+              docAbortTimer.unref?.();
+            }
+          };
+          if (signal.aborted) onCallerAbort();
+          else signal.addEventListener("abort", onCallerAbort, { once: true });
+          if (docSignal !== signal) {
+            if (docSignal.aborted) onDocAbort();
+            else docSignal.addEventListener("abort", onDocAbort, { once: true });
+          }
+          try {
+            const runRemaining = evalRemainingMs();
+            const handle = await raceSignalAndDeadline(
+              page.waitForFunction(async ([_doc, source]) => {
+                const value: unknown = globalThis.eval(source);
+                return [await (typeof value === "function" ? value() : value)];
+              }, [docHandle, expression] as const, {
+                signal: evalController.signal,
+                timeout: runRemaining,
+              }),
+              evalController.signal,
+              runRemaining,
+              disposeLater,
+            );
+            try {
+              const readRemaining = evalRemainingMs();
+              const value: unknown = await raceSignalAndDeadline(
+                handle.jsonValue(),
+                evalController.signal,
+                readRemaining,
+              );
+              if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
+              return { hasValue: true, value: value[0] };
+            } finally {
+              disposeLater(handle);
+            }
+          } finally {
+            if (docAbortTimer) clearTimeout(docAbortTimer);
+            signal.removeEventListener("abort", onCallerAbort);
+            if (docSignal !== signal) docSignal.removeEventListener("abort", onDocAbort);
+          }
+        } finally {
+          disposeLater(docHandle);
+        }
+      }
+      const runRemaining = evalRemainingMs();
+      const handle = await raceSignalAndDeadline(
+        page.waitForFunction(async (source) => {
+          const value: unknown = globalThis.eval(source);
+          return [await (typeof value === "function" ? value() : value)];
+        }, expression, { signal: docSignal, timeout: runRemaining }),
+        docSignal,
+        runRemaining,
+        disposeLater,
+      );
       try {
-        const value: unknown = await handle.jsonValue();
+        const readRemaining = evalRemainingMs();
+        const value: unknown = await raceSignalAndDeadline(
+          handle.jsonValue(),
+          docSignal,
+          readRemaining,
+        );
         if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
         return { hasValue: true, value: value[0] };
+      } finally {
+        disposeLater(handle);
       }
-      finally { await handle.dispose().catch(() => undefined); }
     }
     default: throw new Error(`Unknown browser act kind: ${request.kind}`);
   }
   return { hasValue: false };
 }
 
-async function act(page: Page, request: Record<string, unknown>, signal: AbortSignal, actionTimeoutMs: number, pwRef?: string): Promise<ToolExecutionResult> {
-  const outcome = await executeActStep(page, request, signal, actionTimeoutMs, pwRef);
+async function act(
+  page: Page,
+  request: Record<string, unknown>,
+  signal: AbortSignal,
+  actionTimeoutMs: number,
+  pwRef?: string,
+  holdLane?: (pending: Promise<unknown>) => void,
+): Promise<ToolExecutionResult> {
+  const outcome = await executeActStep(page, request, signal, actionTimeoutMs, pwRef, { holdLane });
   if (outcome.hasValue) return result(outcome.value);
   return result({ ok: true, url: page.url() });
 }

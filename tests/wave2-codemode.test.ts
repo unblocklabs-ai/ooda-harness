@@ -13,7 +13,7 @@ import { OodaDaemon } from "../src/daemon.ts";
 import { withSyntaxErrorHint } from "../src/runners/pi-history.ts";
 import { toolParameters } from "../src/tools/params.ts";
 import { describeInvalidArguments, ToolRegistry } from "../src/tools/registry.ts";
-import { describeInvalidArguments as describeBridgeArguments, startMcpBridge } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
+import { startMcpBridge } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
 
@@ -312,7 +312,8 @@ test("ToolRegistry reports field paths and schema expectations, never argument v
   assert.equal(failure.isError, true);
   assert.deepEqual(executed, []);
   assert.equal(text, 'Invalid arguments for deploy: / has unexpected properties (allowed: action, region, token, headers, replicas); ' +
-    '/action must be one of "plan", "apply"; /region must be one of "us", "eu"; /token must not have fewer than 40 characters; and 1 more');
+    '/action must be one of "plan", "apply"; /region must be one of "us", "eu"; /token must not have fewer than 40 characters; ' +
+    "/headers/* must be number", "every issue is listed, with no fixed cap");
   assert.doesNotMatch(text, /SECRET/);
   assert.equal(describeInvalidArguments(registry.list(["deploy"])[0].parameters, { action: "plan", region: "eu", token: "x".repeat(40), headers: { "sk-SECRET_KEY": "v" } }),
     "/headers/* must be number");
@@ -380,8 +381,6 @@ test("the Claude MCP bridge leaves argument diagnostics to the host, which autho
   assert.equal((await call({ key: "abc" })).result.isError, false);
   assert.deepEqual(executed, [{ key: "abc" }]);
   assert.deepEqual(forwarded, ["lookup", "lookup", "lookup", "lookup"]);
-  assert.equal(describeBridgeArguments(registry.list(["lookup"])[0].parameters, { key: "a" }),
-    describeInvalidArguments(registry.list(["lookup"])[0].parameters, { key: "a" }));
 });
 
 test("argument diagnostics walk the schema: indices survive only under arrays and tuples, every input-derived key is redacted", () => {
@@ -396,29 +395,27 @@ test("argument diagnostics walk the schema: indices survive only under arrays an
     choice: Type.Union([Type.Array(Type.Number()), Type.Record(Type.String(), Type.Boolean())]),
     "4242": Type.Optional(Type.String()),
   }, { additionalProperties: false });
-  for (const describe of [describeInvalidArguments, describeBridgeArguments]) {
-    const issues = (value: Record<string, unknown>) => describe(schema, {
-      env: {}, ids: {}, named: {}, patterned: { fixed: 1 }, list: [], pair: ["a", 1], choice: [], ...value,
-    });
-    // Record keys are input, even when they are all digits.
-    assert.equal(issues({ env: { [card]: "x" } }), "/env/* must be number");
-    assert.equal(issues({ ids: { 123456789: 1 } }), "/ids/* must be string");
-    // propertyNames failures never echo the key, and the validator's own message (which does) is not used.
-    const names = issues({ named: { DEMO_KEY: 1, [card]: 2 } });
-    assert.equal(names, '/named has invalid property names (must be matching pattern "^[a-z]+$", at most 8 characters)');
-    // Pattern keys and unexpected keys are redacted; declared names are kept.
-    assert.equal(issues({ patterned: { fixed: "x", p_SECRET: "y", [card]: 1 } }),
-      "/patterned has unexpected properties (allowed: fixed); /patterned/* must be number; /patterned/fixed must be number");
-    // Array and tuple indices are structural and kept, with the declared names below them.
-    assert.equal(issues({ list: [{ port: 1 }, { port: 0 }] }), "/list/1/port must be >= 1");
-    assert.equal(issues({ pair: ["a", "b", 3] }), "/pair/2 is not allowed; /pair/1 must be number");
-    // A union of array and record: an object's digit keys are still keys, not indices.
-    assert.match(issues({ choice: { [card]: "x" } }), /^\/choice must match a schema in anyOf$/);
-    // A property the schema declares keeps its name even when it is all digits.
-    assert.equal(issues({ 4242: 1 }), "/4242 must be string");
-    const all = issues({ env: { [card]: "x" }, ids: { 123456789: 1 }, named: { DEMO_KEY: 1 }, [card]: 1 });
-    assert.doesNotMatch(all, new RegExp(`${card}|123456789|DEMO_KEY|SECRET`));
-  }
+  const issues = (value: Record<string, unknown>) => describeInvalidArguments(schema, {
+    env: {}, ids: {}, named: {}, patterned: { fixed: 1 }, list: [], pair: ["a", 1], choice: [], ...value,
+  });
+  // Record keys are input, even when they are all digits.
+  assert.equal(issues({ env: { [card]: "x" } }), "/env/* must be number");
+  assert.equal(issues({ ids: { 123456789: 1 } }), "/ids/* must be string");
+  // propertyNames failures never echo the key, and the validator's own message (which does) is not used.
+  const names = issues({ named: { DEMO_KEY: 1, [card]: 2 } });
+  assert.equal(names, '/named has invalid property names (must be matching pattern "^[a-z]+$", at most 8 characters)');
+  // Pattern keys and unexpected keys are redacted; declared names are kept.
+  assert.equal(issues({ patterned: { fixed: "x", p_SECRET: "y", [card]: 1 } }),
+    "/patterned has unexpected properties (allowed: fixed); /patterned/* must be number; /patterned/fixed must be number");
+  // Array and tuple indices are structural and kept, with the declared names below them.
+  assert.equal(issues({ list: [{ port: 1 }, { port: 0 }] }), "/list/1/port must be >= 1");
+  assert.equal(issues({ pair: ["a", "b", 3] }), "/pair/2 is not allowed; /pair/1 must be number");
+  // A union of array and record: an object's digit keys are still keys, not indices.
+  assert.match(issues({ choice: { [card]: "x" } }), /^\/choice must match a schema in anyOf$/);
+  // A property the schema declares keeps its name even when it is all digits.
+  assert.equal(issues({ 4242: 1 }), "/4242 must be string");
+  const all = issues({ env: { [card]: "x" }, ids: { 123456789: 1 }, named: { DEMO_KEY: 1 }, [card]: 1 });
+  assert.doesNotMatch(all, new RegExp(`${card}|123456789|DEMO_KEY|SECRET`));
 });
 
 test("argument diagnostics render expectations from the schema, never from validator messages or params", () => {
@@ -435,7 +432,7 @@ test("argument diagnostics render expectations from the schema, never from valid
       when: { type: "object", properties: { a: { type: "string" }, b: { type: "string" } }, dependentRequired: { a: ["b"] } },
     },
   };
-  const describe = (value: unknown) => [describeInvalidArguments(schema, value), describeBridgeArguments(schema, value)];
+  const describe = (value: unknown) => [describeInvalidArguments(schema, value)];
   for (const text of describe({ mode: "SECRET_MODE", count: 3, kind: "SECRET_KIND", email: "SECRET-not-an-email" })) {
     assert.equal(text, '/mode must be "fast"; /kind must be one of "a", "b"; /count must be multiple of 2; /email must match format "email"');
   }

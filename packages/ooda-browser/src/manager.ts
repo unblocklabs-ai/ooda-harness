@@ -92,15 +92,25 @@ function expandHome(input: string): string {
 class Queue {
   private readonly tails = new Map<string, Promise<unknown>>();
 
-  enqueue<T>(key: string, run: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  enqueue<T>(
+    key: string,
+    run: (hold: (pending: Promise<unknown>) => void) => Promise<T>,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    const holds: Promise<unknown>[] = [];
+    const hold = (pending: Promise<unknown>) => {
+      holds.push(pending.then(() => undefined, () => undefined));
+    };
     const result = (this.tails.get(key) ?? Promise.resolve()).catch(() => undefined).then(() => {
       signal?.throwIfAborted();
-      return run();
+      return run(hold);
     });
-    this.tails.set(key, result);
-    return raceAbort(result.finally(() => {
-      if (this.tails.get(key) === result) this.tails.delete(key);
-    }), signal, () => signal?.reason);
+    const drain = () => (holds.length ? Promise.all(holds).then(() => undefined) : undefined);
+    const tail = result.then(drain, drain).finally(() => {
+      if (this.tails.get(key) === tail) this.tails.delete(key);
+    });
+    this.tails.set(key, tail);
+    return raceAbort(result, signal, () => signal?.reason);
   }
 }
 
@@ -381,6 +391,7 @@ export interface BrowserTab {
   snapshotBaselines: Map<string | undefined, string>;
   dialog?: Dialog;
   interrupt?: AbortController;
+  queuedWaiters: Set<AbortController>;
   messages: Diagnostic[];
   downloads: SavedDownload[];
 }
@@ -828,7 +839,7 @@ export class BrowserManager {
 
   private track(profile: BrowserProfile, connection: Connection, id: string, page: Page, owner: string): BrowserTab {
     const tab: BrowserTab = {
-      kind: "live", id, page, owner, revision: 0, revisionListeners: new Set(), lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
+      kind: "live", id, page, owner, revision: 0, revisionListeners: new Set(), queuedWaiters: new Set(), lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
       messages: [], downloads: [],
       refKey: `t${this.refNamespace}.${connection.epoch}.${this.nextTab++}`,
     };
@@ -870,7 +881,9 @@ export class BrowserManager {
         return;
       }
       tab.dialog = dialog;
-      tab.interrupt?.abort(dialogPending(id));
+      const pending = dialogPending(id);
+      tab.interrupt?.abort(pending);
+      for (const waiter of [...tab.queuedWaiters]) waiter.abort(pending);
     });
     page.on("dialogclosed", (dialog) => { if (tab.dialog === dialog) tab.dialog = undefined; });
     if (connection.artifactsDir) page.on("download", (download) => {
@@ -1086,27 +1099,40 @@ export class BrowserManager {
       : this.profilesQueue.enqueue(profile.name, () => this.connect(profile, signal), signal);
   }
 
-  private runTab<T>(tab: BrowserTab, signal: AbortSignal | undefined, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  private async runTab<T>(
+    tab: BrowserTab,
+    signal: AbortSignal | undefined,
+    run: (signal: AbortSignal, holdLane: (pending: Promise<unknown>) => void) => Promise<T>,
+  ): Promise<T> {
+    if (tab.dialog) throw dialogPending(tab.id);
     const interrupt = new AbortController();
+    const waiter = new AbortController();
+    tab.queuedWaiters.add(waiter);
+    const queueSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, waiter.signal, ...(signal ? [signal] : [])]);
     const actionSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, ...(signal ? [signal] : [])]);
     // Keep the lane occupied until the actual command settles, even if the caller is already cancelled.
-    return this.tabsQueue.enqueue(`tab:${tab.refKey}`, async () => {
-      if (tab.dialog) throw dialogPending(tab.id);
-      tab.interrupt = interrupt;
-      try { return await run(actionSignal); }
-      finally { tab.interrupt = undefined; }
-    }, actionSignal);
+    try {
+      return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async (hold) => {
+        tab.queuedWaiters.delete(waiter);
+        if (tab.dialog) throw dialogPending(tab.id);
+        tab.interrupt = interrupt;
+        try { return await run(actionSignal, hold); }
+        finally { tab.interrupt = undefined; }
+      }, queueSignal);
+    } finally {
+      tab.queuedWaiters.delete(waiter);
+    }
   }
 
   async withTab<T>(owner: string, name: string | undefined, id: string | undefined, signal: AbortSignal | undefined,
-    run: (tab: BrowserTab, signal: AbortSignal) => Promise<T>): Promise<T> {
+    run: (tab: BrowserTab, signal: AbortSignal, holdLane: (pending: Promise<unknown>) => void) => Promise<T>): Promise<T> {
     const connection = await this.connectionFor(this.profile(name), signal);
     const tab = this.select(connection, owner, id);
-    return this.runTab(tab, signal, (actionSignal) => run(tab, actionSignal));
+    return this.runTab(tab, signal, (actionSignal, holdLane) => run(tab, actionSignal, holdLane));
   }
 
   async withRef<T>(owner: string, name: string | undefined, id: string | undefined, ref: string,
-    signal: AbortSignal | undefined, run: (tab: BrowserTab, signal: AbortSignal, pwRef: string) => Promise<T>): Promise<T> {
+    signal: AbortSignal | undefined, run: (tab: BrowserTab, signal: AbortSignal, pwRef: string, holdLane: (pending: Promise<unknown>) => void) => Promise<T>): Promise<T> {
     const connection = await this.connectionFor(this.profile(name), signal);
     const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
     const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
@@ -1116,9 +1142,9 @@ export class BrowserManager {
     if (tab.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
     if (id !== undefined && tab.id !== id) throw new Error(`Browser ref ${ref} belongs to a different tab than ${id}`);
     const pwRef = match[3];
-    return this.runTab(tab, signal, (actionSignal) => {
+    return this.runTab(tab, signal, (actionSignal, holdLane) => {
       if (tab.revision !== Number(match[2]) || !tab.latestRefs.has(pwRef)) throw stale();
-      return run(tab, actionSignal, pwRef);
+      return run(tab, actionSignal, pwRef, holdLane);
     });
   }
 
@@ -1128,7 +1154,12 @@ export class BrowserManager {
     id: string | undefined,
     refs: readonly string[],
     signal: AbortSignal | undefined,
-    run: (tab: BrowserTab, stepSignal: AbortSignal, validateRef: (ref: string) => string) => Promise<T>,
+    run: (
+      tab: BrowserTab,
+      stepSignal: AbortSignal,
+      validateRef: (ref: string) => string,
+      holdLane: (pending: Promise<unknown>) => void,
+    ) => Promise<T>,
   ): Promise<T> {
     const connection = await this.connectionFor(this.profile(name), signal);
     this.requireOpenOwner(owner);
@@ -1148,6 +1179,7 @@ export class BrowserManager {
       }
     }
     const tab = resolvedTab ?? this.select(connection, owner, undefined);
+    if (tab.dialog) throw dialogPending(tab.id);
     const validateRef = (ref: string): string => {
       const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
       const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
@@ -1172,6 +1204,7 @@ export class BrowserManager {
     // the batch loop observes stepSignal and returns exact completed-prefix receipts.
     let started = false;
     const queueCancel = new AbortController();
+    tab.queuedWaiters.add(queueCancel);
     const onCallerAbort = () => { if (!started) queueCancel.abort(signal?.reason); };
     if (signal) {
       if (signal.aborted) queueCancel.abort(signal.reason);
@@ -1179,14 +1212,23 @@ export class BrowserManager {
     }
     const queueSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, queueCancel.signal]);
     try {
-      return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async () => {
+      return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async (hold) => {
         started = true;
+        tab.queuedWaiters.delete(queueCancel);
         signal?.removeEventListener("abort", onCallerAbort);
+        if (tab.dialog) throw dialogPending(tab.id);
+        if (tab.kind !== "live" || tab.page.isClosed()) {
+          throw new Error(`Browser tab ${tab.id} closed`);
+        }
+        // Validate every ref against the tab's current revision and latestRefs
+        // inside the tab lock BEFORE step 1 mutates the document.
+        for (const ref of refs) validateRef(ref);
         tab.interrupt = interrupt;
-        try { return await run(tab, stepSignal, validateRef); }
+        try { return await run(tab, stepSignal, validateRef, hold); }
         finally { tab.interrupt = undefined; }
       }, queueSignal);
     } finally {
+      tab.queuedWaiters.delete(queueCancel);
       signal?.removeEventListener("abort", onCallerAbort);
     }
   }

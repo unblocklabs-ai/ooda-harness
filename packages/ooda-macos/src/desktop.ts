@@ -256,23 +256,26 @@ export async function assertWindowFrameCurrent(
 ): Promise<void> {
   const { windowId } = frame;
   const previous = { app: frame.app, pid: frame.pid, windowId: windowId ?? null, bounds: frame.logicalBounds };
+  const unverified = { app: front?.app, pid: front?.pid, windowId: null, bounds: null };
   if (windowId === undefined || !Number.isInteger(windowId) || windowId <= 0) {
-    throw new WindowFrameError(frame.frameId, "WINDOW_UNVERIFIABLE", previous,
-      { app: front?.app, pid: front?.pid, windowId: null, bounds: null });
+    throw new WindowFrameError(frame.frameId, "WINDOW_UNVERIFIABLE", previous, unverified);
   }
   const raw = front ? await driver.listWindows(front.pid !== undefined ? { pid: front.pid } : { app: front.app }, signal)
     .catch(() => undefined) : undefined;
   signal.throwIfAborted();
   const data = asRecord(raw);
-  const windows = Array.isArray(data?.windows) ? data.windows.map(asRecord).filter((w) => w !== undefined) : [];
   const incomplete = (data?.inventory_completeness !== undefined && data.inventory_completeness !== "complete")
     || data?.isComplete === false || asRecord(data?.discovery)?.isComplete === false;
+  if (incomplete) {
+    throw new WindowFrameError(frame.frameId, "WINDOW_UNVERIFIABLE", previous, unverified);
+  }
+  const windows = Array.isArray(data?.windows) ? data.windows.map(asRecord).filter((w) => w !== undefined) : [];
   const key = windows.filter((w) => bool(w.is_key ?? w.isKey) === true);
   const active = key.length ? key : windows.filter((w) => bool(w.is_frontmost ?? w.isFrontmost) === true);
-  // Match capture's focus precedence. Without an active flag, only an exact onscreen ID is evidence.
-  const candidates = active.length || incomplete ? active
-    : windows.filter((w) => num(w.window_id ?? w.windowId) === windowId && windowOnScreen(w) === true);
-  const window = candidates.length === 1 ? candidates[0] : undefined;
+  // Without an active flag, require exactly one visible window and no other potentially visible windows.
+  const candidates = active.length ? active : windows.filter((w) => windowOnScreen(w) !== false);
+  const candidate = candidates.length === 1 ? candidates[0] : undefined;
+  const window = candidate && (active.length > 0 || windowOnScreen(candidate) === true) ? candidate : undefined;
   const pid = num(window?.pid ?? window?.owner_pid) ?? num(asRecord(data?.target_application_info)?.pid) ?? front?.pid;
   const current = { app: front?.app, pid, windowId: num(window?.window_id ?? window?.windowId) ?? null, bounds: parseLogicalBounds(window?.bounds) ?? null };
   const app = frame.app?.toLowerCase();

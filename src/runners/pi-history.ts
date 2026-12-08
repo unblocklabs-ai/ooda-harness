@@ -38,13 +38,28 @@ const pinnedTools = [
   ["edit_file", "tools.edit_file({ path: string, oldText: string, newText: string, replaceAll?: boolean })"],
 ] as const;
 
+const PI_RECEIVED_ARGUMENTS = "\n\nReceived arguments:\n";
+
+/**
+ * Removes the raw argument dump Pi's validator appends to a failed tool call
+ * (`Validation failed for tool "x":\n  - path: message\n\nReceived arguments:\n{...}`). The dump
+ * echoes every supplied value, secrets included, back to the model and into storage; the error
+ * paths above it are what the model needs to retry. Applied regardless of length or budget.
+ */
+export function stripPiReceivedArguments(text: string): string {
+  const at = text.indexOf(PI_RECEIVED_ARGUMENTS);
+  return at < 0 ? text : text.slice(0, at) + "\n\nReceived arguments: [omitted]";
+}
+
 /**
  * Collapses an oversized error string to a bounded head + tail preview. Malformed arguments can be
  * megabytes of whitespace that Pi echoes into argumentsError and validation errors; the diagnostic
  * (error cause, field path, call ID) is at the head, and the end of the payload at the tail.
  * The result never exceeds `maxChars`; below the marker's own length it is a plain head slice.
+ * Pi's received-arguments dump is always stripped first, even when `maxChars` is 0 (unbounded).
  */
-export function collapseErrorText(text: string, maxChars: number): string {
+export function collapseErrorText(raw: string, maxChars: number): string {
+  const text = stripPiReceivedArguments(raw);
   if (!maxChars || text.length <= maxChars) return text;
   const marker = (kept: number) => `\n... [truncated ${text.length - kept} of ${text.length} chars to ${maxChars}] ...\n`;
   const longest = marker(0).length; // The longest marker, so the result fits.
@@ -77,26 +92,35 @@ function collapseInto(text: string, allotted: number): string {
 }
 
 /**
- * Bounds error text parts to one combined `maxChars` budget across all of them. Images are never
- * changed, and callers apply this only to error results. Returns undefined when nothing changed.
+ * Bounds error text parts to one combined `maxChars` budget across all of them, after stripping
+ * Pi's received-arguments dump from each (even when `maxChars` is 0). Images are never changed,
+ * and callers apply this only to error results. Returns undefined when nothing changed.
  */
 export function collapseToolErrorContent<T extends { type: string }>(content: readonly T[], maxChars: number): T[] | undefined {
-  if (!maxChars) return;
   const isText = (part: T): part is T & { text: string } => part.type === "text" && "text" in part && typeof part.text === "string";
-  const texts = content.filter(isText);
-  if (texts.reduce((total, { text }) => total + text.length, 0) <= maxChars) return;
+  let stripped = false;
+  const clean = content.map((part) => {
+    if (!isText(part)) return part;
+    const text = stripPiReceivedArguments(part.text);
+    if (text === part.text) return part;
+    stripped = true;
+    return { ...part, text };
+  });
+  const texts = clean.filter(isText);
+  if (!maxChars || texts.reduce((total, { text }) => total + text.length, 0) <= maxChars) return stripped ? clean : undefined;
   const allotted = shareBudget(texts.map(({ text }) => text.length), maxChars);
   let next = 0;
-  return content.map((part) => isText(part) ? { ...part, text: collapseInto(part.text, allotted[next++]) } : part);
+  return clean.map((part) => isText(part) ? { ...part, text: collapseInto(part.text, allotted[next++]) } : part);
 }
 
 /**
  * Bounds the string leaves of an error result's `details` to one combined `maxChars` budget, so a
  * diagnostic copy cannot keep the bytes that `content` dropped. Short leaves (paths, codes) survive
- * intact. Returns undefined when nothing changed.
+ * intact. Pi's received-arguments dump is stripped from every leaf, even when `maxChars` is 0.
+ * Returns undefined when nothing changed.
  */
 export function collapseErrorDetails(details: unknown, maxChars: number): unknown {
-  if (!maxChars || details === null || typeof details !== "object") return;
+  if (details === null || typeof details !== "object") return;
   // Every occurrence counts, as it would once serialized; only a cycle (unserializable) is cut.
   const walk = (value: unknown, leaf: (text: string) => string, path: Set<object>): unknown => {
     if (typeof value === "string") return leaf(value);
@@ -109,22 +133,31 @@ export function collapseErrorDetails(details: unknown, maxChars: number): unknow
     } finally { path.delete(value); }
   };
   const lengths: number[] = [];
-  walk(details, (text) => { lengths.push(text.length); return text; }, new Set());
-  if (lengths.reduce((total, length) => total + length, 0) <= maxChars) return;
+  let stripped = false;
+  walk(details, (text) => {
+    const clean = stripPiReceivedArguments(text);
+    if (clean !== text) stripped = true;
+    lengths.push(clean.length);
+    return text;
+  }, new Set());
+  if (!maxChars || lengths.reduce((total, length) => total + length, 0) <= maxChars) {
+    return stripped ? walk(details, stripPiReceivedArguments, new Set()) : undefined;
+  }
   const allotted = shareBudget(lengths, maxChars);
   let next = 0;
-  return walk(details, (text) => collapseInto(text, allotted[next++]), new Set());
+  return walk(details, (text) => collapseInto(stripPiReceivedArguments(text), allotted[next++]), new Set());
 }
 
 /**
  * Bounds Pi's echoes of a malformed tool call: `argumentsError` on an assistant tool call, and the
- * text and `details` of an error tool result. Valid arguments and successful results are left
- * untouched. Returns undefined when nothing changed.
+ * text and `details` of an error tool result. Pi's received-arguments dump is stripped regardless
+ * of `maxChars`; a `maxChars` of 0 leaves lengths unbounded. Valid arguments and successful results
+ * are left untouched. Returns undefined when nothing changed.
  */
 export function collapseToolErrors<T extends AgentMessage>(message: T, maxChars: number): T | undefined {
-  if (!maxChars) return;
   if (message.role === "assistant") {
-    if (!message.content.some((part) => part.type === "toolCall" && (part.argumentsError?.length ?? 0) > maxChars)) return;
+    if (!message.content.some((part) => part.type === "toolCall" && part.argumentsError !== undefined &&
+      collapseErrorText(part.argumentsError, maxChars) !== part.argumentsError)) return;
     return { ...message, content: message.content.map((part) => part.type === "toolCall" && part.argumentsError
       ? { ...part, argumentsError: collapseErrorText(part.argumentsError, maxChars) } : part) };
   }

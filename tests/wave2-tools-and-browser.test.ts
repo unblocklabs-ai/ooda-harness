@@ -521,7 +521,7 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
       { kind: "evaluate", fn: "() => document.getElementById('out').textContent" },
     ],
   });
-  assert.notEqual(batchOk.isError, true);
+  assert.notEqual(batchOk.isError, true, JSON.stringify(batchOk.content));
   const okReceipt = JSON.parse(batchOk.content[0].type === "text" ? batchOk.content[0].text : "{}") as {
     ok: boolean; completedSteps: number; totalSteps: number; results: Array<{ value?: unknown }>; stoppedReason?: string; url: string;
   };
@@ -532,15 +532,43 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
   assert.equal(okReceipt.results[3]?.value, "alpha+beta");
   assert.equal(okReceipt.url, `${baseUrl}/`);
 
-  // Step error mid-batch (step 3 of 5 has missing element ref on the same tab) -> exact completed-prefix receipt, steps 4 & 5 never execute
+  // P0 (Problem A): Missing element ref on the same tab MUST be rejected BEFORE step 1 with 0 mutations!
   const missingSameTabRef = firstRef.replace(/_[^_]+$/, "_e999");
+  await assert.rejects(
+    exec({
+      action: "act",
+      targetId,
+      requests: [
+        { kind: "fill", ref: firstRef, text: "one" },
+        { kind: "fill", ref: secondRef, text: "two" },
+        { kind: "click", ref: missingSameTabRef },
+        { kind: "click", ref: combineRef },
+        { kind: "evaluate", fn: "() => { window.__SHOULD_NOT_RUN = true; }" },
+      ],
+    }),
+    /Missing or stale browser ref/i,
+  );
+  const zeroMutationCheck = await exec({
+    action: "act",
+    targetId,
+    request: {
+      kind: "evaluate",
+      fn: "() => ({ first: document.getElementById('first').value, second: document.getElementById('second').value, out: document.getElementById('out').textContent, ran: Boolean(window.__SHOULD_NOT_RUN) })",
+    },
+  });
+  assert.deepEqual(
+    JSON.parse(zeroMutationCheck.content[0].type === "text" ? zeroMutationCheck.content[0].text : "{}"),
+    { first: "alpha", second: "beta", out: "alpha+beta", ran: false },
+  );
+
+  // Step error mid-batch (step 3 of 5 fails on a missing selector) -> exact completed-prefix receipt, steps 4 & 5 never execute
   const batchErr = await exec({
     action: "act",
     targetId,
     requests: [
       { kind: "fill", ref: firstRef, text: "one" },
       { kind: "fill", ref: secondRef, text: "two" },
-      { kind: "click", ref: missingSameTabRef },
+      { kind: "click", selector: "#does-not-exist", timeoutMs: 80 },
       { kind: "click", ref: combineRef },
       { kind: "evaluate", fn: "() => { window.__SHOULD_NOT_RUN = true; }" },
     ],
@@ -553,18 +581,47 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
   assert.equal(errReceipt.completedSteps, 2);
   assert.equal(errReceipt.totalSteps, 5);
   assert.equal(errReceipt.results.length, 2);
-  assert.match(String(errReceipt.stoppedReason), /Step 3.*stale browser ref/i);
+  assert.match(String(errReceipt.stoppedReason), /Step 3 \(click\) failed/i);
 
   // Verify step 5 never ran
   const checkNotRun = await exec({ action: "act", targetId, request: { kind: "evaluate", fn: "() => Boolean(window.__SHOULD_NOT_RUN)" } });
   assert.equal(checkNotRun.content[0].type === "text" ? checkNotRun.content[0].text : "", "false");
+
+  // P0 (Problem A): Ref from an older revision of the same still-open tab MUST fail BEFORE step 1 with 0 mutations!
+  await exec({ action: "navigate", targetId, url: `${baseUrl}/` });
+  await assert.rejects(
+    exec({
+      action: "act",
+      targetId,
+      requests: [
+        { kind: "fill", selector: "#first", text: "must-not-mutate" },
+        { kind: "click", ref: combineRef },
+      ],
+    }),
+    /Missing or stale browser ref/i,
+  );
+  const olderRevCheck = await exec({
+    action: "act",
+    targetId,
+    request: { kind: "evaluate", fn: "() => ({ first: document.getElementById('first').value, out: document.getElementById('out').textContent })" },
+  });
+  assert.deepEqual(
+    JSON.parse(olderRevCheck.content[0].type === "text" ? olderRevCheck.content[0].text : "{}"),
+    { first: "", out: "initial" },
+  );
+
+  // Refresh snapshot after navigation so subsequent tests use valid refs for current revision
+  const snapRes2 = await exec({ action: "snapshot", targetId });
+  const snapText2 = snapRes2.content[0]?.type === "text" ? snapRes2.content[0].text : "";
+  const firstRef2 = /"First"[^\n]*\[ref=([^\]]+)\]/.exec(snapText2)?.[1];
+  assert.ok(firstRef2, `Missing refreshed First ref in:\n${snapText2}`);
 
   // Mid-batch navigation/document change -> stops immediately before subsequent step
   const batchNav = await exec({
     action: "act",
     targetId,
     requests: [
-      { kind: "fill", ref: firstRef, text: "nav-test" },
+      { kind: "fill", ref: firstRef2, text: "nav-test" },
       { kind: "evaluate", fn: "() => { history.pushState({}, '', '/spa-next'); return location.pathname; }" },
       { kind: "evaluate", fn: "() => { window.__AFTER_NAV = true; return 'bad'; }" },
       { kind: "click", selector: "#combine" },
@@ -602,6 +659,178 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
   assert.match(String(dialogReceipt.stoppedReason), /dialog pending/i);
   // Dismiss pending dialog cleanly
   await exec({ action: "dialog", targetId, accept: true });
+
+  // Fable P1 regression: clickCoords opening alert() holds the lane until dialog resolves,
+  // yet both already-queued and subsequent tab calls MUST fail fast with dialogPending (never deadlock!).
+  const alertCoords = await exec({
+    action: "act",
+    targetId,
+    request: {
+      kind: "evaluate",
+      fn: "() => { const r = document.getElementById('open-alert').getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; }",
+    },
+  });
+  const { x: alertX, y: alertY } = JSON.parse(alertCoords.content[0].type === "text" ? alertCoords.content[0].text : "{}") as { x: number; y: number };
+  const clickCoordsPromise = exec({ action: "act", targetId, requests: [{ kind: "clickCoords", x: alertX, y: alertY }] });
+  const queuedShotPromise = exec({ action: "screenshot", targetId });
+  const [coordsRes] = await Promise.all([
+    clickCoordsPromise,
+    assert.rejects(queuedShotPromise, /dialog pending/i),
+  ]);
+  assert.equal(coordsRes.isError, true);
+  await assert.rejects(exec({ action: "screenshot", targetId }), /dialog pending/i);
+  await exec({ action: "dialog", targetId, accept: true });
+  const recoveredShot = await exec({ action: "screenshot", targetId });
+  assert.notEqual(recoveredShot.isError, true, "after accepting dialog, held lane drains and screenshot succeeds");
+
+  // Never-settling batch evaluate times out cleanly and does NOT wedge the tab lane!
+  const stuckEval = await exec({
+    action: "act",
+    targetId,
+    requests: [{ kind: "evaluate", fn: "() => new Promise(() => {})", timeoutMs: 60 }],
+  });
+  assert.equal(stuckEval.isError, true);
+  const afterStuckShot = await exec({ action: "screenshot", targetId });
+  assert.notEqual(afterStuckShot.isError, true, "tab lane must remain immediately recoverable after timed-out evaluate");
+
+  // P1 regression (Astra): unrelated SPA history.pushState() cancels a never-settling batch
+  // evaluate promptly even with timeoutMs: 0, releasing the tab lane immediately!
+  const spaCancelStart = Date.now();
+  const spaCancelRes = await exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => history.pushState({}, '', '/spa-unrelated'), 40); return 'armed'; }" },
+      { kind: "evaluate", fn: "() => new Promise(() => {})", timeoutMs: 0 },
+    ],
+  });
+  const spaCancelElapsed = Date.now() - spaCancelStart;
+  assert.equal(spaCancelRes.isError, true);
+  assert.ok(spaCancelElapsed < 1500, `unrelated SPA revision should cancel timeoutMs:0 evaluate promptly (took ${spaCancelElapsed}ms)`);
+  const spaCancelReceipt = JSON.parse(spaCancelRes.content[0].type === "text" ? spaCancelRes.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; totalSteps: number; navigated?: boolean; stoppedReason?: string;
+  };
+  assert.equal(spaCancelReceipt.ok, false);
+  assert.equal(spaCancelReceipt.completedSteps, 1);
+  assert.equal(spaCancelReceipt.totalSteps, 2);
+  assert.equal(spaCancelReceipt.navigated, true);
+  assert.match(String(spaCancelReceipt.stoppedReason), /navigation|document change/i);
+  const afterSpaCancelShot = await exec({ action: "screenshot", targetId });
+  assert.notEqual(afterSpaCancelShot.isError, true, "tab lane must be immediately free after SPA revision cancel");
+
+  // P1 sign-off gate (Astra): synchronous history.pushState() by evaluated fn still earns credit
+  // while stopping BEFORE any subsequent step!
+  const spaCreditRes = await exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { history.pushState({}, '', '/spa-credited'); return 'spa-ok'; }" },
+      { kind: "evaluate", fn: "() => 'step2-must-not-run'" },
+    ],
+  });
+  assert.equal(spaCreditRes.isError, true);
+  const spaCreditReceipt = JSON.parse(spaCreditRes.content[0].type === "text" ? spaCreditRes.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; totalSteps: number; navigated?: boolean; stoppedReason?: string;
+    results: Array<{ step: number; kind: string; value?: unknown; url: string }>;
+  };
+  assert.equal(spaCreditReceipt.ok, false);
+  assert.equal(spaCreditReceipt.completedSteps, 1);
+  assert.equal(spaCreditReceipt.totalSteps, 2);
+  assert.equal(spaCreditReceipt.navigated, true);
+  assert.equal(spaCreditReceipt.results[0]?.value, "spa-ok");
+  assert.match(String(spaCreditReceipt.results[0]?.url), /\/spa-credited$/);
+  assert.match(String(spaCreditReceipt.stoppedReason), /before step 2/i);
+
+  // P1 regression (Fable): step 1 arms alert(), step 2 is batch evaluate -> fails fast
+  // with dialog pending instead of wedging on document-handle acquisition or evaluation!
+  const dialogEvalStart = Date.now();
+  const dialogEvalRes = await exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => alert('eval-dialog'), 35); return 'armed'; }" },
+      { kind: "evaluate", fn: "() => new Promise((resolve) => setTimeout(() => resolve(123), 1000))", timeoutMs: 3000 },
+    ],
+  });
+  const dialogEvalElapsed = Date.now() - dialogEvalStart;
+  assert.equal(dialogEvalRes.isError, true);
+  assert.ok(dialogEvalElapsed < 1500, `armed alert before batch evaluate must fail fast (took ${dialogEvalElapsed}ms)`);
+  const dialogEvalReceipt = JSON.parse(dialogEvalRes.content[0].type === "text" ? dialogEvalRes.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; stoppedReason?: string;
+  };
+  assert.equal(dialogEvalReceipt.ok, false);
+  assert.equal(dialogEvalReceipt.completedSteps, 1);
+  assert.match(String(dialogEvalReceipt.stoppedReason), /dialog pending/i);
+  await exec({ action: "dialog", targetId, accept: true });
+
+  // P1 regression (Fable): busy renderer starting right after fn returns (`setTimeout(..., 0); return 'x'`)
+  // MUST honor both timeoutMs and caller abort client-side even when Playwright stalls on the busy renderer!
+  const postReturnTimeoutStart = Date.now();
+  await exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 0); return 'x'; }", timeoutMs: 150 },
+    ],
+  });
+  const postReturnTimeoutElapsed = Date.now() - postReturnTimeoutStart;
+  assert.ok(postReturnTimeoutElapsed < 1000, `post-return busy renderer must honor timeoutMs (took ${postReturnTimeoutElapsed}ms)`);
+  await delay(1550);
+
+  const postReturnAbortCtrl = new AbortController();
+  const postReturnAbortStart = Date.now();
+  const postReturnAbortPromise = exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 0); return 'x'; }", timeoutMs: 3000 },
+    ],
+  }, postReturnAbortCtrl.signal);
+  await delay(150);
+  postReturnAbortCtrl.abort(new Error("abort post-return busy evaluate"));
+  await postReturnAbortPromise;
+  const postReturnAbortElapsed = Date.now() - postReturnAbortStart;
+  assert.ok(postReturnAbortElapsed < 1000, `post-return busy renderer must honor caller abort (took ${postReturnAbortElapsed}ms)`);
+  await delay(1550);
+
+  // P1 regression (Fable): busy renderer sync loop MUST honor both timeoutMs and caller abort
+  // during pinned batch evaluate (docHandle acquisition + evaluation)!
+  const busyTimeoutStart = Date.now();
+  const busyTimeoutRes = await exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 10); return 'busy'; }" },
+      { kind: "wait", timeoutMs: 30 },
+      { kind: "evaluate", fn: "() => 1", timeoutMs: 150 },
+    ],
+  });
+  const busyTimeoutElapsed = Date.now() - busyTimeoutStart;
+  assert.equal(busyTimeoutRes.isError, true);
+  assert.ok(busyTimeoutElapsed < 1000, `busy-renderer batch evaluate must honor timeoutMs (took ${busyTimeoutElapsed}ms)`);
+  // Let the 1500ms sync loop finish before arming the caller-abort probe
+  await delay(1550);
+
+  const busyAbortController = new AbortController();
+  const busyAbortStart = Date.now();
+  const busyAbortPromise = exec({
+    action: "act",
+    targetId,
+    requests: [
+      { kind: "evaluate", fn: "() => { setTimeout(() => { const end = Date.now() + 1500; while (Date.now() < end) {} }, 10); return 'busy'; }" },
+      { kind: "wait", timeoutMs: 30 },
+      { kind: "evaluate", fn: "() => 1", timeoutMs: 3000 },
+    ],
+  }, busyAbortController.signal);
+  await delay(150);
+  busyAbortController.abort(new Error("abort busy evaluate"));
+  const busyAbortRes = await busyAbortPromise;
+  const busyAbortElapsed = Date.now() - busyAbortStart;
+  assert.equal(busyAbortRes.isError, true);
+  assert.ok(busyAbortElapsed < 1000, `busy-renderer batch evaluate must honor caller abort (took ${busyAbortElapsed}ms)`);
+  await delay(1550);
+  const afterBusyShot = await exec({ action: "screenshot", targetId });
+  assert.notEqual(afterBusyShot.isError, true, "tab must recover cleanly once renderer busy loop exits");
 
   // Cancellation mid-batch via ctx.signal -> exact completed prefix
   const abortController = new AbortController();
@@ -755,11 +984,12 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
   });
   assert.equal(batchSpaClick.isError, true);
   const spaClickReceipt = JSON.parse(batchSpaClick.content[0]?.type === "text" ? batchSpaClick.content[0].text : "{}") as {
-    ok: boolean; completedSteps: number; totalSteps: number; results: unknown[]; stoppedReason?: string; url: string;
+    ok: boolean; completedSteps: number; totalSteps: number; results: unknown[]; stoppedReason?: string; navigated?: boolean; url: string;
   };
   assert.equal(spaClickReceipt.ok, false);
   assert.equal(spaClickReceipt.completedSteps, 1);
   assert.equal(spaClickReceipt.totalSteps, 2);
+  assert.equal(spaClickReceipt.navigated, true);
   assert.match(String(spaClickReceipt.stoppedReason), /navigation|document change/i);
   assert.equal(spaClickReceipt.url, `${baseUrl}/spa-from-click`);
   const spaAfterCheck = await exec({
@@ -768,6 +998,92 @@ test("ooda-browser enables WAL on browser-state.db, supports JPEG screenshots, a
     request: { kind: "evaluate", fn: "() => Boolean(window.__AFTER_SPA_CLICK)" },
   });
   assert.equal(spaAfterCheck.content[0]?.type === "text" ? spaAfterCheck.content[0].text : "", "false");
+
+  // P0 #2c: Click-triggered navigation on the LAST step of a batch completes ok: true with navigated: true!
+  await exec({ action: "navigate", targetId, url: `${baseUrl}/` });
+  const lastStepNav = await exec({
+    action: "act",
+    targetId,
+    requests: [{ kind: "click", selector: "#spa-nav" }],
+  });
+  assert.notEqual(lastStepNav.isError, true);
+  const lastStepNavReceipt = JSON.parse(lastStepNav.content[0]?.type === "text" ? lastStepNav.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; totalSteps: number; navigated?: boolean; url: string;
+  };
+  assert.equal(lastStepNavReceipt.ok, true);
+  assert.equal(lastStepNavReceipt.completedSteps, 1);
+  assert.equal(lastStepNavReceipt.totalSteps, 1);
+  assert.equal(lastStepNavReceipt.navigated, true);
+  assert.equal(lastStepNavReceipt.url, `${baseUrl}/spa-from-click`);
+
+  // P1: Aborted in-flight mouse.click returns promptly with inFlightEffectUnknown: true WHILE holding the tab queue lane until the RPC settles!
+  await exec({ action: "navigate", targetId, url: `${baseUrl}/` });
+  const livePage = await manager.withTab("browser-session", undefined, targetId, undefined, async (tab) => tab.page);
+  const originalMouseClick = livePage.mouse.click.bind(livePage.mouse);
+  const events: string[] = [];
+  let resolvePendingMouse!: () => void;
+  const pendingMouse = new Promise<void>((resolve) => { resolvePendingMouse = resolve; });
+  livePage.mouse.click = (() => {
+    events.push("mouse-dispatched");
+    return pendingMouse;
+  }) as typeof livePage.mouse.click;
+  try {
+    const laneAbort = new AbortController();
+    const batch1Promise = exec({
+      action: "act",
+      targetId,
+      requests: [{ kind: "clickCoords", x: 12, y: 34 }],
+    }, laneAbort.signal);
+
+    // Wait until mouse.click has been dispatched
+    while (!events.includes("mouse-dispatched")) await delay(5);
+
+    // Abort batch 1 while mouse.click is still pending -> caller must receive receipt promptly with inFlightEffectUnknown: true
+    laneAbort.abort(new Error("abort in-flight mouse"));
+    const batch1Res = await batch1Promise;
+    events.push("batch1-returned");
+    assert.equal(batch1Res.isError, true);
+    const batch1Receipt = JSON.parse(batch1Res.content[0]?.type === "text" ? batch1Res.content[0].text : "{}") as {
+      ok: boolean; completedSteps: number; totalSteps: number; stoppedReason?: string; inFlightEffectUnknown?: boolean;
+    };
+    assert.equal(batch1Receipt.ok, false);
+    assert.equal(batch1Receipt.completedSteps, 0);
+    assert.equal(batch1Receipt.totalSteps, 1);
+    assert.equal(batch1Receipt.inFlightEffectUnknown, true);
+    assert.match(String(batch1Receipt.stoppedReason), /cancelled/i);
+
+    // Immediately queue batch 2 on the same tab -> MUST wait until pendingMouse settles!
+    let batch2Started = false;
+    let batch2Finished = false;
+    const batch2Promise = manager.withTabBatch("browser-session", undefined, targetId, [], undefined, async () => {
+      batch2Started = true;
+      events.push("batch2-started");
+      return "batch2-ok";
+    }).then((val) => {
+      batch2Finished = true;
+      events.push("batch2-returned");
+      return val;
+    });
+
+    await delay(60);
+    assert.equal(batch2Started, false, "batch 2 must NOT start while aborted mouse.click RPC is still pending");
+    assert.equal(batch2Finished, false);
+
+    // Now settle the pending mouse RPC -> batch 2 must unblock and complete!
+    events.push("mouse-settling");
+    resolvePendingMouse();
+    const batch2Val = await batch2Promise;
+    assert.equal(batch2Val, "batch2-ok");
+    assert.deepEqual(events, [
+      "mouse-dispatched",
+      "batch1-returned",
+      "mouse-settling",
+      "batch2-started",
+      "batch2-returned",
+    ]);
+  } finally {
+    livePage.mouse.click = originalMouseClick;
+  }
 });
 
 test("ooda-browser in-flight clickCoords and unscoped press honor abort and never return ok: true", async () => {
@@ -821,7 +1137,7 @@ test("ooda-browser in-flight clickCoords and unscoped press honor abort and neve
   ac2.abort(new Error("stop press"));
   await assert.rejects(p2, /stop press/);
 
-  // Batched clickCoords & unscoped press abort promptly and return isError: true, ok: false
+  // Batched clickCoords & unscoped press abort promptly and return isError: true, ok: false, inFlightEffectUnknown: true
   const ac3 = new AbortController();
   const p3 = tool.execute({
     action: "act",
@@ -831,9 +1147,12 @@ test("ooda-browser in-flight clickCoords and unscoped press honor abort and neve
   ac3.abort(new Error("batch abort"));
   const res3 = await p3;
   assert.equal(res3.isError, true);
-  const receipt3 = JSON.parse(res3.content[0]?.type === "text" ? res3.content[0].text : "{}") as { ok: boolean; completedSteps: number; stoppedReason?: string };
+  const receipt3 = JSON.parse(res3.content[0]?.type === "text" ? res3.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; stoppedReason?: string; inFlightEffectUnknown?: boolean;
+  };
   assert.equal(receipt3.ok, false);
   assert.equal(receipt3.completedSteps, 0);
+  assert.equal(receipt3.inFlightEffectUnknown, true);
   assert.match(String(receipt3.stoppedReason), /cancelled/i);
 
   const ac4 = new AbortController();
@@ -845,10 +1164,275 @@ test("ooda-browser in-flight clickCoords and unscoped press honor abort and neve
   ac4.abort(new Error("batch key abort"));
   const res4 = await p4;
   assert.equal(res4.isError, true);
-  const receipt4 = JSON.parse(res4.content[0]?.type === "text" ? res4.content[0].text : "{}") as { ok: boolean; completedSteps: number; stoppedReason?: string };
+  const receipt4 = JSON.parse(res4.content[0]?.type === "text" ? res4.content[0].text : "{}") as {
+    ok: boolean; completedSteps: number; stoppedReason?: string; inFlightEffectUnknown?: boolean;
+  };
   assert.equal(receipt4.ok, false);
   assert.equal(receipt4.completedSteps, 0);
+  assert.equal(receipt4.inFlightEffectUnknown, true);
   assert.match(String(receipt4.stoppedReason), /cancelled/i);
+});
+
+test("ooda-browser stops selector click and press when document revision changes right before actual dispatch", async () => {
+  // Verify BOTH locator-only fallback AND elementHandle-pinned paths abort without dispatching onto document 2,
+  // even when click/press is the sole (last) step of the batch.
+  for (const withHandle of [false, true]) {
+    let dispatchedClicks = 0;
+    let dispatchedPresses = 0;
+    let disposedHandles = 0;
+    let currentUrl = "https://example.test/doc1";
+
+    const fakeTab = {
+      kind: "live" as const,
+      id: "tab-rev-race",
+      owner: "sess-rev-race",
+      page: {} as Record<string, unknown>,
+      refKey: "t1.0.1",
+      revision: 0,
+      revisionListeners: new Set<() => void>(),
+      lifetime: new AbortController(),
+      latestRefs: new Set<string>(),
+      snapshotBaselines: new Map(),
+      messages: [],
+      downloads: [],
+    };
+    const bumpRevision = () => {
+      fakeTab.revision++;
+      currentUrl = `https://example.test/doc${fakeTab.revision + 1}`;
+      for (const listener of [...fakeTab.revisionListeners]) listener();
+    };
+    fakeTab.page = {
+      url: () => currentUrl,
+      locator: () => ({
+        async click(opts?: { trial?: boolean }) {
+          if (opts?.trial) {
+            if (!withHandle) bumpRevision();
+            return;
+          }
+          dispatchedClicks++;
+        },
+        async waitFor() {
+          if (!withHandle) bumpRevision();
+        },
+        async press() {
+          dispatchedPresses++;
+        },
+        ...(withHandle ? {
+          async elementHandle() {
+            // Simulate document revision changing right after elementHandle resolves, right before actual dispatch.
+            bumpRevision();
+            return {
+              async click(opts?: { trial?: boolean }) { if (!opts?.trial) dispatchedClicks++; },
+              async press() { dispatchedPresses++; },
+              async dispose() { disposedHandles++; },
+            };
+          },
+        } : {}),
+      }),
+    };
+    const fakeManager = {
+      actionTimeoutMs: 10_000,
+      screenshotFormat: "png" as const,
+      screenshotQuality: 80,
+      async withTabBatch(
+        _owner: string,
+        _name: string | undefined,
+        _id: string | undefined,
+        _refs: readonly string[],
+        signal: AbortSignal | undefined,
+        run: (tab: typeof fakeTab, sig: AbortSignal, validateRef: (r: string) => string) => Promise<unknown>,
+      ) {
+        const sig = signal ?? new AbortController().signal;
+        return run(fakeTab, sig, () => "");
+      },
+    };
+    const tool = createBrowserTool(fakeManager as unknown as BrowserManager);
+
+    const clickRes = await tool.execute(
+      { action: "act", requests: [{ kind: "click", selector: "#submit" }] },
+      toolContext("/tmp", "sess-rev-race"),
+    );
+    assert.equal(clickRes.isError, true, `withHandle=${withHandle}: click should fail on pre-dispatch revision change`);
+    const clickReceipt = JSON.parse(clickRes.content[0]?.type === "text" ? clickRes.content[0].text : "{}") as {
+      ok: boolean; completedSteps: number; totalSteps: number; stoppedReason?: string; navigated?: boolean;
+    };
+    assert.equal(clickReceipt.ok, false);
+    assert.equal(clickReceipt.completedSteps, 0);
+    assert.equal(clickReceipt.totalSteps, 1);
+    assert.equal(clickReceipt.navigated, true);
+    assert.match(String(clickReceipt.stoppedReason), /navigation|document change/i);
+    assert.equal(dispatchedClicks, 0, `withHandle=${withHandle}: actual click must NEVER dispatch after revision change`);
+
+    const pressRes = await tool.execute(
+      { action: "act", requests: [{ kind: "press", selector: "#input", key: "Enter" }] },
+      toolContext("/tmp", "sess-rev-race"),
+    );
+    assert.equal(pressRes.isError, true, `withHandle=${withHandle}: press should fail on pre-dispatch revision change`);
+    const pressReceipt = JSON.parse(pressRes.content[0]?.type === "text" ? pressRes.content[0].text : "{}") as {
+      ok: boolean; completedSteps: number; totalSteps: number; stoppedReason?: string; navigated?: boolean;
+    };
+    assert.equal(pressReceipt.ok, false);
+    assert.equal(pressReceipt.completedSteps, 0);
+    assert.equal(pressReceipt.totalSteps, 1);
+    assert.equal(pressReceipt.navigated, true);
+    assert.match(String(pressReceipt.stoppedReason), /navigation|document change/i);
+    assert.equal(dispatchedPresses, 0, `withHandle=${withHandle}: actual press must NEVER dispatch after revision change`);
+    if (withHandle) assert.equal(disposedHandles, 2);
+  }
+});
+
+test("ooda-browser cancels pre-input click trial, press focus, and evaluate fallback when document revision changes during pending work", { timeout: 5_000 }, async () => {
+  let currentUrl = "http://127.0.0.1/doc-a";
+  const fakeTab = {
+    id: "tab-pending-nav",
+    revision: 1,
+    lifetime: new AbortController(),
+    revisionListeners: new Set<() => void>(),
+    page: {} as Record<string, unknown>,
+  };
+  const bumpRevision = () => {
+    fakeTab.revision++;
+    currentUrl = `http://127.0.0.1/doc-v${fakeTab.revision}`;
+    for (const listener of [...fakeTab.revisionListeners]) listener();
+  };
+  const waitUntilAborted = (sig: AbortSignal | undefined) => new Promise<never>((_resolve, reject) => {
+    if (!sig) return reject(new Error("Missing docSignal"));
+    const onAbort = () => reject(sig.reason ?? new Error("aborted"));
+    if (sig.aborted) return onAbort();
+    sig.addEventListener("abort", onAbort, { once: true });
+    queueMicrotask(bumpRevision);
+  });
+  let dispatchedClick = 0;
+  let dispatchedPress = 0;
+  fakeTab.page = {
+    url: () => currentUrl,
+    locator: () => ({
+      async click(opts?: { trial?: boolean; signal?: AbortSignal }) {
+        if (opts?.trial) return waitUntilAborted(opts.signal);
+        dispatchedClick++;
+      },
+      async waitFor() {},
+      async focus(opts?: { signal?: AbortSignal }) {
+        await waitUntilAborted(opts?.signal);
+      },
+      async elementHandle() {
+        return {
+          async click(opts?: { trial?: boolean; signal?: AbortSignal }) {
+            if (opts?.trial) return waitUntilAborted(opts.signal);
+            dispatchedClick++;
+          },
+          async press() { dispatchedPress++; },
+          async dispose() {},
+        };
+      },
+    }),
+    async waitForFunction(_fn: unknown, _arg: unknown, opts?: { signal?: AbortSignal }) {
+      await waitUntilAborted(opts?.signal);
+    },
+  };
+  const fakeManager = {
+    actionTimeoutMs: 10_000,
+    screenshotFormat: "png" as const,
+    screenshotQuality: 80,
+    async withTabBatch(
+      _owner: string, _name: string | undefined, _id: string | undefined, _refs: readonly string[],
+      signal: AbortSignal | undefined,
+      run: (tab: typeof fakeTab, sig: AbortSignal, validateRef: (r: string) => string) => Promise<unknown>,
+    ) {
+      return run(fakeTab, signal ?? new AbortController().signal, () => "");
+    },
+  };
+  const tool = createBrowserTool(fakeManager as unknown as BrowserManager);
+
+  for (const step of [
+    { kind: "click", selector: "#btn" },
+    { kind: "press", selector: "#input", key: "Enter" },
+    { kind: "evaluate", fn: "() => 42" },
+  ] as const) {
+    const res = await tool.execute({ action: "act", requests: [step] }, toolContext("/tmp", "sess-pending-nav"));
+    assert.equal(res.isError, true, `${step.kind} must abort when revision changes mid-operation`);
+    const receipt = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}") as {
+      ok: boolean; completedSteps: number; navigated?: boolean; stoppedReason?: string;
+    };
+    assert.equal(receipt.ok, false);
+    assert.equal(receipt.completedSteps, 0);
+    assert.equal(receipt.navigated, true);
+    assert.match(String(receipt.stoppedReason), /navigation|document change/i);
+  }
+  assert.equal(dispatchedClick, 0);
+  assert.equal(dispatchedPress, 0);
+});
+
+test("ooda-browser enforces step deadline and revision abort through evaluate handle.jsonValue() readback", { timeout: 5_000 }, async () => {
+  let currentUrl = "http://127.0.0.1/doc-readback";
+  let disposedDocs = 0;
+  let disposedValues = 0;
+  const fakeTab = {
+    id: "tab-readback",
+    revision: 1,
+    lifetime: new AbortController(),
+    revisionListeners: new Set<() => void>(),
+    page: {} as Record<string, unknown>,
+  };
+  let callCount = 0;
+  fakeTab.page = {
+    url: () => currentUrl,
+    async waitForFunction() {
+      callCount++;
+      if (callCount % 2 === 1) {
+        return { async dispose() { disposedDocs++; } };
+      }
+      return {
+        async jsonValue() {
+          await delay(300);
+          return ["too-late"];
+        },
+        async dispose() { disposedValues++; },
+      };
+    },
+  };
+  const fakeManager = {
+    actionTimeoutMs: 10_000,
+    screenshotFormat: "png" as const,
+    screenshotQuality: 80,
+    async withTabBatch(
+      _owner: string, _name: string | undefined, _id: string | undefined, _refs: readonly string[],
+      signal: AbortSignal | undefined,
+      run: (tab: typeof fakeTab, sig: AbortSignal, validateRef: (r: string) => string) => Promise<unknown>,
+    ) {
+      return run(fakeTab, signal ?? new AbortController().signal, () => "");
+    },
+  };
+  const tool = createBrowserTool(fakeManager as unknown as BrowserManager);
+
+  // 1) Finite timeoutMs: 30 must abort stalled jsonValue() promptly
+  const t0 = Date.now();
+  const timeoutRes = await tool.execute(
+    { action: "act", requests: [{ kind: "evaluate", fn: "() => 1", timeoutMs: 30 }] },
+    toolContext("/tmp", "sess-readback"),
+  );
+  const timeoutElapsed = Date.now() - t0;
+  assert.equal(timeoutRes.isError, true);
+  assert.ok(timeoutElapsed < 200, `stalled jsonValue must respect timeoutMs: 30 (took ${timeoutElapsed}ms)`);
+  assert.match(timeoutRes.content[0]?.type === "text" ? timeoutRes.content[0].text : "", /Timeout/i);
+
+  // 2) timeoutMs: 0 + document revision change must abort stalled jsonValue() promptly
+  const t1 = Date.now();
+  const revPromise = tool.execute(
+    { action: "act", requests: [{ kind: "evaluate", fn: "() => 1", timeoutMs: 0 }] },
+    toolContext("/tmp", "sess-readback"),
+  );
+  await delay(15);
+  fakeTab.revision++;
+  currentUrl = "http://127.0.0.1/doc-readback-v2";
+  for (const listener of [...fakeTab.revisionListeners]) listener();
+  const revRes = await revPromise;
+  const revElapsed = Date.now() - t1;
+  assert.equal(revRes.isError, true);
+  assert.ok(revElapsed < 220, `stalled jsonValue with timeoutMs: 0 must abort on revision change (took ${revElapsed}ms)`);
+  assert.match(revRes.content[0]?.type === "text" ? revRes.content[0].text : "", /navigation|document change/i);
+  assert.equal(disposedDocs, 2);
+  assert.equal(disposedValues, 2);
 });
 
 // =============================================================================
@@ -1128,7 +1712,7 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
   assert.ok(!propNameDiag.includes("SECRET_BAD_KEY_999"), `propertyNames leaked raw key: ${propNameDiag}`);
   assert.match(propNameDiag, /invalid property name|must match pattern/);
 
-  // End-to-end RPC check via Codex runner
+  // End-to-end RPC check via Codex runner against the real host registry, whose run grant narrows mid-turn.
   const capturedFailures: Record<string, string> = {};
   const mockCodex = await writeExecutable(dir, "mock-codex-validation.mjs", `
     import { createInterface } from "node:readline";
@@ -1136,37 +1720,62 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
     const threadId = "th-v";
     const turnId = "tu-v";
     const results = {};
+    const call = (id, tool, args) => send({ id, method: "item/tool/call", params: { threadId, turnId, callId: id, tool, arguments: args } });
     for await (const line of createInterface({ input: process.stdin })) {
       const msg = JSON.parse(line);
       if (msg.method === "initialize") send({ id: msg.id, result: {} });
       else if (msg.method === "thread/start") send({ id: msg.id, result: { thread: { id: threadId } } });
       else if (msg.method === "turn/start") {
         send({ id: msg.id, result: { turn: { id: turnId, status: "inProgress" } } });
-        // 1. Unauthorized/unknown tool with invalid args must fail authorization ("Unknown tool") BEFORE schema diagnostics
-        send({ id: "unauth", method: "item/tool/call", params: { threadId, turnId, callId: "unauth", tool: "secret_admin_tool", arguments: { key: 123 } } });
+        // 1. Unknown tool with invalid args fails before any schema diagnostics
+        call("unauth", "secret_admin_tool", { key: 123 });
       } else if (msg.id === "unauth") {
         results.unauth = msg.result.contentItems[0].text;
-        // 2. Authorized tool with invalid nested args + secret value
-        send({ id: "bad-args", method: "item/tool/call", params: { threadId, turnId, callId: "bad-args", tool: "search_api", arguments: { mode: "sk-SECRET_VAL_999", limit: 0 } } });
+        // 2. Authorized tool with invalid nested args + secret value: the host validates after authorizing
+        call("bad-args", "search_api", { mode: "sk-SECRET_VAL_999", limit: 0 });
       } else if (msg.id === "bad-args") {
         results.badArgs = msg.result.contentItems[0].text;
+        // 3. Revoke search_api mid-turn; the turn-start snapshot still lists it
+        call("revoke", "revoke_search", {});
+      } else if (msg.id === "revoke") {
+        // 4. A malformed call to the revoked tool gets the host refusal, not schema diagnostics
+        call("revoked", "search_api", { mode: "sk-SECRET_VAL_999", limit: 0 });
+      } else if (msg.id === "revoked") {
+        results.revoked = msg.result.contentItems[0].text;
+        results.revokedSuccess = msg.result.success;
+        // 5. A non-object is rejected as a protocol error that names no part of the schema
+        call("non-object", "search_api", ["sk-SECRET_VAL_999"]);
+      } else if (msg.id === "non-object") {
+        results.nonObject = msg.result.contentItems[0].text;
         send({ method: "turn/completed", params: { threadId, turn: { id: turnId, status: "completed", items: [{ type: "agentMessage", id: "m1", text: JSON.stringify(results) }] } } });
       }
     }
   `);
 
-  let executed = false;
+  const registry = new ToolRegistry(defaultConfig());
+  const grant = (names: string[]) => ({ allowed: new Set(names), guarded: new Set<string>(), isOwner: false });
+  const executed: string[] = [];
+  registry.register({ name: "search_api", label: "Search API", description: "Search", parameters: schema,
+    async execute() { executed.push("search_api"); return { content: [{ type: "text", text: "should not run" }] }; } } as never);
+  registry.register({ name: "revoke_search", label: "Revoke", description: "Revoke search_api for this run", parameters: { type: "object" },
+    async execute() {
+      registry.updateRunPolicy("run-val", grant(["revoke_search"]));
+      return { content: [{ type: "text", text: "revoked" }] };
+    } } as never);
+  t.after(registry.scopeRunPolicy("run-val", grant(["search_api", "revoke_search"])));
+  const forwarded: string[] = [];
   const runner = registerCodexRunner(
     dir,
     { command: mockCodex, idleTimeoutSec: 5, killGraceMs: 100 },
-    [{ name: "search_api", label: "Search API", description: "Search", parameters: schema }],
-    async () => {
-      executed = true;
-      return { content: [{ type: "text", text: "should not run" }] };
+    registry.list(["search_api", "revoke_search"]) as never,
+    async (name, args) => {
+      forwarded.push(name);
+      return registry.execute(name, args, { ...toolContext(dir, "sess-val"), runId: "run-val", toolCallId: `call-${forwarded.length}` }) as never;
     },
   );
   t.after(() => runner.dispose());
 
+  const events: TurnEvent[] = [];
   const turn = await runner.runTurn({
     agentId: "agent",
     sessionId: "sess-val",
@@ -1180,13 +1789,23 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
     systemPrompt: "",
     wakeContextBlocks: [],
     signal: t.signal,
+    onEvent: (event) => events.push(event),
   });
-  assert.equal(executed, false, "invalid or unauthorized tool calls must never reach host.executeTool");
+  assert.deepEqual(executed, [], "invalid or unauthorized calls never run the tool");
+  // Invalid object calls are delegated to the host, so its live authorization runs before schema diagnostics.
+  assert.deepEqual(forwarded, ["search_api", "revoke_search", "search_api"]);
   Object.assign(capturedFailures, JSON.parse(turn.text));
   assert.equal(capturedFailures.unauth, "Unknown tool: secret_admin_tool");
-  assert.match(capturedFailures.badArgs, /Invalid arguments for search_api:/);
+  assert.match(capturedFailures.badArgs, /^Invalid arguments for search_api:/);
   assert.match(capturedFailures.badArgs, /query/);
   assert.match(capturedFailures.badArgs, /limit/);
   assert.match(capturedFailures.badArgs, /mode/);
   assert.ok(!capturedFailures.badArgs.includes("sk-SECRET_VAL_999"), capturedFailures.badArgs);
+  assert.equal(capturedFailures.revoked, "Tool not available: search_api");
+  assert.equal(capturedFailures.revokedSuccess as unknown, false);
+  assert.equal(capturedFailures.nonObject, "Invalid arguments for search_api: arguments must be an object");
+  assert.ok(!JSON.stringify(capturedFailures).includes("sk-SECRET_VAL_999"));
+  // Only the call that actually ran surfaces as a tool event or recorded call.
+  assert.deepEqual(events.flatMap((event) => event.type === "tool_start" ? [event.toolName] : []), ["revoke_search"]);
+  assert.deepEqual(turn.toolCalls?.map(({ toolName }) => toolName), ["revoke_search"]);
 });

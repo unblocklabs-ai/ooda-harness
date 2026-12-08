@@ -216,15 +216,56 @@ test("transcript-reader tail walk is O(limit) with exact parity across 5,000 row
   const visited = Number((sql.prepare(`${tailSql.slice(0, finalSelect)} SELECT COUNT(*) AS n FROM branch`).get(params) as { n: number }).n);
   // 20 visible rows plus the hidden/synthetic rows between them, not the 5,000-row branch.
   assert.ok(visited >= 20 && visited < 100, `bounded tail walk visited ${visited} rows`);
+});
 
-  // Generous sanity bound only: a regression to a full walk is caught above, not by wall-clock.
-  const iterations = 20;
-  const tTailStart = performance.now();
-  for (let i = 0; i < iterations; i++) {
-    reader.readActiveBranch(sessionId, { tail: true, limit: 20, forContext: true });
-  }
-  const tailAvgMs = (performance.now() - tTailStart) / iterations;
-  assert.ok(tailAvgMs < 250, `bounded tail read averaged ${tailAvgMs.toFixed(3)}ms`);
+test("a delayed finishTurn replay of an already-committed run never rewinds the native leaf or clears a newer backend handle", (t) => {
+  const { db, reader } = storeFixture(t);
+  const sessionKey = "pi-replay";
+  const header = { type: "session", id: "native" };
+  const turn = (runId: string, eventKey: string, prompt: string, leaf: string, parent: string | null) => {
+    const accepted = db.commitIngress({ eventKey, sessionKey, prompt, principal: { ...principal, messageId: eventKey }, occurredAt: 100 });
+    assert.equal(db.claimIngressDispatch(accepted.eventId!, runId), true);
+    const session = db.getSessionById(accepted.sessionId)!;
+    // Each turn resumes the handle the previous turn stored, so B's commit keeps (and advances) it.
+    const stored = db.getBackendHandle(accepted.sessionId, "pi");
+    const req: TurnCommitRequest = {
+      agentId: "test-agent", sessionId: accepted.sessionId, conversationId: accepted.conversationId, sessionKey, runId,
+      lane: "user", contextStrategy: "append", prompt, principal, systemPrompt: "", wakeContextBlocks: [],
+      ...(stored && { nativeHandleId: stored.nativeHandleId, coveredThroughSeq: stored.coveredThroughSeq }),
+      commitContext: { rewriteGeneration: session.rewriteGeneration, ingressEventId: accepted.eventId!,
+        branchLeafEventId: accepted.eventId!, representedEventIds: [] },
+    };
+    const result: RunnerTurnResult = { runId, sessionId: accepted.sessionId, runner: "pi", model: "m", text: `${prompt} reply`,
+      durationMs: 0, nativeHandleId: `handle-${runId}` };
+    const delta = { header, entries: [{ id: leaf, ...(parent && { parentId: parent }) } as { id: string }], activeLeafId: leaf,
+      rewriteGeneration: session.rewriteGeneration,
+      events: [{ kind: "assistant" as const, role: "assistant" as const, idempotencyKey: `pi:${runId}:${leaf}`, payload: { text: `${prompt} reply` } }] };
+    return { finish: () => db.finishTurn(req, result, delta), sessionId: accepted.sessionId };
+  };
+  const a = turn("run-a", "msg-a", "First", "leaf-a", null);
+  a.finish();
+  const b = turn("run-b", "msg-b", "Second", "leaf-b", "leaf-a");
+  b.finish();
+  const { sessionId } = a;
+  const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+  t.after(() => sql.close());
+  const snapshot = () => ({
+    leaf: db.loadPiSession(sessionId)?.activeLeafId,
+    handle: db.getBackendHandle(sessionId, "pi")?.nativeHandleId,
+    events: Number((sql.prepare("SELECT COUNT(*) AS n FROM events WHERE session_id = ?").get(sessionId) as { n: number }).n),
+    activeLeafEvent: db.getSessionById(sessionId)?.activeLeafEventId,
+  });
+  const committed = snapshot();
+  assert.deepEqual({ leaf: committed.leaf, handle: committed.handle, events: committed.events }, { leaf: "leaf-b", handle: "handle-run-b", events: 4 });
+
+  // The delayed replay of A returns cleanly and changes nothing.
+  a.finish();
+  assert.deepEqual(snapshot(), committed);
+  assert.deepEqual(reader.readActiveBranch(sessionId)!.events.map(({ kind, payload }) => `${kind}:${String(payload.text)}`),
+    ["user:First", "assistant:First reply", "user:Second", "assistant:Second reply"]);
+  // A replay of the latest run is equally a no-op.
+  b.finish();
+  assert.deepEqual(snapshot(), committed);
 });
 
 function deferred<T = void>() {
@@ -779,15 +820,26 @@ test("incremental Pi journaling skips redundant header serialization and full ev
   );
   assert.equal(db.getBackendHandle(sessionId, "pi"), null, "Unseen ingress must clear backend handle");
 
-  // Branch rewriteGeneration fence: rewinding leaf rejects stale journalPiStep & finishTurn
+  // Branch rewriteGeneration fence: rewinding leaf rejects stale journalPiStep & finishTurn of an in-flight run
+  assert.equal(db.claimIngressDispatch(queued.eventId!, "run-stale"), true);
+  const staleReq: TurnCommitRequest = { ...req, runId: "run-stale", commitContext: { ...req.commitContext!, ingressEventId: queued.eventId! } };
   db.setActiveLeaf(sessionId, ingressEventId);
-  assert.throws(() => db.journalPiStep(req, "0", {
+  assert.throws(() => db.journalPiStep(staleReq, "0", {
     header: trackedHeader,
     entries: [{ id: "stale-entry" }],
   }), /branch changed/);
   assert.throws(() => db.finishTurn(
+    staleReq,
+    { runId: "run-stale", sessionId, runner: "pi", model: "m", text: "stale", durationMs: 0, nativeHandleId: sessionId },
+    { header: trackedHeader, entries: [{ id: "stale-final" }], activeLeafId: "stale-final", rewriteGeneration: "0" },
+  ), /branch changed/);
+  // A delayed replay of the already-committed run-1 is a clean no-op, not a rewind.
+  const leafBefore = db.loadPiSession(sessionId)?.activeLeafId;
+  db.finishTurn(
     req,
     { runId: "run-1", sessionId, runner: "pi", model: "m", text: "stale", durationMs: 0, nativeHandleId: sessionId },
     { header: trackedHeader, entries: [{ id: "stale-final" }], activeLeafId: "stale-final", rewriteGeneration: "0" },
-  ), /branch changed/);
+  );
+  assert.equal(db.loadPiSession(sessionId)?.activeLeafId, leafBefore);
+  assert.ok(!(db.loadPiSession(sessionId)!.entries as Array<{ id: string }>).some(({ id }) => id === "stale-final"));
 });

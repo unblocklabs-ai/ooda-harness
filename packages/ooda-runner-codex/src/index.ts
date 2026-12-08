@@ -288,6 +288,11 @@ function formatValidationIssue(
   }
 }
 
+/**
+ * Field-path diagnostics for `raw` against `schema` that never echo input values or keys. The runner
+ * itself uses it only for non-object arguments; invalid objects are left to the host, which authorizes
+ * the call before validating.
+ */
 export function formatInvalidToolArguments(
   name: string,
   schema: OodaToolDescriptor["parameters"],
@@ -694,12 +699,17 @@ class CodexCliRunner implements OodaRunner {
         return toolFailure(`Unknown tool: ${wireName}`);
       }
       const { name } = tool;
-      // Reject malformed RPC input before emitting a tool event or invoking the host (strictly after authorization).
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw) || !Check(tool.parameters, raw)) {
+      // A non-object is a protocol error that names no part of the schema.
+      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
         refreshIdleWatchdog();
         return toolFailure(formatInvalidToolArguments(name, tool.parameters, raw));
       }
       const args = object(raw);
+      // `registry` is a turn-start snapshot, and the run's grant can narrow mid-turn. Schema diagnostics
+      // disclose the tool's schema, so they never come from the snapshot: an invalid call goes to the
+      // host, which authorizes the run first (live policy, deny list, job scope) and only then validates.
+      // Its refusal or redacted diagnostics become the call's failure, with no tool event.
+      const invalid = !Check(tool.parameters, args);
       const time = Date.now();
       let isError: boolean;
       let resultText: string;
@@ -707,7 +717,7 @@ class CodexCliRunner implements OodaRunner {
       activeHostTools++;
       refreshIdleWatchdog();
       try {
-        req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
+        if (!invalid) req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
         toolSignal.throwIfAborted();
         const output = await this.host.executeTool(name, args, { runId: req.runId, toolCallId: callId, signal: toolSignal });
         isError = output.isError ?? false;
@@ -723,6 +733,9 @@ class CodexCliRunner implements OodaRunner {
         activeHostTools--;
         refreshIdleWatchdog();
       }
+      if (invalid && isError) return toolFailure(resultText || `Invalid arguments for ${name}`);
+      // The host's live schema accepted what the snapshot rejected, and the tool ran: record it as usual.
+      if (invalid) req.onEvent?.({ type: "tool_start", toolCallId: callId, toolName: name, args });
       const durationMs = Date.now() - time;
       tracker.toolCalls.push({ toolCallId: callId, toolName: name, args, resultText, isError, durationMs });
       req.onEvent?.({ type: "tool_end", toolCallId: callId, toolName: name, isError, durationMs, summary: resultText });

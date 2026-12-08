@@ -106,14 +106,16 @@ export function isProviderProgress(data: unknown): boolean {
 }
 
 /**
- * Identifies who may see a persisted wake context: the audience and the tool grant it was
- * retrieved under. A different principal, or a narrower grant, never replays it.
+ * Identifies who may see a persisted wake context: the audience (including group membership,
+ * sender verification, and person identity) and the tool grant it was retrieved under. A different principal, or a narrower grant, never replays it.
  */
 export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[]): string {
-  const { medium, accountId, workspaceId, userId, chatType, trustTier } = principal;
+  const { medium, accountId, workspaceId, userId, chatType, trustTier, senderVerified, personId } = principal;
   const grant = allowedToolNames ? [...new Set(allowedToolNames)].sort() : null;
+  // Contributors gate on group membership, sender verification, and person identity too.
+  const groups = [...new Set(principal.groups ?? [])].sort();
   return createHash("sha256").update(JSON.stringify([medium, accountId ?? null, workspaceId ?? null, userId ?? null, chatType,
-    trustTier ?? null, grant])).digest("hex");
+    trustTier ?? null, grant, groups, senderVerified ?? null, personId ?? null])).digest("hex");
 }
 
 function isWakeContext(message: AgentMessage): boolean {
@@ -483,8 +485,9 @@ export class PiRunner implements OodaRunner {
           }
         });
         // Argument validation fails before tool_result hooks run, and argumentsError lives on the assistant
-        // message itself. Bound both before Pi persists the message or sends it to the model again.
-        if (maxToolErrorChars > 0) pi.on("message_end", ({ message }) => {
+        // message itself. Bound both (and always strip Pi's raw received-arguments dump, even when
+        // unbounded) before Pi persists the message or sends it to the model again.
+        pi.on("message_end", ({ message }) => {
           const bounded = collapseToolErrors(message, maxToolErrorChars);
           if (bounded) return { message: bounded };
         });

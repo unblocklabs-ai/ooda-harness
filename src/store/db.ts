@@ -777,6 +777,11 @@ export class StateDb {
     if (req.sessionId !== result.sessionId || req.runId !== result.runId) throw new Error("Runner result does not match turn");
     this.write((committed, onCommit) => {
       const { commitContext } = req;
+      // The first commit of a run settles the ingress it claimed, so a settled claim means this is a
+      // delayed replay. By now a newer turn may own the native leaf and backend handle; re-applying would
+      // rewind the leaf to this run's and clear or overwrite the newer handle. Everything was committed.
+      if (commitContext && this.db.prepare(`SELECT 1 FROM ingress_dispatches
+          WHERE event_id = ? AND run_id = ? AND status IN ('settled', 'interrupted')`).get(commitContext.ingressEventId, req.runId)) return;
       this.assertTurnBranch(req.sessionId, commitContext?.rewriteGeneration ?? pi?.rewriteGeneration);
       const aborted = result.aborted || req.signal?.aborted;
       if (pi) {

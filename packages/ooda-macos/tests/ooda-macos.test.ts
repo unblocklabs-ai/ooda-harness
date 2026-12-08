@@ -595,7 +595,7 @@ describe("Simple Computer Use v2 tools", () => {
     }
   });
 
-  it("macos_act verifies windows in capture order and requires active evidence from incomplete inventories", async (t) => {
+  it("macos_act requires a complete inventory and unambiguous window focus", async (t) => {
     const { driver, byName, lease } = setup();
     t.after(() => lease.dispose());
     const ctx = makeCtx();
@@ -603,19 +603,23 @@ describe("Simple Computer Use v2 tools", () => {
     const bounds = driver.nextFrame.logicalBounds!;
     const target = { window_id: 500, is_on_screen: true, bounds };
     const decoy = { ...target, window_id: 501 };
+    const complete = { inventory_completeness: "complete" };
     const cases = [
       { name: "key wins over frontmost", windows: [{ ...decoy, is_frontmost: true }, { ...target, is_key: true }] },
       { name: "frontmost wins without a key window", windows: [decoy, { ...target, is_frontmost: true }] },
-      { name: "exact onscreen ID without active flags", windows: [decoy, target], inventory: { inventory_completeness: "complete" } },
+      { name: "one onscreen window without active flags", windows: [target], inventory: complete },
+      { name: "offscreen window does not make focus ambiguous", windows: [{ ...decoy, is_on_screen: false }, target], inventory: complete },
+      { name: "two onscreen windows without active flags", windows: [decoy, target], inventory: complete, code: "WINDOW_CHANGED" },
       { name: "same-app key decoy", windows: [target, { ...decoy, is_key: true }], code: "WINDOW_CHANGED" },
       { name: "same-app frontmost decoy", windows: [target, { ...decoy, is_frontmost: true }], code: "WINDOW_CHANGED" },
       { name: "ambiguous key windows", windows: [{ ...target, is_key: true }, { ...decoy, is_key: true }], code: "WINDOW_CHANGED" },
       { name: "exact ID moved", windows: [{ ...target, bounds: { ...bounds, x: bounds.x + 10 } }], code: "WINDOW_MOVED" },
-      { name: "partial inventory without an active window", windows: [target], inventory: { inventory_completeness: "partial" }, code: "WINDOW_CHANGED", hint: true },
-      { name: "partial inventory with the unique key window", windows: [{ ...target, is_key: true }], inventory: { inventory_completeness: "partial" } },
-      { name: "legacy incomplete discovery", windows: [target], inventory: { discovery: { isComplete: false } }, code: "WINDOW_CHANGED", hint: true },
+      { name: "partial inventory without an active window", windows: [target], inventory: { inventory_completeness: "partial" }, code: "WINDOW_UNVERIFIABLE" },
+      { name: "partial inventory with the unique key window", windows: [{ ...target, is_key: true }], inventory: { inventory_completeness: "partial" }, code: "WINDOW_UNVERIFIABLE" },
+      { name: "incomplete inventory with the unique frontmost window", windows: [{ ...target, is_frontmost: true }], inventory: { isComplete: false }, code: "WINDOW_UNVERIFIABLE" },
+      { name: "legacy incomplete discovery", windows: [target], inventory: { discovery: { isComplete: false } }, code: "WINDOW_UNVERIFIABLE" },
     ];
-    for (const { name, windows, inventory, code, hint } of cases) {
+    for (const { name, windows, inventory, code } of cases) {
       await t.test(name, async () => {
         driver.windowsByApp.set("Microsoft Excel", { windows, ...inventory });
         driver.calls = [];
@@ -626,8 +630,10 @@ describe("Simple Computer Use v2 tools", () => {
         assert.equal(payload.stopReason, code);
         assert.equal(payload.ok, code === undefined);
         assert.equal(driver.calls.filter((c) => c.method === "clickGlobal").length, code ? 0 : 1);
-        if (code) assert.equal(payload.steps[0].detail.dispatched, false);
-        if (hint) assert.match(payload.message, /recapture or use mode: 'screen'/i);
+        if (code) {
+          assert.equal(payload.steps[0].detail.dispatched, false);
+          assert.match(payload.message, /recapture or use mode: 'screen'/i);
+        }
       });
     }
   });
@@ -1095,7 +1101,11 @@ setInterval(() => {}, 1000);
       abort.abort(new Error("test stopped first session"));
       await next;
       pid = undefined;
-      assert.match(parseToolPayload(await running).payload.error, /test stopped first session/);
+      const { payload } = parseToolPayload(await running);
+      assert.match(payload.error, /test stopped first session/);
+      assert.equal(payload.actions, 1);
+      assert.equal(payload.retrySafe, false);
+      assert.equal(payload.mutationDispatched, true);
     } finally {
       abort.abort();
       if (pid) {
@@ -1201,6 +1211,28 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.deepEqual(driver.calls.filter((c) => c.method === "pressKeys" || c.method === "clickGlobal"), [
       { method: "pressKeys", args: { keys: ["Return"], opts: undefined } },
     ]);
+  });
+
+  it("macos_exec is not safe to retry after Enter opens a protected prompt", async (t) => {
+    const { driver, lease, tool } = setupExec({ vnc: resolveVncConfig({ enabled: true }) });
+    t.after(() => lease.dispose());
+    const press = driver.pressKeys.bind(driver);
+    driver.pressKeys = async (keys, opts) => {
+      const result = await press(keys, opts);
+      driver.appsData = { apps: [{ name: "SecurityAgent", pid: 999, is_active: true }] };
+      return result;
+    };
+    const result = await tool.execute({ code: `await key("Return"); await type("blocked");` }, makeCtx());
+    const { payload } = parseToolPayload(result);
+    assert.equal(result.isError, true);
+    assert.equal(payload.actions, 1);
+    assert.equal(payload.code, "PROTECTED_AUTH");
+    assert.deepEqual(driver.calls.filter((c) => c.method === "pressKeys" || c.method === "typeText"), [
+      { method: "pressKeys", args: { keys: ["Return"], opts: undefined } },
+    ]);
+    assert.equal(payload.dispatched, false);
+    assert.equal(payload.retrySafe, false);
+    assert.equal(payload.mutationDispatched, true);
   });
 
   it("macos_exec refuses stale geometry for pointer actions and clicks correctly after recapture", async (t) => {
