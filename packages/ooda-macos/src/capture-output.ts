@@ -6,6 +6,10 @@ import path from "node:path";
 
 const invalidPath = () => new Error("Capture path must be a workspace-relative file without '..' or symlink escapes");
 
+export function isCapturePublicationError(error: unknown): boolean {
+  return error instanceof Error && /workspace-relative|Could not publish macOS capture/i.test(error.message);
+}
+
 export async function workspaceOutput(workspace: string, requested: string) {
   const parts = requested.split(path.sep).filter((part) => part && part !== ".");
   if (path.isAbsolute(requested) || !parts.length || parts.includes("..")) throw invalidPath();

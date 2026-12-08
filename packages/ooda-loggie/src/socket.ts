@@ -1,7 +1,7 @@
 import { setTimeout as delay } from "node:timers/promises";
 import WebSocket from "ws";
 import type { OodaLogger } from "@unblocklabs/ooda-sdk";
-import type { LoggieClient } from "./auth.ts";
+import { requireOk, type LoggieClient } from "./auth.ts";
 import type { LoggieConfig } from "./config.ts";
 import { advanceCursor, importOpenClawCursor, loadCursor, numericCursor } from "./cursor-store.ts";
 import { record, string } from "./state.ts";
@@ -42,11 +42,10 @@ function parseEvent(message: Record<string, unknown>): LoggieEvent | undefined {
 }
 
 async function latestCursor(client: LoggieClient, signal: AbortSignal): Promise<string> {
-  const response = await client.request("/api/events?cursor=latest", { signal });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error("Loggie latest cursor request failed");
-  }
+  const response = await requireOk(
+    await client.request("/api/events?cursor=latest", { signal }),
+    () => new Error("Loggie latest cursor request failed"),
+  );
   const checkpoint = record(await client.json(response));
   const cursor = numericCursor(checkpoint?.cursor);
   if (cursor === undefined) throw new Error("Invalid Loggie latest cursor response");

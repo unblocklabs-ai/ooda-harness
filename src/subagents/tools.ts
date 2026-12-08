@@ -5,10 +5,10 @@ import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
 import { orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
+import { orchestratorTools } from "./tool-names.ts";
 
 const names = {
-  spawn: "spawn_orchestrator", status: "orchestrator_status", message: "message_orchestrator",
-  terminate: "terminate_orchestrator", resolve: "resolve_orchestrator", progress: "report_progress",
+  ...orchestratorTools, progress: "report_progress",
   worker: "sessions_spawn", subagents: "subagents", sessions: "sessions_list", history: "sessions_history",
   send: "sessions_send", search: "sessions_search", sessionStatus: "session_status",
 } as const;

@@ -1,8 +1,16 @@
-import { workspaceOutput } from "./capture-output.ts";
+import { isCapturePublicationError, workspaceOutput } from "./capture-output.ts";
 import type { MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
 import { isProtectedOwner, parseRunningApps } from "./desktop.ts";
-import type { CaptureFrame, CapturedScreen, CaptureOptions, FrameStore, MacDriver, Transport, UiReadout } from "./driver.ts";
+import type { DesktopLease } from "./desktop-lease.ts";
+import { effectiveCaptureMode, type CaptureFrame, type CapturedScreen, type CaptureOptions, type FrameStore, type MacDriver, type Transport, type UiReadout } from "./driver.ts";
+
+export interface MacosToolDeps {
+  driver: MacDriver;
+  config: MacosConfig;
+  getFrames: (sessionId: string) => FrameStore;
+  getLease: () => DesktopLease;
+}
 
 export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (!app) return;
@@ -66,11 +74,10 @@ export function pasteTypesOverVnc(config: MacosConfig, via: Transport | undefine
 /** Paste text over the resolved transport; `typeOverVnc` (see pasteTypesOverVnc) selects KeyEvent typing over VNC. */
 export function pasteWithTransport(
   driver: MacDriver,
-  config: MacosConfig,
   text: string,
   via: Transport | undefined,
-  signal?: AbortSignal,
-  typeOverVnc = via === "vnc" && config.vnc.pasteViaType,
+  signal: AbortSignal | undefined,
+  typeOverVnc: boolean,
 ): Promise<unknown> {
   if (via === "vnc" && typeOverVnc) return driver.typeText(text, signal, { via });
   if (via === "vnc") return driver.pasteText(text, signal, { via, typeOverVnc: false });
@@ -82,15 +89,15 @@ export async function runFileDialog(
   config: MacosConfig,
   targetPath: string,
   submit: boolean,
-  signal?: AbortSignal,
-  via?: Transport,
-  typeOverVnc?: boolean,
+  signal: AbortSignal | undefined,
+  via: Transport | undefined,
+  typeOverVnc: boolean,
 ): Promise<{ path: string; submit: boolean }> {
   const d = config.fileDialogDelaysMs;
   const keyOpts = via && via !== "auto" ? { via } : undefined;
   await driver.pressKeys(["cmd+shift+g"], keyOpts, signal);
   if (d.open > 0) await sleep(d.open, signal);
-  await pasteWithTransport(driver, config, targetPath, via, signal, typeOverVnc);
+  await pasteWithTransport(driver, targetPath, via, signal, typeOverVnc);
   if (d.afterPaste > 0) await sleep(d.afterPaste, signal);
   await driver.pressKeys(["Return"], keyOpts, signal);
   if (submit) {
@@ -162,10 +169,8 @@ export async function captureAndRecord(
     }, signal);
   } catch (err) {
     if (signal?.aborted) throw err;
-    if (err instanceof Error && /workspace-relative|Could not publish macOS capture/i.test(err.message)) throw err;
-    const effMode = opts.region
-      ? "region"
-      : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : config.defaultCaptureMode);
+    if (isCapturePublicationError(err)) throw err;
+    const effMode = effectiveCaptureMode(opts, config);
     if (effMode === "frontmost" && !opts.app && opts.windowId === undefined && opts.pid === undefined) {
       captured = await driver.captureFrame({ mode: "screen", output, ...viaOpt(opts.via) }, signal);
     } else {

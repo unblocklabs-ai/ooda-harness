@@ -1,28 +1,19 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Check } from "typebox/value";
+import { isRecord } from "@unblocklabs/ooda-sdk";
 import type { OodaHostContext, OodaToolDescriptor } from "@unblocklabs/ooda-sdk";
+import { toolResultText, wireToolNames } from "@unblocklabs/ooda-sdk/runner";
 
 export const HARNESS_MCP_NAME = "ooda";
 
 /** Snapshot tools with names usable by model APIs, including when a CLI resumes saved tool definitions. */
 export function wireTools(tools: OodaToolDescriptor[]): Map<string, OodaToolDescriptor> {
-  const prefix = "ooda_tool_";
-  const exposed = new Map<string, OodaToolDescriptor>();
-  for (const tool of tools) {
-    if (/^[A-Za-z0-9_-]{1,64}$/.test(tool.name) && !tool.name.startsWith(prefix)) {
-      exposed.set(tool.name, tool);
-    } else {
-      const hash = createHash("sha256").update(tool.name).digest("hex").slice(0, 24);
-      const stem = tool.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 29);
-      exposed.set(`${prefix}${stem}_${hash}`, tool);
-    }
-  }
-  return exposed;
+  return wireToolNames(tools, { reservePrefix: true });
 }
 
 export interface McpBridge {
@@ -37,10 +28,6 @@ type TurnTools =
   | { phase: "accepting"; calls: Set<Promise<void>> }
   | { phase: "draining"; calls: Set<Promise<void>>; done: Promise<void> }
   | { phase: "closed" };
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 const versions = ["2025-11-25", "2025-06-18", "2025-03-26"];
 
@@ -93,13 +80,13 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
     } catch {
       return error(-32700, "Parse error");
     }
-    if (!isObject(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+    if (!isRecord(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
       return error(-32600, "Invalid Request");
     }
     if (message.id === undefined) return send(202);
     if (typeof message.id !== "string" && typeof message.id !== "number") return error(-32600, "Invalid request ID");
     id = message.id;
-    const params = isObject(message.params) ? message.params : {};
+    const params = isRecord(message.params) ? message.params : {};
     switch (message.method) {
       case "initialize":
         return result({
@@ -118,7 +105,7 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
         const args = params.arguments ?? {};
         const tool = typeof params.name === "string" ? registry.get(params.name) : undefined;
         if (!tool) return error(-32602, "Unknown tool");
-        if (!isObject(args)) return error(-32602, "Invalid tool arguments: / must be object");
+        if (!isRecord(args)) return error(-32602, "Invalid tool arguments: / must be object");
         // The listed tools are a turn-start snapshot, and the run's grant can narrow mid-turn. Schema
         // diagnostics disclose the tool's schema, so the bridge never produces them from the snapshot:
         // an invalid call goes to the host, which authorizes the run first (live policy, deny list, job
@@ -131,7 +118,7 @@ export async function startMcpBridge(registry: Map<string, OodaToolDescriptor>,
             // MCP does not carry the provider's tool-use ID; the RPC ID identifies this bridge call.
             const { content, isError } = await execute(tool.name, args, { runId, toolCallId: String(id), signal: abort.signal });
             if (invalid && isError) {
-              const text = content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+              const text = toolResultText(content);
               return error(-32602, text || "Invalid tool arguments");
             }
             result({ content, isError: isError ?? false });

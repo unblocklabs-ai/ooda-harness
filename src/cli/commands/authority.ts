@@ -4,6 +4,7 @@ import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, readCronJobs } from "../../cron/read.ts";
 import { principalFromHandle } from "../../identities.ts";
 import { profileDirectTools } from "../../subagents/manager.ts";
+import { orchestratorLifecycleTools, orchestratorTools } from "../../subagents/tool-names.ts";
 import { hostReachTools, ToolPolicyResolver } from "../../tool-policy.ts";
 import { loadCliConfig } from "../authored.ts";
 import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
@@ -34,7 +35,6 @@ export function identity(args: string[], { configPath }: CommandContext): void {
 }
 
 type Access = "direct" | "codemode" | "guarded" | "denied";
-const orchestratorLifecycle = new Set(["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]);
 
 export async function tools(args: string[], { configPath, json }: CommandContext): Promise<void> {
   const string = { type: "string" } as const;
@@ -61,12 +61,12 @@ export async function tools(args: string[], { configPath, json }: CommandContext
   const runner = cron?.runner ?? profile?.runner ?? (profileName ? config.subagents.defaultBackend : undefined) ?? config.runtime.backend;
   const direct = new Set(profileDirectTools(profile, (tool) => effective.allowed.has(tool)) ?? config.runtime.codemode.directTools);
   if (profileName && config.subagents.enabled && effective.allowed.has("subagents")) direct.add("subagents");
-  if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycle) direct.add(name);
+  if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycleTools) direct.add(name);
   const rows = catalog.tools.toSorted((a, b) => a.name.localeCompare(b.name)).map(({ name: tool, pluginId, mcpServer }) => {
     const source = mcpServer ? `mcp:${mcpServer}` : pluginId;
-    const lifecycleDenied = orchestratorLifecycle.has(tool) && (!config.subagents.enabled ||
-      (profileName !== undefined && (profileName !== "orchestrator" || tool === "resolve_orchestrator")) ||
-      (!values.handle && !values.person && !profileName && tool === "spawn_orchestrator"));
+    const lifecycleDenied = orchestratorLifecycleTools.has(tool) && (!config.subagents.enabled ||
+      (profileName !== undefined && (profileName !== "orchestrator" || tool === orchestratorTools.resolve)) ||
+      (!values.handle && !values.person && !profileName && tool === orchestratorTools.spawn));
     const access: Access = !effective.allowed.has(tool) || lifecycleDenied ? "denied"
       : effective.guarded.has(tool) ? "guarded" : runner === "pi" && mode === "only" && !direct.has(tool) ? "codemode" : "direct";
     const policy = effective.policyName ?? "full";

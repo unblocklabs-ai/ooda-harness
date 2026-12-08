@@ -74,32 +74,20 @@ export interface FileToolsOptions {
   readFileMaxImageBytes?: number;
 }
 
+const imageSignatures = [
+  ["image/png", [[0, "89504e470d0a1a0a"]]],
+  ["image/jpeg", [[0, "ffd8ff"]]],
+  ["image/webp", [[0, "52494646"], [8, "57454250"]]], // RIFF....WEBP
+  ["image/gif", [[0, "474946383761"]]], // GIF87a
+  ["image/gif", [[0, "474946383961"]]], // GIF89a
+] as const;
+const imageMagic = imageSignatures.map(([mime, parts]) => ({
+  mime, parts: parts.map(([offset, hex]) => ({ offset, bytes: Buffer.from(hex, "hex") })),
+}));
+
 function detectImageMimeType(header: Buffer): string | undefined {
-  if (
-    header.length >= 8
-    && header[0] === 0x89 && header[1] === 0x50 && header[2] === 0x4e && header[3] === 0x47
-    && header[4] === 0x0d && header[5] === 0x0a && header[6] === 0x1a && header[7] === 0x0a
-  ) {
-    return "image/png";
-  }
-  if (header.length >= 3 && header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff) {
-    return "image/jpeg";
-  }
-  if (
-    header.length >= 12
-    && header[0] === 0x52 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x46
-    && header[8] === 0x57 && header[9] === 0x45 && header[10] === 0x42 && header[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  if (
-    header.length >= 6
-    && header[0] === 0x47 && header[1] === 0x49 && header[2] === 0x46 && header[3] === 0x38
-    && (header[4] === 0x37 || header[4] === 0x39) && header[5] === 0x61
-  ) {
-    return "image/gif";
-  }
-  return undefined;
+  return imageMagic.find(({ parts }) => parts.every(({ offset, bytes }) =>
+    header.subarray(offset, offset + bytes.length).equals(bytes)))?.mime;
 }
 
 function splitLines(content: string): string[] {
@@ -301,227 +289,89 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
           let truncated = false;
           let doneCollecting = false;
 
-          const appendText = (str: string, lineForEnd: number | undefined): boolean => {
+          const appendText = (str: string, line?: number): boolean => {
             if (!str) {
-              if (lineForEnd !== undefined) lastIncludedLine = lineForEnd;
+              if (line !== undefined) lastIncludedLine = line;
               return true;
             }
-            if (maxChars === 0) {
-              collected.push(str);
-              collectedLen += str.length;
-              if (lineForEnd !== undefined) lastIncludedLine = lineForEnd;
-              return true;
+            const remaining = maxChars === 0 ? Infinity : maxChars - collectedLen;
+            if (remaining > 0) {
+              const included = str.length <= remaining ? str : str.slice(0, remaining);
+              collected.push(included);
+              collectedLen += included.length;
+              if (line !== undefined) lastIncludedLine = line;
             }
-            const remaining = maxChars - collectedLen;
-            if (remaining <= 0) {
-              truncated = true;
-              doneCollecting = true;
-              return false;
-            }
-            if (str.length <= remaining) {
-              collected.push(str);
-              collectedLen += str.length;
-              if (lineForEnd !== undefined) lastIncludedLine = lineForEnd;
-              return true;
-            }
-            collected.push(str.slice(0, remaining));
-            collectedLen += remaining;
-            if (lineForEnd !== undefined) lastIncludedLine = lineForEnd;
-            truncated = true;
-            doneCollecting = true;
+            if (str.length <= remaining) return true;
+            truncated = doneCollecting = true;
             return false;
           };
 
+          const inRange = () => currentLine >= targetStart && currentLine <= targetEnd;
           const finishLineEnding = (ending: string): void => {
-            if (!doneCollecting && currentLine >= targetStart && currentLine <= targetEnd) {
-              if (hasRange) {
-                pendingSeparator = ending;
-              } else {
-                appendText(ending, currentLine);
-              }
+            if (!doneCollecting && inRange()) {
+              if (hasRange) pendingSeparator = ending;
+              else appendText(ending, currentLine);
             }
             currentLine++;
             atLineStart = true;
-            if (currentLine > targetEnd) {
-              doneCollecting = true;
-            }
+            if (currentLine > targetEnd) doneCollecting = true;
           };
 
           const consumeText = (text: string, isFinal: boolean): void => {
             let pos = 0;
             if (pendingCr) {
               pendingCr = false;
-              if (pos < text.length && text.charCodeAt(pos) === 0x0a) {
-                pos++;
-                finishLineEnding("\r\n");
-              } else {
-                finishLineEnding("\r");
-              }
+              pos = text.charCodeAt(0) === 0x0a ? 1 : 0;
+              finishLineEnding(pos ? "\r\n" : "\r");
             }
-
+            const endings = /\r\n?|\n/g;
+            endings.lastIndex = pos;
             while (pos < text.length) {
-              if (doneCollecting) {
-                for (let i = pos; i < text.length; i++) {
-                  const code = text.charCodeAt(i);
-                  if (code === 0x0d) {
-                    if (i + 1 < text.length) {
-                      atLineStart = true;
-                      currentLine++;
-                      if (text.charCodeAt(i + 1) === 0x0a) i++;
-                    } else if (isFinal) {
-                      atLineStart = true;
-                      currentLine++;
-                    } else {
-                      pendingCr = true;
-                    }
-                  } else if (code === 0x0a) {
-                    atLineStart = true;
-                    currentLine++;
-                  } else {
-                    atLineStart = false;
-                  }
-                }
-                break;
-              }
-
-              let nl = -1;
-              for (let i = pos; i < text.length; i++) {
-                const code = text.charCodeAt(i);
-                if (code === 0x0d || code === 0x0a) {
-                  nl = i;
-                  break;
+              const ending = endings.exec(text);
+              const end = ending?.index ?? text.length;
+              atLineStart = false;
+              if (!doneCollecting && inRange()) {
+                const separator = pendingSeparator;
+                pendingSeparator = "";
+                if ((!separator || appendText(separator)) &&
+                    (end > pos || hasRange || maxChars === 0 || collectedLen < maxChars)) {
+                  appendText(text.slice(pos, end), currentLine);
                 }
               }
-
-              const segEnd = nl === -1 ? text.length : nl;
-              const seg = text.slice(pos, segEnd);
-              const hasEnding = nl !== -1;
-
-              if (seg.length > 0 || hasEnding) {
-                atLineStart = false;
-                if (currentLine >= targetStart && currentLine <= targetEnd) {
-                  if (hasRange && pendingSeparator) {
-                    const sep = pendingSeparator;
-                    pendingSeparator = "";
-                    if (!appendText(sep, undefined)) continue;
-                  }
-                  if (seg.length > 0) {
-                    if (!appendText(seg, currentLine)) continue;
-                  } else if (hasRange) {
-                    lastIncludedLine = currentLine;
-                  } else if (maxChars === 0 || collectedLen < maxChars) {
-                    lastIncludedLine = currentLine;
-                  }
-                }
-              }
-
-              if (!hasEnding) {
-                pos = text.length;
-                break;
-              }
-
-              const code = text.charCodeAt(nl);
-              if (code === 0x0d) {
-                if (nl + 1 < text.length) {
-                  if (text.charCodeAt(nl + 1) === 0x0a) {
-                    pos = nl + 2;
-                    finishLineEnding("\r\n");
-                  } else {
-                    pos = nl + 1;
-                    finishLineEnding("\r");
-                  }
-                } else if (isFinal) {
-                  pos = nl + 1;
-                  finishLineEnding("\r");
-                } else {
-                  pendingCr = true;
-                  pos = nl + 1;
-                }
-              } else {
-                pos = nl + 1;
-                finishLineEnding("\n");
-              }
-            }
-
-            if (isFinal && pendingCr) {
-              pendingCr = false;
-              finishLineEnding("\r");
+              if (!ending) break;
+              pos = endings.lastIndex;
+              if (ending[0] === "\r" && pos === text.length && !isFinal) pendingCr = true;
+              else finishLineEnding(ending[0]);
             }
           };
 
           const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+          let chunk = header;
           let totalBytesRead = headerBytes;
           let eofReached = headerBytes < MAGIC_HEADER_BYTES && totalBytesRead >= info.size;
 
-          try {
-            const decoded = decoder.decode(header, { stream: !eofReached });
-            consumeText(decoded, eofReached);
-          } catch {
-            return binaryResult(info.size);
-          }
-
-          while (!eofReached) {
-            if (doneCollecting && (totalBytesRead >= BINARY_SNIFF_BYTES || (maxBytes > 0 && totalBytesRead >= maxBytes))) {
-              break;
-            }
-            ctx.signal?.throwIfAborted();
-
-            let chunkLimit = totalBytesRead < BINARY_SNIFF_BYTES
-              ? BINARY_SNIFF_BYTES - totalBytesRead
-              : STREAM_CHUNK_BYTES;
-
-            if (maxBytes > 0) {
-              const remainingBytes = maxBytes - totalBytesRead;
-              if (remainingBytes <= 0) {
-                const probe = Buffer.allocUnsafe(1);
-                const { bytesRead: probeRead } = await fh.read(probe, 0, 1, totalBytesRead);
-                if (probeRead === 0) {
-                  eofReached = true;
-                  try {
-                    const tail = decoder.decode();
-                    consumeText(tail, true);
-                  } catch {
-                    return binaryResult(info.size);
-                  }
-                  break;
-                }
-                return maxBytesExceeded(totalBytesRead + probeRead);
-              }
-              chunkLimit = Math.min(chunkLimit, remainingBytes);
-            }
-
-            const buf = Buffer.allocUnsafe(chunkLimit);
-            const { bytesRead } = await fh.read(buf, 0, chunkLimit, totalBytesRead);
-            if (bytesRead === 0) {
-              eofReached = true;
-              try {
-                const tail = decoder.decode();
-                consumeText(tail, true);
-              } catch {
-                return binaryResult(info.size);
-              }
-              break;
-            }
-
-            const chunk = buf.subarray(0, bytesRead);
-            const prevTotal = totalBytesRead;
-            totalBytesRead += bytesRead;
-
-            if (prevTotal < BINARY_SNIFF_BYTES) {
-              const sniffSlice = chunk.subarray(0, Math.min(chunk.length, BINARY_SNIFF_BYTES - prevTotal));
-              if (sniffSlice.includes(0)) return binaryResult(info.size);
-            }
-
-            if (bytesRead < chunkLimit && totalBytesRead >= info.size) {
-              eofReached = true;
-            }
-
+          while (true) {
             try {
-              const decoded = decoder.decode(chunk, { stream: !eofReached });
-              consumeText(decoded, eofReached);
+              consumeText(decoder.decode(chunk, { stream: !eofReached }), eofReached);
             } catch {
               return binaryResult(info.size);
             }
+            if (eofReached || (doneCollecting && (totalBytesRead >= BINARY_SNIFF_BYTES ||
+                (maxBytes > 0 && totalBytesRead >= maxBytes)))) break;
+            ctx.signal?.throwIfAborted();
+
+            const available = maxBytes > 0 ? maxBytes - totalBytesRead : Infinity;
+            const probing = available <= 0;
+            const chunkSize = totalBytesRead < BINARY_SNIFF_BYTES ? BINARY_SNIFF_BYTES - totalBytesRead : STREAM_CHUNK_BYTES;
+            const chunkLimit = probing ? 1 : Math.min(chunkSize, available);
+            const buf = Buffer.allocUnsafe(chunkLimit);
+            const { bytesRead } = await fh.read(buf, 0, chunkLimit, totalBytesRead);
+            if (probing && bytesRead > 0) return maxBytesExceeded(totalBytesRead + bytesRead);
+            chunk = buf.subarray(0, bytesRead);
+            if (totalBytesRead < BINARY_SNIFF_BYTES &&
+                chunk.subarray(0, BINARY_SNIFF_BYTES - totalBytesRead).includes(0)) return binaryResult(info.size);
+            totalBytesRead += bytesRead;
+            eofReached = bytesRead === 0 || (bytesRead < chunkLimit && totalBytesRead >= info.size);
           }
 
           const totalLines = eofReached ? (atLineStart ? currentLine - 1 : currentLine) : undefined;

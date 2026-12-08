@@ -1,11 +1,10 @@
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
 import type { LoggieClient } from "./auth.ts";
 import type { LoggieConfig } from "./config.ts";
-import { atomicWrite, isMissing, record, string } from "./state.ts";
+import { atomicWrite, isMissing, openRegularFile, record, serializeByPath, string } from "./state.ts";
 
 type CursorConfig = Pick<LoggieConfig, "cursorFile" | "importOpenClawCursorFile">;
 type CursorIdentity = Pick<LoggieClient, "baseUrl" | "accountId" | "profileId" | "credentialId">;
-const writes = new Map<string, Promise<unknown>>();
 
 export function numericCursor(value: unknown): string | undefined {
   if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return String(value);
@@ -19,7 +18,7 @@ export function cursorScope(identity: CursorIdentity): string {
 
 async function readCursors(path: string): Promise<Record<string, unknown>> {
   let json: string;
-  try { json = await readFile(path, "utf8"); }
+  try { json = await openRegularFile(path, constants.O_RDONLY, (handle) => handle.readFile("utf8")); }
   catch (error) { if (isMissing(error)) return {}; throw error; }
   const parsed: unknown = JSON.parse(json);
   const cursors = record(parsed);
@@ -42,19 +41,13 @@ export async function advanceCursor(config: CursorConfig, identity: CursorIdenti
   const value = numericCursor(next);
   if (value === undefined) throw new Error("Invalid Loggie cursor");
   const key = cursorScope(identity);
-  const operation = (writes.get(config.cursorFile) ?? Promise.resolve()).catch(() => undefined).then(async () => {
+  return serializeByPath(config.cursorFile, async () => {
     const cursors = await readCursors(config.cursorFile);
     const previous = storedCursor(cursors, key);
     if (previous !== undefined && BigInt(value) <= BigInt(previous)) return previous;
     await atomicWrite(config.cursorFile, `${JSON.stringify({ ...cursors, [key]: value })}\n`);
     return value;
   });
-  writes.set(config.cursorFile, operation);
-  try {
-    return await operation;
-  } finally {
-    if (writes.get(config.cursorFile) === operation) writes.delete(config.cursorFile);
-  }
 }
 
 export async function importOpenClawCursor(config: CursorConfig, identity: CursorIdentity): Promise<string | undefined> {

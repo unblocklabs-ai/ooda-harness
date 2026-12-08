@@ -3,7 +3,7 @@ import { win32 } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
 import type { ToolGuardContext, ToolGuardDecision } from "@unblocklabs/ooda-sdk";
-import { LoggieHttpError, LoggieRequestError, type LoggieClient } from "./auth.ts";
+import { LoggieHttpError, LoggieRequestError, requireOk, type LoggieClient } from "./auth.ts";
 import type { ApprovalsConfig } from "./config.ts";
 import { credentialValue, redactMetadata, redactText } from "./redact.ts";
 import { canonicalJson, record, sha256, string } from "./state.ts";
@@ -48,10 +48,17 @@ function approvalDigest(input: ToolGuardContext): string {
   return sha256(canonicalJson({ toolName: input.toolName, params: input.params }));
 }
 
-function asDecision(approval: Approval, digest: string): ToolGuardDecision {
+function checkApprovalMetadata(approval: Approval, digest: string, now: number): ToolGuardDecision | undefined {
   if (approval.digest !== digest) return deny("Loggie approval digest mismatch");
   if (!Number.isFinite(approval.expiresAt)) return deny("Loggie approval is missing its expiry");
-  if (approval.expiresAt <= Date.now() || approval.status === "EXPIRED") return deny("Loggie approval expired");
+  if (approval.expiresAt <= now) return deny("Loggie approval expired");
+  return undefined;
+}
+
+function asDecision(approval: Approval, digest: string): ToolGuardDecision {
+  const invalid = checkApprovalMetadata(approval, digest, Date.now());
+  if (invalid) return invalid;
+  if (approval.status === "EXPIRED") return deny("Loggie approval expired");
   if (approval.status === "APPROVED") return { allow: true };
   if (approval.status === "REJECTED" || approval.status === "CANCELLED") return deny("Loggie approval rejected");
   return deny("Loggie approval has an invalid decision");
@@ -184,10 +191,9 @@ export class Approvals {
       }
       signal.throwIfAborted();
       if (!created.id || created.id === "." || created.id === "..") return deny("Loggie approval has no valid ID");
-      if (created.digest !== digest) return deny("Loggie approval digest mismatch");
-      if (!Number.isFinite(created.expiresAt)) return deny("Loggie approval is missing its expiry");
       const now = Date.now();
-      if (now >= created.expiresAt) return deny("Loggie approval expired");
+      const invalid = checkApprovalMetadata(created, digest, now);
+      if (invalid) return invalid;
       for (const [id, expiresAt] of this.#claimed) if (now >= expiresAt) this.#claimed.delete(id);
       if (this.#claimed.has(created.id)) return deny("Loggie approval already claimed");
       this.#claimed.set(created.id, created.expiresAt);
@@ -226,11 +232,7 @@ export class Approvals {
   }
 
   async #request(path: string, init: RequestInit): Promise<Approval> {
-    const response = await this.#client.request(path, init, this.#config.requestTimeoutMs);
-    if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new LoggieHttpError(response.status);
-    }
+    const response = await requireOk(await this.#client.request(path, init, this.#config.requestTimeoutMs));
     return parseApproval(await this.#client.json(response));
   }
 

@@ -1,5 +1,6 @@
 import type { JsonSchemaObject, OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
+import { errorMessage } from "../core/errors.ts";
 import { mapEvent, openReadOnly } from "../store/records.ts";
 
 const publicTables = new Set(["conversations", "sessions", "events", "events_fts"]);
@@ -91,7 +92,7 @@ function tool(
       if (ctx.signal?.aborted) throw ctx.signal.reason;
       try { return success(execute(params)); }
       catch (error) {
-        return { isError: true, content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }] };
+        return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
       }
     },
   };
@@ -160,7 +161,7 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
         try {
           return queryRows(db.prepare(sql), rowLimit, literals);
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          const message = errorMessage(error);
           throw new Error(`${message}\nAvailable tables & columns: ${EVENTS_QUERY_SCHEMA}`);
         }
       }),

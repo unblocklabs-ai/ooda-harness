@@ -1,5 +1,5 @@
 import type { OodaHostContext } from "@unblocklabs/ooda-sdk";
-import type { LoggieClient } from "./auth.ts";
+import { cancelBody, type LoggieClient } from "./auth.ts";
 import { credentialValue, redactText } from "./redact.ts";
 import { canonicalJson, record, sha256, string } from "./state.ts";
 
@@ -35,7 +35,7 @@ export class ToolCatalog {
       method: "PUT", signal, headers: { "content-type": "application/json", "idempotency-key": digest },
       body: JSON.stringify({ digest, tools }),
     }, this.timeoutMs);
-    await response.body?.cancel();
+    await cancelBody(response);
     if (!response.ok) throw new Error(`Loggie tool catalog request failed (HTTP ${response.status})`);
     this.lastDigest = digest;
   }

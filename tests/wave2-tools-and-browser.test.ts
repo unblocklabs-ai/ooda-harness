@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { chromium } from "playwright-core";
 import type { OodaRunner, Principal, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
-import codexPlugin, { formatInvalidToolArguments } from "@unblocklabs/ooda-runner-codex";
+import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { BrowserManager } from "../packages/ooda-browser/src/manager.ts";
 import { createBrowserTool } from "../packages/ooda-browser/src/tool.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -18,7 +18,7 @@ import { HarnessEventBus } from "../src/core/events.ts";
 import { StateDb } from "../src/store/db.ts";
 import { createBuiltinTools, decodeHtmlEntities, ProcessManager, readableHtml, unwrapDuckDuckGoUrl } from "../src/tools/builtins.ts";
 import { createEventTools } from "../src/tools/event-tools.ts";
-import { ToolRegistry } from "../src/tools/registry.ts";
+import { describeInvalidArguments, ToolRegistry } from "../src/tools/registry.ts";
 
 const principal: Principal = { medium: "cli", chatType: "internal", userId: "tester", userName: "Tester" };
 
@@ -1625,8 +1625,13 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
   const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-wave2-codex-val-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // Unit check: schema-aware redaction (never echoes undeclared/map keys or secret values),
-  // preserves array/tuple indices, and reports all issues/enum values without arbitrary truncation.
+  // Unit check of the host's diagnostics (the runner relays them verbatim): schema-aware redaction (never
+  // echoes undeclared/map keys or secret values), preserves array/tuple indices, and reports all
+  // issues/enum values without arbitrary truncation.
+  const hostDiagnostic = (name: string, parameters: unknown, raw: unknown) => {
+    const issues = describeInvalidArguments(parameters, raw);
+    return `Invalid arguments for ${name}${issues ? `: ${issues}` : ""}`;
+  };
   const manyEnums = Array.from({ length: 15 }, (_, idx) => `opt_${idx + 1}`);
   const schema = {
     type: "object" as const,
@@ -1665,7 +1670,7 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
   };
   const secretValue = "sk-SUPER_SECRET_DO_NOT_ECHO_12345";
   // Test >4 issues and >12 enum values without arbitrary truncation + redaction of SECRET_EXTRA and numeric map keys
-  const diagnostic = formatInvalidToolArguments("search_api", schema, {
+  const diagnostic = hostDiagnostic("search_api", schema, {
     limit: 0,
     mode: secretValue,
     choice: "bad_choice",
@@ -1678,17 +1683,17 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
   assert.ok(!diagnostic.includes("SECRET_EXTRA"), `undeclared property key leaked into diagnostic: ${diagnostic}`);
   assert.ok(!diagnostic.includes("4111111111111111"), `numeric map key leaked into diagnostic: ${diagnostic}`);
   assert.ok(!diagnostic.includes("SECRET_MAP_KEY"), `string map key leaked into diagnostic: ${diagnostic}`);
-  assert.match(diagnostic, /missing required fields query, token/);
-  assert.match(diagnostic, /unexpected additional properties/);
-  assert.match(diagnostic, /limit: must be >= 1/);
-  assert.match(diagnostic, /mode: must be one of \["fast", "deep"\]/);
-  assert.match(diagnostic, /env\.\*: must be string/);
+  assert.match(diagnostic, /\/ must have required properties query, token/);
+  assert.match(diagnostic, /\/ has unexpected properties/);
+  assert.match(diagnostic, /\/limit must be >= 1/);
+  assert.match(diagnostic, /\/mode must be one of "fast", "deep"/);
+  assert.match(diagnostic, /\/env\/\* must be string/);
   // All 15 enum values and >4 issues must be shown without arbitrary 12-item or 4-issue caps.
   assert.ok(diagnostic.includes('"opt_15"'), `expected all 15 enum options without truncation: ${diagnostic}`);
   assert.ok(!/\(\+\d+ more\)$/.test(diagnostic), `expected no arbitrary issue cap: ${diagnostic}`);
 
   // Array and tuple numeric indices are preserved while sibling map numeric keys are redacted to "*"
-  const collectionDiag = formatInvalidToolArguments("search_api", schema, {
+  const collectionDiag = hostDiagnostic("search_api", schema, {
     query: "ok",
     token: "ok",
     env: { "4111111111111111": 123 },
@@ -1697,18 +1702,18 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
     nested: { retries: -5, tag: 999 },
   });
   assert.ok(!collectionDiag.includes("4111111111111111"), `numeric map key leaked: ${collectionDiag}`);
-  assert.match(collectionDiag, /env\.\*: must be string/);
-  assert.match(collectionDiag, /items\.0\.count: must be integer/);
-  assert.match(collectionDiag, /pair\.1: must be number/);
-  assert.match(collectionDiag, /nested\.retries: must be >= 0/);
-  assert.match(collectionDiag, /nested\.tag: must be string/);
+  assert.match(collectionDiag, /\/env\/\* must be string/);
+  assert.match(collectionDiag, /\/items\/0\/count must be integer/);
+  assert.match(collectionDiag, /\/pair\/1 must be number/);
+  assert.match(collectionDiag, /\/nested\/retries must be >= 0/);
+  assert.match(collectionDiag, /\/nested\/tag must be string/);
 
   // propertyNames schema must also never echo the offending user key
   const propNameSchema = {
     type: "object" as const,
     propertyNames: { pattern: "^[a-z]+$" },
   };
-  const propNameDiag = formatInvalidToolArguments("env_set", propNameSchema, { SECRET_BAD_KEY_999: "val" });
+  const propNameDiag = hostDiagnostic("env_set", propNameSchema, { SECRET_BAD_KEY_999: "val" });
   assert.ok(!propNameDiag.includes("SECRET_BAD_KEY_999"), `propertyNames leaked raw key: ${propNameDiag}`);
   assert.match(propNameDiag, /invalid property name|must match pattern/);
 

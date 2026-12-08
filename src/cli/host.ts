@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expandHome, loadEnvFileIfExists } from "../config.ts";
+import { linuxProcessStartId } from "../core/process-identity.ts";
 import { authoredObject, readAuthored } from "./authored.ts";
 import type { OodaConfig } from "../types.ts";
 import { optionalIpc } from "./context.ts";
@@ -42,12 +43,7 @@ export function daemonStatus(config: OodaConfig, timeoutMs = 1_000, signal?: Abo
 // Legacy daemons have no lock identity sidecar or runtime/config identity in /status.
 export function daemonStartId(pid: number): string | null {
   try {
-    if (process.platform === "linux") {
-      const boot = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const ticks = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[19];
-      return boot && ticks && /^\d+$/.test(ticks) ? `${boot}:${ticks}` : null;
-    }
+    if (process.platform === "linux") return linuxProcessStartId(pid, false);
     if (process.platform === "darwin") {
       const ps = spawnSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
         env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, encoding: "utf8", timeout: 1_000,
@@ -123,7 +119,7 @@ export async function prepareLauncher(home: string, configPath: string, replace:
     'import { parseEnv } from "node:util";',
     // The supervisor may launch us without the CLI, even while a cutover is journaled.
     ...[expandHome, expandStateDir, loadEnvFileIfExists, readAuthored, defaultSchemaCeiling,
-      restoreJournalPath, hasUnresolvedRestore, daemonStartId].map((fn) => fn.toString()),
+      restoreJournalPath, hasUnresolvedRestore, linuxProcessStartId, daemonStartId].map((fn) => fn.toString()),
     'const args = process.argv.slice(2);',
     'const flag = args.indexOf("--config");',
     `if (flag < 0) process.argv.push("--config", ${JSON.stringify(configPath)});`,

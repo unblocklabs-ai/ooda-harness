@@ -312,9 +312,6 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
       omitted = undefined;
       await exitProcess();
     },
-    restart: async () => {
-      await start();
-    },
     reloadSignal: async () => {},
   };
   let idleOnSleep = false;

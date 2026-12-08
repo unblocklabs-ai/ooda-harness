@@ -5,7 +5,7 @@ import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
-import { cronJobFields, cronSessionKey, cronTestInput, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
+import { cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
 export const cronToolNames = ["cron", "automations"] as const;
@@ -117,14 +117,14 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
         if (action !== "remove") {
           const sessionTarget = fields.sessionTarget ?? job?.sessionTarget ?? "isolated";
-          if (sessionTarget !== "isolated" && sessionTarget !== "main") return denied("Cron may only target isolated or main sessions");
+          if (!isScopedCronSession(sessionTarget)) return denied("Cron may only target isolated or main sessions");
           const origin = job?.creatorPrincipal?.principal ?? authority.principal;
           if ((fields.deliveryMode ?? job?.deliveryMode) === "announce") {
             const editing = action === "add" || action === "update";
             const channel = fields.deliveryChannel === undefined ? job?.deliveryChannel ?? (editing ? origin.channelId : null) : fields.deliveryChannel;
             const medium = fields.deliveryMedium === undefined ? job?.deliveryMedium ?? (editing ? origin.medium : null) : fields.deliveryMedium;
             const thread = fields.deliveryThreadTs === undefined ? job?.deliveryThreadTs ?? (editing ? origin.threadId : null) : fields.deliveryThreadTs;
-            if (!channel || medium !== origin.medium || channel !== origin.channelId || (thread ?? null) !== (origin.threadId ?? null)) {
+            if (!matchesCronOrigin(origin, medium, channel, thread ?? null)) {
               return denied("Cron delivery must stay in the originating conversation");
             }
             if (editing) {

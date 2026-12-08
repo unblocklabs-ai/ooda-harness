@@ -2,21 +2,16 @@ import { spawn } from "node:child_process";
 import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { MacosConfig, ScreenshotFormat } from "./config.ts";
-import { captureBytes, type WorkspaceOutput } from "./capture-output.ts";
+import { errorMessage, isRecord } from "@unblocklabs/ooda-sdk";
+import { vncActive, type MacosConfig, type ScreenshotFormat } from "./config.ts";
+import { captureBytes, isCapturePublicationError, type WorkspaceOutput } from "./capture-output.ts";
 import { sleep, startDeadline } from "./deadline.ts";
 import type { FrontmostInfo } from "./desktop.ts";
-import { PeekabooError } from "./errors.ts";
+import { PeekabooError, vncDisabledError } from "./errors.ts";
+import { isLogicalBounds, type LogicalBounds } from "./geometry.ts";
 import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts";
 
-export { PeekabooError };
-
-export interface LogicalBounds {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
+export { PeekabooError, type LogicalBounds };
 
 export interface CaptureFrame {
   frameId: string;
@@ -151,8 +146,15 @@ export interface MacDriver {
   dispose?(): Promise<void> | void;
 }
 
+// Keep the existing record-or-undefined adapter for callers of this module.
 export function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
+  return isRecord(value) ? value : undefined;
+}
+
+export function effectiveCaptureMode(opts: CaptureOptions, config: MacosConfig): CaptureFrame["mode"] {
+  return opts.region
+    ? "region"
+    : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : config.defaultCaptureMode);
 }
 
 export function str(value: unknown): string | undefined {
@@ -292,23 +294,13 @@ async function readImageHeaderDims(filePath: string, signal?: AbortSignal): Prom
 
 export function parseLogicalBounds(raw: unknown): LogicalBounds | undefined {
   if (Array.isArray(raw) && raw.length === 2 && Array.isArray(raw[0]) && Array.isArray(raw[1])) {
-    const x = num(raw[0][0]);
-    const y = num(raw[0][1]);
-    const width = num(raw[1][0]);
-    const height = num(raw[1][1]);
-    if (x !== undefined && y !== undefined && width !== undefined && height !== undefined && width > 0 && height > 0) {
-      return { x, y, width, height };
-    }
+    const rect = { x: raw[0][0], y: raw[0][1], width: raw[1][0], height: raw[1][1] };
+    if (isLogicalBounds(rect)) return rect;
   }
-  const rec = asRecord(raw);
-  if (rec) {
-    const x = num(rec.x);
-    const y = num(rec.y);
-    const width = num(rec.width);
-    const height = num(rec.height);
-    if (x !== undefined && y !== undefined && width !== undefined && height !== undefined && width > 0 && height > 0) {
-      return { x, y, width, height };
-    }
+  if (isRecord(raw)) {
+    const { x, y, width, height } = raw;
+    const rect = { x, y, width, height };
+    if (isLogicalBounds(rect)) return rect;
   }
   return undefined;
 }
@@ -324,8 +316,13 @@ async function compositedCapture(
   await auxiliaryOutput("/usr/sbin/screencapture", ["-x", "-t", format, "-R", rect, filePath], config, signal);
 }
 
-async function downscaleWithSips(filePath: string, maxDim: number, config: MacosConfig, signal?: AbortSignal): Promise<void> {
-  await auxiliaryOutput("/usr/bin/sips", ["-Z", String(maxDim), filePath], config, signal);
+async function downscaleFile(filePath: string, config: MacosConfig, signal?: AbortSignal): Promise<void> {
+  const maxDim = config.screenshotMaxDim;
+  if (!(maxDim > 0)) return;
+  const dims = await readImageHeaderDims(filePath, signal);
+  if (dims && needsDownscale(dims, maxDim)) {
+    await auxiliaryOutput("/usr/bin/sips", ["-Z", String(maxDim), filePath], config, signal);
+  }
 }
 
 function needsDownscale(dims: { width: number; height: number }, maxDim: number): boolean {
@@ -370,7 +367,7 @@ async function writeClipboardText(text: string, config: MacosConfig, signal?: Ab
   try { await auxiliaryOutput("/usr/bin/pbcopy", [], config, signal, text); }
   catch (err) {
     signal?.throwIfAborted();
-    throw new PeekabooError(`pbcopy failed: ${err instanceof Error ? err.message : String(err)}`, { code: "CLIPBOARD_ERROR" });
+    throw new PeekabooError(`pbcopy failed: ${errorMessage(err)}`, { code: "CLIPBOARD_ERROR" });
   }
 }
 
@@ -512,8 +509,7 @@ export function parseUiReadout(raw: unknown): UiReadout {
 
 /** Bounding box (global logical points) of every display, with the largest known backing scale factor. */
 export function unionDisplayBounds(displays: DisplayInfo[]): VncDisplayInfo | undefined {
-  const valid = displays.filter((d) => [d.bounds.x, d.bounds.y, d.bounds.width, d.bounds.height].every(Number.isFinite)
-    && d.bounds.width > 0 && d.bounds.height > 0);
+  const valid = displays.filter((d) => isLogicalBounds(d.bounds));
   if (!valid.length) return undefined;
   const x0 = Math.min(...valid.map((d) => d.bounds.x));
   const y0 = Math.min(...valid.map((d) => d.bounds.y));
@@ -544,7 +540,7 @@ export class PeekabooDriver implements MacDriver {
   }
 
   private createVncClient(): VncClient | undefined {
-    if (!this.config.vnc.enabled || this.config.vnc.mode === "off") return undefined;
+    if (!vncActive(this.config)) return undefined;
     return new VncClient(this.config.vnc, {
       resolveDisplay: (signal) => this.sharedDisplayBounds(signal),
       shouldTranscode: (dims) => process.platform === "darwin"
@@ -568,13 +564,7 @@ export class PeekabooDriver implements MacDriver {
   /** Decide whether an operation goes over Screen Sharing. Throws when VNC is explicitly requested but disabled. */
   private routeVnc(via?: Transport): VncClient | undefined {
     if (via === "vnc") {
-      if (!this.vnc) {
-        throw new PeekabooError("Screen Sharing (vnc) transport is not enabled; set vnc.enabled in the ooda-macos config", {
-          code: "VNC_DISABLED",
-          retrySafe: false,
-          mutationDispatched: false,
-        });
-      }
+      if (!this.vnc) throw vncDisabledError();
       return this.vnc;
     }
     if (via === "peekaboo" || !this.vnc) return undefined;
@@ -781,7 +771,7 @@ export class PeekabooDriver implements MacDriver {
       captured = await this.captureWithPeekaboo(opts, signal, Boolean(fallback));
     } catch (err) {
       if (!fallback || isAbortLike(err, signal)) throw err;
-      if (err instanceof Error && /workspace-relative|Could not publish macOS capture/i.test(err.message)) throw err;
+      if (isCapturePublicationError(err)) throw err;
       if (err instanceof PeekabooError && err.code === "INVALID_SCREEN") throw err;
       captured = "vnc";
     }
@@ -795,9 +785,7 @@ export class PeekabooDriver implements MacDriver {
     const format: ScreenshotFormat = this.config.screenshotFormat;
     const ext = format === "png" ? ".png" : ".jpg";
     const mimeType = format === "png" ? "image/png" : "image/jpeg";
-    let mode: "frontmost" | "window" | "screen" | "region" = opts.region
-      ? "region"
-      : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : this.config.defaultCaptureMode);
+    let mode = effectiveCaptureMode(opts, this.config);
 
     const local = process.platform === "darwin" && await this.useNoRemote(signal);
     const resolveTarget = (targetMode: CaptureFrame["mode"]) => this.resolveCompositedTarget(opts, targetMode, signal).catch((err) => {
@@ -820,12 +808,7 @@ export class PeekabooDriver implements MacDriver {
           const { bytes } = await captureBytes(
             async (filePath) => {
               await compositedCapture(target.logicalBounds, format, filePath, this.config, signal);
-              if (this.config.screenshotMaxDim > 0) {
-                const rawDims = await readImageHeaderDims(filePath, signal);
-                if (rawDims && Math.max(rawDims.width, rawDims.height) > this.config.screenshotMaxDim) {
-                  await downscaleWithSips(filePath, this.config.screenshotMaxDim, this.config, signal);
-                }
-              }
+              await downscaleFile(filePath, this.config, signal);
               return target;
             },
             signal ?? new AbortController().signal,
@@ -859,7 +842,7 @@ export class PeekabooDriver implements MacDriver {
         } catch (err) {
           // Never swallow caller aborts or workspace publish/path rejections.
           if (isAbortLike(err, signal)) throw err;
-          if (err instanceof Error && /workspace-relative|Could not publish macOS capture/i.test(err.message)) throw err;
+          if (isCapturePublicationError(err)) throw err;
           // Otherwise fall through cleanly to Peekaboo capture (e.g. headless/bridge-only Mac Mini).
         }
       }
@@ -886,12 +869,7 @@ export class PeekabooDriver implements MacDriver {
     const { observation, bytes } = await captureBytes(
       async (filePath) => {
         const data = await this.run(buildArgs(filePath), signal);
-        if (process.platform === "darwin" && this.config.screenshotMaxDim > 0) {
-          const rawDims = await readImageHeaderDims(filePath, signal);
-          if (rawDims && Math.max(rawDims.width, rawDims.height) > this.config.screenshotMaxDim) {
-            await downscaleWithSips(filePath, this.config.screenshotMaxDim, this.config, signal);
-          }
-        }
+        if (process.platform === "darwin") await downscaleFile(filePath, this.config, signal);
         return data;
       },
       signal ?? new AbortController().signal,

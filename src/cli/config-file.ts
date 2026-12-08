@@ -136,18 +136,13 @@ export function syncDirectory(directory: string): void {
   finally { fs.closeSync(fd); }
 }
 
-export function writeJsonAtomic(filePath: string, data: unknown, backupPath?: string): void {
+export function writeJsonAtomic(filePath: string, data: unknown): void {
   const content = JSON.stringify(data, null, 2);
   if (content === undefined) throw new TypeError("Config must be JSON-serializable");
   let current: fs.Stats | undefined;
   try { current = fs.lstatSync(filePath); }
   catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
   if (current && !current.isFile()) throw new Error(`Not a regular config file: ${filePath}`);
-  if (backupPath && path.resolve(backupPath) === path.resolve(filePath)) {
-    throw new Error("Backup path must differ from the config");
-  }
   const mode = current ? current.mode & 0o777 : 0o600;
-  atomicWrite(filePath, content + "\n", mode, current && backupPath
-    ? () => atomicWrite(backupPath, fs.readFileSync(filePath), mode)
-    : undefined);
+  atomicWrite(filePath, content + "\n", mode);
 }

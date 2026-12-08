@@ -1,4 +1,5 @@
 import path from "node:path";
+import { errorMessage } from "@unblocklabs/ooda-sdk";
 import type { MacosConfig } from "./config.ts";
 import {
   PeekabooDriver,
@@ -243,6 +244,13 @@ export async function getFrontmostState(
   return parseRunningApps(rawApps, config.protectedAuthApps).frontmost;
 }
 
+export function probeFrontmostState(driver: MacDriver, config: MacosConfig, signal?: AbortSignal): Promise<FrontmostInfo | null> {
+  return getFrontmostState(driver, config, signal).catch((err: unknown) => {
+    if (signal?.aborted) throw err;
+    return null;
+  });
+}
+
 export function isWindowFrame(frame: CaptureFrame): boolean {
   return frame.mode === "frontmost" || frame.mode === "window";
 }
@@ -314,20 +322,20 @@ export async function inspectDesktop(
     driver.listApps(signal),
     driver.listDialog(signal).catch((err: unknown) => {
       if (!isBenignNoDialogError(err)) {
-        probeErrors.push(`dialog: ${err instanceof Error ? err.message : String(err)}`);
+        probeErrors.push(`dialog: ${errorMessage(err)}`);
       }
       return undefined;
     }),
     driver.listScreens
       ? driver.listScreens(signal).catch((err: unknown) => {
-          probeErrors.push(`screens: ${err instanceof Error ? err.message : String(err)}`);
+          probeErrors.push(`screens: ${errorMessage(err)}`);
           return [] as DisplayInfo[];
         })
       : Promise.resolve([] as DisplayInfo[]),
     ...ownersToProbe.map((app) =>
       driver.listWindows({ app }, signal).catch((err: unknown) => {
         if (!isBenignMissingAppError(err)) {
-          probeErrors.push(`windows(${app}): ${err instanceof Error ? err.message : String(err)}`);
+          probeErrors.push(`windows(${app}): ${errorMessage(err)}`);
         }
         return undefined;
       }),

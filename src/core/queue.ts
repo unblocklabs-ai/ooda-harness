@@ -1,3 +1,10 @@
+export function trackPending<T, P extends Promise<T>>(pending: Set<Promise<T>>, promise: P): P {
+  pending.add(promise);
+  const settled = () => pending.delete(promise);
+  void promise.then(settled, settled);
+  return promise;
+}
+
 /**
  * Per-key serial async queue (inspired by unblocklabs-ai/unblock src/core/queue.ts).
  * Tasks sharing a conversation key execute strictly in order; distinct keys run concurrently.

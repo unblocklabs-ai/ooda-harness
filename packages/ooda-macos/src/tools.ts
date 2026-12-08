@@ -1,18 +1,15 @@
-import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import { errorMessage, isRecord, textResult, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import { vncActive, type MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
-import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame } from "./desktop.ts";
-import type { DesktopLease } from "./desktop-lease.ts";
+import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, probeFrontmostState } from "./desktop.ts";
 import { WindowFrameError } from "./errors.ts";
 import {
   PeekabooError,
-  asRecord,
   num,
   str,
   type CaptureFrame,
   type CapturedScreen,
-  type FrameStore,
-  type MacDriver,
+  type ScrollOptions,
   type Transport,
 } from "./driver.ts";
 import {
@@ -27,6 +24,7 @@ import {
   runFileDialog,
   splitKeys,
   viaOpt,
+  type MacosToolDeps,
 } from "./shared.ts";
 
 /** Appended to tool descriptions when the operator enabled the localhost Screen Sharing transport. */
@@ -36,41 +34,27 @@ export const VNC_TOOL_NOTE =
   "Input is never sent blindly into a prompt you have not seen: if one appears, the call stops (protected_auth) and returns a source=vnc screenshot of it; " +
   "act on that frameId (or pass via:'vnc') to operate the prompt. Pass via:'peekaboo' to opt out.";
 
-export interface MacosToolsDeps {
-  driver: MacDriver;
-  config: MacosConfig;
-  getFrames: (sessionId: string) => FrameStore;
-  getLease: () => DesktopLease;
-}
+export type MacosToolsDeps = MacosToolDeps;
 
-type StepKind =
-  | "focus_app"
-  | "click"
-  | "double_click"
-  | "right_click"
-  | "drag"
-  | "scroll"
-  | "key"
-  | "type"
-  | "paste"
-  | "file_dialog"
-  | "wait";
+type FramePoint = { x: number; y: number; frameId: string | undefined };
+type NormalizedStep =
+  | { kind: "focus_app"; app: string }
+  | ({ kind: "click" | "double_click" | "right_click"; button: "left" | "right" | "middle"; count: 1 | 2 | 3 } & FramePoint)
+  | ({ kind: "drag"; toX: number; toY: number; durationMs: number | undefined } & FramePoint)
+  | { kind: "scroll"; direction: ScrollOptions["direction"]; amount: number; point?: FramePoint }
+  | { kind: "key"; keys: string[] }
+  | { kind: "type" | "paste"; text: string }
+  | { kind: "file_dialog"; path: string; submit: boolean }
+  | { kind: "wait"; ms: number };
 
 interface StepReceipt {
   index: number;
-  kind: StepKind;
+  kind: NormalizedStep["kind"];
   ok: boolean;
   detail?: Record<string, unknown>;
   error?: string;
   retrySafe?: boolean;
   mutationDispatched?: boolean;
-}
-
-function textResult(value: unknown, isError = false): ToolExecutionResult {
-  return {
-    ...(isError ? { isError: true } : {}),
-    content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }],
-  };
 }
 
 function screenToolResult(
@@ -129,6 +113,70 @@ function parseDragEnd(rec: Record<string, unknown>, idx: number): { toX: number;
   throw new Error(`steps[${idx}] drag requires value="toX,toY" (or toX/toY numbers)`);
 }
 
+function normalizeSteps(rawSteps: unknown[], config: MacosConfig): NormalizedStep[] {
+  // Report step shape errors before validating any payload, as before.
+  const records = rawSteps.map((raw, i) => {
+    if (!isRecord(raw)) throw new Error(`steps[${i}] must be an object`);
+    const kind = str(raw.kind);
+    if (!kind) throw new Error(`steps[${i}].kind is required`);
+    return { rec: raw, kind };
+  });
+  return Array.from(records, ({ rec, kind }, i): NormalizedStep => {
+    const value = `steps[${i}].value`;
+    switch (kind) {
+      case "focus_app": {
+        const app = reqString(str(rec.value) ?? str(rec.app), value);
+        checkAppPolicy(config, app);
+        return { kind, app };
+      }
+      case "click":
+      case "double_click":
+      case "right_click":
+        return {
+          kind, x: reqNumber(rec.x, `steps[${i}].x`), y: reqNumber(rec.y, `steps[${i}].y`), frameId: str(rec.frameId),
+          button: kind === "right_click" ? "right" : (rec.button === "right" || rec.button === "middle" ? rec.button : "left"),
+          count: kind === "double_click" ? 2 : (rec.count === 2 || rec.count === 3 ? rec.count : 1),
+        };
+      case "drag":
+        return {
+          kind, x: reqNumber(rec.x ?? rec.fromX, `steps[${i}].x`), y: reqNumber(rec.y ?? rec.fromY, `steps[${i}].y`),
+          ...parseDragEnd(rec, i), frameId: str(rec.frameId), durationMs: posInt(rec.n) ?? posInt(rec.durationMs),
+        };
+      case "scroll": {
+        const direction = str(rec.value) ?? str(rec.direction);
+        if (direction !== "up" && direction !== "down" && direction !== "left" && direction !== "right") {
+          throw new Error(`steps[${i}].value must be up, down, left, or right`);
+        }
+        // Validate raw presence, but position only when both coordinates are finite.
+        if ((rec.x !== undefined) !== (rec.y !== undefined)) {
+          throw new Error(`steps[${i}] scroll requires both x and y when positioning`);
+        }
+        const x = num(rec.x);
+        const y = num(rec.y);
+        const amount = posInt(rec.n) ?? posInt(rec.amount) ?? config.defaultScrollAmount;
+        return { kind, direction, amount, point: x !== undefined && y !== undefined ? { x, y, frameId: str(rec.frameId) } : undefined };
+      }
+      case "key":
+        return { kind, keys: splitKeys(reqString(str(rec.value) ?? str(rec.keys), value)) };
+      case "type":
+      case "paste": {
+        const text = typeof rec.value === "string" ? rec.value : rec.text;
+        if (typeof text !== "string") throw new Error(`${value} must be a string`);
+        return { kind, text };
+      }
+      case "file_dialog":
+        return { kind, path: reqString(str(rec.value) ?? str(rec.path), value), submit: rec.submit !== false };
+      case "wait": {
+        const ms = posInt(rec.n) ?? posInt(rec.ms) ?? posInt(rec.durationMs) ?? nonNegInt(rec.n ?? rec.ms ?? rec.durationMs);
+        if (ms === undefined) throw new Error(`steps[${i}] wait requires non-negative n/ms`);
+        return { kind, ms };
+      }
+      default:
+        throw new Error(`Unsupported step kind "${kind}" at steps[${i}]`);
+    }
+  });
+}
+
 export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
   const vnc = vncActive(deps.config);
   const vncNote = vnc ? VNC_TOOL_NOTE : "";
@@ -137,10 +185,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
     if (requested && requested !== "auto") return requested;
     return protectedAuth && vnc ? "vnc" : undefined;
   };
-  const probeCaptureFront = (signal?: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal).catch((err: unknown) => {
-    if (signal?.aborted) throw err;
-    return null;
-  });
+  const probeCaptureFront = (signal?: AbortSignal) => probeFrontmostState(deps.driver, deps.config, signal);
 
   const desktopTool: OodaTool = {
     name: "macos_desktop",
@@ -168,7 +213,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
         );
         return screenToolResult(captured, snapshot.protectedAuth || protectedAuth, { ...snapshot, frame: captured.frame });
       }
-      return textResult(snapshot);
+      return textResult(JSON.stringify(snapshot));
     },
   };
 
@@ -220,10 +265,10 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                 );
                 return screenToolResult(captured, protectedAuth, { ok: true, action, app, pid, result: res, frame: captured.frame });
               } catch (capErr) {
-                return textResult({ ok: true, action, app, pid, result: res, screenshotError: capErr instanceof Error ? capErr.message : String(capErr) });
+                return textResult(JSON.stringify({ ok: true, action, app, pid, result: res, screenshotError: errorMessage(capErr) }));
               }
             }
-            return textResult({ ok: true, action, app, pid, result: res });
+            return textResult(JSON.stringify({ ok: true, action, app, pid, result: res }));
           }
 
           if (action !== "focus" && action !== "launch") {
@@ -264,7 +309,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
 
           if (params.screenshot === false) {
             const postFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-            return textResult({ ok: true, action, app: targetApp, frontmost: postFront, result: res });
+            return textResult(JSON.stringify({ ok: true, action, app: targetApp, frontmost: postFront, result: res }));
           }
 
           try {
@@ -287,7 +332,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
               frame: captured.frame,
             });
           } catch (capErr) {
-            return textResult({ ok: true, action, app: targetApp, result: res, screenshotError: capErr instanceof Error ? capErr.message : String(capErr) });
+            return textResult(JSON.stringify({ ok: true, action, app: targetApp, result: res, screenshotError: errorMessage(capErr) }));
           }
         },
       );
@@ -401,78 +446,12 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
         throw new Error("steps must be a non-empty array");
       }
       const requestedVia = parseTransport(params.via);
-      const rawSteps = params.steps.map((s, i) => {
-        const rec = asRecord(s);
-        if (!rec) throw new Error(`steps[${i}] must be an object`);
-        const kind = str(rec.kind) as StepKind | undefined;
-        if (!kind) throw new Error(`steps[${i}].kind is required`);
-        return { rec, kind };
-      });
-
-      const stepStr = (rec: Record<string, unknown>, ...keys: string[]): string | undefined => {
-        for (const k of keys) {
-          const v = str(rec[k]);
-          if (v !== undefined) return v;
-        }
-        return undefined;
-      };
-
-      const resolveWaitMs = (rec: Record<string, unknown>): number | undefined =>
-        posInt(rec.n) ?? posInt(rec.ms) ?? posInt(rec.durationMs) ?? nonNegInt(rec.n ?? rec.ms ?? rec.durationMs);
-
-      for (let i = 0; i < rawSteps.length; i += 1) {
-        const { rec, kind } = rawSteps[i];
-        switch (kind) {
-          case "focus_app":
-            checkAppPolicy(deps.config, reqString(stepStr(rec, "value", "app"), `steps[${i}].value`));
-            break;
-          case "click":
-          case "double_click":
-          case "right_click":
-            reqNumber(rec.x, `steps[${i}].x`);
-            reqNumber(rec.y, `steps[${i}].y`);
-            break;
-          case "drag":
-            reqNumber(rec.x ?? rec.fromX, `steps[${i}].x`);
-            reqNumber(rec.y ?? rec.fromY, `steps[${i}].y`);
-            parseDragEnd(rec, i);
-            break;
-          case "scroll": {
-            const dir = stepStr(rec, "value", "direction");
-            if (dir !== "up" && dir !== "down" && dir !== "left" && dir !== "right") {
-              throw new Error(`steps[${i}].value must be up, down, left, or right`);
-            }
-            if ((rec.x !== undefined) !== (rec.y !== undefined)) {
-              throw new Error(`steps[${i}] scroll requires both x and y when positioning`);
-            }
-            break;
-          }
-          case "key":
-            splitKeys(reqString(stepStr(rec, "value", "keys"), `steps[${i}].value`));
-            break;
-          case "type":
-          case "paste": {
-            const rawText = typeof rec.value === "string" ? rec.value : typeof rec.text === "string" ? rec.text : undefined;
-            if (rawText === undefined) throw new Error(`steps[${i}].value must be a string`);
-            break;
-          }
-          case "file_dialog":
-            reqString(stepStr(rec, "value", "path"), `steps[${i}].value`);
-            break;
-          case "wait": {
-            if (resolveWaitMs(rec) === undefined) throw new Error(`steps[${i}] wait requires non-negative n/ms`);
-            break;
-          }
-          default:
-            throw new Error(`Unsupported step kind "${String(kind)}" at steps[${i}]`);
-        }
-      }
-
+      const steps = normalizeSteps(params.steps, deps.config);
       const frames = deps.getFrames(ctx.sessionId);
 
       return deps.getLease().withLease(
         ctx.sessionId,
-        { reason: `macos_act:${rawSteps.length}`, timeoutMs: deps.config.leaseTimeoutMs, signal: ctx.signal },
+        { reason: `macos_act:${steps.length}`, timeoutMs: deps.config.leaseTimeoutMs, signal: ctx.signal },
         async (_handle, leaseSignal) => {
           const receipts: StepReceipt[] = [];
           let stopReason: string | undefined;
@@ -574,125 +553,86 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
               return true;
             };
 
-            for (let i = 0; i < rawSteps.length; i += 1) {
+            for (const [i, step] of steps.entries()) {
               leaseSignal.throwIfAborted();
-              const { rec, kind } = rawSteps[i];
+              const { kind } = step;
+              let detail: Record<string, unknown> | undefined;
               try {
-                if (kind === "focus_app") {
-                  const app = reqString(stepStr(rec, "value", "app"), "value");
-                  await deps.driver.appFocus(app, leaseSignal);
-                  switchedAppInBatch = true;
-                  const postFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
-                  if (!gateProtected(postFront, frames.latest(), i,
-                    (name) => `Protected macOS auth/permission prompt (${name}) appeared after focusing "${app}".`)) {
-                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                switch (kind) {
+                  case "focus_app": {
+                    const { app } = step;
+                    await deps.driver.appFocus(app, leaseSignal);
+                    switchedAppInBatch = true;
+                    const postFront = await getFrontmostState(deps.driver, deps.config, leaseSignal);
+                    if (!gateProtected(postFront, frames.latest(), i,
+                      (name) => `Protected macOS auth/permission prompt (${name}) appeared after focusing "${app}".`)) break;
+                    detail = { app, frontmost: postFront?.app, ...(postFront?.protectedAuth ? { protectedAuth: true } : {}) };
                     break;
                   }
-                  receipts.push({ index: i, kind, ok: true, detail: { app, frontmost: postFront?.app, ...(postFront?.protectedAuth ? { protectedAuth: true } : {}) } });
-                } else if (kind === "click" || kind === "double_click" || kind === "right_click") {
-                  const { frame, globalX, globalY } = frames.resolvePoint(
-                    reqNumber(rec.x, "x"),
-                    reqNumber(rec.y, "y"),
-                    str(rec.frameId),
-                  );
-                  if (!(await ensureFrameTargetValid(frame, i))) {
-                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                  case "click":
+                  case "double_click":
+                  case "right_click": {
+                    const { x, y, frameId, button, count } = step;
+                    const { frame, globalX, globalY } = frames.resolvePoint(x, y, frameId);
+                    if (!(await ensureFrameTargetValid(frame, i))) break;
+                    await deps.driver.clickGlobal({ x: globalX, y: globalY, button, count, ...viaOpt(via) }, leaseSignal);
+                    detail = { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], button, count, ...viaDetail() };
                     break;
                   }
-                  const button = kind === "right_click" ? "right" : (rec.button === "right" || rec.button === "middle" ? rec.button : "left");
-                  const count = kind === "double_click" ? 2 : (rec.count === 2 || rec.count === 3 ? rec.count : 1);
-                  await deps.driver.clickGlobal({ x: globalX, y: globalY, button, count, ...viaOpt(via) }, leaseSignal);
-                  receipts.push({
-                    index: i,
-                    kind,
-                    ok: true,
-                    detail: { frameId: frame.frameId, imageXY: [rec.x, rec.y], globalXY: [globalX, globalY], button, count, ...viaDetail() },
-                  });
-                } else if (kind === "drag") {
-                  const frameId = str(rec.frameId);
-                  const from = frames.resolvePoint(reqNumber(rec.x ?? rec.fromX, "x"), reqNumber(rec.y ?? rec.fromY, "y"), frameId);
-                  const end = parseDragEnd(rec, i);
-                  const to = frames.resolvePoint(end.toX, end.toY, from.frame.frameId);
-                  if (!(await ensureFrameTargetValid(from.frame, i))) {
-                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                  case "drag": {
+                    const from = frames.resolvePoint(step.x, step.y, step.frameId);
+                    const to = frames.resolvePoint(step.toX, step.toY, from.frame.frameId);
+                    if (!(await ensureFrameTargetValid(from.frame, i))) break;
+                    await deps.driver.dragGlobal({
+                      fromX: from.globalX, fromY: from.globalY, toX: to.globalX, toY: to.globalY,
+                      durationMs: step.durationMs, ...viaOpt(via),
+                    }, leaseSignal);
+                    detail = { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...viaDetail() };
                     break;
                   }
-                  await deps.driver.dragGlobal({
-                    fromX: from.globalX,
-                    fromY: from.globalY,
-                    toX: to.globalX,
-                    toY: to.globalY,
-                    durationMs: posInt(rec.n) ?? posInt(rec.durationMs),
-                    ...viaOpt(via),
-                  }, leaseSignal);
-                  receipts.push({
-                    index: i,
-                    kind,
-                    ok: true,
-                    detail: { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...viaDetail() },
-                  });
-                } else if (kind === "scroll") {
-                  let globalX: number | undefined;
-                  let globalY: number | undefined;
-                  let usedFrameId: string | undefined;
-                  const sx = num(rec.x);
-                  const sy = num(rec.y);
-                  if (sx !== undefined && sy !== undefined) {
-                    const resolved = frames.resolvePoint(sx, sy, str(rec.frameId));
-                    if (!(await ensureFrameTargetValid(resolved.frame, i))) {
-                      receipts.push({ index: i, kind, ok: false, error: stopMessage });
-                      break;
+                  case "scroll": {
+                    const { point, direction, amount } = step;
+                    const resolved = point && frames.resolvePoint(point.x, point.y, point.frameId);
+                    if (!(resolved ? await ensureFrameTargetValid(resolved.frame, i) : await gateInput(i))) break;
+                    const { globalX, globalY } = resolved ?? {};
+                    const frameId = resolved?.frame.frameId;
+                    await deps.driver.scrollGlobal({ direction, amount, x: globalX, y: globalY, ...viaOpt(via) }, leaseSignal);
+                    detail = { direction, amount, ...(frameId ? { frameId, globalXY: [globalX, globalY] } : {}), ...viaDetail() };
+                    break;
+                  }
+                  case "key":
+                    if (!(await gateInput(i))) break;
+                    await deps.driver.pressKeys(step.keys, via ? { via } : undefined, leaseSignal);
+                    detail = { keys: step.keys, ...viaDetail() };
+                    break;
+                  case "type":
+                  case "paste":
+                  case "file_dialog": {
+                    if (!(await gateInput(i))) break;
+                    if (kind === "type") {
+                      if (via) await deps.driver.typeText(step.text, leaseSignal, { via });
+                      else await deps.driver.typeText(step.text, leaseSignal);
+                      detail = { chars: step.text.length, ...viaDetail() };
+                    } else {
+                      const typed = pasteTypesOverVnc(deps.config, via, explicitVnc || promptActive);
+                      if (kind === "file_dialog") {
+                        const dialog = await runFileDialog(deps.driver, deps.config, step.path, step.submit, leaseSignal, via, typed);
+                        detail = { ...dialog, ...viaDetail() };
+                      } else {
+                        await pasteWithTransport(deps.driver, step.text, via, leaseSignal, typed);
+                        detail = { chars: step.text.length, ...viaDetail(), ...(typed ? { typed: true } : {}) };
+                      }
                     }
-                    globalX = resolved.globalX;
-                    globalY = resolved.globalY;
-                    usedFrameId = resolved.frame.frameId;
-                  } else if (!(await gateInput(i))) {
-                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
                     break;
                   }
-                  const direction = stepStr(rec, "value", "direction") as "up" | "down" | "left" | "right";
-                  const amount = posInt(rec.n) ?? posInt(rec.amount) ?? deps.config.defaultScrollAmount;
-                  await deps.driver.scrollGlobal({ direction, amount, x: globalX, y: globalY, ...viaOpt(via) }, leaseSignal);
-                  receipts.push({
-                    index: i,
-                    kind,
-                    ok: true,
-                    detail: { direction, amount, ...(usedFrameId ? { frameId: usedFrameId, globalXY: [globalX, globalY] } : {}), ...viaDetail() },
-                  });
-                } else if (kind === "key" || kind === "type" || kind === "paste" || kind === "file_dialog") {
-                  if (!(await gateInput(i))) {
-                    receipts.push({ index: i, kind, ok: false, error: stopMessage });
+                  case "wait":
+                    if (step.ms > 0) await sleep(step.ms, leaseSignal);
+                    detail = { ms: step.ms };
                     break;
-                  }
-                  if (kind === "key") {
-                    const keys = splitKeys(reqString(stepStr(rec, "value", "keys"), "value"));
-                    await deps.driver.pressKeys(keys, via ? { via } : undefined, leaseSignal);
-                    receipts.push({ index: i, kind, ok: true, detail: { keys, ...viaDetail() } });
-                  } else if (kind === "type") {
-                    const text = typeof rec.value === "string" ? rec.value : String(rec.text);
-                    if (via) await deps.driver.typeText(text, leaseSignal, { via });
-                    else await deps.driver.typeText(text, leaseSignal);
-                    receipts.push({ index: i, kind, ok: true, detail: { chars: text.length, ...viaDetail() } });
-                  } else if (kind === "paste") {
-                    const text = typeof rec.value === "string" ? rec.value : String(rec.text);
-                    const typed = pasteTypesOverVnc(deps.config, via, explicitVnc || promptActive);
-                    await pasteWithTransport(deps.driver, deps.config, text, via, leaseSignal, typed);
-                    receipts.push({ index: i, kind, ok: true, detail: { chars: text.length, ...viaDetail(), ...(typed ? { typed: true } : {}) } });
-                  } else {
-                    const targetPath = reqString(stepStr(rec, "value", "path"), "value");
-                    const submit = rec.submit !== false;
-                    const typed = pasteTypesOverVnc(deps.config, via, explicitVnc || promptActive);
-                    const detail = await runFileDialog(deps.driver, deps.config, targetPath, submit, leaseSignal, via, typed);
-                    receipts.push({ index: i, kind, ok: true, detail: { ...detail, ...viaDetail() } });
-                  }
-                } else if (kind === "wait") {
-                  const ms = resolveWaitMs(rec)!;
-                  if (ms > 0) await sleep(ms, leaseSignal);
-                  receipts.push({ index: i, kind, ok: true, detail: { ms } });
                 }
               } catch (err) {
                 const isPb = err instanceof PeekabooError;
-                const msg = err instanceof Error ? err.message : String(err);
+                const msg = errorMessage(err);
                 stopReason = isPb && err.code ? err.code : "step_error";
                 stopMessage = msg;
                 stoppedAt = i;
@@ -707,15 +647,19 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
                 });
                 break;
               }
+              receipts.push(detail === undefined
+                ? { index: i, kind, ok: false, error: stopMessage }
+                : { index: i, kind, ok: true, detail });
+              if (detail === undefined) break;
             }
           }
 
           const completedCount = receipts.filter((r) => r.ok).length;
-          const allOk = stopReason === undefined && completedCount === rawSteps.length;
+          const allOk = stopReason === undefined && completedCount === steps.length;
           const summary: Record<string, unknown> = {
             ok: allOk,
             completed: completedCount,
-            total: rawSteps.length,
+            total: steps.length,
             ...(stoppedAt !== undefined ? { stoppedAt } : {}),
             ...(stopReason ? { stopReason } : {}),
             ...(stopMessage ? { message: stopMessage } : {}),
@@ -724,7 +668,7 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
           };
 
           if (params.screenshot === false && allOk) {
-            return textResult(summary);
+            return textResult(JSON.stringify(summary));
           }
 
           const explicitSettle = nonNegInt(params.settleMs);
@@ -750,8 +694,8 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
             return screenToolResult(captured, protectedAuth || protectedSeen || stopReason === "protected_auth", summary, !allOk);
           } catch (capErr) {
             // Preserve step receipts even if the post-action screenshot fails.
-            summary.screenshotError = capErr instanceof Error ? capErr.message : String(capErr);
-            return textResult(summary, !allOk);
+            summary.screenshotError = errorMessage(capErr);
+            return textResult(JSON.stringify(summary), { isError: !allOk });
           }
         },
       );
@@ -780,10 +724,10 @@ export function createMacosTools(deps: MacosToolsDeps): OodaTool[] {
         windowId: posInt(params.windowId),
       }, ctx.signal);
 
-      return textResult(filterUiReadout(readout, deps.config, {
+      return textResult(JSON.stringify(filterUiReadout(readout, deps.config, {
         query: str(params.query),
         maxElements: nonNegInt(params.maxElements),
-      }));
+      })));
     },
   };
 

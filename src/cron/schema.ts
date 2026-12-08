@@ -1,8 +1,17 @@
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { thinkingLevelSchema } from "../config.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob } from "../types.ts";
+import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
 import type { CronJobInstance } from "./read.ts";
+
+export function isScopedCronSession(target: string): boolean {
+  return target === "isolated" || target === "main";
+}
+
+export function matchesCronOrigin(origin: Principal | undefined, medium: string | null | undefined,
+  channel: string | null | undefined, thread: string | null): boolean {
+  return !!channel && medium === origin?.medium && channel === origin?.channelId && thread === (origin.threadId ?? null);
+}
 
 const text = Type.String({ minLength: 1 });
 const nullableText = Type.Union([text, Type.Null()]);

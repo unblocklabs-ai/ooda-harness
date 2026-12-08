@@ -663,16 +663,12 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   // Bundle policy names and references must be validated together at the authority-loading boundary.
   if (!cfg.controlBundle) validateToolPolicyConfig(cfg);
   for (const { path: file } of cfg.agent.bootstrapFiles) {
-    if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
-      throw new Error("agent.bootstrapFiles paths must be relative to the workspace");
-    }
+    assertWorkspaceRelative(file, "agent.bootstrapFiles");
   }
   for (const [profileName, profile] of Object.entries(cfg.subagents.profiles)) {
     for (const entry of profile.bootstrapFiles ?? []) {
       const file = typeof entry === "string" ? entry : entry.path;
-      if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
-        throw new Error(`subagents.profiles.${profileName}.bootstrapFiles paths must be relative to the workspace`);
-      }
+      assertWorkspaceRelative(file, `subagents.profiles.${profileName}.bootstrapFiles`);
     }
   }
 
@@ -756,17 +752,29 @@ function canMatchGrant(principal: Principal, requireVerified: boolean): boolean 
     (principal.senderVerified !== false && (!requireVerified || internalIdentityMedia.has(principal.medium)));
 }
 
+function assertWorkspaceRelative(file: string, field: string): void {
+  if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
+    throw new Error(`${field} paths must be relative to the workspace`);
+  }
+}
+
 function hasPermission(cfg: OodaConfig, principal: Principal, grant: string[] = []): boolean {
-  return !matchesPrincipalList(cfg.permissions.deny, principal) &&
-    (isAdminPrincipal(cfg, principal) || matchesPrincipalList(grant, principal, { kind: "legacy", requireVerified: identityGrantsEnabled(cfg) }));
+  const access = classifyPrincipal(cfg, principal);
+  return access === "admin" || (access !== "denied" &&
+    matchesPrincipalList(grant, principal, { kind: "legacy", requireVerified: identityGrantsEnabled(cfg) }));
+}
+
+/** @internal */
+export function classifyPrincipal(cfg: OodaConfig, principal: Principal): "denied" | "admin" | "other" {
+  if (matchesPrincipalList(cfg.permissions.deny, principal)) return "denied";
+  const requireVerified = identityGrantsEnabled(cfg);
+  if (requireVerified && principal.medium === "cli") return "admin";
+  if (cfg.identities?.owner?.length && principal.senderVerified === true && principal.personId === "_owner") return "admin";
+  return matchesPrincipalList(cfg.permissions.admin, principal, { kind: "legacy", requireVerified }) ? "admin" : "other";
 }
 
 export function isAdminPrincipal(cfg: OodaConfig, principal: Principal): boolean {
-  if (matchesPrincipalList(cfg.permissions.deny, principal)) return false;
-  const requireVerified = identityGrantsEnabled(cfg);
-  if (requireVerified && principal.medium === "cli") return true;
-  if (cfg.identities?.owner?.length && principal.senderVerified === true && principal.personId === "_owner") return true;
-  return matchesPrincipalList(cfg.permissions.admin, principal, { kind: "legacy", requireVerified });
+  return classifyPrincipal(cfg, principal) === "admin";
 }
 
 function identityGrantsEnabled(cfg: OodaConfig): boolean {

@@ -1,21 +1,14 @@
+import { redactSecretText } from "@unblocklabs/ooda-sdk";
+
 const replacement = "[redacted]";
 const secretName = "(?:api[-_]?key|access[-_]?code|private[-_]?key|secret|token|password|passwd|credential|authorization|cookie)";
-const assignment = new RegExp(
-  String.raw`(?<![\w-])(["']?[\w-]*${secretName}["']?\s*[:=]\s*)(?:"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'|[^\s,;&}]+)`,
-  "giu",
-);
 
 export function credentialValue(headers: Record<string, string>): string | undefined {
   return headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /i, "");
 }
 
 export function redactText(text: string, credential?: string): string {
-  if (credential) text = text.replaceAll(credential, replacement);
-  return text
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gu, replacement)
-    .replace(/\b(?:(?:bearer|basic)\s+[\w.~+/=-]+|(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+)/giu, replacement)
-    .replace(assignment, "$1[redacted]")
-    .replace(/(https?:\/\/)[^/\s@]+@/giu, "$1[redacted]@");
+  return redactSecretText(text, { credential });
 }
 
 const privateField = new RegExp(secretName, "iu");

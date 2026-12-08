@@ -96,12 +96,10 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     // A persisted cap must use the same catalog as an online edit, including service-registered tools.
     const policyEnabled = daemon.cfg.toolAccess !== undefined || job?.policyName != null || daemon.cfg.cron.policyName !== undefined ||
       (jobId && readCronJobs(stateDbPath(config)).some((candidate) => candidate.id === jobId && (candidate.toolCap !== undefined || candidate.policyName !== undefined)));
-    if (policyEnabled && (job || sub === "test")) {
-      await daemon.start();
-      return printJson(job ? serializeCronJob(daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
-    }
-    const release = job || testOptions.persistState ? daemon.db.acquireDaemonLock() : undefined;
+    let release: (() => void) | undefined;
     try {
+      if (policyEnabled && (job || sub === "test")) await daemon.start();
+      else if (job || testOptions.persistState) release = daemon.db.acquireDaemonLock();
       if (release) daemon.db.migrate();
       return printJson(job ? serializeCronJob(daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
     } finally { release?.(); }

@@ -8,6 +8,10 @@ export type Row = Record<string, SQLOutputValue>;
 
 export const sqlLimit = (n = 0): number => n > 0 ? n : -1;
 
+export function receiptIdentitySql(column: string): string {
+  return `COALESCE(json_extract(${column}, '$.externalId'), json_extract(${column}, '$.messageId'))`;
+}
+
 // Sequence is an append cursor; parent links define the selected history.
 export const ACTIVE_BRANCH_CTE = `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth) AS (
   SELECT event_id, parent_event_id, seq, 0 FROM events WHERE session_id = ? AND event_id = ?

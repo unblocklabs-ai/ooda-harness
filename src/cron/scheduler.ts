@@ -8,6 +8,7 @@ import { canRunCommandCron } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
+import { trackPending } from "../core/queue.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
@@ -17,7 +18,7 @@ import { deadline, runShell } from "../tools/shell.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, type CronJobInstance, type CronRunScope } from "./read.ts";
-import { cronSessionKey, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
+import { cronSessionKey, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
@@ -273,11 +274,12 @@ export class CronScheduler {
   private assertTargetScope(job: CronJob, policy: ReturnType<CronScheduler["jobPolicy"]>): void {
     const creator = job.creatorPrincipal;
     if (!policy || policy.grant.isOwner || job.id === HEARTBEAT_CRON_ID || (creator?.lane === "cli" && !policy.constraints.length)) return;
-    if (job.sessionTarget !== "isolated" && job.sessionTarget !== "main") {
+    if (!isScopedCronSession(job.sessionTarget)) {
       throw new CronAuthorizationError("Cron may only target isolated or main sessions");
     }
-    if (job.deliveryMode === "announce" && (!job.deliveryChannel || job.deliveryMedium !== creator?.principal.medium ||
-      job.deliveryChannel !== creator.principal.channelId || job.deliveryThreadTs !== (creator.principal.threadId ?? null))) {
+    if (job.deliveryMode === "announce" && !matchesCronOrigin(
+      creator?.principal, job.deliveryMedium, job.deliveryChannel, job.deliveryThreadTs,
+    )) {
       throw new CronAuthorizationError("Cron delivery must stay in the originating conversation");
     }
   }
@@ -406,7 +408,7 @@ export class CronScheduler {
     if (this.shutdown.signal.aborted || this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
-    return this.trackOperation((async () => ({
+    return trackPending(this.operations, (async () => ({
       jobId,
       gate: await this.evaluateCronTrigger(job, persistState, randomUUID(), caller),
       delivery: await this.previewDelivery(job, sampleText),
@@ -476,13 +478,7 @@ export class CronScheduler {
   }
 
   private track(job: CronJobInstance, slot?: ClaimedSlot, caller?: ToolCallContext): Promise<RunResult> {
-    return this.trackOperation(this.execute(job, slot, caller));
-  }
-
-  private trackOperation<T>(promise: Promise<T>): Promise<T> {
-    this.operations.add(promise);
-    void promise.then(() => this.operations.delete(promise), () => this.operations.delete(promise));
-    return promise;
+    return trackPending(this.operations, this.execute(job, slot, caller));
   }
 
   private async execute(job: CronJobInstance, slot?: ClaimedSlot, caller?: ToolCallContext): Promise<RunResult> {

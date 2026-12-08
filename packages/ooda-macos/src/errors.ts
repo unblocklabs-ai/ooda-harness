@@ -1,4 +1,4 @@
-import type { LogicalBounds } from "./driver.ts";
+import type { LogicalBounds } from "./geometry.ts";
 
 /** Structured desktop-automation error shared by the Peekaboo and Screen Sharing (VNC) transports. */
 export class PeekabooError extends Error {
@@ -18,6 +18,12 @@ export class PeekabooError extends Error {
     this.retrySafe = info.retrySafe;
     this.mutationDispatched = info.mutationDispatched;
   }
+}
+
+export function vncDisabledError(): PeekabooError {
+  return new PeekabooError("Screen Sharing (vnc) transport is not enabled; set vnc.enabled in the ooda-macos config", {
+    code: "VNC_DISABLED", retrySafe: false, mutationDispatched: false,
+  });
 }
 
 interface WindowObservation {

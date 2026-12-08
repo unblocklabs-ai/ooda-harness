@@ -8,6 +8,7 @@ import type {
   MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
+import type { ReloadResult } from "./api/reload.ts";
 import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine } from "./core/engine.ts";
@@ -40,7 +41,6 @@ export interface OodaDaemonOptions {
 
 type Reload = NonNullable<OodaService["onConfigReload"]>;
 type Bound = { apiPort: number | null; apiSocket: string | null };
-type ReloadResult = { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] };
 type Admission = { kind: "open" } | { kind: "quiesced"; leaseToken: string; expiresAt: number | null } | { kind: "stopping" };
 type PluginStatus = { id: string; package: string; version: string | null; enabled: boolean; loaded: boolean };
 type RpcHandler = Parameters<OodaHostContext["registerRpc"]>[1];

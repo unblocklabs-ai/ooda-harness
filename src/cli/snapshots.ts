@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { errorMessage } from "../core/errors.ts";
 import { CURRENT_SCHEMA_VERSION, restoreJournalPath, StateDb } from "../store/db.ts";
 import { syncDirectory, writeJsonAtomic } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
@@ -94,7 +95,7 @@ export function restoreSnapshot(db: string, source: string): string | null {
       validateSnapshot(snapshot);
     } catch (err) {
       if (err instanceof CliError) throw err;
-      throw new CliError("INVALID_SNAPSHOT", `${source}: ${err instanceof Error ? err.message : String(err)}`, EXIT.ATTENTION);
+      throw new CliError("INVALID_SNAPSHOT", `${source}: ${errorMessage(err)}`, EXIT.ATTENTION);
     }
     const aside = `${db}.pre-restore-${timestamp()}-${randomUUID()}`;
     const existing = ["", ...sidecars].filter((suffix) => fs.lstatSync(db + suffix, { throwIfNoEntry: false }));

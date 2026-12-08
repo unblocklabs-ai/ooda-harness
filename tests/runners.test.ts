@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
@@ -23,6 +24,12 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
+import { canonicalJson, redactSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
+import { buildRunnerPrompt, recordHostToolCall, RunnerTurnSlots, wireToolNames } from "@unblocklabs/ooda-sdk/runner";
+import { controlBundlePayloads, isControlBundle } from "@unblocklabs/ooda-sdk/control-bundle";
+import { Type } from "typebox";
+import { Check } from "typebox/value";
+import { controlPolicySchemas } from "../src/config.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
 
@@ -295,6 +302,163 @@ test("full owner turns admit CLI workers without requiring lane-ineligible tools
   cfg.subagents.enabled = false;
   await engine.runTurn({ lane: "user", sessionKey: "owner:disabled", principal: owner, prompt: "Subagents disabled", runner: "claude-cli" });
   assert.deepEqual(dispatches.sort(), ["cli:codex-cli", "subagent:claude-cli", "subagent:codex-cli", "user:claude-cli"]);
+});
+
+test("runner wire names are byte-identical goldens for Claude (reserved prefix) and Codex", () => {
+  const names = ["lookup", "mcp.github/search issues", "ooda_tool_lookup", "x".repeat(65), "a-b_c", "üñí/çødé", "ooda_tool_mcp_github_search_issues_"];
+  const tools = names.map((name) => ({ name, label: name, description: "", parameters: { type: "object" as const } }));
+  const wire = (map: Map<string, { name: string }>) => [...map].map(([wireName, tool]) => [wireName, tool.name]);
+  const claude = [
+    ["lookup", "lookup"],
+    ["ooda_tool_mcp_github_search_issues_ad299d0154d5768030c1e32c", "mcp.github/search issues"],
+    ["ooda_tool_ooda_tool_lookup_3d183d427e13ed96bdc3f4af", "ooda_tool_lookup"],
+    ["ooda_tool_xxxxxxxxxxxxxxxxxxxxxxxxxxxxx_9537c5fdf120482f7d58d25e", "x".repeat(65)],
+    ["a-b_c", "a-b_c"],
+    ["ooda_tool_______d__65b6f4ff4bfb1b580a319392", "üñí/çødé"],
+    ["ooda_tool_ooda_tool_mcp_github_search_i_a07aa96bf0f003bfa40386e8", "ooda_tool_mcp_github_search_issues_"],
+  ];
+  assert.deepEqual(wire(wireTools(tools)), claude);
+  assert.deepEqual(wire(wireToolNames(tools, { reservePrefix: true })), claude);
+  assert.deepEqual(wire(wireToolNames(tools, { reservePrefix: false })), [
+    ["lookup", "lookup"],
+    ["ooda_tool_lookup", "ooda_tool_lookup"],
+    ["a-b_c", "a-b_c"],
+    ["ooda_tool_mcp_github_search_issues_", "ooda_tool_mcp_github_search_issues_"],
+    ["ooda_tool_mcp_github_search_issues_ad299d0154d5768030c1e32c", "mcp.github/search issues"],
+    ["ooda_tool_xxxxxxxxxxxxxxxxxxxxxxxxxxxxx_9537c5fdf120482f7d58d25e", "x".repeat(65)],
+    ["ooda_tool_______d__65b6f4ff4bfb1b580a319392", "üñí/çødé"],
+  ]);
+  // Codex: a direct name claims its slot first; the colliding alias takes a numeric suffix.
+  const alias = "ooda_tool_a_b_2e7336dc8eba87ef472df568";
+  assert.deepEqual(wire(wireToolNames([{ name: "a.b" }, { name: alias }], { reservePrefix: false })),
+    [[alias, alias], [`${alias}_1`, "a.b"]]);
+});
+
+test("SDK runner helpers keep prompt, slot, and host tool-call invariants", async () => {
+  const base = { wakeContextBlocks: ["wake"], prompt: "ask", contextStrategy: "append", nativeHandleId: "h", coveredThroughSeq: 1,
+    recentEvents: [{ seq: 1, role: "user", payload: { text: "old" } }, { seq: 2, role: "assistant", payload: { text: "new" } }] } as unknown as RunnerTurnRequest;
+  assert.equal(buildRunnerPrompt(base), `wake\n\nRecent transcript (context only):\n${JSON.stringify([{ role: "assistant", text: "new" }])}\n\nask`);
+  assert.equal(buildRunnerPrompt({ ...base, contextStrategy: "situated" }).includes('"old"'), true);
+
+  const slots = new RunnerTurnSlots("Test");
+  let observed = false;
+  const req = { sessionId: "s", runId: "r" } as RunnerTurnRequest;
+  const run = slots.run(req, async (signal, slot) => {
+    observed = slots.abort("s"); // The slot is registered before execute runs.
+    assert.equal(signal.aborted, true);
+    slot.steer = async () => true;
+    return { runId: "r", sessionId: "s", text: "", runner: "t", model: "m", durationMs: 0 };
+  });
+  await assert.rejects(slots.run(req, async () => { throw new Error("unreachable"); }), /Test turn already active for s/);
+  await run;
+  assert.equal(observed, true);
+  assert.equal(await slots.steer("s", "x"), false);
+  await slots.dispose();
+  await assert.rejects(slots.run(req, async () => { throw new Error("unreachable"); }), /Test CLI runner is disposed/);
+
+  const events: TurnEvent[] = [];
+  const toolCalls: NonNullable<Awaited<ReturnType<OodaRunner["runTurn"]>>["toolCalls"]> = [];
+  let active = 0;
+  const common = { toolName: "t", args: {}, toolCalls, onEvent: (event: TurnEvent) => events.push(event), onActive: (d: 1 | -1) => { active += d; } };
+  const rejected = await recordHostToolCall({ ...common, toolCallId: "deferred", deferStartUntilAccepted: true,
+    execute: async () => ({ content: [{ type: "text", text: "denied" }], isError: true }) });
+  assert.deepEqual([rejected.recorded, rejected.resultText, events.length, toolCalls.length, active], [false, "denied", 0, 0, 0]);
+  const thrown = await recordHostToolCall({ ...common, toolCallId: "thrown", execute: async () => { throw new Error("boom"); } });
+  assert.equal(thrown.ok, false);
+  assert.deepEqual(events.map((event) => event.type), ["tool_start", "tool_end"]);
+  assert.deepEqual([toolCalls[0]?.toolCallId, toolCalls[0]?.isError, toolCalls[0]?.resultText, active], ["thrown", true, "Error: boom", 0]);
+});
+
+test("SDK redaction, canonical JSON, and timeout signals preserve shared semantics", async () => {
+  const pem = "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----";
+  const input = `key ${pem} Bearer abc.def ghp_123 token=xyz https://user:pass@host/x LITERAL`;
+  assert.equal(redactSecretText(input, { credential: "LITERAL" }),
+    "key [redacted] [redacted] [redacted] token=[redacted] https://[redacted]@host/x [redacted]");
+  assert.equal(redactSecretText(input, { privateKeyLabel: "[redacted private key]", credentialLabel: "[redacted credential]" }),
+    "key [redacted private key] [redacted credential] [redacted credential] token=[redacted] https://[redacted]@host/x LITERAL");
+  assert.equal(redactSecretText("password: '$1$&'", { replacement: "[REDACTED]" }), "password: [REDACTED]");
+  assert.equal(
+    redactSecretText("transport rejected Bearer v1:secretPart Bearer 17|SanctumTail Bearer abc%2Ftail", { replacement: "[REDACTED]", includeBasicAuth: false }),
+    "transport rejected [REDACTED] [REDACTED] [REDACTED]",
+  );
+  assert.equal(
+    redactSecretText("write a basic script", { replacement: "[REDACTED]", includeBasicAuth: false }),
+    "write a basic script",
+  );
+  assert.equal(
+    redactSecretText("DB_PASSWORD=}secret&tail", { greedyAssignments: true }),
+    "DB_PASSWORD=[redacted]",
+  );
+  assert.equal(
+    redactSecretText('{"db_password":"secret","accessCode":123}', { greedyAssignments: true, quoteJsonAssignments: true }),
+    '{"db_password":"[redacted]","accessCode":"[redacted]"}',
+  );
+
+  assert.equal(canonicalJson({ b: [1, undefined, { d: 1, c: new Date(0) }], a: "x", z: undefined }),
+    '{"a":"x","b":[1,null,{"c":"1970-01-01T00:00:00.000Z","d":1}]}');
+  assert.throws(() => canonicalJson({ n: Infinity }), /Invalid canonical JSON number/);
+
+  const parent = new AbortController();
+  let listeners = 0;
+  const { addEventListener, removeEventListener } = parent.signal;
+  parent.signal.addEventListener = (...args: Parameters<AbortSignal["addEventListener"]>) => { listeners++; addEventListener.apply(parent.signal, args); };
+  parent.signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => { listeners--; removeEventListener.apply(parent.signal, args); };
+  for (let i = 0; i < 3; i++) assert.equal(await withTimeoutSignal(0, parent.signal, () => new Error("t"), async () => i), i);
+  assert.equal(listeners, 0);
+  await assert.rejects(withTimeoutSignal(1, parent.signal, () => new Error("timed out"),
+    (signal) => new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)))), /timed out/);
+  assert.equal(listeners, 0);
+});
+
+test("SDK control-bundle shape matches the core TypeBox schema and digests canonically", () => {
+  const text = Type.String({ minLength: 1 });
+  const strings = Type.Array(Type.String());
+  // The previous core schema, rebuilt from the live controlPolicySchemas so drift fails this test.
+  const schema = Type.Object({
+    schemaVersion: Type.Literal(1), bundleVersion: Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }),
+    workspaceId: text, profileId: text, issuedAt: text,
+    signature: Type.Optional(Type.String({ pattern: "^ed25519:[A-Za-z0-9+/]{86}==$" })),
+    digest: Type.Optional(Type.String({ pattern: "^sha256:[a-f0-9]{64}$" })),
+    identities: Type.Optional(Type.Object({ version: Type.Literal(1), people: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+      groups: Type.Optional(Type.Record(Type.String(), Type.Unknown())) }, { additionalProperties: false })),
+    permissions: Type.Optional(Type.Object({ admin: Type.Optional(strings), deny: Type.Optional(strings) }, { additionalProperties: false })),
+    ...controlPolicySchemas,
+  }, { additionalProperties: false });
+  const legacy = (value: unknown) => Check(schema, value) && Boolean(value.workspaceId.trim()) && Boolean(value.profileId.trim()) &&
+    Number.isFinite(Date.parse(value.issuedAt));
+  const valid = {
+    schemaVersion: 1, bundleVersion: 3, workspaceId: "w", profileId: "p", issuedAt: "2026-01-01T00:00:00Z",
+    signature: `ed25519:${"A".repeat(86)}==`, digest: `sha256:${"a".repeat(64)}`,
+    identities: { version: 1, people: { ada: { name: "Ada" } }, groups: {} },
+    permissions: { admin: ["ada"], deny: [] },
+    toolPolicies: { base: { allow: ["read"], deny: ["x"], guard: [], allowUnenforcedRunners: false } },
+    toolAccess: [{ who: ["ada"], where: ["slack"], policy: "base" }],
+    surfaceCeilings: [{ where: ["slack"], policy: "base" }],
+  };
+  const variants: unknown[] = [valid, null, [], "x", { ...valid, extra: 1 }, JSON.parse(`{"__proto__":{},${JSON.stringify(valid).slice(1)}`)];
+  const values = [undefined, null, 0, 1, 1.5, -1, 2 ** 53, "", " ", "x", "not a date", true, [], ["a"], [1], {}, { a: 1 }, [{}],
+    { allow: [] }, { allow: ["a"], extra: 1 }, [{ policy: "" }], [{ policy: "p" }], [{ where: ["a"], policy: "p" }], [{ where: "a", policy: "p" }],
+    { version: 1 }, { version: 2 }, { version: 1, people: [] }, { admin: "a" }, { base: { allow: "a" } }, { base: [] },
+    `ed25519:${"A".repeat(86)}==\n`, `sha256:${"A".repeat(64)}`];
+  for (const key of Object.keys(valid)) {
+    for (const value of values) variants.push({ ...valid, [key]: value });
+  }
+  for (const value of [{ ...valid.toolPolicies.base, deny: "x" }, { ...valid.toolPolicies.base, allowUnenforcedRunners: 1 }]) {
+    variants.push({ ...valid, toolPolicies: { base: value } });
+  }
+  variants.push({ ...valid, toolAccess: [{ policy: "p", who: ["a"], where: "slack" }] }, { ...valid, surfaceCeilings: [{ policy: "p" }] });
+  for (const variant of variants) assert.equal(isControlBundle(variant), legacy(variant), JSON.stringify(variant));
+  // Stricter than TypeBox: record values under keys with line terminators are still validated.
+  assert.equal(isControlBundle({ ...valid, toolPolicies: { "a\nb": { allow: "x" } } }), false);
+
+  const { digest: _digest, signature: _signature, ...document } = valid;
+  const payloads = controlBundlePayloads({ ...valid, digest: undefined });
+  assert.deepEqual(payloads.document, { ...document });
+  assert.equal(payloads.fingerprint, createHash("sha256").update(canonicalJson(document)).digest("hex"));
+  assert.equal(payloads.digestMatches, true);
+  assert.equal(controlBundlePayloads(valid).digestMatches, false);
+  assert.equal(controlBundlePayloads(valid).signedPayload, canonicalJson({ ...document, digest: valid.digest }));
+  assert.throws(() => controlBundlePayloads({ ...valid, identities: { version: 1, people: { a: Infinity } } }), /Control bundle contains a non-finite number/);
 });
 
 test("MCP bridge requires a bearer token and maps JSON-RPC calls to the run context", async (t) => {

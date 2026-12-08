@@ -1,6 +1,6 @@
 import type { DispatchAcceptedTurnInput, IngestMessageInput, OodaHost, Principal, TurnLane } from "@unblocklabs/ooda-sdk";
-import { LoggieHttpError, LoggieOriginError, LoggieResponseSizeError, readResponseText, type LoggieClient } from "./auth.ts";
-import type { LoggieConfig } from "./config.ts";
+import { LoggieHttpError, LoggieOriginError, LoggieResponseSizeError, readResponseText, requireOk, type LoggieClient } from "./auth.ts";
+import { TURN_LANES, type LoggieConfig } from "./config.ts";
 import { cursorScope } from "./cursor-store.ts";
 import { credentialValue, redactText } from "./redact.ts";
 import type { LoggieEvent } from "./socket.ts";
@@ -14,11 +14,7 @@ class TerminalMeetingError extends Error {}
 
 async function fetchDetail(path: string, config: LoggieConfig["meetings"], client: LoggieClient, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(config.timeoutMs)]);
-  const response = await client.request(path, { signal: deadline }, config.timeoutMs);
-  if (!response.ok) {
-    await response.body?.cancel().catch(() => undefined);
-    throw new LoggieHttpError(response.status);
-  }
+  const response = await requireOk(await client.request(path, { signal: deadline }, config.timeoutMs));
   const media = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
   try {
     return media === "application/json" || media?.endsWith("+json")
@@ -151,7 +147,7 @@ async function admitMeeting(
   signal.throwIfAborted();
   const principal: Principal = {
     medium: "loggie", accountId: client.accountId, userId: "loggie", userName: "Loggie Meetings",
-    chatType: "internal", senderVerified: config.meetings.senderVerified ?? false, channelId: meetingId, messageId: event.eventId,
+    chatType: "internal", senderVerified: config.meetings.senderVerified, channelId: meetingId, messageId: event.eventId,
   };
   const content = meetingContent(event, detail);
   const occurredAt = Date.parse(event.occurredAt ?? "");
@@ -173,7 +169,5 @@ async function admitMeeting(
 }
 
 function configuredLane(value: unknown): TurnLane | undefined {
-  switch (value) {
-    case "user": case "cron": case "heartbeat": case "subagent": case "api": case "cli": return value;
-  }
+  return TURN_LANES.find((lane) => lane === value);
 }

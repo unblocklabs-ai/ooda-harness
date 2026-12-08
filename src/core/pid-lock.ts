@@ -1,6 +1,7 @@
 import childProcess from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { linuxProcessStartId } from "./process-identity.ts";
 
 function validPid(pid: unknown): pid is number {
   return typeof pid === "number" && Number.isInteger(pid) && pid > 0 && pid <= 0x7fffffff;
@@ -8,14 +9,7 @@ function validPid(pid: unknown): pid is number {
 
 function getProcessStartId(pid: number): string | null {
   try {
-    if (process.platform === "linux") {
-      const bootId = fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const end = stat.lastIndexOf(")");
-      // comm can contain spaces and ')'. The first field after it is field 3.
-      const start = end < 0 ? undefined : stat.slice(end + 1).trim().split(/\s+/)[19];
-      return bootId && start && /^\d+$/.test(start) ? `${bootId}:${start}` : null;
-    }
+    if (process.platform === "linux") return linuxProcessStartId(pid);
     if (process.platform === "darwin") {
       return childProcess.execFileSync("/bin/ps", ["-o", "lstart=", "-p", String(pid)], {
         encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" }, stdio: ["ignore", "pipe", "ignore"], timeout: 1000,

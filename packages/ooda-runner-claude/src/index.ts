@@ -1,35 +1,21 @@
 import { spawn } from "node:child_process";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, startTimer } from "@unblocklabs/ooda-sdk";
 import type { OodaHostContext, OodaPluginManifest, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import {
+  buildRunnerPrompt, createStderrTail, killProcessGroup, recordHostToolCall, RunnerTurnSlots, stopChild, toError,
+} from "@unblocklabs/ooda-sdk/runner";
 import { HARNESS_MCP_NAME, startMcpBridge, wireTools } from "./mcp-bridge.ts";
 
 function object(value: unknown): Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function nonnegativeInteger(value: unknown, max = Number.MAX_SAFE_INTEGER): number | undefined {
-  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined;
+  return isRecord(value) ? value : {};
 }
 
 const mcpPrefix = `mcp__${HARNESS_MCP_NAME}__`;
-
-function killProcessGroup(child: ChildProcessWithoutNullStreams, signal: NodeJS.Signals): void {
-  if (child.pid && process.platform !== "win32") {
-    try {
-      process.kill(-child.pid, signal);
-      return;
-    } catch (error) {
-      if (object(error).code === "ESRCH") return;
-    }
-  }
-  child.kill(signal);
-}
 
 async function workspaceTool(name: string, input: Record<string, unknown>, workspace: string): Promise<boolean> {
   const location = (() => {
@@ -67,19 +53,13 @@ async function workspaceTool(name: string, input: Record<string, unknown>, works
   }
 }
 
-interface ActiveTurn {
-  controller: AbortController;
-  done: Promise<TurnResult>;
-}
-
 class ClaudeCliRunner implements OodaRunner {
   readonly id = "claude-cli";
   readonly capabilities = {
     supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false,
     enforcesHarnessToolList: false, supportsImages: true,
   };
-  private readonly active = new Map<string, ActiveTurn>();
-  private disposed = false;
+  private readonly turns = new RunnerTurnSlots("Claude");
   private readonly host: OodaHostContext;
 
   constructor(host: OodaHostContext) { this.host = host; }
@@ -89,25 +69,15 @@ class ClaudeCliRunner implements OodaRunner {
     return typeof model === "string" ? model : "claude-opus-5-5";
   }
 
-  async runTurn(req: TurnRequest): Promise<TurnResult> {
-    if (this.disposed) throw new Error("Claude CLI runner is disposed");
-    if (this.active.has(req.sessionId)) throw new Error(`Claude turn already active for ${req.sessionId}`);
-    const controller = new AbortController();
-    const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
-    const done = Promise.resolve().then(() => this.execute(req, signal));
-    this.active.set(req.sessionId, { controller, done });
-    try {
-      return await done;
-    } finally {
-      this.active.delete(req.sessionId);
-    }
+  runTurn(req: TurnRequest): Promise<TurnResult> {
+    return this.turns.run(req, (signal) => this.execute(req, signal));
   }
 
   private async execute(req: TurnRequest, turnSignal: AbortSignal): Promise<TurnResult> {
     const started = Date.now();
     const config = this.host.pluginConfig;
-    const killGraceMs = nonnegativeInteger(config.killGraceMs, MAX_TIMER_MS) ?? 1_250;
-    const stderrMaxChars = nonnegativeInteger(config.stderrMaxChars) ?? 4096;
+    const killGraceMs = nonnegativeInteger(config.killGraceMs, 1_250, MAX_TIMER_MS);
+    const stderrMaxChars = nonnegativeInteger(config.stderrMaxChars, 4096);
     const idleTimeoutSec = typeof config.idleTimeoutSec === "number" && Number.isFinite(config.idleTimeoutSec) && config.idleTimeoutSec >= 0
       ? config.idleTimeoutSec : req.idleTimeoutSec ?? this.host.defaults.claudeIdleTimeoutSec;
     const idle = new AbortController();
@@ -123,12 +93,7 @@ class ClaudeCliRunner implements OodaRunner {
     const nativeHandleId = situated ? undefined : req.nativeHandleId ?? undefined;
     const expectedHandleId = situated ? undefined : nativeHandleId ?? randomUUID();
     const resuming = Boolean(nativeHandleId);
-    const background = req.recentEvents?.flatMap((event) =>
-      (!req.nativeHandleId || situated || event.seq > (req.coveredThroughSeq ?? 0)) && typeof event.payload.text === "string"
-        ? [{ role: event.role, text: event.payload.text }] : []) ?? [];
-    const prompt = [...req.wakeContextBlocks,
-      ...(background.length ? [`Recent transcript (context only):\n${JSON.stringify(background)}`] : []), req.prompt,
-    ].filter(Boolean).join("\n\n");
+    const prompt = buildRunnerPrompt(req);
     let text = "";
     let usage: TurnResult["usage"];
     let sent = false;
@@ -150,7 +115,7 @@ class ClaudeCliRunner implements OodaRunner {
     const resetIdle = () => {
       cancelIdle?.();
       if (!(idleTimeoutSec > 0) || activeMcpCalls || activeNativeTools.size || finished || signal.aborted) return;
-      cancelIdle = startTimer(Math.min(idleTimeoutSec * 1_000, MAX_TIMER_MS), () => {
+      cancelIdle = startTimer(Math.min(idleTimeoutSec * 1_000, Number.MAX_SAFE_INTEGER), () => {
         idle.abort();
         this.host.logger.warn("Claude CLI idle timeout", { runId: req.runId, idleTimeoutSec, idleTimedOut: true });
       });
@@ -162,29 +127,16 @@ class ClaudeCliRunner implements OodaRunner {
         const rpcId = call.toolCallId ?? randomUUID();
         const toolCallId = mcpCallIds.has(rpcId) ? randomUUID() : rpcId;
         mcpCallIds.add(toolCallId);
-        const time = Date.now();
-        let isError = false;
-        let resultText = "";
-        activeMcpCalls++;
-        resetIdle();
-        try {
-          req.onEvent?.({ type: "tool_start", toolCallId, toolName: name, args });
-          call.signal?.throwIfAborted();
-          const output = await this.host.executeTool(name, args, { ...call, toolCallId });
-          isError = output.isError ?? false;
-          resultText = output.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
-          return output;
-        } catch (error) {
-          isError = true;
-          resultText = String(error);
-          throw error;
-        } finally {
-          activeMcpCalls--;
-          resetIdle();
-          const durationMs = Date.now() - time;
-          toolCalls.push({ toolCallId, toolName: name, args, resultText, isError, durationMs });
-          req.onEvent?.({ type: "tool_end", toolCallId, toolName: name, isError, durationMs, summary: resultText });
-        }
+        const outcome = await recordHostToolCall({
+          toolCallId, toolName: name, args, toolCalls, onEvent: req.onEvent, signal: call.signal,
+          execute: () => this.host.executeTool(name, args, { ...call, toolCallId }),
+          onActive: (delta) => {
+            activeMcpCalls += delta;
+            resetIdle();
+          },
+        });
+        if (!outcome.ok) throw outcome.error;
+        return outcome.output;
       });
     try {
       if (signal.aborted) return result();
@@ -229,12 +181,7 @@ class ClaudeCliRunner implements OodaRunner {
           assistantStarted = true;
         }
       };
-      let stderr = "";
-      child.stderr.setEncoding("utf8");
-      child.stderr.on("data", (chunk: string) => {
-        stderr += chunk;
-        if (stderrMaxChars) stderr = stderr.slice(-stderrMaxChars);
-      });
+      const stderr = createStderrTail(child.stderr, stderrMaxChars);
       const append = (delta: string) => {
         text += delta;
         req.onEvent?.({ type: "delta", text: delta });
@@ -263,7 +210,7 @@ class ClaudeCliRunner implements OodaRunner {
             settle();
             killProcessGroup(child, "SIGINT");
           };
-          const fail = (err: unknown) => settle(err instanceof Error ? err : new Error(String(err)));
+          const fail = (err: unknown) => settle(toError(err));
           child.on("error", fail);
           child.stdin.on("error", fail);
           lines.on("error", fail);
@@ -271,8 +218,10 @@ class ClaudeCliRunner implements OodaRunner {
             if (!finished && !signal.aborted) unexpectedEof = true;
             settle();
           });
-          child.on("close", (code, sig) => settle(turnError(
-            `Claude CLI exited before result (${sig ?? code})${stderr ? `: ${stderr.trim()}` : ""}`, stderr)));
+          child.on("close", (code, sig) => {
+            const details = stderr();
+            settle(turnError(`Claude CLI exited before result (${sig ?? code})${details ? `: ${details.trim()}` : ""}`, details));
+          });
           signal.addEventListener("abort", stop, { once: true });
 
           const receive = async (line: string): Promise<void> => {
@@ -424,19 +373,12 @@ class ClaudeCliRunner implements OodaRunner {
         signal.removeEventListener("abort", stop);
         lines.close();
         child.stdin.end();
-        if (!childClosed) {
-          if (killGraceMs === 0) {
-            killProcessGroup(child, "SIGKILL");
-            await closed;
-          } else {
-            const term = startTimer(Math.min(250, Math.floor(killGraceMs / 2)), () => killProcessGroup(child, "SIGTERM"));
-            const force = startTimer(killGraceMs, () => killProcessGroup(child, "SIGKILL"));
-            try { await closed; } finally { term(); force(); }
-          }
-        }
+        if (!childClosed) await stopChild(child, closed, killGraceMs);
       }
-      if (unexpectedEof) throw turnError(
-        `Claude CLI stdout closed unexpectedly before result${stderr ? `: ${stderr.trim()}` : ""}`, stderr);
+      if (unexpectedEof) {
+        const details = stderr();
+        throw turnError(`Claude CLI stdout closed unexpectedly before result${details ? `: ${details.trim()}` : ""}`, details);
+      }
     } finally {
       await bridge.close();
     }
@@ -449,17 +391,11 @@ class ClaudeCliRunner implements OodaRunner {
   }
 
   async abort(sessionId: string): Promise<boolean> {
-    const turn = this.active.get(sessionId);
-    if (!turn) return false;
-    turn.controller.abort();
-    return true;
+    return this.turns.abort(sessionId);
   }
 
-  async dispose(): Promise<void> {
-    this.disposed = true;
-    const turns = [...this.active.values()];
-    for (const turn of turns) turn.controller.abort();
-    await Promise.allSettled(turns.map((turn) => turn.done));
+  dispose(): Promise<void> {
+    return this.turns.dispose();
   }
 }
 

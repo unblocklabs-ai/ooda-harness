@@ -6,6 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { getPackageVersion, stateDbPath } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
+import { isPathInside as inside } from "../core/paths.ts";
 import { pidIsLive, readLiveLockPid, readLockPid, tryPidLock } from "../core/pid-lock.ts";
 import { startTimer } from "../core/timer.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
@@ -76,9 +77,11 @@ interface ReleasePlan {
 const exec = promisify(execFile);
 const clock: Clock = { now: Date.now, sleep: async (ms) => { await delay(ms); } };
 const releaseId = (id: unknown): id is string => typeof id === "string" && /^[\da-z][\da-z-]*$/i.test(id);
-function inside(directory: string, file: string): boolean {
-  const relative = path.relative(directory, file);
-  return relative === "" || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep));
+function publishSymlink(target: string, file: string, directory: string, type?: "dir"): void {
+  const temp = `${file}.link-${randomUUID()}`;
+  fs.symlinkSync(target, temp, type);
+  try { fs.renameSync(temp, file); syncDirectory(directory); }
+  finally { fs.rmSync(temp, { force: true }); }
 }
 export const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
 const legacy = (version: string) => /^0\.0\.[0-2](?:[-+]|$)/.test(version);
@@ -1118,10 +1121,7 @@ export class Releases {
       if (path.isAbsolute(location)) continue;
       const target = realpath(path.resolve(directory, location));
       if (inside(oldRoot, target)) continue;
-      const temp = `${file}.link-${randomUUID()}`;
-      fs.symlinkSync(target, temp);
-      try { fs.renameSync(temp, file); syncDirectory(directory); }
-      finally { fs.rmSync(temp, { force: true }); }
+      publishSymlink(target, file, directory);
     }
   }
 
@@ -1136,13 +1136,7 @@ export class Releases {
     }
     const dir = this.dir(id);
     if (!fs.lstatSync(dir).isDirectory()) throw new Error(`Not a regular release directory: ${dir}`);
-    const temp = `${this.runtime}.link-${randomUUID()}`;
-    fs.symlinkSync(path.relative(this.home, dir), temp, "dir");
-    try {
-      fs.renameSync(temp, this.runtime);
-      syncDirectory(this.home);
-    }
-    finally { fs.rmSync(temp, { force: true }); }
+    publishSymlink(path.relative(this.home, dir), this.runtime, this.home, "dir");
   }
 
   private rotate(): void { rotateServiceLogs(this.home, this.config.service.logMaxBytes); }

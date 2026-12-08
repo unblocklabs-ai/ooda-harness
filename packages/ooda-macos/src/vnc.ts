@@ -13,10 +13,12 @@ import net from "node:net";
 import os from "node:os";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
+import { errorMessage } from "@unblocklabs/ooda-sdk";
 import type { MacosVncConfig, VncKeyMapping } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
-import type { CapturedScreen, LogicalBounds } from "./driver.ts";
+import type { CapturedScreen } from "./driver.ts";
 import { PeekabooError } from "./errors.ts";
+import { isLogicalBounds, type LogicalBounds } from "./geometry.ts";
 
 type ErrorInfo = { retrySafe?: boolean; mutationDispatched?: boolean };
 
@@ -614,10 +616,10 @@ function setEncodingsMsg(encodings: number[]): Buffer {
   return msg;
 }
 
-function updateRequestMsg(incremental: boolean, x: number, y: number, w: number, h: number): Buffer {
+function updateRequestMsg(x: number, y: number, w: number, h: number): Buffer {
   const msg = Buffer.alloc(10);
   msg[0] = 3;
-  msg[1] = incremental ? 1 : 0;
+  // Byte 1 stays zero: all requests are non-incremental.
   msg.writeUInt16BE(x, 2);
   msg.writeUInt16BE(y, 4);
   msg.writeUInt16BE(w, 6);
@@ -732,7 +734,6 @@ class RfbConnection {
   width = 0;
   height = 0;
   fb = Buffer.alloc(0);
-  desktopName = "";
   closed = false;
   inputEvents = 0;
   pointerX = 0;
@@ -1009,7 +1010,7 @@ export class VncClient {
       let y1 = conn.height;
       if (opts.region) {
         const r = opts.region;
-        if (![r.x, r.y, r.width, r.height].every(Number.isFinite) || r.width <= 0 || r.height <= 0) {
+        if (!isLogicalBounds(r)) {
           throw vncError("Capture region must have finite coordinates and positive size", "INVALID_REGION");
         }
         x0 = Math.max(0, Math.floor((r.x - display.bounds.x) * sx));
@@ -1200,7 +1201,7 @@ export class VncClient {
       }
     }
     const b = resolved?.bounds;
-    if (b && [b.x, b.y, b.width, b.height].every(Number.isFinite) && b.width > 0 && b.height > 0) {
+    if (b && isLogicalBounds(b)) {
       authoritative = true;
       const sx = conn.width / b.width;
       const sy = conn.height / b.height;
@@ -1281,7 +1282,7 @@ export class VncClient {
               mutationDispatched: dispatched,
             });
           }
-          throw vncError(`Screen Sharing ${label} failed: ${err instanceof Error ? err.message : String(err)}`, "VNC_ERROR", {
+          throw vncError(`Screen Sharing ${label} failed: ${errorMessage(err)}`, "VNC_ERROR", {
             retrySafe: !dispatched,
             mutationDispatched: dispatched,
           });
@@ -1305,7 +1306,7 @@ export class VncClient {
       return new PeekabooError(reason.message, { code: reason.code, retrySafe: !dispatched, mutationDispatched: dispatched });
     }
     if (!dispatched) return reason;
-    const message = reason instanceof Error ? reason.message : String(reason ?? "Screen Sharing operation aborted");
+    const message = errorMessage(reason ?? "Screen Sharing operation aborted");
     const wrapped = new PeekabooError(message, { code: "VNC_ABORTED", retrySafe: false, mutationDispatched: true });
     (wrapped as Error & { cause?: unknown }).cause = reason;
     return wrapped;
@@ -1440,7 +1441,7 @@ export class VncClient {
     await r.read(16); // server pixel format (we override it below)
     const nameLen = await r.u32();
     if (nameLen > MAX_REASON_BYTES) throw protocolError(`desktop name length ${nameLen} exceeds ${MAX_REASON_BYTES} bytes`);
-    conn.desktopName = (await r.read(nameLen)).toString("utf8");
+    await r.read(nameLen);
     if (width === 0 || height === 0) throw protocolError("server reported an empty framebuffer");
     conn.resize(width, height);
     await conn.send(setPixelFormatMsg());
@@ -1456,7 +1457,7 @@ export class VncClient {
    */
   private async refresh(conn: RfbConnection): Promise<void> {
     conn.resetCoverage();
-    await conn.send(updateRequestMsg(false, 0, 0, conn.width, conn.height));
+    await conn.send(updateRequestMsg(0, 0, conn.width, conn.height));
     let rerequests = 0;
     for (;;) {
       const type = await conn.reader.u8();
@@ -1468,7 +1469,7 @@ export class VncClient {
       if (resized) {
         // New geometry: everything must be seen again at the new size.
         conn.resetCoverage();
-        await conn.send(updateRequestMsg(false, 0, 0, conn.width, conn.height));
+        await conn.send(updateRequestMsg(0, 0, conn.width, conn.height));
         continue;
       }
       if (conn.uncovered === 0) return;
@@ -1480,7 +1481,7 @@ export class VncClient {
       if (rerequests > MAX_REFRESH_REREQUESTS) {
         throw protocolError(`full refresh still missing ${conn.uncovered} pixels after ${MAX_REFRESH_REREQUESTS} re-requests`);
       }
-      await conn.send(updateRequestMsg(false, missing.x, missing.y, missing.w, missing.h));
+      await conn.send(updateRequestMsg(missing.x, missing.y, missing.w, missing.h));
     }
   }
 

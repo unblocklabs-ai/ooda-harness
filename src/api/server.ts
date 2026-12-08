@@ -16,11 +16,12 @@ import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorResolutionSchema } from "../subagents/tools.ts";
 import type { ToolCatalogEntry } from "../tools/registry.ts";
 import type { OodaConfig, Principal } from "../types.ts";
+import { reloadIpc, type ReloadResponse, type ReloadResult } from "./reload.ts";
 
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
   toolCatalog?(): ToolCatalogEntry[];
-  reloadConfig?(): Promise<{ reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }>;
+  reloadConfig?(): Promise<ReloadResult>;
   quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): {
     ok: true; quiesced: true; leaseMs: number; leaseToken: string; stopFence?: { pid: number; token: string };
   } | {
@@ -254,10 +255,10 @@ export class LocalApiServer {
       const key = decodeRouteId(id, "session");
       return this.sessionSnapshot(this.db.getSessionById(key) ?? this.db.getSessionByKey(key), queryLimit(url));
     } },
-    "POST /v1/reload": { handle: async ({ req }) => {
+    [`${reloadIpc.method} ${reloadIpc.path}`]: { handle: async ({ req }) => {
       if (!this.statusProvider.reloadConfig) throw new HttpError(503, "config_reload_unavailable");
       req.resume();
-      return { ok: true, ...await this.statusProvider.reloadConfig() };
+      return { ok: true, ...await this.statusProvider.reloadConfig() } satisfies ReloadResponse;
     } },
     "POST /v1/quiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.quiesce) throw new HttpError(503, "quiesce_unavailable");

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
+import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 
 export interface ShieldInput {
@@ -200,35 +200,38 @@ function splitChunks(text: string, starts: number[], preferred: number, maxWidth
 
 async function scoreChunks(text: string, chunks: Range[], focus: string, concurrency: number,
   scoring: ShieldScoring, parent?: AbortSignal): Promise<number[]> {
-  const controller = new AbortController();
-  const signal = parent ? AbortSignal.any([controller.signal, parent]) : controller.signal;
-  signal.throwIfAborted();
-  const cancel = scoring.scoreTimeoutMs ? startTimer(scoring.scoreTimeoutMs, () =>
-    controller.abort(new DOMException("Shield scoring timed out", "TimeoutError"))) : undefined;
-  let next = 0;
-  const scores: number[] = [];
-  const workers = concurrency === 0 ? chunks.length : Math.min(concurrency, chunks.length);
-  try {
-    const work = Promise.all(Array.from({ length: workers }, async () => {
-      while (next < chunks.length) {
-        signal.throwIfAborted();
-        const i = next++;
-        const chunk = chunks[i]!;
-        const score = await scoring.scoreChunk(text.slice(chunk.start, chunk.end), { focus, signal });
-        if (!Number.isFinite(score) || score < 0 || score > maxRelevanceScore) throw new Error("Invalid shield relevance score");
-        scores[i] = score;
-      }
-    }));
-    await raceAbort(work, signal, () => signal.reason);
-    return scores;
-  } finally {
-    cancel?.();
-    controller.abort();
-  }
+  return withTimeoutSignal(scoring.scoreTimeoutMs ?? 0, parent, () => new DOMException("Shield scoring timed out", "TimeoutError"), async (timeoutSignal) => {
+    const workersAbort = new AbortController();
+    const signal = AbortSignal.any([timeoutSignal, workersAbort.signal]);
+    signal.throwIfAborted();
+    let next = 0;
+    const scores: number[] = [];
+    const workers = concurrency === 0 ? chunks.length : Math.min(concurrency, chunks.length);
+    try {
+      const work = Promise.all(Array.from({ length: workers }, async () => {
+        while (next < chunks.length) {
+          signal.throwIfAborted();
+          const i = next++;
+          const chunk = chunks[i]!;
+          const score = await scoring.scoreChunk(text.slice(chunk.start, chunk.end), { focus, signal });
+          if (!Number.isFinite(score) || score < 0 || score > maxRelevanceScore) throw new Error("Invalid shield relevance score");
+          scores[i] = score;
+        }
+      }));
+      await raceAbort(work, signal, () => signal.reason);
+      return scores;
+    } finally {
+      workersAbort.abort();
+    }
+  });
+}
+
+export function expandHome(path: string): string {
+  return path.startsWith("~/") ? join(homedir(), path.slice(2)) : path;
 }
 
 function spillRoot(stateDir: string, override?: string): string {
-  if (override?.startsWith("~/")) return join(homedir(), override.slice(2));
+  if (override?.startsWith("~/")) return expandHome(override);
   return resolve(stateDir, override ?? "spills");
 }
 
@@ -357,6 +360,27 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   }
 }
 
+function fitRanges(
+  text: string, starts: number[], anchors: Range[], headTail: string, candidates: Range[], targetChars: number, maxAdded = 0,
+): { preview: string; added: number } {
+  if (targetChars === 0) {
+    const picked = maxAdded > 0 ? candidates.slice(0, maxAdded) : candidates;
+    return { preview: picked.length ? render(text, starts, [...anchors, ...picked]) : headTail, added: picked.length };
+  }
+  const chosen = [...anchors];
+  let preview = headTail;
+  let added = 0;
+  for (const range of candidates) {
+    if (maxAdded > 0 && added >= maxAdded) break;
+    const next = render(text, starts, [...chosen, range]);
+    if (next.length > targetChars) continue;
+    chosen.push(range);
+    preview = next;
+    added++;
+  }
+  return { preview, added };
+}
+
 async function previewSpill(input: ShieldInput, config: OutputShieldConfig, spillPath: string,
   structured: boolean, scoring?: ShieldScoring): Promise<ShieldResult> {
   const { text, toolName } = input;
@@ -364,29 +388,16 @@ async function previewSpill(input: ShieldInput, config: OutputShieldConfig, spil
   const finish = (preview: string, strategy: ShieldResult["strategy"]): ShieldResult =>
     ({ text: preview ? `${preview}\n\n${pointer}` : pointer, strategy, spillPath });
   const starts = lineStarts(text);
-  const fits = (preview: string) => config.targetChars === 0 || preview.length <= config.targetChars;
   let anchors = headAndTail(text, starts, config.targetChars);
   let headTail = render(text, starts, anchors);
-  if (!fits(headTail)) { anchors = []; headTail = ""; }
+  if (config.targetChars > 0 && headTail.length > config.targetChars) { anchors = []; headTail = ""; }
   if (structured) return finish(headTail, "deterministic");
 
   let deterministic = headTail;
   if (toolName === "process") {
-    const failures = failureRanges(text, starts);
-    const chosen = [...anchors];
-    if (config.targetChars === 0) {
-      deterministic = render(text, starts, [...chosen, ...failures]);
-    } else {
-      for (const range of failures) {
-        const next = render(text, starts, [...chosen, range]);
-        if (!fits(next)) continue;
-        chosen.push(range);
-        deterministic = next;
-      }
-    }
-    if (config.deterministicFirst && failures.length && (chosen.length > anchors.length || config.targetChars === 0)) {
-      return finish(deterministic, "deterministic");
-    }
+    const fitted = fitRanges(text, starts, anchors, headTail, failureRanges(text, starts), config.targetChars);
+    deterministic = fitted.preview;
+    if (config.deterministicFirst && fitted.added) return finish(deterministic, "deterministic");
   }
 
   const fallback = () => finish(deterministic, "deterministic");
@@ -405,23 +416,10 @@ async function previewSpill(input: ShieldInput, config: OutputShieldConfig, spil
     const scores = await scoreChunks(text, chunks, focus, config.maxConcurrency, scoring, input.signal);
     const ranked = chunks.map((range, i) => ({ range, score: scores[i]! }))
       .filter(({ score }) => score >= config.minD1Score)
-      .sort((a, b) => b.score - a.score);
-    if (ranked.length && config.targetChars === 0) {
-      const selected = ranked.slice(0, config.maxSelectedChunks || ranked.length).map(({ range }) => range);
-      return finish(render(text, starts, [...anchors, ...selected]), "d1");
-    }
-    const chosen = [...anchors];
-    let preview = headTail;
-    let selected = 0;
-    for (const { range } of ranked) {
-      if (config.maxSelectedChunks > 0 && selected >= config.maxSelectedChunks) break;
-      const next = render(text, starts, [...chosen, range]);
-      if (!fits(next)) continue;
-      chosen.push(range);
-      preview = next;
-      selected++;
-    }
-    if (selected) return finish(preview, "d1");
+      .sort((a, b) => b.score - a.score)
+      .map(({ range }) => range);
+    const fitted = fitRanges(text, starts, anchors, headTail, ranked, config.targetChars, config.maxSelectedChunks);
+    if (fitted.added) return finish(fitted.preview, "d1");
   } catch {
     // Ranking is advisory. The persisted raw output and deterministic anchors are already available.
   }

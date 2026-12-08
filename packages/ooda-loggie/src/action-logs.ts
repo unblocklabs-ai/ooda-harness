@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import type { ObservationSignal, OodaLogger } from "@unblocklabs/ooda-sdk";
-import { LoggieHttpError, type LoggieClient } from "./auth.ts";
+import { cancelBody, LoggieHttpError, type LoggieClient } from "./auth.ts";
 import type { ActionLogsConfig } from "./config.ts";
 import { credentialValue, redactMetadata } from "./redact.ts";
-import { atomicWrite, isMissing, record, sha256, string } from "./state.ts";
+import { atomicWrite, isMissing, NonRegularFileError, openRegularFile, record, sha256, string } from "./state.ts";
 
 type Action = Extract<ObservationSignal, { kind: "action" }>;
 type AuditEntry = Record<string, unknown> & { idempotencyKey: string };
@@ -18,9 +17,9 @@ function include(signal: Action, mode: ActionLogsConfig["verbosity"]): boolean {
     (signal.personId === null && ["slack", "email", "imessage"].some(medium => signal.medium === medium));
 }
 
-function entryFor(signal: Action, info: Record<string, unknown>, credential?: string): AuditEntry {
+function entryFor(signal: Action, credential?: string): AuditEntry {
   const disposition = signal.disposition === "blocked"
-    ? info.blockSource === "policy" ? "POLICY_DENIED" : "GUARD_BLOCKED"
+    ? signal.blockSource === "policy" ? "POLICY_DENIED" : "GUARD_BLOCKED"
     : signal.disposition !== "executed" ? "UNKNOWN_OUTCOME" : signal.isError ? "ERROR" : "EXECUTED";
   return {
     ...record(redactMetadata({
@@ -28,19 +27,19 @@ function entryFor(signal: Action, info: Record<string, unknown>, credential?: st
       runId: signal.runId,
       sessionId: signal.sessionId,
       toolCallId: signal.toolCallId,
-      medium: string(info.medium),
-      channelId: string(info.channelId),
-      lane: string(info.lane),
-      personSlug: string(info.personId),
-      senderHandle: string(info.senderHandle),
-      policyName: string(info.policyName),
+      medium: string(signal.medium),
+      channelId: string(signal.channelId),
+      lane: string(signal.lane),
+      personSlug: string(signal.personId),
+      senderHandle: string(signal.senderHandle),
+      policyName: string(signal.policyName),
       toolName: signal.toolName,
-      toolProvenance: string(info.toolProvenance),
+      toolProvenance: string(signal.toolProvenance),
       disposition,
-      guardDecision: string(info.guardReason),
+      guardDecision: string(signal.guardReason),
       durationMs: signal.durationMs,
-      summary: string(info.targetSummary),
-      metadata: record(info.targetSummary),
+      summary: string(signal.targetSummary),
+      metadata: record(signal.targetSummary),
     }, credential)),
     idempotencyKey: randomUUID(),
   };
@@ -101,21 +100,17 @@ export class ActionLogs {
   async start(): Promise<void> {
     if (!this.#config.enabled || this.#active || this.#signal.aborted) return;
     const file = this.#config.queueFile;
-    let handle;
+    let contents: string | undefined;
     try {
-      handle = await open(file, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      contents = await openRegularFile(file, constants.O_RDWR, async (handle) => {
+        await handle.chmod(0o600);
+        return handle.readFile("utf8");
+      }, "Invalid Loggie action queue");
     } catch (error) {
+      if (error instanceof NonRegularFileError) throw error;
       if (!isMissing(error)) throw new Error("Cannot open Loggie action queue");
     }
-    if (handle) {
-      let contents: string;
-      try {
-        if (!(await handle.stat()).isFile()) throw new Error("Invalid Loggie action queue");
-        await handle.chmod(0o600);
-        contents = await handle.readFile("utf8");
-      } finally {
-        await handle.close();
-      }
+    if (contents !== undefined) {
       this.#entries = parseQueue(contents);
       this.#size = this.#entries.filter(({ identity }) => identity === this.#identity).length;
       if (contents && !contents.endsWith("\n")) await atomicWrite(file, queueJson(this.#entries));
@@ -130,22 +125,17 @@ export class ActionLogs {
   offer(signal: ObservationSignal): void {
     if (!this.#active || this.#signal.aborted || signal.kind !== "action") return;
     try {
-      const info = record(signal) ?? {};
       if (!include(signal, this.#config.verbosity)) return;
       if (this.#config.maxQueueEntries > 0 && this.#size >= this.#config.maxQueueEntries) {
         if (!this.#limitReported) this.#logger.warn("Loggie action queue full; new entries will be dropped");
         this.#limitReported = true;
         return;
       }
-      const item = { identity: this.#identity, entry: entryFor(signal, info, credentialValue(this.#client.headers)) };
+      const item = { identity: this.#identity, entry: entryFor(signal, credentialValue(this.#client.headers)) };
       this.#size++;
       void this.#mutate(async () => {
         if (this.#damaged) throw new Error("Invalid Loggie action queue");
-        const handle = await open(this.#config.queueFile,
-          constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-        try {
-          const stat = await handle.stat();
-          if (!stat.isFile()) throw new Error("Invalid Loggie action queue");
+        await openRegularFile(this.#config.queueFile, constants.O_WRONLY | constants.O_APPEND, async (handle, stat) => {
           try {
             await handle.writeFile(queueJson([item]));
             await handle.sync();
@@ -161,9 +151,7 @@ export class ActionLogs {
             }
             throw error;
           }
-        } finally {
-          await handle.close();
-        }
+        }, "Invalid Loggie action queue");
         this.#entries.push(item);
         this.#schedule(this.#config.flushIntervalMs);
       }).then((saved) => { if (!saved) this.#size--; });
@@ -237,7 +225,7 @@ export class ActionLogs {
       headers: { "content-type": "application/json", "idempotency-key": key },
       body: JSON.stringify(batch),
     }, this.#config.timeoutMs);
-    await response.body?.cancel().catch(() => {});
+    await cancelBody(response);
     if (!response.ok) {
       const error = new LoggieHttpError(response.status);
       if (response.status < 400 || response.status >= 500 || error.retryable) throw error;

@@ -1,5 +1,5 @@
 import { createDecisionClient, noul, type DecisionModelConfig } from "@unblocklabs/decisions";
-import { startTimer, type ToolGuard } from "@unblocklabs/ooda-sdk";
+import { redactSecretText, withTimeoutSignal, type ToolGuard } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 
 export const toolGuardOptions = z.object({
@@ -25,12 +25,13 @@ const questions = {
 };
 
 function redactText(text: string): string {
-  return text
-    .replace(/-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gu, "[redacted private key]")
-    .replace(/("(?:password|secret|token|api[-_]?key|access[-_]?code|private[-_]?key|credential|authorization|cookie)"\s*:\s*)(?:"(?:[^"\\\r\n]|\\.)*"|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?|true|false|null)/giu, '$1"[redacted]"')
-    .replace(/\b(?:bearer\s+[\w.~+/=-]+|(?:sk-|xox[a-z]-|gh[pousr]_|github_pat_)[\w-]+)/giu, "[redacted credential]")
-    .replace(/([\w-]*(?:api[-_]?key|access[-_]?code|private[-_]?key|secret|token|password|credential|authorization|cookie)\s*[:=]\s*)(?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s,;]+)/giu, "$1[redacted]")
-    .replace(/(https?:\/\/)[^/\s@]+@/giu, "$1[redacted]@");
+  return redactSecretText(text, {
+    privateKeyLabel: "[redacted private key]",
+    credentialLabel: "[redacted credential]",
+    includeBasicAuth: false,
+    greedyAssignments: true,
+    quoteJsonAssignments: true,
+  });
 }
 
 export function createToolGuard(options: ToolGuardConfig, config: DecisionModelConfig): ToolGuard {
@@ -44,31 +45,28 @@ export function createToolGuard(options: ToolGuardConfig, config: DecisionModelC
   };
 
   async function classify({ toolName, pluginId, params, ctx, policyName, userPrompt }: Parameters<ToolGuard>[0]) {
-    const controller = new AbortController();
-    const signal = ctx.signal ? AbortSignal.any([ctx.signal, controller.signal]) : controller.signal;
-    const stop = options.timeoutMs > 0 ? startTimer(options.timeoutMs, () => controller.abort()) : undefined;
     try {
-      // The decisions client always supplies a transport timeout. This request's
-      // fetch is scoped to the guard's configured deadline (including no deadline).
-      const client = createDecisionClient(config, { fetch: (url, init) => fetch(url, { ...init, signal }) });
-      const sanitized = JSON.stringify(params, (key, value: unknown) =>
-        redactKeys.some(sensitive => key.toLowerCase().replace(/[^a-z0-9]/gu, "").includes(sensitive)) ? "[redacted]"
-          : typeof value === "string" ? redactText(value) : value);
-      const { answers } = await client.decide([{
-        toolName, pluginId, policyName, argumentsPreview: preview(sanitized),
-        userRequest: userPrompt && preview(redactText(userPrompt)),
-        surface: { lane: ctx.lane, medium: ctx.principal.medium, chatType: ctx.principal.chatType,
-          verified: ctx.principal.senderVerified === true },
-      }], questions, { signal });
-      if (signal.aborted) throw signal.reason;
-      return answers.legitimate.noul >= options.threshold ? { allow: true }
-        : { allow: false, reason: "decision guard could not verify that the action was authorized and safe" };
+      return await withTimeoutSignal(options.timeoutMs, ctx.signal, () => undefined, async (signal) => {
+        // The decisions client always supplies a transport timeout. This request's
+        // fetch is scoped to the guard's configured deadline (including no deadline).
+        const client = createDecisionClient(config, { fetch: (url, init) => fetch(url, { ...init, signal }) });
+        const sanitized = JSON.stringify(params, (key, value: unknown) =>
+          redactKeys.some(sensitive => key.toLowerCase().replace(/[^a-z0-9]/gu, "").includes(sensitive)) ? "[redacted]"
+            : typeof value === "string" ? redactText(value) : value);
+        const { answers } = await client.decide([{
+          toolName, pluginId, policyName, argumentsPreview: preview(sanitized),
+          userRequest: userPrompt && preview(redactText(userPrompt)),
+          surface: { lane: ctx.lane, medium: ctx.principal.medium, chatType: ctx.principal.chatType,
+            verified: ctx.principal.senderVerified === true },
+        }], questions, { signal });
+        if (signal.aborted) throw signal.reason;
+        return answers.legitimate.noul >= options.threshold ? { allow: true }
+          : { allow: false, reason: "decision guard could not verify that the action was authorized and safe" };
+      });
     } catch {
       // Never expose request contents, credentials or provider error bodies.
       return options.onError === "allow" && !ctx.signal?.aborted ? { allow: true }
         : { allow: false, reason: "decision guard unavailable" };
-    } finally {
-      stop?.();
     }
   }
 }

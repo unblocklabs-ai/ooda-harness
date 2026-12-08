@@ -6,19 +6,20 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
+import { projectToolCall } from "../store/turn-events.ts";
+import { orchestratorLifecycleTools, orchestratorTools } from "../subagents/tool-names.ts";
 import { childCeiling, childProfileCeiling, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
 import { ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolRegistry } from "../tools/registry.ts";
+import { matchesJobScope } from "../tools/scope.ts";
 import { isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
-import { KeyedQueue } from "./queue.ts";
+import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
 import { isDuration, startTimer } from "./timer.ts";
-
-const orchestratorLifecycleTools = new Set(["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]);
 
 function intersectTools(a: Iterable<string>, b: ReadonlySet<string>): Set<string> {
   return new Set([...a].filter((name) => b.has(name)));
@@ -227,8 +228,8 @@ export class OodaEngine {
   ): void {
     const runner = this.getRunner(runnerId);
     if (runner.capabilities.enforcesHarnessToolList === false && grant.allowUnenforcedRunners !== true &&
-      (grant.guarded.size > 0 || this.tools.catalog().some(({ name, scopedJobId }) =>
-        (!scopedJobId || scopedJobId === jobId) && laneAllowsTool(name) && !grant.allowed.has(name)))) {
+      (grant.guarded.size > 0 || this.tools.catalog().some((tool) =>
+        matchesJobScope(tool, jobId) && laneAllowsTool(tool.name) && !grant.allowed.has(tool.name)))) {
       throw new Error(`Runner ${runner.id} does not enforce the harness tool list (policy ${grant.policyName ?? "ceiling"})`);
     }
   }
@@ -351,9 +352,7 @@ export class OodaEngine {
         this.admitting--;
       }
     });
-    this.pending.add(promise);
-    void promise.then(() => this.pending.delete(promise), () => this.pending.delete(promise));
-    return promise;
+    return trackPending(this.pending, promise);
   }
 
   private async execute(
@@ -478,8 +477,8 @@ export class OodaEngine {
       const laneAllowsTool = (name: string): boolean => {
         if (!orchestratorLifecycleTools.has(name)) return true;
         if (!cfg.subagents.enabled) return false;
-        if (lane === "subagent") return name !== "resolve_orchestrator" && !!input.allowedToolNames?.includes(name);
-        if (name === "spawn_orchestrator" && principal.medium === "cli") return completionSink;
+        if (lane === "subagent") return name !== orchestratorTools.resolve && !!input.allowedToolNames?.includes(name);
+        if (name === orchestratorTools.spawn && principal.medium === "cli") return completionSink;
         return true;
       };
       const explicitlyAllowed = input.allowedToolNames?.includes("*") ? undefined : input.allowedToolNames;
@@ -570,7 +569,7 @@ export class OodaEngine {
       // Invariant per main session, across user turns and internal wakes alike: toggling it would move
       // every later byte of the system prompt and bust its cached prefix. Its own wording limits it to
       // new user requests, and spawn_orchestrator separately refuses objective-less internal wakes.
-      const delegate = !inherited && completionSink && allowedToolNames.includes("spawn_orchestrator");
+      const delegate = !inherited && completionSink && allowedToolNames.includes(orchestratorTools.spawn);
       const additions = [
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,
@@ -682,14 +681,10 @@ export class OodaEngine {
       if (!call || typeof call.toolCallId !== "string" || typeof call.toolName !== "string") continue;
       const { toolCallId, toolName } = call;
       const key = `turn:${req.runId}:partial:${toolCallId}`;
-      events.push(
-        { kind: "tool_call", role: "assistant", runId: req.runId, idempotencyKey: `${key}:call`,
-          payload: { toolCallId, toolName, args: call.args ?? {} }, searchableText: toolName },
-        { kind: "tool_result", role: "tool", trustTier: "tool_output", visibility: { sourceTool: toolName },
-          runId: req.runId, idempotencyKey: `${key}:result`,
-          payload: { toolCallId, toolName, text: String(call.resultText ?? ""), isError: call.isError === true,
-            durationMs: call.durationMs, runner: runnerId, partial: true } },
-      );
+      events.push(...projectToolCall(runnerId, {
+        toolCallId, toolName, args: call.args ?? {}, resultText: String(call.resultText ?? ""),
+        isError: call.isError === true, durationMs: call.durationMs,
+      }, { runId: req.runId, key }));
     }
     if (!events.length || !req.commitContext) return;
     try {

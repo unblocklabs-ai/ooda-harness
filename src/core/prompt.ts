@@ -1,5 +1,6 @@
 import { readFile, realpath, stat } from "node:fs/promises";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, resolve } from "node:path";
+import { isPathInside } from "./paths.ts";
 import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
@@ -119,8 +120,7 @@ export async function readBootstrapPrompt(workspace: string, principal: Principa
     if (isAbsolute(file)) return;
     const target = await existing(realpath(resolve(root, file)));
     if (!target) return;
-    const rel = relative(root, target);
-    if (!rel || rel === ".." || rel.startsWith(".." + sep) || isAbsolute(rel)) return;
+    if (!isPathInside(root, target, { allowRoot: false })) return;
     if (!(await existing(stat(target)))?.isFile()) return;
     const text = (await existing(readFile(target, "utf8")))?.trim();
     if (text) return { file, section: "## " + file + "\n\n" + text };

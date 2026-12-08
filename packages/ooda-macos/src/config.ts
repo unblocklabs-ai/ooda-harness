@@ -1,3 +1,5 @@
+import { isRecord } from "@unblocklabs/ooda-sdk";
+
 type RemoteMode = "auto" | "local" | "bridge";
 type CaptureEngine = "cg" | "sckit" | "auto";
 export type ScreenshotFormat = "jpg" | "png";
@@ -131,10 +133,6 @@ const DEFAULT_PROTECTED_AUTH_APPS = [
   "com.apple.UniversalAccessAuthWarn",
 ];
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-}
-
 /** Parse a non-negative integer clamped to MAX_SAFE_INTEGER. Positive fractions < 1 are rejected instead of truncating to 0 (unlimited). */
 function nonNegInt(value: unknown, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback;
@@ -157,7 +155,7 @@ function optStr(value: unknown): string | undefined {
 }
 
 export function resolveVncConfig(raw: unknown): MacosVncConfig {
-  const cfg = asRecord(raw) ?? {};
+  const cfg = isRecord(raw) ? raw : {};
   const enabled = cfg.enabled === true;
   const mode: VncMode = !enabled
     ? "off"
@@ -195,7 +193,7 @@ export function vncActive(config: Pick<MacosConfig, "vnc">): boolean {
 }
 
 export function resolveMacosConfig(raw: unknown): MacosConfig {
-  const cfg = asRecord(raw) ?? {};
+  const cfg = isRecord(raw) ? raw : {};
   const peekabooPath = typeof cfg.peekabooPath === "string" && cfg.peekabooPath.trim() ? cfg.peekabooPath.trim() : "peekaboo";
   const remoteMode: RemoteMode = cfg.remoteMode === "local" || cfg.remoteMode === "bridge" || cfg.remoteMode === "auto"
     ? cfg.remoteMode
@@ -212,7 +210,7 @@ export function resolveMacosConfig(raw: unknown): MacosConfig {
   const defaultCaptureMode = cfg.defaultCaptureMode === "screen" ? "screen" : "frontmost";
   const maxOutputBytes = nonNegInt(cfg.maxOutputBytes, 16 * 1024 * 1024);
 
-  const rawDialogDelays = asRecord(cfg.fileDialogDelaysMs);
+  const rawDialogDelays = isRecord(cfg.fileDialogDelaysMs) ? cfg.fileDialogDelaysMs : undefined;
   const fileDialogDelaysMs: FileDialogDelaysMs = {
     open: nonNegInt(rawDialogDelays?.open, 350),
     afterPaste: nonNegInt(rawDialogDelays?.afterPaste, 200),

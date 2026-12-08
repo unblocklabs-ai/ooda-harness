@@ -1,9 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, rename, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants, type Stats } from "node:fs";
+import { mkdir, open, rename, unlink, type FileHandle } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { isRecord } from "@unblocklabs/ooda-sdk";
+
+export { canonicalJson } from "@unblocklabs/ooda-sdk";
 
 export function record(value: unknown): Record<string, unknown> | undefined {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+  return isRecord(value) ? value : undefined;
 }
 
 export function string(value: unknown): string | undefined {
@@ -18,22 +22,36 @@ export function sha256(value: string): string {
   return createHash("sha256").update(value).digest("hex");
 }
 
-export function canonicalJson(value: unknown): string {
-  const serialize = (input: unknown): string => {
-    if (Array.isArray(input)) return `[${input.map(serialize).join(",")}]`;
-    const obj = record(input);
-    if (obj) return `{${Object.keys(obj).sort().map(key => `${JSON.stringify(key)}:${serialize(obj[key])}`).join(",")}}`;
-    const json = JSON.stringify(input);
-    if (json === undefined) throw new Error("Invalid canonical JSON value");
-    return json;
-  };
-  // Normalize as JSON first (omitted object fields, null array slots, toJSON).
-  const json = JSON.stringify(value, (_key, item: unknown) => {
-    if (typeof item === "number" && !Number.isFinite(item)) throw new Error("Invalid canonical JSON number");
-    return item;
-  });
-  if (json === undefined) throw new Error("Invalid canonical JSON value");
-  return serialize(JSON.parse(json));
+const pathLocks = new Map<string, Promise<unknown>>();
+
+export async function serializeByPath<T>(file: string, work: () => Promise<T>): Promise<T> {
+  const key = resolve(file);
+  const previous = pathLocks.get(key);
+  const operation = (previous ?? Promise.resolve()).catch(() => undefined).then(work);
+  pathLocks.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    if (pathLocks.get(key) === operation) pathLocks.delete(key);
+  }
+}
+
+export class NonRegularFileError extends Error {
+  constructor(message = "Expected a regular file") { super(message); }
+}
+
+export async function openRegularFile<T>(
+  file: string, baseFlags: number, fn: (handle: FileHandle, stat: Stats) => Promise<T>, notRegularMessage?: string,
+): Promise<T> {
+  const flags = process.platform !== "win32" ? baseFlags | constants.O_NOFOLLOW | constants.O_NONBLOCK : baseFlags;
+  const handle = await open(file, flags);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new NonRegularFileError(notRegularMessage);
+    return await fn(handle, stat);
+  } finally {
+    await handle.close();
+  }
 }
 
 export async function atomicWrite(file: string, contents: string | Uint8Array): Promise<void> {

@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { defineOodaPlugin, type OodaPluginManifest } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, errorMessage, type OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { resolveMacosConfig } from "./config.ts";
 import { DesktopLease } from "./desktop-lease.ts";
 import { PeekabooDriver, SessionFrameRegistry } from "./driver.ts";
@@ -62,7 +62,7 @@ export default defineOodaPlugin({
       async stop() {
         // Always drop the Screen Sharing session; it reconnects lazily if the service starts again.
         const disposeTransport = Promise.resolve().then(() => driver.dispose?.()).catch((err: unknown) => {
-          host.logger.warn(`ooda-macos: Screen Sharing dispose failed: ${err instanceof Error ? err.message : String(err)}`);
+          host.logger.warn(`ooda-macos: Screen Sharing dispose failed: ${errorMessage(err)}`);
         });
         if (!lease) {
           await disposeTransport;
@@ -86,18 +86,13 @@ export default defineOodaPlugin({
     };
     const getFrames = (sessionId: string) => frameRegistry.forSession(sessionId);
 
-    const allStructuredTools = createMacosTools({ driver, config, getFrames, getLease });
-    const execTool = createMacosExecTool({ driver, config, getFrames, getLease }, execRuntime);
-
-    if (config.toolMode === "exec") {
-      const desktopTool = allStructuredTools.find((t) => t.name === "macos_desktop");
-      if (desktopTool) registerTool(desktopTool);
-      registerTool(execTool);
-    } else if (config.toolMode === "tools") {
-      for (const tool of allStructuredTools) registerTool(tool);
-    } else {
-      for (const tool of allStructuredTools) registerTool(tool);
-      registerTool(execTool);
-    }
+    const deps = { driver, config, getFrames, getLease };
+    const allStructuredTools = createMacosTools(deps);
+    const execTool = createMacosExecTool(deps, execRuntime);
+    const structuredTools = config.toolMode === "exec"
+      ? allStructuredTools.filter((tool) => tool.name === "macos_desktop")
+      : allStructuredTools;
+    for (const tool of structuredTools) registerTool(tool);
+    if (config.toolMode !== "tools") registerTool(execTool);
   },
 });

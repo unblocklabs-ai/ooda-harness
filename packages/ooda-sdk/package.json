@@ -9,6 +9,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./runner": {
+      "types": "./dist/runner.d.ts",
+      "import": "./dist/runner.js"
+    },
+    "./control-bundle": {
+      "types": "./dist/control-bundle.d.ts",
+      "import": "./dist/control-bundle.js"
     }
   },
   "files": [

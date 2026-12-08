@@ -56,6 +56,137 @@ export async function raceAbort<T>(
   finally { signal.removeEventListener("abort", abort); }
 }
 
+// ---------------------------------------------------------------------------
+// Shared primitives (pure JS; no runtime dependencies and no node:* imports)
+// ---------------------------------------------------------------------------
+export function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A safe integer in [0, max], else `fallback`. Limits that accept 0 treat it as unlimited/off. */
+export function nonnegativeInteger<T = number>(value: unknown, fallback: T, max = Number.MAX_SAFE_INTEGER): number | T {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= max ? value : fallback;
+}
+
+export function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException(signal.reason ? String(signal.reason) : "Aborted", "AbortError");
+}
+
+/**
+ * Run `fn` with a signal aborted by `parent` or, when `timeoutMs > 0`, by a timer whose abort reason is
+ * `onTimeout()`. `timeoutMs` 0 means unlimited. The parent listener is always detached so completed calls
+ * never accumulate listeners on long-lived signals.
+ */
+export async function withTimeoutSignal<T>(
+  timeoutMs: number, parent: AbortSignal | undefined, onTimeout: () => unknown, fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  const forward = () => controller.abort(parent?.reason);
+  if (parent?.aborted) forward();
+  else parent?.addEventListener("abort", forward, { once: true });
+  let cancel: (() => void) | undefined;
+  try {
+    if (timeoutMs > 0) cancel = startTimer(timeoutMs, () => controller.abort(onTimeout()));
+    return await fn(controller.signal);
+  } finally {
+    cancel?.();
+    parent?.removeEventListener("abort", forward);
+  }
+}
+
+export function textResult(value: unknown, options: { isError?: boolean } = {}): ToolExecutionResult {
+  return {
+    ...(options.isError ? { isError: true } : {}),
+    content: [{ type: "text", text: typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "null") }],
+  };
+}
+
+/** Normalize as JSON (toJSON, omitted `undefined` fields, null array slots); rejects non-finite numbers. */
+export function canonicalizeJsonValue(value: unknown): unknown {
+  const json = JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === "number" && !Number.isFinite(item)) throw new Error("Invalid canonical JSON number");
+    return item;
+  });
+  if (json === undefined) throw new Error("Invalid canonical JSON value");
+  return JSON.parse(json);
+}
+
+/** Deterministic JSON with object keys sorted by UTF-16 code units at every depth. */
+export function canonicalJson(value: unknown): string {
+  const serialize = (input: unknown): string => {
+    if (Array.isArray(input)) return `[${input.map(serialize).join(",")}]`;
+    if (isRecord(input)) {
+      return `{${Object.keys(input).sort().map((key) => `${JSON.stringify(key)}:${serialize(input[key])}`).join(",")}}`;
+    }
+    return JSON.stringify(input);
+  };
+  return serialize(canonicalizeJsonValue(value));
+}
+
+const SECRET_NAME = "(?:api[-_]?key|access[-_]?code|private[-_]?key|secret|token|password|passwd|credential|authorization|cookie)";
+const QUOTED_SECRET_VALUE = String.raw`"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'`;
+const SECRET_ASSIGNMENT = new RegExp(
+  String.raw`(?<![\w-])(["']?[\w-]*${SECRET_NAME}["']?\s*[:=]\s*)(?:${QUOTED_SECRET_VALUE}|[^\s,;&}]+)`,
+  "giu",
+);
+const JSON_SECRET_ASSIGNMENT = new RegExp(
+  String.raw`(?<![\w-])("[\w-]*${SECRET_NAME}"\s*:\s*)(?:${QUOTED_SECRET_VALUE}|[^\s,;&}]+)`,
+  "giu",
+);
+const SECRET_ASSIGNMENT_GREEDY = new RegExp(
+  String.raw`(?<![\w-])(["']?[\w-]*${SECRET_NAME}["']?\s*[:=]\s*)(?:${QUOTED_SECRET_VALUE}|[^\s,;]+)`,
+  "giu",
+);
+const PRIVATE_KEY_BLOCK = /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gu;
+const CREDENTIAL_TOKEN_WITH_BASIC = /\b(?:(?:bearer|basic)\s+[^\s"',;]+|(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+)/giu;
+const CREDENTIAL_TOKEN_BEARER_ONLY = /\b(?:bearer\s+[^\s"',;]+|(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+)/giu;
+const URL_USERINFO = /(https?:\/\/)[^/\s@]+@/giu;
+
+export interface RedactSecretTextOptions {
+  /** Label for secret assignments and URL userinfo, and the default for the other labels. */
+  replacement?: string;
+  privateKeyLabel?: string;
+  /** Label for bearer/basic credentials, well-known token prefixes, and the literal `credential`. */
+  credentialLabel?: string;
+  /** A known secret to remove verbatim before pattern matching. */
+  credential?: string;
+  /** Match `basic <token>` in addition to `bearer <token>`. Defaults to true. */
+  includeBasicAuth?: boolean;
+  /** Consume `&` and `}` in unquoted non-JSON secret assignments (e.g. `.env` passwords). Defaults to false. */
+  greedyAssignments?: boolean;
+  /** Keep double-quoted JSON secret values as JSON strings (`"key": "[redacted]"`). Defaults to false. */
+  quoteJsonAssignments?: boolean;
+}
+
+/** Redact PEM private keys, auth tokens, `name=value` secret assignments, and URL userinfo. */
+export function redactSecretText(text: string, options: RedactSecretTextOptions = {}): string {
+  const replacement = options.replacement ?? "[redacted]";
+  const privateKeyLabel = options.privateKeyLabel ?? replacement;
+  const credentialLabel = options.credentialLabel ?? replacement;
+  const credentialPattern = options.includeBasicAuth === false ? CREDENTIAL_TOKEN_BEARER_ONLY : CREDENTIAL_TOKEN_WITH_BASIC;
+  if (options.credential) text = text.replaceAll(options.credential, () => credentialLabel);
+  let out = text
+    .replace(PRIVATE_KEY_BLOCK, () => privateKeyLabel)
+    .replace(credentialPattern, () => credentialLabel);
+  const quoted = options.quoteJsonAssignments ? JSON.stringify(replacement) : replacement;
+  if (options.quoteJsonAssignments) {
+    // Handle double-quoted JSON fields first so unquoted numeric/boolean values stop before `}`.
+    out = out.replace(JSON_SECRET_ASSIGNMENT, (_match, name: string) => `${name}${quoted}`);
+  }
+  const assignmentPattern = options.greedyAssignments ? SECRET_ASSIGNMENT_GREEDY : SECRET_ASSIGNMENT;
+  out = out.replace(assignmentPattern, (_match, name: string) =>
+    options.quoteJsonAssignments && name.startsWith('"') && /:\s*$/u.test(name)
+      ? `${name}${quoted}`
+      : `${name}${replacement}`);
+  return out.replace(URL_USERINFO, (_match, scheme: string) => `${scheme}${replacement}@`);
+}
+
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
 
 export type TurnLane = "user" | "cron" | "heartbeat" | "subagent" | "api" | "cli";

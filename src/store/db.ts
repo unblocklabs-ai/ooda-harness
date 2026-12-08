@@ -2,20 +2,21 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isSilentReply, type SessionRecord } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
   MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane, WakeContext,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
-import { isSilentSentinel } from "../core/sentinels.ts";
+import { errorMessage } from "../core/errors.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
 import { rawPrincipal } from "../identities.ts";
-import { HEARTBEAT_CRON_ID, queryCronRuns, readCronAuthority, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
+import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
 import * as ledger from "./ledger.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, sqlLimit, textOrNull } from "./records.ts";
-import type { Row } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import { projectToolCall } from "./turn-events.ts";
 import { childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
@@ -36,7 +37,7 @@ function quickCheck(db: DatabaseSync): { ok: boolean; detail: string } {
     const detail = db.prepare("PRAGMA quick_check").all().map((row) => String(row.quick_check)).join("\n");
     return { ok: detail === "ok", detail };
   } catch (error) {
-    return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+    return { ok: false, detail: errorMessage(error) };
   }
 }
 
@@ -316,14 +317,9 @@ export class StateDb {
     this.migrateOutboundOrder();
     this.migrateIngressOwnership();
     for (const [table, column] of Object.entries(cronOwnershipColumns)) {
-      if (!this.db.prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?").get(table, column)) {
-        this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} TEXT`);
-      }
+      this.addMissingColumns(table, [[column, "TEXT"]]);
     }
-    const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
-    for (const column of cronAuthorityColumns) {
-      if (!cronColumns.has(column)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${column} TEXT`);
-    }
+    this.addMissingColumns("cron_jobs", cronAuthorityColumns.map((name) => [name, "TEXT"]));
     // Older run rows have no provable owner, even when their timestamp overlaps a current job.
     this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
     this.db.prepare("UPDATE cron_runs SET job_instance_id = ? WHERE job_id = ? AND job_instance_id IS NULL")
@@ -331,17 +327,21 @@ export class StateDb {
     this.db.exec(cronOwnershipIndexes);
   }
 
+  private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
+    const existing = new Set(this.db.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(({ name }) => name));
+    for (const [name, type] of definitions) {
+      if (!existing.has(name)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${type}`);
+    }
+    return existing;
+  }
+
   private applySchema(): void {
     const upgraded = this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'ingress_dispatches'").get();
     this.db.exec(schema);
-    const cronColumns = new Set(this.db.prepare("PRAGMA table_info(cron_jobs)").all().map(({ name }) => name));
-    for (const [name, type] of [["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"]]) {
-      if (!cronColumns.has(name)) this.db.exec(`ALTER TABLE cron_jobs ADD COLUMN ${name} ${type}`);
-    }
-    const childColumns = new Set(this.db.prepare("PRAGMA table_info(child_runs)").all().map(({ name }) => name));
-    for (const [name, type] of Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns })) {
-      if (!childColumns.has(name)) this.db.exec(`ALTER TABLE child_runs ADD COLUMN ${name} ${type}`);
-    }
+    this.addMissingColumns("cron_jobs", [
+      ["trigger_script", "TEXT"], ["trigger_on_error", "TEXT"], ["trigger_state_json", "TEXT"], ["timeout_sec", "INTEGER"], ["thinking", "TEXT"],
+    ]);
+    const childColumns = this.addMissingColumns("child_runs", Object.entries({ telemetry_json: "TEXT", ...childLedgerColumns }));
     const unresolvedScope = `resolution IS NULL AND ${ledger.LEDGER_SCOPE_SQL}`;
     const oldIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'idx_child_runs_unresolved'").get();
     if (oldIndex && !String(oldIndex.sql).includes(unresolvedScope)) this.db.exec("DROP INDEX idx_child_runs_unresolved");
@@ -454,14 +454,11 @@ export class StateDb {
 
       const session = this.getOrCreateSession(input, parentSessionId);
       const lane = input.lane ?? session.lane;
-      const { medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot,
-        workspaceId, isGuest, senderVerified } = input.principal;
-      const principal: Principal = {
-        medium, accountId, userId, userName, channelId, threadId, messageId, chatType, isBot,
-        workspaceId: typeof workspaceId === "string" ? workspaceId : undefined,
-        isGuest: typeof isGuest === "boolean" ? isGuest : undefined,
-        senderVerified: typeof senderVerified === "boolean" ? senderVerified : undefined,
-      };
+      const principal = rawPrincipal(input.principal);
+      const { medium, accountId, messageId, isBot } = principal;
+      if (typeof principal.workspaceId !== "string") principal.workspaceId = undefined;
+      if (typeof principal.isGuest !== "boolean") principal.isGuest = undefined;
+      if (typeof principal.senderVerified !== "boolean") principal.senderVerified = undefined;
       principal.trustTier = cfg && isAdminPrincipal(cfg, principal) ? "trusted_operator"
         : internalLanes.has(lane) ? "internal" : "external_untrusted";
 
@@ -541,13 +538,25 @@ export class StateDb {
   private insertEvent(
     sessionId: string, input: CanonicalEventInput, committed: TranscriptCommitEvent[], principal?: Principal,
   ): CanonicalEvent {
-    const session = this.getSessionById(sessionId);
-    if (!session) throw new Error(`Unknown session ${sessionId}`);
+    const session = this.requireSession(sessionId);
     if (input.idempotencyKey != null) {
       const existing = this.db.prepare("SELECT * FROM events WHERE session_id = ? AND idempotency_key = ?")
         .get(sessionId, input.idempotencyKey);
       if (existing) return mapEvent(existing);
     }
+    return this.insertNewEvent(session, input, committed, principal);
+  }
+
+  private requireSession(sessionId: string): SessionRecord {
+    const session = this.getSessionById(sessionId);
+    if (!session) throw new Error(`Unknown session ${sessionId}`);
+    return session;
+  }
+
+  private insertNewEvent(
+    session: SessionRecord, input: CanonicalEventInput, committed: TranscriptCommitEvent[], principal?: Principal,
+  ): CanonicalEvent {
+    const { sessionId } = session;
     const parentEventId = input.parentEventId === undefined ? session.activeLeafEventId : input.parentEventId;
     const eventId = randomUUID();
     const latest = this.db.prepare("SELECT MAX(seq) AS seq FROM events WHERE session_id = ?").get(sessionId);
@@ -768,7 +777,7 @@ export class StateDb {
       for (const event of events) {
         if (!event.idempotencyKey) throw new Error("Pi journal event requires a stable key");
         if (findExisting.get(req.sessionId, event.idempotencyKey)) continue;
-        this.insertEvent(req.sessionId, event, committed);
+        this.insertNewEvent(this.requireSession(req.sessionId), event, committed);
       }
     });
   }
@@ -804,7 +813,7 @@ export class StateDb {
             represented.add(String(existing.event_id));
             continue;
           }
-          represented.add(this.insertEvent(req.sessionId, {
+          represented.add(this.insertNewEvent(this.requireSession(req.sessionId), {
             ...event, runId: result.runId, idempotencyKey,
           }, committed).eventId);
         }
@@ -847,15 +856,9 @@ export class StateDb {
 
   private turnEvents(result: RunnerTurnResult): CanonicalEventInput[] {
     const events: CanonicalEventInput[] = [];
-    for (const { toolCallId, toolName, args, resultText, isError, durationMs } of result.toolCalls ?? []) {
-      events.push(
-        { kind: "tool_call", role: "assistant", payload: { toolCallId, toolName, args }, searchableText: toolName },
-        { kind: "tool_result", role: "tool", trustTier: "tool_output", visibility: { sourceTool: toolName },
-          payload: { toolCallId, toolName, text: resultText, isError, durationMs, runner: result.runner } },
-      );
-    }
+    for (const call of result.toolCalls ?? []) events.push(...projectToolCall(result.runner, call));
     if (result.text.trim()) {
-      const noReply = result.noReply || isSilentSentinel(result.text, "NO_REPLY");
+      const noReply = result.noReply || isSilentReply(result.text);
       events.push({
         kind: "assistant", role: "assistant", visibility: { display: result.text, isHidden: noReply },
         payload: { text: result.text, runner: result.runner, model: result.model, aborted: result.aborted },
@@ -884,14 +887,12 @@ export class StateDb {
           WHEN excluded.status <> 'committed' OR excluded.platform_receipt_json IS NULL THEN outbound_intents.platform_receipt_json
           WHEN outbound_intents.platform_receipt_json IS NULL THEN excluded.platform_receipt_json
           WHEN json_extract(outbound_intents.platform_receipt_json, '$.action') IS NULL
-            AND COALESCE(json_extract(outbound_intents.platform_receipt_json, '$.externalId'),
-                         json_extract(outbound_intents.platform_receipt_json, '$.messageId')) IS NULL
+            AND ${receiptIdentitySql("outbound_intents.platform_receipt_json")} IS NULL
             THEN json_patch(outbound_intents.platform_receipt_json, excluded.platform_receipt_json)
           WHEN json_extract(outbound_intents.platform_receipt_json, '$.action') IS NULL
             THEN json_patch(outbound_intents.platform_receipt_json,
                             json_remove(excluded.platform_receipt_json, '$.externalId', '$.messageId'))
-          WHEN COALESCE(json_extract(outbound_intents.platform_receipt_json, '$.externalId'),
-                        json_extract(outbound_intents.platform_receipt_json, '$.messageId')) IS NULL
+          WHEN ${receiptIdentitySql("outbound_intents.platform_receipt_json")} IS NULL
             THEN json_patch(outbound_intents.platform_receipt_json,
                             json_remove(excluded.platform_receipt_json, '$.action'))
           ELSE json_patch(outbound_intents.platform_receipt_json,
@@ -920,8 +921,7 @@ export class StateDb {
           WHERE deleted.medium = post.medium AND deleted.status = 'committed'
             AND (post.committed_at IS NULL OR deleted.committed_at IS NULL OR deleted.committed_at >= post.committed_at)
             AND json_extract(deleted.platform_receipt_json, '$.action') = 'delete'
-            AND COALESCE(json_extract(deleted.platform_receipt_json, '$.externalId'), json_extract(deleted.platform_receipt_json, '$.messageId'))
-              = COALESCE(json_extract(post.platform_receipt_json, '$.externalId'), json_extract(post.platform_receipt_json, '$.messageId'))
+            AND ${receiptIdentitySql("deleted.platform_receipt_json")} = ${receiptIdentitySql("post.platform_receipt_json")}
             AND json_extract(deleted.target_json, '$.channelId') = json_extract(post.target_json, '$.channelId')
             AND json_extract(deleted.target_json, '$.accountId') IS json_extract(post.target_json, '$.accountId')
             AND (json_extract(deleted.target_json, '$.threadId') IS NULL
@@ -932,16 +932,47 @@ export class StateDb {
 
   // --- Cron Jobs ---
   upsertCronJob(job: CronJobRecord): CronJobInstance {
-    const row = this.db
-      .prepare(
-        `INSERT INTO cron_jobs (
-          id, name, enabled, schedule_kind, schedule_expr, timezone,
-          payload_kind, payload_text, session_target, delivery_mode,
-          delivery_medium, delivery_channel, delivery_thread_ts, runner, model, created_by, owner_plugin_id,
-          created_at, updated_at, last_run_at, next_run_at, last_status, last_error,
-          trigger_script, trigger_on_error, trigger_state_json, timeout_sec, thinking, instance_id,
-          policy_name, tool_cap_json, guard_tools_json, creator_principal_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    const values = {
+      id: job.id,
+      name: job.name,
+      enabled: job.enabled ? 1 : 0,
+      schedule_kind: job.scheduleKind,
+      schedule_expr: job.scheduleExpr,
+      timezone: job.timezone,
+      payload_kind: job.payloadKind,
+      payload_text: job.payloadText,
+      session_target: job.sessionTarget,
+      delivery_mode: job.deliveryMode,
+      delivery_medium: job.deliveryMedium,
+      delivery_channel: job.deliveryChannel,
+      delivery_thread_ts: job.deliveryThreadTs,
+      runner: job.runner,
+      model: job.model,
+      created_by: job.createdBy,
+      owner_plugin_id: job.ownerPluginId,
+      created_at: job.createdAt,
+      updated_at: job.updatedAt,
+      last_run_at: job.lastRunAt,
+      next_run_at: job.nextRunAt,
+      last_status: job.lastStatus,
+      last_error: job.lastError,
+      trigger_script: job.triggerScript ?? null,
+      trigger_on_error: job.triggerOnError ?? null,
+      trigger_state_json: job.triggerState == null ? null : JSON.stringify(job.triggerState),
+      timeout_sec: job.timeoutSec ?? null,
+      thinking: job.thinking,
+      instance_id: randomUUID(),
+      policy_name: job.policyName ?? null,
+      tool_cap_json: job.toolCap === undefined ? null : JSON.stringify(job.toolCap),
+      guard_tools_json: job.guardTools === undefined ? null : JSON.stringify(job.guardTools),
+      creator_principal_json: job.creatorPrincipal === undefined ? null : JSON.stringify({
+        lane: job.creatorPrincipal.lane, principal: rawPrincipal(job.creatorPrincipal.principal), policyName: job.creatorPrincipal.policyName,
+        constraints: job.creatorPrincipal.constraints?.map(({ lane, policyName, principal }) => ({ lane, policyName, principal: rawPrincipal(principal) })),
+      }),
+    };
+    const columns = Object.keys(values);
+    const row = this.db.prepare(
+      `INSERT INTO cron_jobs (${columns.join(", ")}) VALUES (${columns.map((name) => `$${name}`).join(", ")})
         ON CONFLICT(id) DO UPDATE SET
           name = excluded.name,
           enabled = excluded.enabled,
@@ -972,51 +1003,13 @@ export class StateDb {
           guard_tools_json = excluded.guard_tools_json,
           creator_principal_json = COALESCE(cron_jobs.creator_principal_json, excluded.creator_principal_json)
         RETURNING *`,
-      )
-      .get(
-        job.id,
-        job.name,
-        job.enabled ? 1 : 0,
-        job.scheduleKind,
-        job.scheduleExpr,
-        job.timezone,
-        job.payloadKind,
-        job.payloadText,
-        job.sessionTarget,
-        job.deliveryMode,
-        job.deliveryMedium,
-        job.deliveryChannel,
-        job.deliveryThreadTs,
-        job.runner,
-        job.model,
-        job.createdBy,
-        job.ownerPluginId,
-        job.createdAt,
-        job.updatedAt,
-        job.lastRunAt,
-        job.nextRunAt,
-        job.lastStatus,
-        job.lastError,
-        job.triggerScript ?? null,
-        job.triggerOnError ?? null,
-        job.triggerState == null ? null : JSON.stringify(job.triggerState),
-        job.timeoutSec ?? null,
-        job.thinking,
-        randomUUID(),
-        job.policyName ?? null,
-        job.toolCap === undefined ? null : JSON.stringify(job.toolCap),
-        job.guardTools === undefined ? null : JSON.stringify(job.guardTools),
-        job.creatorPrincipal === undefined ? null : JSON.stringify({
-          lane: job.creatorPrincipal.lane, principal: rawPrincipal(job.creatorPrincipal.principal), policyName: job.creatorPrincipal.policyName,
-          constraints: job.creatorPrincipal.constraints?.map(({ lane, policyName, principal }) => ({ lane, policyName, principal: rawPrincipal(principal) })),
-        }),
-      )!;
-    return this.mapCronJobRecord(row);
+    ).get(values)!;
+    return readCronJob(row, "live");
   }
 
   getCronJob(id: string): CronJobInstance | null {
     const row = this.db.prepare("SELECT * FROM cron_jobs WHERE id = ?").get(id);
-    return row ? this.mapCronJobRecord(row) : null;
+    return row ? readCronJob(row, "live") : null;
   }
 
   updateCronTriggerState(job: CronJobInstance, stateJson: string): boolean {
@@ -1034,7 +1027,7 @@ export class StateDb {
       : (this.db
           .prepare("SELECT * FROM cron_jobs WHERE enabled = 1 ORDER BY next_run_at ASC")
           .all());
-    return rows.map((r) => this.mapCronJobRecord(r));
+    return rows.map((row) => readCronJob(row, "live"));
   }
 
   deleteCronJob(id: string): boolean {
@@ -1108,41 +1101,6 @@ export class StateDb {
 
   listCronRuns(scope?: CronRunScope, limit = 50): CronRunRecord[] {
     return queryCronRuns(this.db, scope, limit);
-  }
-
-  private mapCronJobRecord(row: Row): CronJobInstance {
-    return {
-      ...readCronAuthority(row),
-      id: String(row.id),
-      instanceId: String(row.instance_id),
-      name: String(row.name),
-      enabled: Number(row.enabled) === 1,
-      scheduleKind: String(row.schedule_kind) as CronJobRecord["scheduleKind"],
-      scheduleExpr: String(row.schedule_expr),
-      timezone: String(row.timezone),
-      payloadKind: String(row.payload_kind) as CronJobRecord["payloadKind"],
-      payloadText: String(row.payload_text),
-      triggerScript: textOrNull(row.trigger_script),
-      ...(row.trigger_on_error === "fail_open" || row.trigger_on_error === "fail_closed" ? { triggerOnError: row.trigger_on_error } : {}),
-      triggerState: row.trigger_state_json == null ? null : JSON.parse(String(row.trigger_state_json)),
-      timeoutSec: row.timeout_sec == null ? null : Number(row.timeout_sec),
-      sessionTarget: String(row.session_target),
-      deliveryMode: String(row.delivery_mode) as CronJobRecord["deliveryMode"],
-      deliveryMedium: textOrNull(row.delivery_medium),
-      deliveryChannel: row.delivery_channel ? String(row.delivery_channel) : null,
-      deliveryThreadTs: row.delivery_thread_ts ? String(row.delivery_thread_ts) : null,
-      runner: textOrNull(row.runner),
-      model: row.model ? String(row.model) : null,
-      thinking: textOrNull(row.thinking) as CronJobRecord["thinking"],
-      createdBy: textOrNull(row.created_by),
-      ownerPluginId: textOrNull(row.owner_plugin_id),
-      createdAt: Number(row.created_at),
-      updatedAt: Number(row.updated_at),
-      lastRunAt: row.last_run_at != null ? Number(row.last_run_at) : null,
-      nextRunAt: row.next_run_at != null ? Number(row.next_run_at) : null,
-      lastStatus: row.last_status ? String(row.last_status) : null,
-      lastError: row.last_error ? String(row.last_error) : null,
-    };
   }
 
   // --- Child Runs (Subagents) ---

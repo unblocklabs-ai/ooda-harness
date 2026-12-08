@@ -1,21 +1,18 @@
 import { Worker } from "node:worker_threads";
-import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import { vncActive, type MacosConfig } from "./config.ts";
+import { errorMessage, isRecord, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import { vncActive } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
-import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, parseRunningApps, type FrontmostInfo } from "./desktop.ts";
-import type { DesktopLease } from "./desktop-lease.ts";
-import { WindowFrameError } from "./errors.ts";
+import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
+import { vncDisabledError, WindowFrameError } from "./errors.ts";
 import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
 import {
   PeekabooError,
-  asRecord,
   bool,
   num,
   str,
   type CaptureFrame,
   type CapturedScreen,
-  type FrameStore,
-  type MacDriver,
+  type ClickOptions,
   type Transport,
 } from "./driver.ts";
 import {
@@ -30,17 +27,15 @@ import {
   runFileDialog,
   splitKeys,
   viaOpt,
+  type MacosToolDeps,
 } from "./shared.ts";
 import { VNC_TOOL_NOTE } from "./tools.ts";
 
 type ViaOpt = { via?: Transport };
+type PointerOpts = { frameId?: string } & ViaOpt;
+type ClickOpts = PointerOpts & Omit<ClickOptions, "x" | "y">;
 
-export interface MacosExecDeps {
-  driver: MacDriver;
-  config: MacosConfig;
-  getFrames: (sessionId: string) => FrameStore;
-  getLease: () => DesktopLease;
-}
+export type MacosExecDeps = MacosToolDeps;
 
 interface SessionState {
   state: string;
@@ -48,7 +43,7 @@ interface SessionState {
 
 function scriptError(err: unknown): ScriptError {
   return {
-    message: err instanceof Error ? err.message : String(err),
+    message: errorMessage(err),
     ...(err instanceof PeekabooError && {
       code: err.code,
       retrySafe: err.retrySafe,
@@ -187,16 +182,9 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           const guardFrameIds = new Set<string>();
 
           const requireVncEnabled = (explicit: Transport | undefined) => {
-            if (explicit === "vnc" && !vnc) {
-              throw new PeekabooError("Screen Sharing (vnc) transport is not enabled; set vnc.enabled in the ooda-macos config", {
-                code: "VNC_DISABLED", retrySafe: false, mutationDispatched: false,
-              });
-            }
+            if (explicit === "vnc" && !vnc) throw vncDisabledError();
           };
-          const probeFront = (signal: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal).catch((err: unknown) => {
-            if (signal.aborted) throw err;
-            return null;
-          });
+          const probeFront = (signal: AbortSignal) => probeFrontmostState(deps.driver, deps.config, signal);
 
           /**
            * Transport for display() and the final auto-capture. Explicit via wins. Under auto with VNC enabled:
@@ -251,7 +239,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               guardFrameIds.add(shot.frameId);
             } catch (err) {
               if (execSignal.aborted) throw err;
-              shotError = err instanceof Error ? err.message : String(err);
+              shotError = errorMessage(err);
             }
             const target = frame ? `${frame.source === "vnc" ? "unconfirmed Screen Sharing" : "non-Screen-Sharing"} frame ${frame.frameId}` : "no frame";
             throw new PeekabooError(
@@ -303,6 +291,21 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             actionCount += 1;
           };
 
+          const guardedClick = async (x: number, y: number, ...[action, input]:
+            ["click", ClickOpts] | ["doubleClick" | "rightClick", string | PointerOpts | undefined]) => {
+            guardActive();
+            const opts = action === "click" ? input
+              : typeof input === "object" && input !== null ? input : { frameId: input };
+            const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
+            const via = await preparePointer(opts.via, action, frame);
+            markMutated();
+            const click = action === "click"
+              ? { button: input.button ?? "left", count: input.count ?? 1, modifiers: input.modifiers } as const
+              : { button: action === "rightClick" ? "right" : "left", count: action === "doubleClick" ? 2 : 1 } as const;
+            await deps.driver.clickGlobal({ x: globalX, y: globalY, ...click, ...viaOpt(via) }, execSignal);
+            return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
+          };
+
           const actions = {
             display: async (opts: Parameters<typeof captureOne>[0] = {}) => {
               guardActive();
@@ -326,9 +329,10 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               guardActive();
               const target = typeof appOrPid === "number" ? { pid: appOrPid } : { app: String(appOrPid) };
               const raw = await deps.driver.listWindows(target, execSignal);
-              const list = Array.isArray(asRecord(raw)?.windows) ? (asRecord(raw)!.windows as unknown[]) : [];
+              const windows = isRecord(raw) ? raw.windows : undefined;
+              const list: unknown[] = Array.isArray(windows) ? windows : [];
               return list.map((w) => {
-                const rec = asRecord(w) ?? {};
+                const rec = isRecord(w) ? w : {};
                 return {
                   windowId: num(rec.window_id ?? rec.windowId),
                   title: str(rec.window_title ?? rec.title) ?? "",
@@ -369,39 +373,9 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               markMutated();
               return quitWithIdentity(deps.driver, deps.config, opts, execSignal);
             },
-            click: async (x: number, y: number, opts: { frameId?: string; button?: "left" | "right" | "middle"; count?: 1 | 2 | 3; modifiers?: string[] } & ViaOpt = {}) => {
-              guardActive();
-              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
-              const via = await preparePointer(opts.via, "click", frame);
-              markMutated();
-              await deps.driver.clickGlobal({
-                x: globalX,
-                y: globalY,
-                button: opts.button ?? "left",
-                count: opts.count ?? 1,
-                modifiers: opts.modifiers,
-                ...viaOpt(via),
-              }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
-            },
-            doubleClick: async (x: number, y: number, frameIdOrOpts?: string | ({ frameId?: string } & ViaOpt)) => {
-              guardActive();
-              const opts = typeof frameIdOrOpts === "object" && frameIdOrOpts !== null ? frameIdOrOpts : { frameId: frameIdOrOpts };
-              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
-              const via = await preparePointer(opts.via, "doubleClick", frame);
-              markMutated();
-              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "left", count: 2, ...viaOpt(via) }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
-            },
-            rightClick: async (x: number, y: number, frameIdOrOpts?: string | ({ frameId?: string } & ViaOpt)) => {
-              guardActive();
-              const opts = typeof frameIdOrOpts === "object" && frameIdOrOpts !== null ? frameIdOrOpts : { frameId: frameIdOrOpts };
-              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
-              const via = await preparePointer(opts.via, "rightClick", frame);
-              markMutated();
-              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "right", count: 1, ...viaOpt(via) }, execSignal);
-              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY], ...noteVia(via) };
-            },
+            click: (x: number, y: number, opts: ClickOpts = {}) => guardedClick(x, y, "click", opts),
+            doubleClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "doubleClick", opts),
+            rightClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "rightClick", opts),
             drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } & ViaOpt = {}) => {
               guardActive();
               const from = frames.resolvePoint(fromX, fromY, opts.frameId);
@@ -462,7 +436,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               const { via, protectedAuth, explicit } = await resolveActionVia(opts?.via, "paste", frames.latest(), { needProtected: true });
               const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
               markMutated();
-              await pasteWithTransport(deps.driver, deps.config, String(text), via, execSignal, typed);
+              await pasteWithTransport(deps.driver, String(text), via, execSignal, typed);
               return { chars: String(text).length, ...noteVia(via), ...(typed ? { typed: true } : {}) };
             },
             fileDialog: async (targetPath: string, submitOrOpts: boolean | ({ submit?: boolean } & ViaOpt) = true, maybeOpts?: ViaOpt) => {
@@ -500,7 +474,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           }
           const { value: returnValue, error } = outcome;
           const ok = error === undefined;
-          const { message: errorMessage, code: errorCode, retrySafe, mutationDispatched, dispatched, previous, current } = error ?? {};
+          const { message: errorText, code: errorCode, retrySafe, mutationDispatched, dispatched, previous, current } = error ?? {};
           // Retry flags describe the whole invocation; dispatched describes only the failed operation.
           const failedAfterMutation = !ok && actionCount > 0;
 
@@ -527,7 +501,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             actions: actionCount,
             ...(returnValue !== undefined ? { result: returnValue } : {}),
             ...(logs.length ? { logs } : {}),
-            ...(errorMessage ? { error: errorMessage } : {}),
+            ...(errorText ? { error: errorText } : {}),
             ...(errorCode ? { code: errorCode } : {}),
             ...(failedAfterMutation ? { retrySafe: false, mutationDispatched: true } : {
               ...(retrySafe !== undefined ? { retrySafe } : {}),

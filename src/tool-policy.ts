@@ -1,7 +1,8 @@
 import type { Principal, TurnLane } from "@unblocklabs/ooda-sdk";
-import { isAdminPrincipal, matchesPrincipalList } from "./config.ts";
+import { classifyPrincipal, matchesPrincipalList } from "./config.ts";
 import { identityIdPattern, type IdentitySnapshot } from "./identities.ts";
 import type { RunToolGrant, ToolCatalogEntry } from "./tools/registry.ts";
+import { matchesJobScope } from "./tools/scope.ts";
 import type { OodaConfig, SubagentProfileConfig, ToolPolicyConfig } from "./types.ts";
 
 export type ToolAuthority = { principal: Principal; lane: TurnLane; policyName?: string };
@@ -182,10 +183,11 @@ export class ToolPolicyResolver {
     principal: Principal, lane: TurnLane, { policyName, jobId }: { policyName?: string; jobId?: string } = {},
   ): RunToolGrant {
     const { cfg } = this;
-    const tools = this.catalog().filter((tool) => !tool.scopedJobId || tool.scopedJobId === jobId);
-    const denied = matchesPrincipalList(cfg.permissions.deny, principal);
+    const tools = this.catalog().filter((tool) => matchesJobScope(tool, jobId));
+    const access = classifyPrincipal(cfg, principal);
+    const denied = access === "denied";
     const local = lane === "cli" && principal.medium === "cli";
-    const isOwner = !denied && (local || isAdminPrincipal(cfg, principal));
+    const isOwner = !denied && (local || access === "admin");
     let name = policyName;
     if (local && name === undefined) name = cfg.toolAccess === undefined && cfg.surfaceCeilings === undefined ? undefined : "full";
     else if (name === undefined) {

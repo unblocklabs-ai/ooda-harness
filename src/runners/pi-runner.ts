@@ -18,8 +18,8 @@ import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
-import { codemodeExtension, collapseErrorDetails, collapseToolErrorContent, collapseToolErrors, contentText, foreignToolContext,
-  mapPiEntryToCanonicalEvents, piToolResultEvent, projectImages, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext,
+  mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
@@ -168,6 +168,17 @@ interface ActiveTurn {
 
 type SteerMessage = Parameters<AgentSession["agent"]["steer"]>[0];
 type Persistence = { kind: "uncommitted" } | { kind: "committed" } | { kind: "failed"; cause: unknown };
+
+function admitsSteering(turn: ActiveTurn | undefined): turn is ActiveTurn & { session: AgentSession } {
+  return !!turn?.session && !turn.session.isIdle && !turn.closing && !turn.terminalCause && !turn.signal.aborted;
+}
+
+function enqueueTextSteer(turn: ActiveTurn, session: AgentSession, text: string): void {
+  // Queue synchronously; AgentSession.steer awaits input hooks before enqueueing.
+  const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
+  turn.queuedSteers.add(message);
+  session.agent.steer(message);
+}
 
 export class PiRunner implements OodaRunner {
   readonly id = "pi";
@@ -461,20 +472,14 @@ export class PiRunner implements OodaRunner {
           if (originals.length) {
             const owner = parentToolCallId ?? toolCallId;
             // Last-occurrence order: a screenshot captured again (A, B, A) ranks as the newest.
-            const retained = (originalToolImages.get(owner) ?? []).filter(({ data, mimeType }) =>
-              !originals.some((image) => data === image.data && mimeType === image.mimeType));
-            for (const image of originals) if (!retained.some(({ data, mimeType }) => data === image.data && mimeType === image.mimeType)) {
-              retained.push(image);
-            }
-            originalToolImages.set(owner, retained);
+            originalToolImages.set(owner, mergeRecentImages(originalToolImages.get(owner) ?? [], originals));
           }
           if (!isError) return;
           // Never echo megabytes of a malformed call back to the model, nested or not, nor keep them in details.
-          const bounded = collapseToolErrorContent(content, maxToolErrorChars);
-          const boundedDetails = collapseErrorDetails(details, maxToolErrorChars);
-          if (bounded || boundedDetails !== undefined) return {
-            ...(bounded && { content: bounded, ...(structuredContent !== undefined && { structuredContent }) }),
-            ...(boundedDetails !== undefined && { details: boundedDetails }),
+          const bounded = boundedErrorResult(content, details, maxToolErrorChars);
+          if (bounded) return {
+            ...bounded,
+            ...(bounded.content && structuredContent !== undefined && { structuredContent }),
           };
         });
         // Wake context is retrieval output for one turn's audience. Keep it out of compaction
@@ -769,9 +774,7 @@ export class PiRunner implements OodaRunner {
                   !event.message.content.some((part) => part.type === "toolCall" && part.argumentsError)) stallAttempt = 0;
               for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
                 if (!canDeliver()) continue;
-                const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
-                turn.queuedSteers.add(message);
-                modelSession.agent.steer(message);
+                enqueueTextSteer(turn, modelSession, text);
               }
               // Direct waits get first claim; otherwise project the remaining inbox in order.
               const mailbox = turn.mailbox;
@@ -827,16 +830,15 @@ export class PiRunner implements OodaRunner {
               const started = toolStarts.get(event.toolCallId);
               const durationMs = started ? Date.now() - started.time : 0;
               const parentToolCallId = event.parentToolCallId;
-              const resultContent = event.isError && collapseToolErrorContent(event.result.content ?? [], maxToolErrorChars) ||
-                event.result.content;
-              const resultDetails = event.isError ? collapseErrorDetails(event.result.details, maxToolErrorChars) : undefined;
+              const bounded = event.isError ? boundedErrorResult(event.result.content ?? [], event.result.details, maxToolErrorChars) : undefined;
+              const resultContent = bounded?.content ?? event.result.content;
               const summary = parentToolCallId === undefined ? contentText(resultContent ?? []) : undefined;
               // Pi appends results to native history in request order after a parallel batch.
               // Publish each completed result to the canonical branch as soon as it is available.
               if (parentToolCallId === undefined && assistantEntryId && persistence.state.kind === "uncommitted") {
                 const key = `pi:${req.runId}:${assistantEntryId}:result:${event.toolCallId}`;
                 const { usage } = event.result;
-                const details = resultDetails === undefined ? event.result.details : resultDetails;
+                const details = bounded?.details === undefined ? event.result.details : bounded.details;
                 const content = resultContent ?? [];
                 const message = { role: "toolResult" as const, toolName: event.toolName, toolCallId: event.toolCallId,
                   timestamp: Date.now(), isError: event.isError, durationMs, content, usage, details,
@@ -986,23 +988,19 @@ export class PiRunner implements OodaRunner {
 
   async steer(sessionId: string, text: string, canDeliver?: () => boolean): Promise<boolean> {
     const turn = this.active.get(sessionId);
-    const session = turn?.session;
-    if (!session || session.isIdle || turn.closing || turn.terminalCause || turn.signal.aborted) return false;
+    if (!admitsSteering(turn)) return false;
     if (canDeliver) {
       if (!canDeliver()) return false;
       turn.authorizedSteers.push({ text, canDeliver });
       return true;
     }
-    // Queue plain harness input synchronously. AgentSession.steer awaits input hooks before enqueueing.
-    const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
-    turn.queuedSteers.add(message);
-    session.agent.steer(message);
+    enqueueTextSteer(turn, turn.session, text);
     return true;
   }
 
   steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean {
     const turn = this.active.get(sessionId);
-    if (!turn?.session || turn.session.isIdle || turn.closing || turn.terminalCause || turn.signal.aborted) return false;
+    if (!admitsSteering(turn)) return false;
     turn.mailbox = mailbox;
     return true;
   }

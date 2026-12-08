@@ -1,4 +1,5 @@
 import { parseArgs as nodeParseArgs, type ParseArgsConfig } from "node:util";
+import { errorMessage } from "../core/errors.ts";
 import { ipcJson } from "./ipc.ts";
 import { CliError, EXIT } from "./errors.ts";
 
@@ -18,7 +19,7 @@ export function usage(message: string): CliError {
 
 export function parseArgs<T extends ParseArgsConfig>(config: T) {
   try { return nodeParseArgs(config); }
-  catch (err) { throw usage(err instanceof Error ? err.message : String(err)); }
+  catch (err) { throw usage(errorMessage(err)); }
 }
 
 export function cliChoice<T extends string>(flag: string, value: string | undefined, choices: readonly T[]): T | undefined {

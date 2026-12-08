@@ -1,10 +1,8 @@
-import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { open } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { LoggieConfig } from "./config.ts";
-import { isMissing, record, string } from "./state.ts";
+import { isMissing, openRegularFile, record, sha256, string } from "./state.ts";
 
 interface SavedProfile { name: string; apiKey: string; serverUrl?: string }
 type AuthOptions = Pick<LoggieConfig, "token" | "credentialEnv" | "profile" | "profileId" | "accountId" | "baseUrl" |
@@ -13,15 +11,10 @@ type AuthOptions = Pick<LoggieConfig, "token" | "credentialEnv" | "profile" | "p
 async function savedProfile(file: string, selected?: string): Promise<SavedProfile | undefined> {
   let raw: unknown;
   try {
-    const posix = process.platform !== "win32";
-    const handle = await open(file, posix ? constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK : constants.O_RDONLY);
-    try {
-      const stat = await handle.stat();
-      if (!stat.isFile() || (posix && (stat.mode & 0o022) !== 0)) throw new Error();
-      raw = JSON.parse(await handle.readFile("utf8"));
-    } finally {
-      await handle.close();
-    }
+    raw = await openRegularFile(file, constants.O_RDONLY, async (handle, stat) => {
+      if (process.platform !== "win32" && (stat.mode & 0o022) !== 0) throw new Error();
+      return JSON.parse(await handle.readFile("utf8"));
+    });
   } catch (error) {
     if (isMissing(error)) return;
     throw new Error("Cannot read saved Loggie configuration");
@@ -84,9 +77,22 @@ export class LoggieHttpError extends Error {
   get retryable(): boolean { return this.status === 408 || this.status === 429 || this.status >= 500; }
 }
 
+export async function cancelBody(response: Response): Promise<void> {
+  await response.body?.cancel().catch(() => undefined);
+}
+
+export async function requireOk(
+  response: Response,
+  onError: (status: number) => Error = (status) => new LoggieHttpError(status),
+): Promise<Response> {
+  if (response.ok) return response;
+  await cancelBody(response);
+  throw onError(response.status);
+}
+
 export async function readResponseText(response: Response, maxBytes: number): Promise<string> {
   if (maxBytes > 0 && Number(response.headers.get("content-length")) > maxBytes) {
-    await response.body?.cancel().catch(() => undefined);
+    await cancelBody(response);
     throw new LoggieResponseSizeError();
   }
   const reader = response.body?.getReader();
@@ -136,7 +142,7 @@ export async function resolveAuth(
   const headers: Record<string, string> = config.authHeader === "x-api-key"
     ? { "x-api-key": token }
     : { authorization: `Bearer ${token}` };
-  const credentialId = createHash("sha256").update(token).digest("hex");
+  const credentialId = sha256(token);
   return {
     baseUrl: base.href.replace(/\/+$/, ""),
     accountId: config.accountId ?? config.profile ?? saved?.name ?? "default",

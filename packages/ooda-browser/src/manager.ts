@@ -8,8 +8,8 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
-import { MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
-import { chromium, type Browser, type BrowserContext, type ConnectOverCDPTransport, type Dialog, type Download, type Page, type Request } from "playwright-core";
+import { errorMessage, MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
+import { chromium, type Browser, type BrowserContext, type CDPSession, type ConnectOverCDPTransport, type Dialog, type Download, type Page, type Request } from "playwright-core";
 import WebSocket from "ws";
 import { lineDiff, scopeRefs } from "./snapshot.ts";
 
@@ -401,13 +401,8 @@ type Tab = BrowserTab | { kind: "unresolved"; id: string; owner: string; close: 
 type OpenOwner = { kind: "open"; activeId?: string };
 const endedOwner = { kind: "ended" } as const;
 type Ownership = { kind: "external" } | { kind: "provenChild"; child: Launch };
-type ProfileState =
-  | { kind: "idle" }
-  | { kind: "starting"; spawned?: Launch }
-  | { kind: "attached"; connection: Connection; ownership: Ownership }
-  | { kind: "stopping" };
 interface ProfileSlot {
-  state: ProfileState;
+  attachment?: { connection: Connection; ownership: Ownership };
   // Process lifetime is independent of the CDP connection lifetime.
   child?: Launch;
 }
@@ -441,6 +436,20 @@ function describeDialog(dialog?: Dialog) {
   return dialog ? { type: dialog.type(), message: dialog.message(), defaultValue: dialog.defaultValue() } : null;
 }
 
+function parseScopedRef(ref: string) {
+  const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
+  return match ? { refKey: match[1], revision: Number(match[2]), pwRef: match[3] } : undefined;
+}
+
+function staleRef(ref: string): Error {
+  return new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
+}
+
+function currentSnapshotRef(tab: BrowserTab, ref: string, { revision, pwRef }: NonNullable<ReturnType<typeof parseScopedRef>>): string {
+  if (tab.revision !== revision || !tab.latestRefs.has(pwRef)) throw staleRef(ref);
+  return pwRef;
+}
+
 export function dialogPending(id: string): Error {
   return new Error(`Browser dialog pending in tab ${id}; use action "dialog" to handle it`);
 }
@@ -463,16 +472,20 @@ async function reserveDownloadPath(dir: string, filename: string): Promise<strin
   }
 }
 
-async function targetId(context: BrowserContext, page: Page, signal: AbortSignal): Promise<string> {
-  signal.throwIfAborted();
-  const session = context.newCDPSession(page);
+async function queryTargetSession<T>(session: Promise<CDPSession>, signal: AbortSignal, query: (cdp: CDPSession) => Promise<T>): Promise<T> {
   try {
     const cdp = await raceAbort(session, signal, () => signal.reason);
-    const { targetInfo } = await raceAbort(cdp.send("Target.getTargetInfo", {}, { signal }), signal, () => signal.reason);
-    return targetInfo.targetId;
+    return await raceAbort(query(cdp), signal, () => signal.reason);
   } finally {
     void session.then((cdp) => cdp.detach()).catch(() => undefined);
   }
+}
+
+async function targetId(context: BrowserContext, page: Page, signal: AbortSignal): Promise<string> {
+  signal.throwIfAborted();
+  const { targetInfo } = await queryTargetSession(context.newCDPSession(page), signal,
+    (cdp) => cdp.send("Target.getTargetInfo", {}, { signal }));
+  return targetInfo.targetId;
 }
 
 export class BrowserManager {
@@ -496,7 +509,7 @@ export class BrowserManager {
     this.cfg = parseConfig(input);
     this.dbPath = dbPath;
     this.configured = resolveProfiles(this.cfg);
-    for (const name of this.configured.keys()) this.slots.set(name, { state: { kind: "idle" } });
+    for (const name of this.configured.keys()) this.slots.set(name, {});
   }
 
   get actionTimeoutMs(): number { return this.cfg.actionTimeoutMs; }
@@ -558,8 +571,8 @@ export class BrowserManager {
   private slot(profile: BrowserProfile): ProfileSlot { return this.slots.get(profile.name)!; }
 
   private attached(profile: BrowserProfile): Connection | undefined {
-    const { state } = this.slot(profile);
-    return state.kind === "attached" && state.connection.browser.isConnected() ? state.connection : undefined;
+    const connection = this.slot(profile).attachment?.connection;
+    return connection?.browser.isConnected() ? connection : undefined;
   }
 
   private signal(caller?: AbortSignal): AbortSignal {
@@ -606,8 +619,8 @@ export class BrowserManager {
     const current = this.attached(profile);
     if (current) return current;
     const slot = this.slot(profile);
-    const attempt: Extract<ProfileState, { kind: "starting" }> = { kind: "starting" };
-    slot.state = attempt;
+    const attempt: { spawned?: Launch } = {};
+    slot.attachment = undefined;
     const deadline = new AbortController();
     const cancel = this.cfg.startupTimeoutMs
       ? startTimer(this.cfg.startupTimeoutMs, () => deadline.abort(new Error(`Browser startup timed out for ${profile.name}`)))
@@ -663,10 +676,10 @@ export class BrowserManager {
       signal.throwIfAborted();
       if (!browser.isConnected()) throw new Error(`Lost CDP connection for profile ${profile.name}`);
       this.saveTabs(profile, connection);
-      slot.state = { kind: "attached", connection, ownership };
+      slot.attachment = { connection, ownership };
       browser.once("disconnected", () => {
-        if (slot.state.kind !== "attached" || slot.state.connection !== connection) return;
-        slot.state = { kind: "idle" };
+        if (slot.attachment?.connection !== connection) return;
+        slot.attachment = undefined;
         this.stopTabWork(connection);
         void this.cleanArtifacts(connection).catch((error) => console.warn("[browser] artifact cleanup failed:", error));
       });
@@ -678,7 +691,7 @@ export class BrowserManager {
         }
       } finally {
         attachment?.terminate();
-        slot.state = { kind: "idle" };
+        slot.attachment = undefined;
         if (attempt.spawned) await stopChrome(attempt.spawned);
         if (artifactsDir) await this.removeEmptyArtifacts(artifactsDir);
       }
@@ -723,17 +736,12 @@ export class BrowserManager {
   }
 
   private async targetIds(browser: Browser, signal: AbortSignal): Promise<Set<string>> {
-    const session = browser.newBrowserCDPSession();
-    try {
-      const cdp = await raceAbort(session, signal, () => signal.reason);
-      const { targetInfos } = await raceAbort(cdp.send("Target.getTargets", {}, { signal }), signal, () => signal.reason);
-      return new Set(targetInfos.map(({ targetId }) => targetId));
-    } finally {
-      void session.then((cdp) => cdp.detach()).catch(() => undefined);
-    }
+    const { targetInfos } = await queryTargetSession(browser.newBrowserCDPSession(), signal,
+      (cdp) => cdp.send("Target.getTargets", {}, { signal }));
+    return new Set(targetInfos.map(({ targetId }) => targetId));
   }
 
-  private async endpointFor(profile: BrowserProfile, slot: ProfileSlot, attempt: Extract<ProfileState, { kind: "starting" }>,
+  private async endpointFor(profile: BrowserProfile, slot: ProfileSlot, attempt: { spawned?: Launch },
     signal: AbortSignal): Promise<{ url: string; ownership: Ownership }> {
     const external = { url: profile.cdpUrl, ownership: { kind: "external" } as const };
     signal.throwIfAborted();
@@ -939,7 +947,7 @@ export class BrowserManager {
       boundedPush(tab.downloads, { ...entry, filename: path.basename(destination), path: destination }, this.cfg.maxDownloads);
     } catch (error) {
       if (destination) await rm(destination, { force: true }).catch(() => undefined);
-      boundedPush(tab.downloads, { ...entry, failure: error instanceof Error ? error.message : String(error) }, this.cfg.maxDownloads);
+      boundedPush(tab.downloads, { ...entry, failure: errorMessage(error) }, this.cfg.maxDownloads);
     } finally {
       await download.delete().catch(() => undefined);
     }
@@ -975,23 +983,23 @@ export class BrowserManager {
 
   private async disconnect(profile: BrowserProfile): Promise<void> {
     const slot = this.slot(profile);
-    const { state } = slot;
-    const connection = state.kind === "attached" ? state.connection : undefined;
-    if (connection) {
+    const { attachment } = slot;
+    if (attachment) {
+      const { connection, ownership } = attachment;
       this.stopTabWork(connection);
       try {
         const deadline = AbortSignal.timeout(2000);
         await raceAbort(Promise.all([...connection.tabs.values()].flatMap((tab) =>
           tab.kind === "unresolved" ? [] : [this.dismiss(tab)])), deadline);
-        if (state.kind === "attached" && state.ownership.kind === "provenChild" && connection.browser.isConnected()) {
+        if (ownership.kind === "provenChild" && connection.browser.isConnected()) {
           // Give the identified child a chance to flush its profile before SIGTERM.
           const cdp = await raceAbort(connection.browser.newBrowserCDPSession(), deadline);
           await raceAbort(cdp.send("Browser.close", {}, { signal: deadline }), deadline);
-          await raceAbort(state.ownership.child.exited, deadline);
+          await raceAbort(ownership.child.exited, deadline);
         }
       } catch { /* fall through to transport termination */ }
       finally {
-        slot.state = { kind: "stopping" };
+        slot.attachment = undefined;
         // The profile lane may be waiting for an unanswered CDP request.
         // Ending our socket does not send Browser.close to an external Chrome.
         connection.terminate();
@@ -999,7 +1007,7 @@ export class BrowserManager {
     }
     await this.profilesQueue.enqueue(profile.name, async () => {});
     if (slot.child) await stopChrome(slot.child);
-    if (connection) await this.cleanArtifacts(connection);
+    if (attachment) await this.cleanArtifacts(attachment.connection);
   }
 
   async tabs(owner: string, name?: string, signal?: AbortSignal) {
@@ -1134,18 +1142,14 @@ export class BrowserManager {
   async withRef<T>(owner: string, name: string | undefined, id: string | undefined, ref: string,
     signal: AbortSignal | undefined, run: (tab: BrowserTab, signal: AbortSignal, pwRef: string, holdLane: (pending: Promise<unknown>) => void) => Promise<T>): Promise<T> {
     const connection = await this.connectionFor(this.profile(name), signal);
-    const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
-    const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
+    const scoped = parseScopedRef(ref);
     this.requireOpenOwner(owner);
-    const tab = match && [...connection.tabs.values()].find((candidate) => candidate.kind === "live" && candidate.refKey === match[1]);
-    if (tab?.kind !== "live" || !match) throw stale(); // refKey includes the connection epoch and is never reused.
+    const tab = scoped && [...connection.tabs.values()].find((candidate) => candidate.kind === "live" && candidate.refKey === scoped.refKey);
+    if (tab?.kind !== "live" || !scoped) throw staleRef(ref); // refKey includes the connection epoch and is never reused.
     if (tab.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
     if (id !== undefined && tab.id !== id) throw new Error(`Browser ref ${ref} belongs to a different tab than ${id}`);
-    const pwRef = match[3];
-    return this.runTab(tab, signal, (actionSignal, holdLane) => {
-      if (tab.revision !== Number(match[2]) || !tab.latestRefs.has(pwRef)) throw stale();
-      return run(tab, actionSignal, pwRef, holdLane);
-    });
+    return this.runTab(tab, signal, (actionSignal, holdLane) =>
+      run(tab, actionSignal, currentSnapshotRef(tab, ref, scoped), holdLane));
   }
 
   async withTabBatch<T>(
@@ -1165,12 +1169,11 @@ export class BrowserManager {
     this.requireOpenOwner(owner);
     let resolvedTab: BrowserTab | undefined = id !== undefined ? this.select(connection, owner, id) : undefined;
     for (const ref of refs) {
-      const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
-      const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
-      const matched = match && [...connection.tabs.values()].find(
-        (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === match[1],
+      const scoped = parseScopedRef(ref);
+      const matched = scoped && [...connection.tabs.values()].find(
+        (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === scoped.refKey,
       );
-      if (matched?.kind !== "live" || !match) throw stale();
+      if (matched?.kind !== "live") throw staleRef(ref);
       if (matched.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
       if (resolvedTab === undefined) {
         resolvedTab = matched;
@@ -1181,22 +1184,19 @@ export class BrowserManager {
     const tab = resolvedTab ?? this.select(connection, owner, undefined);
     if (tab.dialog) throw dialogPending(tab.id);
     const validateRef = (ref: string): string => {
-      const stale = () => new Error(`Missing or stale browser ref ${ref}; take a new snapshot`);
-      const match = /^(t[^_]+)g(\d+)_((?:f\d+)?e\d+)$/.exec(ref);
-      if (!match) throw stale();
-      if (tab.refKey !== match[1]) {
+      const scoped = parseScopedRef(ref);
+      if (!scoped) throw staleRef(ref);
+      if (tab.refKey !== scoped.refKey) {
         const other = [...connection.tabs.values()].find(
-          (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === match[1],
+          (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === scoped.refKey,
         );
         if (other?.kind === "live") {
           if (other.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
           throw new Error(`Browser ref ${ref} belongs to a different tab than ${tab.id}`);
         }
-        throw stale();
+        throw staleRef(ref);
       }
-      const pwRef = match[3];
-      if (tab.revision !== Number(match[2]) || !tab.latestRefs.has(pwRef)) throw stale();
-      return pwRef;
+      return currentSnapshotRef(tab, ref, scoped);
     };
     const interrupt = new AbortController();
     const stepSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, ...(signal ? [signal] : [])]);

@@ -1,15 +1,16 @@
-import { createPublicKey, verify } from "node:crypto";
 import { constants } from "node:fs";
-import { open, unlink } from "node:fs/promises";
-import { resolve } from "node:path";
-import type { LoggieClient } from "./auth.ts";
+import { unlink } from "node:fs/promises";
+import {
+  controlBundlePayloads, isControlBundle, parseControlBundlePublicKey, verifyControlBundleSignature,
+  type ControlBundleDocument,
+} from "@unblocklabs/ooda-sdk/control-bundle";
+import { cancelBody, requireOk, type LoggieClient } from "./auth.ts";
 import type { LoggieConfig } from "./config.ts";
-import { atomicWrite, canonicalJson, isMissing, record, sha256, string } from "./state.ts";
+import { atomicWrite, isMissing, NonRegularFileError, openRegularFile, record, serializeByPath, string } from "./state.ts";
 
 type BundleConfig = LoggieConfig["controlBundle"];
 type Bundle = { payload: Record<string, unknown>; version: number; digest: string; workspaceId: string; profileId: string };
 type Reload = () => Promise<{ ok: boolean } | undefined>;
-const cacheWrites = new Map<string, Promise<boolean>>();
 
 export class ControlBundleRollbackError extends Error {
   constructor(cause: unknown) { super("Loggie control bundle cache rollback failed", { cause }); }
@@ -27,95 +28,77 @@ function optionalList(value: unknown): boolean {
   return value === undefined || strings(value);
 }
 
+function safeId(id: string): boolean {
+  return /^[A-Za-z0-9_.-]+$/.test(id) && id !== "__proto__";
+}
+
 function entries(value: unknown, valid: (entry: Record<string, unknown>) => boolean): boolean {
   const map = record(value);
   return map !== undefined && Object.entries(map).every(([id, entry]) => {
     const object = record(entry);
-    return /^[A-Za-z0-9_.-]+$/.test(id) && id !== "__proto__" && object !== undefined && valid(object);
+    return safeId(id) && object !== undefined && valid(object);
   });
 }
 
-function identityShape(value: unknown): boolean {
-  const ids = record(value);
-  return ids !== undefined && ids.version === 1 && onlyKeys(ids, ["version", "people", "groups"]) &&
-    (ids.people === undefined || entries(ids.people, person =>
+function identityShape(identities: NonNullable<ControlBundleDocument["identities"]>): boolean {
+  return (identities.people === undefined || entries(identities.people, person =>
       onlyKeys(person, ["name", "handles", "groups"]) && (person.name === undefined || string(person.name) !== undefined) &&
       optionalList(person.handles) && optionalList(person.groups))) &&
-    (ids.groups === undefined || entries(ids.groups, group => onlyKeys(group, ["handles"]) && optionalList(group.handles)));
-}
-
-function ruleList(value: unknown, ceiling: boolean): boolean {
-  return Array.isArray(value) && value.every((entry: unknown) => {
-    const rule = record(entry);
-    return rule !== undefined && string(rule.policy) !== undefined && (ceiling
-      ? onlyKeys(rule, ["where", "policy"]) && strings(rule.where)
-      : onlyKeys(rule, ["who", "where", "policy"]) && optionalList(rule.who) && optionalList(rule.where));
-  });
+    (identities.groups === undefined || entries(identities.groups, group => onlyKeys(group, ["handles"]) && optionalList(group.handles)));
 }
 
 function validate(value: unknown, config: BundleConfig, expectedProfileId: string | undefined): Bundle {
-  const payload = record(value);
   const invalid = () => new Error("Invalid Loggie control bundle");
-  if (!payload) throw invalid();
-  const { signature, ...unsigned } = payload;
-  const { digest, ...document } = unsigned;
-  const { schemaVersion, bundleVersion, issuedAt, identities, toolPolicies, toolAccess, surfaceCeilings } = document;
-  const workspaceId = string(document.workspaceId);
-  const profileId = string(document.profileId);
-  const permissions = record(document.permissions);
-  if (!onlyKeys(document, ["schemaVersion", "bundleVersion", "issuedAt", "workspaceId", "profileId", "identities",
-    "permissions", "toolPolicies", "toolAccess", "surfaceCeilings"]) ||
-      schemaVersion !== 1 || typeof bundleVersion !== "number" || !Number.isSafeInteger(bundleVersion) || bundleVersion < 1 ||
-      !workspaceId || !profileId || (expectedProfileId && expectedProfileId !== profileId) ||
-      typeof issuedAt !== "string" || !Number.isFinite(Date.parse(issuedAt)) ||
-      (identities !== undefined && !identityShape(identities)) ||
-      (document.permissions !== undefined && (!permissions || !onlyKeys(permissions, ["admin", "deny"]) ||
-        !optionalList(permissions.admin) || !optionalList(permissions.deny))) ||
-      (toolPolicies !== undefined && !entries(toolPolicies, policy =>
-        onlyKeys(policy, ["allow", "deny", "guard", "allowUnenforcedRunners"]) &&
-        strings(policy.allow) && optionalList(policy.guard) && optionalList(policy.deny) &&
-        (policy.allowUnenforcedRunners === undefined || typeof policy.allowUnenforcedRunners === "boolean"))) ||
-      (toolAccess !== undefined && !ruleList(toolAccess, false)) ||
-      (surfaceCeilings !== undefined && !ruleList(surfaceCeilings, true)) ||
-      (signature !== undefined && (typeof signature !== "string" || !/^ed25519:[A-Za-z0-9+/]{86}==$/.test(signature)))) throw invalid();
+  if (!isControlBundle(value)) throw invalid();
+  const workspaceId = string(value.workspaceId);
+  const profileId = string(value.profileId);
+  if (!workspaceId || !profileId || (expectedProfileId && expectedProfileId !== profileId) ||
+      (value.identities !== undefined && !identityShape(value.identities)) ||
+      (value.toolPolicies !== undefined && !Object.keys(value.toolPolicies).every(safeId)) ||
+      (value.toolAccess !== undefined && !value.toolAccess.every(rule => string(rule.policy) !== undefined)) ||
+      (value.surfaceCeilings !== undefined && !value.surfaceCeilings.every(rule => string(rule.policy) !== undefined))) {
+    throw invalid();
+  }
 
-  // Digest: canonical JSON excluding digest and signature. Signature: canonical JSON including any digest, excluding only signature.
-  const fingerprint = `sha256:${sha256(canonicalJson(document))}`;
-  if (digest !== undefined && digest !== fingerprint) throw invalid();
+  const payloads = controlBundlePayloads(value);
+  if (!payloads.digestMatches) throw invalid();
   if (config.publicKeyPem || config.requireSignature) {
     const pem = config.publicKeyPem;
-    if (!pem?.trimStart().startsWith("-----BEGIN PUBLIC KEY-----")) throw new Error("Invalid Loggie control bundle public key");
-    if (signature === undefined && config.requireSignature) throw new Error("Loggie control bundle signature required");
-    let valid: boolean;
+    let publicKey;
     try {
-      const key = createPublicKey({ key: pem, format: "pem", type: "spki" });
-      const encoded = typeof signature === "string" ? signature.slice("ed25519:".length) : undefined;
-      const sig = encoded && Buffer.from(encoded, "base64");
-      valid = key.asymmetricKeyType === "ed25519" && (!sig ||
-        (sig.toString("base64") === encoded && verify(null, Buffer.from(canonicalJson(unsigned)), key, sig)));
-    } catch { valid = false; }
-    if (!valid) throw new Error("Invalid Loggie control bundle signature");
+      if (!pem) throw new Error();
+      publicKey = parseControlBundlePublicKey(pem);
+    } catch {
+      throw new Error("Invalid Loggie control bundle public key");
+    }
+    if (value.signature === undefined) {
+      if (config.requireSignature) throw new Error("Loggie control bundle signature required");
+    } else if (!verifyControlBundleSignature(payloads.signedPayload, value.signature, publicKey)) {
+      throw new Error("Invalid Loggie control bundle signature");
+    }
   }
-  return { payload, version: bundleVersion, digest: fingerprint, workspaceId, profileId };
+  return {
+    payload: value as unknown as Record<string, unknown>,
+    version: value.bundleVersion,
+    digest: `sha256:${payloads.fingerprint}`,
+    workspaceId,
+    profileId,
+  };
 }
 
 async function readCurrent(file: string, config: BundleConfig) {
-  let handle;
-  try { handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
-  catch (error) {
-    if (isMissing(error)) return;
-    throw new Error("Cannot read Loggie control bundle cache");
-  }
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) throw new Error("Invalid Loggie control bundle cache file");
-    const bytes = await handle.readFile();
-    let bundle: Bundle | undefined;
-    try { bundle = validate(JSON.parse(bytes.toString("utf8")), config, undefined); }
-    catch { /* Never establish an ETag or rollback baseline from unverified contents. */ }
-    return { bytes, bundle, privateMode: (stat.mode & 0o777) === 0o600 };
-  } finally {
-    await handle.close();
+    return await openRegularFile(file, constants.O_RDONLY, async (handle, stat) => {
+      const bytes = await handle.readFile();
+      let bundle: Bundle | undefined;
+      try { bundle = validate(JSON.parse(bytes.toString("utf8")), config, undefined); }
+      catch { /* Never establish an ETag or rollback baseline from unverified contents. */ }
+      return { bytes, bundle, privateMode: (stat.mode & 0o777) === 0o600 };
+    }, "Invalid Loggie control bundle cache file");
+  } catch (error) {
+    if (isMissing(error)) return;
+    if (error instanceof NonRegularFileError) throw error;
+    throw new Error("Cannot read Loggie control bundle cache");
   }
 }
 
@@ -129,18 +112,10 @@ export class ControlBundle {
     this.client = client;
   }
 
-  async sync(signal: AbortSignal, reload?: Reload): Promise<boolean> {
+  sync(signal: AbortSignal, reload?: Reload): Promise<boolean> {
     // A host reload can replace the runtime while the previous instance is
     // still deciding whether to commit or restore this cache.
-    const file = resolve(this.config.cacheFile);
-    const previous = cacheWrites.get(file);
-    const operation = (previous ?? Promise.resolve()).catch(() => {}).then(() => this.apply(signal, reload));
-    cacheWrites.set(file, operation);
-    try {
-      return await operation;
-    } finally {
-      if (cacheWrites.get(file) === operation) cacheWrites.delete(file);
-    }
+    return serializeByPath(this.config.cacheFile, () => this.apply(signal, reload));
   }
 
   private async apply(signal: AbortSignal, reload?: Reload): Promise<boolean> {
@@ -151,11 +126,11 @@ export class ControlBundle {
     const etag = current && snapshot?.privateMode && this.validator?.digest === current.digest ? this.validator.etag : undefined;
     const response = await client.request("/api/agent/control-bundle",
       { signal, headers: etag ? { "if-none-match": etag } : {} }, config.timeoutMs);
-    if (response.status === 304 && etag) return false;
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw new Error(`Loggie control bundle request failed (HTTP ${response.status})`);
+    if (response.status === 304 && etag) {
+      await cancelBody(response);
+      return false;
     }
+    await requireOk(response, (status) => new Error(`Loggie control bundle request failed (HTTP ${status})`));
     const next = validate(await client.json(response), config, client.profileId);
     if (current) {
       if (current.workspaceId !== next.workspaceId || current.profileId !== next.profileId) {

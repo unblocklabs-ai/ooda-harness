@@ -4,10 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { expandHome } from "../config.ts";
+import { isPathInside } from "../core/paths.ts";
+import { trackPending } from "../core/queue.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
-import { deadline, runShell, terminateProcessGroup } from "./shell.ts";
+import { appendProcessOutput, deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
 interface ManagedProcess {
@@ -39,10 +41,7 @@ function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[])
       const file = path.join(dir, entry.name, "SKILL.md");
       if (!fs.existsSync(file)) continue;
       const resolved = fs.realpathSync(file);
-      if (packageRoot) {
-        const rel = path.relative(packageRoot, resolved);
-        if (rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) continue;
-      }
+      if (packageRoot && !isPathInside(packageRoot, resolved)) continue;
       const stat = fs.statSync(resolved, { throwIfNoEntry: false });
       if (!stat?.isFile()) continue;
       seen.add(entry.name);
@@ -141,10 +140,8 @@ export class ProcessManager {
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
-              const running = runShell(command, cwd, timer.signal,
-                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs });
-              this.foreground.add(running);
-              void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
+              const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
+                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs }));
               const { exitCode, signal, output, truncated, droppedChars } = await running;
               const details = {
                 exitCode, signal, timedOut: timer.timedOut(), output, truncated,
@@ -172,15 +169,7 @@ export class ProcessManager {
             closed,
             killGraceMs: cfg.tools.killGraceMs,
           };
-          const appendOutput = (text: string) => {
-            rec.output += text;
-            // Retention is measured in UTF-16 code units; zero keeps all output.
-            const max = cfg.tools.processRetentionChars;
-            if (max > 0 && rec.output.length > max) {
-              rec.droppedChars += rec.output.length - max;
-              rec.output = rec.output.slice(-max);
-            }
-          };
+          const appendOutput = (text: string) => appendProcessOutput(rec, text, cfg.tools.processRetentionChars);
           child.stdout.setEncoding("utf8").on("data", appendOutput);
           child.stderr.setEncoding("utf8").on("data", appendOutput);
           const spawnError = new Promise<Error | undefined>((resolve) => {
@@ -299,15 +288,9 @@ const namedHtmlEntities: Record<string, string> = Object.assign(Object.create(nu
 
 export function decodeHtmlEntities(input: string): string {
   return input.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec?: string, hex?: string, named?: string) => {
-    if (dec !== undefined) {
-      const code = Number.parseInt(dec, 10);
-      if (Number.isFinite(code) && code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
-        return String.fromCodePoint(code);
-      }
-      return match;
-    }
-    if (hex !== undefined) {
-      const code = Number.parseInt(hex, 16);
+    const numeric = dec ?? hex;
+    if (numeric !== undefined) {
+      const code = Number.parseInt(numeric, dec === undefined ? 16 : 10);
       if (Number.isFinite(code) && code > 0 && code <= 0x10FFFF && !(code >= 0xD800 && code <= 0xDFFF)) {
         return String.fromCodePoint(code);
       }

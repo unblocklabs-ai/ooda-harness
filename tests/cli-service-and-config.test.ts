@@ -7,7 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath, writeJsonAtomic } from "../src/cli/config-file.ts";
+import { configCommand } from "../src/cli/commands/config.ts";
+import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath } from "../src/cli/config-file.ts";
 import { CliError, EXIT, formatError } from "../src/cli/errors.ts";
 import { optionalIpc } from "../src/cli/context.ts";
 import { ipcJson, ipcRequest, isDaemonReachable } from "../src/cli/ipc.ts";
@@ -170,6 +171,7 @@ test("launchd lifecycle targets the GUI domain and restarts via graceful bootout
     ["launchctl", ["bootout", domain, plist]],
     ["launchctl", ["print", target], { code: 36 }],
     ["launchctl", ["print", target], missing],
+    ["launchctl", ["print", target], missing],
     ["launchctl", ["bootstrap", domain, plist]],
     ["launchctl", ["print", target], active],
     ["launchctl", ["bootout", domain, plist]],
@@ -193,7 +195,8 @@ test("launchd lifecycle targets the GUI domain and restarts via graceful bootout
   assert.equal((await svc.install()).started, true);
   await svc.start();
   await svc.reloadSignal();
-  await svc.restart({ currentPid: pid });
+  await svc.stop({ currentPid: pid });
+  await svc.start();
   await svc.stop();
   assert.deepEqual(await svc.status(), {
     platform: "darwin", installed: true, owned: true, loaded: false, running: false, pid: null, unitPath: plist,
@@ -306,8 +309,6 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
     ["systemctl", show, active],
     ["systemctl", ["--user", "reload", unit]],
     ["systemctl", show, active],
-    ["systemctl", ["--user", "restart", unit]],
-    ["systemctl", show, active],
     ["systemctl", ["--user", "stop", unit]],
     ["systemctl", show, loadedUnit(unitPath, spec.configPath, 0)],
     ["systemctl", show, active],
@@ -327,7 +328,6 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
   assert.equal((await svc.install()).started, true);
   await svc.start();
   await svc.reloadSignal();
-  await svc.restart();
   await svc.stop();
   assert.deepEqual(await svc.uninstall(), { uninstalled: true, unitPath });
   assert.equal(fs.existsSync(unitPath), false);
@@ -367,7 +367,7 @@ test("install protects foreign units, permits explicit replacement and does not 
     fs.writeFileSync(unitFile, foreign);
     const refused = { code: "SERVICE_OWNERSHIP_CONFLICT", exitCode: EXIT.BUSY };
     await assert.rejects(svc.install(), refused);
-    for (const invoke of [svc.start, svc.stop, svc.restart, svc.reloadSignal, svc.uninstall]) {
+    for (const invoke of [svc.start, svc.stop, svc.reloadSignal, svc.uninstall]) {
       await assert.rejects(invoke(), refused);
     }
     assert.equal(fs.readFileSync(unitFile, "utf8"), foreign);
@@ -684,29 +684,37 @@ test("CLI values preserve text and decode valid JSON literals", () => {
   ] as const) assert.deepEqual(parseCliValue(raw), value);
 });
 
-test("atomic config updates preserve authored placeholders, private mode, and original backup bytes", (t) => {
+test("config set preserves authored placeholders, private mode, and original backup bytes", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "ooda.json");
-  const backup = path.join(dir, "ooda.json.bak");
-  const original = '{"api":{"token":"${OODA_API_TOKEN}"}}\n';
+  const original = '{"agent":{"stateDir":"state"},"api":{"socketPath":null,"token":"${OODA_API_TOKEN}"}}\n';
   fs.writeFileSync(file, original, { mode: 0o600 });
-  const data: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-  setAtPath(data, "api.enabled", false);
-  writeJsonAtomic(file, data, backup);
+  const output = t.mock.method(console, "log", (_message: string) => {});
+  assert.equal(await configCommand(["set", "api.enabled", "false"], { configPath: file, json: true }), EXIT.OK);
+  const { backup } = JSON.parse(output.mock.calls[0].arguments[0]) as { backup: string };
   assert.equal(fs.readFileSync(backup, "utf8"), original);
-  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { api: { token: "${OODA_API_TOKEN}", enabled: false } });
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), {
+    agent: { stateDir: "state" }, api: { socketPath: null, token: "${OODA_API_TOKEN}", enabled: false },
+  });
   for (const entry of [file, backup]) assert.equal(fs.statSync(entry).mode & 0o777, 0o600);
   assert.notEqual(fs.statSync(file).ino, fs.statSync(backup).ino);
-  assert.deepEqual(fs.readdirSync(dir).sort(), ["ooda.json", "ooda.json.bak"]);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["ooda.json", path.basename(backup), "releases"]);
 });
 
-test("backup failure leaves the config intact and removes the staged write", (t) => {
+test("config set leaves the config intact and removes the staged write when backup publication fails", async (t) => {
   const dir = tempDir(t);
   const file = path.join(dir, "ooda.json");
-  fs.writeFileSync(file, "{}\n");
-  assert.throws(() => writeJsonAtomic(file, { changed: true }, path.join(dir, "missing", "backup")), { code: "ENOENT" });
-  assert.equal(fs.readFileSync(file, "utf8"), "{}\n");
-  assert.deepEqual(fs.readdirSync(dir), ["ooda.json"]);
+  const original = '{"agent":{"stateDir":"state"},"api":{"socketPath":null}}\n';
+  fs.writeFileSync(file, original);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (source: fs.PathLike, target: fs.PathLike) => {
+    if (String(target).startsWith(`${file}.bak-`)) throw Object.assign(new Error("backup destination unavailable"), { code: "ENOENT" });
+    rename(source, target);
+  });
+  await assert.rejects(configCommand(["set", "api.enabled", "false"], { configPath: file, json: true }),
+    { code: "ENOENT", message: "backup destination unavailable" });
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["ooda.json", "releases"]);
 });
 
 test("log tails handle missing files, UTF-8, empty lines, and daemon-independent managed logs", async (t) => {

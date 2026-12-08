@@ -88,30 +88,37 @@ export function readCronRuns(file: string, jobId: string | undefined, limit: num
 export function readCronJobs(file: string, { inspect = false } = {}): CronJob[] {
   if (!fs.existsSync(file)) return [];
   const read = (db: DatabaseSync) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'cron_jobs'").get()
-    ? db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all().map(readCronJob) : [];
+    ? db.prepare("SELECT * FROM cron_jobs ORDER BY created_at DESC").all().map((row) => readCronJob(row)) : [];
   if (inspect) return inspectReadOnly(file, read);
   const db = openReadOnly(file);
   try { return read(db); }
   finally { db.close(); }
 }
 
-function readCronJob(row: Row): CronJob {
+export function readCronJob(row: Row, mode: "live"): CronJobInstance;
+export function readCronJob(row: Row): CronJob;
+export function readCronJob(row: Row, mode?: "live"): CronJob | CronJobInstance {
+  const live = mode === "live";
   const numberOrNull = (key: string) => row[key] == null ? null : Number(row[key]);
+  const enumValue = (key: string) => live ? String(row[key]) : row[key];
+  const optionalText = (key: string) => live ? (row[key] ? String(row[key]) : null) : textOrNull(row[key]) || null;
   return {
     ...readCronAuthority(row),
-    id: String(row.id), name: String(row.name), enabled: Number(row.enabled) === 1,
-    scheduleKind: row.schedule_kind as CronJob["scheduleKind"], scheduleExpr: String(row.schedule_expr),
-    timezone: String(row.timezone), payloadKind: row.payload_kind as CronJob["payloadKind"], payloadText: String(row.payload_text),
+    id: String(row.id), ...(live && { instanceId: String(row.instance_id) }),
+    name: String(row.name), enabled: Number(row.enabled) === 1,
+    scheduleKind: enumValue("schedule_kind") as CronJob["scheduleKind"], scheduleExpr: String(row.schedule_expr),
+    timezone: String(row.timezone), payloadKind: enumValue("payload_kind") as CronJob["payloadKind"], payloadText: String(row.payload_text),
     triggerScript: textOrNull(row.trigger_script),
     ...(row.trigger_on_error === "fail_open" || row.trigger_on_error === "fail_closed" ? { triggerOnError: row.trigger_on_error } : {}),
     triggerState: row.trigger_state_json == null ? null : JSON.parse(String(row.trigger_state_json)),
     timeoutSec: numberOrNull("timeout_sec"), sessionTarget: String(row.session_target),
-    deliveryMode: row.delivery_mode as CronJob["deliveryMode"], deliveryMedium: textOrNull(row.delivery_medium),
-    deliveryChannel: textOrNull(row.delivery_channel) || null, deliveryThreadTs: textOrNull(row.delivery_thread_ts) || null,
-    runner: textOrNull(row.runner), model: textOrNull(row.model) || null, thinking: row.thinking as CronJob["thinking"] ?? null,
+    deliveryMode: enumValue("delivery_mode") as CronJob["deliveryMode"], deliveryMedium: textOrNull(row.delivery_medium),
+    deliveryChannel: optionalText("delivery_channel"), deliveryThreadTs: optionalText("delivery_thread_ts"),
+    runner: textOrNull(row.runner), model: optionalText("model"),
+    thinking: (live ? textOrNull(row.thinking) : row.thinking ?? null) as CronJob["thinking"],
     createdBy: textOrNull(row.created_by), ownerPluginId: textOrNull(row.owner_plugin_id),
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
     lastRunAt: numberOrNull("last_run_at"), nextRunAt: numberOrNull("next_run_at"),
-    lastStatus: textOrNull(row.last_status) || null, lastError: textOrNull(row.last_error) || null,
+    lastStatus: optionalText("last_status"), lastError: optionalText("last_error"),
   };
 }

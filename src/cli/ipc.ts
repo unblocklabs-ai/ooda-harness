@@ -1,4 +1,5 @@
 import http from "node:http";
+import { reloadIpc, type ReloadResponse } from "../api/reload.ts";
 import { errorMessage } from "../core/errors.ts";
 import { CliError, EXIT } from "./errors.ts";
 
@@ -75,6 +76,11 @@ export async function isDaemonReachable(socketPath: string | null): Promise<bool
     if (err instanceof CliError && err.exitCode === EXIT.UNREACHABLE) return false;
     throw err;
   }
+}
+
+export function reloadDaemon(socketPath: string | null): Promise<ReloadResponse> {
+  const { method, path, body, timeoutMs } = reloadIpc;
+  return ipcJson(socketPath, method, path, body, { timeoutMs });
 }
 
 export async function unquiesceDaemon(socketPath: string | null, leaseToken?: string): Promise<void> {

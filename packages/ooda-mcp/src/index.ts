@@ -9,7 +9,7 @@ import { ErrorCode, CallToolResultSchema, ListToolsResultSchema, McpError, ToolL
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
-import { defineOodaPlugin, MAX_TIMER_MS, raceAbort, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, errorMessage, isRecord, MAX_TIMER_MS, raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
@@ -32,7 +32,7 @@ const JSON_RESULT_KEY_RE = /"result"\s*:/;
 const JSON_ERROR_CODE_RE = /"error"\s*:\s*\{[^{}]{0,256}"code"\s*:\s*(-?\d+)/;
 
 function configObject(value: unknown): Record<string, unknown> {
-  if (value && typeof value === "object" && !Array.isArray(value)) return Object.fromEntries(Object.entries(value));
+  if (isRecord(value)) return Object.fromEntries(Object.entries(value));
   throw new Error("Expected an MCP configuration object");
 }
 
@@ -113,14 +113,17 @@ function parseBoundedJsonScalar(rawToken: string): string | number | null | unde
   return undefined;
 }
 
-function matchBounded(raw: string, pattern: RegExp): RegExpMatchArray | null {
-  const head = raw.slice(0, PREFIX_SCAN_CHARS);
-  const headMatch = head.match(pattern);
-  if (headMatch) return headMatch;
+function scanBounded<T>(raw: string, scan: (slice: string) => T | null | undefined): T | undefined {
+  const head = scan(raw.slice(0, PREFIX_SCAN_CHARS));
+  if (head !== null && head !== undefined) return head;
   if (raw.length > PREFIX_SCAN_CHARS) {
-    return raw.slice(-PREFIX_SCAN_CHARS).match(pattern);
+    return scan(raw.slice(-PREFIX_SCAN_CHARS)) ?? undefined;
   }
-  return null;
+  return undefined;
+}
+
+function matchBounded(raw: string, pattern: RegExp): RegExpMatchArray | null {
+  return scanBounded(raw, slice => slice.match(pattern)) ?? null;
 }
 
 function extractBoundedJsonId(raw: string): string | number | null | undefined {
@@ -129,30 +132,30 @@ function extractBoundedJsonId(raw: string): string | number | null | undefined {
 }
 
 function detectBoundedResponseKind(raw: string): "error" | "result" | "unknown" {
-  const scan = (slice: string): "error" | "result" | undefined => {
+  return scanBounded(raw, (slice): "error" | "result" | undefined => {
     const errIdx = slice.search(JSON_ERROR_KEY_RE);
     const resIdx = slice.search(JSON_RESULT_KEY_RE);
     if (errIdx >= 0 && (resIdx < 0 || errIdx < resIdx)) return "error";
     if (resIdx >= 0) return "result";
     return undefined;
-  };
-  const headKind = scan(raw.slice(0, PREFIX_SCAN_CHARS));
-  if (headKind) return headKind;
-  if (raw.length > PREFIX_SCAN_CHARS) {
-    return scan(raw.slice(-PREFIX_SCAN_CHARS)) ?? "unknown";
-  }
-  return "unknown";
+  }) ?? "unknown";
 }
 
 function formatClientError(namespace: string, error: unknown): { message: string; meta?: Record<string, unknown> } {
   const server = namespace || "unnamed";
   const prefix = `[mcp:${server}]`;
   const errorClass = error instanceof Error ? (error.name || error.constructor.name || "Error") : typeof error;
-  const rawMessage = error instanceof Error ? error.message : String(error);
+  const rawMessage = errorMessage(error);
+  const baseMeta = { server, errorClass };
+  const stripPrefix = (lead: string) => {
+    if (!rawMessage.startsWith(lead)) return undefined;
+    const rawPayload = rawMessage.slice(lead.length).trim();
+    return { rawPayload, bytes: Buffer.byteLength(rawPayload, "utf8") };
+  };
 
-  if (rawMessage.startsWith(UNKNOWN_RESPONSE_PREFIX)) {
-    const rawPayload = rawMessage.slice(UNKNOWN_RESPONSE_PREFIX.length).trim();
-    const responseBytes = Buffer.byteLength(rawPayload, "utf8");
+  const unknownResponse = stripPrefix(UNKNOWN_RESPONSE_PREFIX);
+  if (unknownResponse) {
+    const { rawPayload, bytes: responseBytes } = unknownResponse;
     const messageId = extractBoundedJsonId(rawPayload);
     const responseKind = detectBoundedResponseKind(rawPayload);
     const errorCodeMatch = responseKind === "error" ? matchBounded(rawPayload, JSON_ERROR_CODE_RE) : null;
@@ -161,8 +164,7 @@ function formatClientError(namespace: string, error: unknown): { message: string
     return {
       message: `${prefix} Late response for unknown message ID (id=${idLabel}, kind=${responseKind}, bytes=${responseBytes}, error=${errorClass})`,
       meta: {
-        server,
-        errorClass,
+        ...baseMeta,
         messageId: messageId ?? null,
         responseKind,
         responseBytes,
@@ -171,34 +173,28 @@ function formatClientError(namespace: string, error: unknown): { message: string
     };
   }
 
-  if (rawMessage.startsWith(UNKNOWN_PROGRESS_PREFIX)) {
-    const rawPayload = rawMessage.slice(UNKNOWN_PROGRESS_PREFIX.length).trim();
-    const payloadBytes = Buffer.byteLength(rawPayload, "utf8");
+  const unknownProgress = stripPrefix(UNKNOWN_PROGRESS_PREFIX);
+  if (unknownProgress) {
+    const { rawPayload, bytes: payloadBytes } = unknownProgress;
     const tokenMatch = matchBounded(rawPayload, JSON_PROGRESS_TOKEN_RE);
     const progressToken = tokenMatch ? parseBoundedJsonScalar(tokenMatch[1]) : undefined;
     const tokenLabel = progressToken === undefined ? "unknown" : String(progressToken);
     return {
       message: `${prefix} Progress notification for unknown token (token=${tokenLabel}, bytes=${payloadBytes}, error=${errorClass})`,
-      meta: {
-        server,
-        errorClass,
-        progressToken: progressToken ?? null,
-        payloadBytes,
-      },
+      meta: { ...baseMeta, progressToken: progressToken ?? null, payloadBytes },
     };
   }
 
-  if (rawMessage.startsWith(UNKNOWN_MESSAGE_PREFIX)) {
-    const rawPayload = rawMessage.slice(UNKNOWN_MESSAGE_PREFIX.length).trim();
-    const payloadBytes = Buffer.byteLength(rawPayload, "utf8");
+  const unknownMessage = stripPrefix(UNKNOWN_MESSAGE_PREFIX);
+  if (unknownMessage) {
+    const { rawPayload, bytes: payloadBytes } = unknownMessage;
     const messageId = extractBoundedJsonId(rawPayload);
     const methodMatch = matchBounded(rawPayload, JSON_METHOD_RE);
     const method = methodMatch && methodMatch[1].length <= 64 ? methodMatch[1] : undefined;
     return {
       message: `${prefix} Unknown MCP message (bytes=${payloadBytes}, error=${errorClass}${method ? `, method=${method}` : ""}${messageId !== undefined ? `, id=${String(messageId)}` : ""})`,
       meta: {
-        server,
-        errorClass,
+        ...baseMeta,
         payloadBytes,
         ...(method ? { method } : {}),
         ...(messageId !== undefined ? { messageId } : {}),
@@ -213,13 +209,13 @@ function formatClientError(namespace: string, error: unknown): { message: string
     const preview = redacted.slice(0, ERROR_PREVIEW_CHARS).replace(/\s+/g, " ").trim();
     return {
       message: `${prefix} ${preview}... [truncated, ${totalBytes} bytes, error=${errorClass}]`,
-      meta: { server, errorClass, messageBytes: totalBytes, truncated: true },
+      meta: { ...baseMeta, messageBytes: totalBytes, truncated: true },
     };
   }
   if (redacted !== rawMessage) {
     return {
       message: `${prefix} ${redacted}`,
-      meta: { server, errorClass, messageBytes: totalBytes, redacted: true },
+      meta: { ...baseMeta, messageBytes: totalBytes, redacted: true },
     };
   }
   return { message: `${prefix} ${rawMessage}` };
@@ -247,6 +243,17 @@ function createToolSchemaValidator(): AjvJsonSchemaValidator {
   applyFormats(ajv);
   ajv.addFormat("path", true);
   return new AjvJsonSchemaValidator(ajv);
+}
+
+type SchemaValidator = NonNullable<NonNullable<ConstructorParameters<typeof Client>[1]>["jsonSchemaValidator"]>;
+
+function createLazyToolSchemaValidator(): SchemaValidator {
+  let validator: AjvJsonSchemaValidator | undefined;
+  return {
+    getValidator(schema) {
+      return (validator ??= createToolSchemaValidator()).getValidator(schema);
+    },
+  };
 }
 
 type OutputValidator = (input: unknown) => { valid: boolean; data?: unknown; errorMessage?: string };
@@ -282,7 +289,7 @@ function validateToolOutput(
       if (error instanceof McpError) throw error;
       throw new McpError(
         ErrorCode.InvalidParams,
-        `Failed to validate structured content: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to validate structured content: ${errorMessage(error)}`,
       );
     }
     if (!validationResult.valid) {
@@ -338,32 +345,12 @@ async function sendClientRequest<T>(
  * detaches from long-lived parent signals (avoiding SDK abort listener leaks and stale
  * `notifications/cancelled` emissions) while also enforcing hard `maxTotalTimeoutMs`.
  */
-async function withRequestSignal<T>(
-  parentSignal: AbortSignal | undefined,
-  maxTotalTimeoutMs: number,
-  run: (signal: AbortSignal) => Promise<T>,
-): Promise<T> {
-  const controller = new AbortController();
-  const onParentAbort = () => controller.abort(parentSignal?.reason);
-  if (parentSignal) {
-    if (parentSignal.aborted) controller.abort(parentSignal.reason);
-    else parentSignal.addEventListener("abort", onParentAbort, { once: true });
-  }
-  const cancelMaxTotal = maxTotalTimeoutMs > 0
-    ? startTimer(maxTotalTimeoutMs, () => {
-        controller.abort(
-          new McpError(ErrorCode.RequestTimeout, "Maximum total timeout exceeded", {
-            maxTotalTimeout: maxTotalTimeoutMs,
-          }),
-        );
-      })
-    : undefined;
-  try {
-    return await run(controller.signal);
-  } finally {
-    cancelMaxTotal?.();
-    parentSignal?.removeEventListener("abort", onParentAbort);
-  }
+function withRequestSignal<T>(parentSignal: AbortSignal | undefined, maxTotalTimeoutMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  return withTimeoutSignal(
+    maxTotalTimeoutMs, parentSignal,
+    () => new McpError(ErrorCode.RequestTimeout, "Maximum total timeout exceeded", { maxTotalTimeout: maxTotalTimeoutMs }),
+    run,
+  );
 }
 
 class StdioTransport extends StdioClientTransport {
@@ -398,6 +385,35 @@ interface CallPolicy {
   callTimeoutMs: number;
   maxTotalTimeoutMs: number;
   resetTimeoutOnProgress: boolean;
+}
+
+interface ServerTimings {
+  startupTimeoutMs: number;
+  callPolicy: CallPolicy;
+}
+
+const DEFAULT_SERVER_TIMINGS: ServerTimings = {
+  startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+  callPolicy: {
+    callTimeoutMs: DEFAULT_CALL_TIMEOUT_MS,
+    maxTotalTimeoutMs: DEFAULT_MAX_TOTAL_TIMEOUT_MS,
+    resetTimeoutOnProgress: DEFAULT_RESET_TIMEOUT_ON_PROGRESS,
+  },
+};
+
+function parseServerTimings(raw: Record<string, unknown>, defaults: ServerTimings): ServerTimings {
+  return {
+    startupTimeoutMs: parseTimeoutMs(raw.startupTimeoutMs, defaults.startupTimeoutMs, "startupTimeoutMs"),
+    callPolicy: {
+      callTimeoutMs: parseTimeoutMs(raw.callTimeoutMs, defaults.callPolicy.callTimeoutMs, "callTimeoutMs"),
+      maxTotalTimeoutMs: parseTimeoutMs(raw.maxTotalTimeoutMs, defaults.callPolicy.maxTotalTimeoutMs, "maxTotalTimeoutMs"),
+      resetTimeoutOnProgress: parseBoolean(
+        raw.resetTimeoutOnProgress,
+        defaults.callPolicy.resetTimeoutOnProgress,
+        "resetTimeoutOnProgress",
+      ),
+    },
+  };
 }
 
 interface Connection {
@@ -435,9 +451,9 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
   });
   const structuredContent = response.structuredContent;
   // The SDK's return type also allows a legacy result with unknown extension fields.
-  if (structuredContent && typeof structuredContent === "object" && !Array.isArray(structuredContent)) {
+  if (isRecord(structuredContent)) {
     if (!content.length) content.push({ type: "text", text: JSON.stringify(structuredContent) });
-    return { content, isError: response.isError === true, structuredContent: structuredContent as Record<string, unknown> };
+    return { content, isError: response.isError === true, structuredContent };
   }
   return { content, isError: response.isError === true };
 }
@@ -511,10 +527,7 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
 class McpManager {
   private readonly api: OodaPluginApi;
   private readonly servers: Record<string, unknown>;
-  private readonly startupTimeoutMs: number;
-  private readonly callTimeoutMs: number;
-  private readonly maxTotalTimeoutMs: number;
-  private readonly resetTimeoutOnProgress: boolean;
+  private readonly timings: ServerTimings;
   private readonly connections = new Map<string, Connection>();
   private generation = 0;
   private readonly closing = new Set<Promise<void>>();
@@ -525,14 +538,7 @@ class McpManager {
     this.api = api;
     const cfg = api.host.pluginConfig;
     this.servers = configObject(cfg.servers ?? {});
-    this.startupTimeoutMs = parseTimeoutMs(cfg.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS, "startupTimeoutMs");
-    this.callTimeoutMs = parseTimeoutMs(cfg.callTimeoutMs, DEFAULT_CALL_TIMEOUT_MS, "callTimeoutMs");
-    this.maxTotalTimeoutMs = parseTimeoutMs(cfg.maxTotalTimeoutMs, DEFAULT_MAX_TOTAL_TIMEOUT_MS, "maxTotalTimeoutMs");
-    this.resetTimeoutOnProgress = parseBoolean(
-      cfg.resetTimeoutOnProgress,
-      DEFAULT_RESET_TIMEOUT_ON_PROGRESS,
-      "resetTimeoutOnProgress",
-    );
+    this.timings = parseServerTimings(cfg, DEFAULT_SERVER_TIMINGS);
   }
 
   start(): Promise<void> {
@@ -565,15 +571,17 @@ class McpManager {
     const tools = discovered.flat();
     for (const { base } of tools) counts.set(base, (counts.get(base) ?? 0) + 1);
     // Reserve natural names before assigning aliases, independent of network, config or page order.
-    const aliases = tools.filter(({ base }) => counts.get(base) !== 1 || occupied.has(base));
+    const direct: typeof tools = [];
+    const aliases: typeof tools = [];
+    for (const tool of tools) {
+      (counts.get(tool.base) === 1 && !occupied.has(tool.base) ? direct : aliases).push(tool);
+    }
     const publish = (name: string, { namespace, generation, remote }: typeof tools[number]) => {
       occupied.add(name);
       try { this.api.registerTool(wrapTool(() => this.connect(namespace), generation, name, remote), { mcpServer: namespace }); }
       catch (error) { this.warn(namespace, error); }
     };
-    for (const tool of tools) {
-      if (counts.get(tool.base) === 1 && !occupied.has(tool.base)) publish(tool.base, tool);
-    }
+    for (const tool of direct) publish(tool.base, tool);
     aliases.sort((a, b) => a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0);
     for (const tool of aliases) {
       for (let attempt = 0; ; attempt++) {
@@ -586,7 +594,7 @@ class McpManager {
 
   private warn(namespace: string, error: unknown): void {
     if (!this.shutdown.signal.aborted) {
-      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] ${error instanceof Error ? error.message : String(error)}`);
+      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] ${errorMessage(error)}`);
     }
   }
 
@@ -670,7 +678,7 @@ class McpManager {
     if (!connection) {
       const client = new Client(
         { name: "ooda-harness", version: "0.1.0" },
-        { jsonSchemaValidator: createToolSchemaValidator() },
+        { jsonSchemaValidator: createLazyToolSchemaValidator() },
       );
       const server = configObject(this.servers[namespace]);
       const transport = transportFor(server);
@@ -678,16 +686,7 @@ class McpManager {
         client,
         filter: parseToolFilter(server.toolFilter),
         transport,
-        startupTimeoutMs: parseTimeoutMs(server.startupTimeoutMs, this.startupTimeoutMs, "startupTimeoutMs"),
-        callPolicy: {
-          callTimeoutMs: parseTimeoutMs(server.callTimeoutMs, this.callTimeoutMs, "callTimeoutMs"),
-          maxTotalTimeoutMs: parseTimeoutMs(server.maxTotalTimeoutMs, this.maxTotalTimeoutMs, "maxTotalTimeoutMs"),
-          resetTimeoutOnProgress: parseBoolean(
-            server.resetTimeoutOnProgress,
-            this.resetTimeoutOnProgress,
-            "resetTimeoutOnProgress",
-          ),
-        },
+        ...parseServerTimings(server, this.timings),
         initialized: false,
         revision: 0,
       } satisfies Connection;
@@ -715,37 +714,33 @@ class McpManager {
 
   private async open(namespace: string, connection: Connection): Promise<ReadyConnection> {
     const { client, transport, filter, startupTimeoutMs: timeout } = connection;
-    const deadline = new AbortController();
-    const signal = AbortSignal.any([this.shutdown.signal, deadline.signal]);
-    const cancel = timeout ? startTimer(timeout, () => deadline.abort(new Error(`MCP startup timed out after ${timeout} ms`))) : undefined;
     try {
-      signal.throwIfAborted();
-      // The transport startup and initialized notification are not covered by MCP request timeouts.
-      return await raceAbort((async () => {
-        if (!connection.initialized) {
-          await withRequestSignal(signal, 0, requestSignal =>
-            client.connect(transport, { timeout: sdkTimeoutMs(timeout), signal: requestSignal }),
-          );
-          connection.initialized = true;
-        }
-        for (;;) {
-          signal.throwIfAborted();
-          const revision = connection.revision;
-          const catalog = await this.discover(client, filter, signal, timeout);
-          signal.throwIfAborted();
-          if (this.connections.get(namespace) !== connection) throw new Error("MCP connection closed during discovery");
-          if (revision !== connection.revision) continue;
-          const outputValidators = compileCatalogOutputValidators(catalog);
-          connection.catalogRevision = revision;
-          return { connection, revision, generation: ++this.generation, catalog, outputValidators };
-        }
-      })(), signal, () => signal.reason);
+      return await withTimeoutSignal(timeout, this.shutdown.signal, () => new Error(`MCP startup timed out after ${timeout} ms`), async (signal) => {
+        signal.throwIfAborted();
+        // The transport startup and initialized notification are not covered by MCP request timeouts.
+        return await raceAbort((async () => {
+          if (!connection.initialized) {
+            await withRequestSignal(signal, 0, requestSignal =>
+              client.connect(transport, { timeout: sdkTimeoutMs(timeout), signal: requestSignal }),
+            );
+            connection.initialized = true;
+          }
+          for (;;) {
+            signal.throwIfAborted();
+            const revision = connection.revision;
+            const catalog = await this.discover(client, filter, signal, timeout);
+            signal.throwIfAborted();
+            if (this.connections.get(namespace) !== connection) throw new Error("MCP connection closed during discovery");
+            if (revision !== connection.revision) continue;
+            const outputValidators = compileCatalogOutputValidators(catalog);
+            connection.catalogRevision = revision;
+            return { connection, revision, generation: ++this.generation, catalog, outputValidators };
+          }
+        })(), signal, () => signal.reason);
+      });
     } catch (error) {
       this.close(namespace, connection);
       throw error;
-    } finally {
-      cancel?.();
-      deadline.abort();
     }
   }
 

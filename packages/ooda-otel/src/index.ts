@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isRecord, MAX_TIMER_MS, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type Pillar = "traces" | "metrics" | "logs";
@@ -118,7 +118,7 @@ function exportConfig(host: OodaHostContext): ExportConfig {
   url.hash = "";
   const headers = new Headers({ "content-type": "application/json" });
   if (rawHeaders !== undefined) {
-    if (!rawHeaders || typeof rawHeaders !== "object" || Array.isArray(rawHeaders)) throw new Error("OTLP headers must be an object");
+    if (!isRecord(rawHeaders)) throw new Error("OTLP headers must be an object");
     for (const [name, value] of Object.entries(rawHeaders)) {
       if (typeof value !== "string") throw new Error("OTLP headers must contain strings");
       if (name.toLowerCase() !== "content-type") headers.set(name, value);
@@ -251,6 +251,21 @@ function logRecord(ref: SpanRef, at: number, attrs: ReturnType<typeof attributes
   };
 }
 
+const CHILD_PHASES = new Set(["spawned", "progress", "completed", "failed", "killed", "interrupted"]);
+
+type ModelUsageHint = {
+  // Older hosts flatten model token counts and omit this runner usage hint.
+  usage?: Pick<NonNullable<RunnerTurnResult["usage"]>, "cacheReadIncludedInInput">;
+  cacheReadIncludedInInput?: boolean;
+};
+
+function computeCacheHitPct(signal: ModelUsageHint, tokens: ReturnType<typeof tokenCounts> | undefined, runner: string | undefined) {
+  const readsIncluded = signal.usage?.cacheReadIncludedInInput ?? signal.cacheReadIncludedInInput ?? runner === "codex-cli";
+  const inputTotal = tokens?.input === undefined ? 0 : readsIncluded ? tokens.input
+    : tokens.input + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0);
+  return tokens?.cache_read === undefined || inputTotal === 0 ? undefined : Math.min(100, tokens.cache_read / inputTotal * 100);
+}
+
 class OtelExporter implements ObservationSink {
   readonly id = "ooda-otel";
   private readonly cfg: ExportConfig;
@@ -291,11 +306,7 @@ class OtelExporter implements ObservationSink {
     } catch { /* A malformed observation must never affect the harness. */ }
   }
 
-  private observe(signal: ObservationSignal & {
-    // Older hosts flatten model token counts and omit this runner usage hint.
-    usage?: Pick<NonNullable<RunnerTurnResult["usage"]>, "cacheReadIncludedInInput">;
-    cacheReadIncludedInInput?: boolean;
-  }): void {
+  private observe(signal: ObservationSignal & ModelUsageHint): void {
     const { kind, agentId, runId, timestampMs: at } = signal;
     const durationMs = signal.durationMs !== undefined && Number.isFinite(signal.durationMs)
       ? Math.max(0, signal.durationMs) : undefined;
@@ -335,8 +346,7 @@ class OtelExporter implements ObservationSink {
         break;
       }
       case "child_run": {
-        if (phase !== "spawned" && phase !== "progress" && phase !== "completed" && phase !== "failed" &&
-          phase !== "killed" && phase !== "interrupted") return;
+        if (phase === undefined || !CHILD_PHASES.has(phase)) return;
         terminal = phase !== "spawned" && phase !== "progress";
         const parent = this.turns.getForSession(signal.parentSessionId);
         entry = this.children.get(runId) ?? {
@@ -412,16 +422,11 @@ class OtelExporter implements ObservationSink {
         this.droppedLogs++;
         return;
       }
-      const readsIncluded = signal.usage?.cacheReadIncludedInInput ?? signal.cacheReadIncludedInInput ?? runner === "codex-cli";
-      const inputTotal = tokens?.input === undefined ? 0 : readsIncluded ? tokens.input
-        : tokens.input + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0);
-      const cacheHitPct = tokens?.cache_read === undefined || inputTotal === 0 ? undefined
-        : Math.min(100, tokens.cache_read / inputTotal * 100);
       this.logs.push(logRecord(ref, at, attrs, status, {
         kind, phase, agentId, runId, sessionId, lane, runner, model, toolName,
         durationMs: durationMs ?? (terminal ? Math.max(0, at - ref.startedAt) : undefined),
         inputTokens: tokens?.input, outputTokens: tokens?.output, cacheReadTokens: tokens?.cache_read,
-        cacheWriteTokens: tokens?.cache_write, cacheHitPct, result, status,
+        cacheWriteTokens: tokens?.cache_write, cacheHitPct: computeCacheHitPct(signal, tokens, runner), result, status,
       }));
     }
   }
@@ -479,30 +484,26 @@ class OtelExporter implements ObservationSink {
 
   private async post(pillar: Pillar, body: object, size: number, signal: AbortSignal): Promise<void> {
     const { endpoint, headers, exportTimeoutMs } = this.cfg;
-    const deadline = exportTimeoutMs ? new AbortController() : undefined;
-    const cancel = deadline && startTimer(exportTimeoutMs, () =>
-      deadline.abort(new DOMException("OTLP export timed out", "TimeoutError")));
-    const fetchSignal = deadline ? AbortSignal.any([signal, deadline.signal]) : signal;
-    let error: string;
-    try {
-      const url = new URL(endpoint);
-      url.pathname = `${url.pathname.replace(/\/+$/, "")}/v1/${pillar}`;
-      const response = await fetch(url, {
-        method: "POST", headers, signal: fetchSignal, redirect: "error",
-        body: JSON.stringify(body),
-      });
-      if (response.ok) {
-        this.recordPartialSuccess(pillar, await response.text());
-        return;
+    const error = await withTimeoutSignal(exportTimeoutMs, signal, () => new DOMException("OTLP export timed out", "TimeoutError"), async (fetchSignal) => {
+      try {
+        const url = new URL(endpoint);
+        url.pathname = `${url.pathname.replace(/\/+$/, "")}/v1/${pillar}`;
+        const response = await fetch(url, {
+          method: "POST", headers, signal: fetchSignal, redirect: "error",
+          body: JSON.stringify(body),
+        });
+        if (response.ok) {
+          this.recordPartialSuccess(pillar, await response.text());
+          return undefined;
+        }
+        await response.body?.cancel().catch(() => undefined);
+        return `HTTP ${response.status}`;
+      } catch (cause) {
+        const reason: unknown = fetchSignal.aborted ? fetchSignal.reason : cause;
+        return reason instanceof Error && reason.name === "TimeoutError" ? "Timeout" : "Transport error";
       }
-      await response.body?.cancel().catch(() => undefined);
-      error = `HTTP ${response.status}`;
-    } catch (cause) {
-      const reason: unknown = fetchSignal.aborted ? fetchSignal.reason : cause;
-      error = reason instanceof Error && reason.name === "TimeoutError" ? "Timeout" : "Transport error";
-    } finally {
-      cancel?.();
-    }
+    });
+    if (error === undefined) return;
     this.failedExports++;
     this.exportError = error;
     if (pillar === "traces") this.exportDrops += size;

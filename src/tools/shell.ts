@@ -32,6 +32,15 @@ export function deadline(seconds: number, label: string, ...parents: AbortSignal
   };
 }
 
+// Retention is measured in UTF-16 code units; zero keeps all output.
+export function appendProcessOutput(tail: { output: string; droppedChars: number }, chunk: string, max: number): void {
+  tail.output += chunk;
+  if (max > 0 && tail.output.length > max) {
+    tail.droppedChars += tail.output.length - max;
+    tail.output = tail.output.slice(-max);
+  }
+}
+
 export function runShell(command: string, cwd: string, signal: AbortSignal,
   { maxOutputChars, killGraceMs }: { maxOutputChars: number; killGraceMs: number },
 ) {
@@ -46,23 +55,15 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     });
     let stdout = "";
     let stderr = "";
-    let output = "";
-    let droppedChars = 0;
+    const tail = { output: "", droppedChars: 0 };
     const retain = (text: string) => maxOutputChars > 0 ? text.slice(-maxOutputChars) : text;
-    const appendCombined = (chunk: string) => {
-      output += chunk;
-      if (maxOutputChars > 0 && output.length > maxOutputChars) {
-        droppedChars += output.length - maxOutputChars;
-        output = output.slice(-maxOutputChars);
-      }
-    };
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout = retain(stdout + chunk);
-      appendCombined(chunk);
+      appendProcessOutput(tail, chunk, maxOutputChars);
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = retain(stderr + chunk);
-      appendCombined(chunk);
+      appendProcessOutput(tail, chunk, maxOutputChars);
     });
     let termination: Promise<void> | undefined;
     const abort = () => { void (termination ??= terminateProcessGroup(child, killGraceMs)).catch(reject); };
@@ -72,7 +73,8 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
       signal.removeEventListener("abort", abort);
       // Clean up descendants that redirected their pipes and outlived the shell.
       void (termination ??= terminateProcessGroup(child, killGraceMs, true)).then(
-        () => resolve({ stdout, stderr, output, truncated: droppedChars > 0, droppedChars, exitCode, signal: childSignal }), reject,
+        () => resolve({ stdout, stderr, output: tail.output, truncated: tail.droppedChars > 0,
+          droppedChars: tail.droppedChars, exitCode, signal: childSignal }), reject,
       );
     });
   });

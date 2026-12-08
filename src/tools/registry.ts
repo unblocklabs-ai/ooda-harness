@@ -1,9 +1,11 @@
 import type { ObservationSignal, OodaTool, Principal, ToolCallContext, ToolExecutionResult, ToolGuard, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { Check, Errors } from "typebox/value";
 import { matchesPrincipalList } from "../config.ts";
+import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import type { OodaConfig } from "../types.ts";
 import { toolFailure as failure } from "./params.ts";
+import { matchesJobScope } from "./scope.ts";
 
 type RegisteredTool = OodaTool & { scopedJobId?: string };
 export type ToolCatalogEntry = { name: string; pluginId: string; mcpServer?: string; scopedJobId?: string };
@@ -19,10 +21,6 @@ export type ActionObservation = Extract<ObservationSignal, { kind: "action" }>;
 type ActionBlock = { blockSource: "policy" } | { blockSource: "guard"; guardReason: string };
 type GuardDenial = { message: string; reason: "action not approved" | "no tool guard registered" };
 const processActions = new Set(["run", "start", "list", "log", "write", "kill"]);
-
-function matchesJobScope(tool: RegisteredTool, jobId?: string): boolean {
-  return !tool.scopedJobId || tool.scopedJobId === jobId;
-}
 
 type SchemaNode = Record<string, unknown>;
 
@@ -454,7 +452,7 @@ export class ToolRegistry {
       return result;
     } catch (err) {
       if (checkingGuard) block = { blockSource: "guard", guardReason: "tool guard failed" };
-      return failure(`Tool "${name}" failed: ${err instanceof Error ? err.message : String(err)}`);
+      return failure(`Tool "${name}" failed: ${errorMessage(err)}`);
     } finally {
       if (observationContext) this.reportAction(name, params, observationContext, policy, started, isError, isGuarded, block);
     }

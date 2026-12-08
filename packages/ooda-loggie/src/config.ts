@@ -1,9 +1,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { ContextStrategy, TurnLane } from "@unblocklabs/ooda-sdk";
+import { MAX_TIMER_MS, type ContextStrategy, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { record, string } from "./state.ts";
 
-const MAX_TIMER_MS = 2_147_483_647; // Node timer range.
+export const TURN_LANES: readonly TurnLane[] = ["user", "cron", "heartbeat", "subagent", "api", "cli"];
 
 export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
   const section = (key: string) => {
@@ -72,12 +72,12 @@ export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
     reconnectMinMs, reconnectMaxMs, heartbeatIntervalMs, heartbeatTimeoutMs,
     handshakeTimeoutMs: ms(raw, "handshakeTimeoutMs", timeoutMs),
     // ws coerces this limit to a signed 32-bit integer.
-    maxSocketPayloadBytes: Math.min(number(raw, "maxSocketPayloadBytes", 2 * 1024 * 1024, 0), 0x7fffffff),
+    maxSocketPayloadBytes: Math.min(number(raw, "maxSocketPayloadBytes", 2 * 1024 * 1024, 0), MAX_TIMER_MS),
     maxPendingMessages: number(raw, "maxPendingMessages", 256, 0),
     meetings: {
       enabled: bool(meetings, "enabled", true),
       senderVerified: bool(meetings, "senderVerified", false),
-      lane: choice<TurnLane>(meetings, "lane", "user", ["user", "cron", "heartbeat", "subagent", "api", "cli"]),
+      lane: choice<TurnLane>(meetings, "lane", "user", TURN_LANES),
       contextStrategy: choice<ContextStrategy>(meetings, "contextStrategy", "situated", ["situated", "append"]),
       timeoutMs: ms(meetings, "timeoutMs", timeoutMs),
       maxDetailBytes: number(meetings, "maxDetailBytes", number(raw, "maxDetailBytes", 16 * 1024 * 1024, 0), 0),

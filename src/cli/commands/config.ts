@@ -5,11 +5,9 @@ import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath } from "../
 import { parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { socketPath } from "../host.ts";
-import { ipcJson } from "../ipc.ts";
+import { reloadDaemon } from "../ipc.ts";
 import { Releases } from "../releases.ts";
 import { assertRestoreSettled } from "../snapshots.ts";
-
-export interface ReloadResult { reloaded: string[]; restartRequired: string[]; failedPlugins: string[] }
 
 export async function configCommand([sub = "path", ...args]: string[], { configPath, explicitConfig, json }: CommandContext) {
   if (!["path", "validate", "get", "set", "unset"].includes(sub)) throw usage(`Unknown config subcommand: ${sub}`);
@@ -86,7 +84,7 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
     const next = validateAuthored(configPath, authored);
     const backup = backupAuthored(configPath, before, (file) => releases.recordBackup(file));
     replaceAuthored(configPath, before, authored);
-    const result = await ipcJson<ReloadResult>(socketPath(prior ?? next), "POST", "/v1/reload", {}, { timeoutMs: 5_000 })
+    const result = await reloadDaemon(socketPath(prior ?? next))
       .catch((err: unknown) => { if (!wasNotConnected(err)) throw err; });
     printJson({ path: configPath, backup, ...(result ?? { reloaded: [], restartRequired: [], failedPlugins: [] }) });
     return result?.restartRequired.length || result?.failedPlugins.length ? EXIT.ATTENTION : EXIT.OK;

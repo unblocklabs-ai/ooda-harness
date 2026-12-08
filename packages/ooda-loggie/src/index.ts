@@ -14,22 +14,38 @@ import { LoggieSocket } from "./socket.ts";
 import { record } from "./state.ts";
 import { ToolCatalog } from "./tool-catalog.ts";
 
+function createCoalescedTask(signal: AbortSignal, run: () => Promise<void>) {
+  let task: Promise<void> | undefined;
+  let wanted = false;
+  const trigger = () => {
+    if (signal.aborted) return;
+    wanted = true;
+    if (task) return;
+    task = (async () => {
+      while (wanted && !signal.aborted) {
+        wanted = false;
+        await run();
+      }
+    })().finally(() => {
+      task = undefined;
+      if (wanted) trigger();
+    });
+  };
+  return { trigger, get current() { return task; } };
+}
+
 class LoggieRuntime {
   readonly approvals?: Approvals;
   readonly audit?: ActionLogs;
-  readonly #bundle?: ControlBundle;
-  readonly #catalog?: ToolCatalog;
+  readonly #bundleSync?: ReturnType<typeof createCoalescedTask>;
+  readonly #catalogSync?: ReturnType<typeof createCoalescedTask>;
   readonly #controller = new AbortController();
   readonly #signal = this.#controller.signal;
   readonly #config: LoggieConfig;
   readonly #host: OodaHostContext;
   readonly #socket?: LoggieSocket;
   #socketTask?: Promise<void>;
-  #bundleTask?: Promise<void>;
-  #catalogTask?: Promise<void>;
   #reloading = false;
-  #bundleWanted = false;
-  #catalogWanted = false;
   #poll?: NodeJS.Timeout;
   #retry?: NodeJS.Timeout;
   #retryMs: number;
@@ -40,9 +56,36 @@ class LoggieRuntime {
     this.#retryMs = config.reconnectMinMs;
     if (config.approvals.enabled) this.approvals = new Approvals(client, config.approvals, this.#signal);
     if (config.actionLogs.enabled) this.audit = new ActionLogs(client, config.actionLogs, host.logger, this.#signal);
-    if (config.controlBundle.enabled) this.#bundle = new ControlBundle(config.controlBundle, client);
-    if (config.toolCatalog.enabled) this.#catalog = new ToolCatalog(client, host, config.toolCatalog.timeoutMs);
-    if (config.meetings.enabled || this.#bundle || this.approvals) {
+    if (config.controlBundle.enabled) {
+      const bundle = new ControlBundle(config.controlBundle, client);
+      this.#bundleSync = createCoalescedTask(this.#signal, async () => {
+        clearTimeout(this.#retry);
+        this.#retry = undefined;
+        try {
+          const changed = await bundle.sync(this.#signal, async () => {
+            this.#reloading = true;
+            try { return await this.#host.requestReload?.(); }
+            finally { this.#reloading = false; }
+          });
+          this.#retryMs = this.#config.reconnectMinMs;
+          if (changed) this.refreshCatalog();
+        } catch (error) {
+          if (error instanceof ControlBundleRollbackError) this.#host.logger.error(error.message);
+          if (!this.#signal.aborted) {
+            this.#host.logger.warn("Loggie control bundle sync failed; retrying");
+            this.#scheduleBundleRetry();
+          }
+        }
+      });
+    }
+    if (config.toolCatalog.enabled) {
+      const catalog = new ToolCatalog(client, host, config.toolCatalog.timeoutMs);
+      this.#catalogSync = createCoalescedTask(this.#signal, async () => {
+        try { await catalog.sync(this.#signal); }
+        catch { if (!this.#signal.aborted) this.#host.logger.warn("Loggie tool catalog sync failed"); }
+      });
+    }
+    if (config.meetings.enabled || this.#bundleSync || this.approvals) {
       this.#socket = new LoggieSocket(config, client, host.logger,
         (event, signal) => ingestMeeting(event, config, client, host, signal),
         (payload, aggregateId) => this.approvals?.resolved(payload, aggregateId),
@@ -60,7 +103,7 @@ class LoggieRuntime {
     this.refreshCatalog();
     this.refreshBundle();
     const interval = this.#config.controlBundle.pollIntervalMs;
-    if (this.#bundle && interval > 0) {
+    if (this.#bundleSync && interval > 0) {
       this.#poll = setInterval(() => this.refreshBundle(), interval);
       this.#poll.unref();
     }
@@ -71,56 +114,15 @@ class LoggieRuntime {
     clearInterval(this.#poll);
     clearTimeout(this.#retry);
     // requestReload can itself call onConfigReload and stop this runtime.
-    await Promise.allSettled([this.#socketTask, this.#reloading ? undefined : this.#bundleTask, this.#catalogTask, this.audit?.stop()]);
+    await Promise.allSettled([this.#socketTask, this.#reloading ? undefined : this.#bundleSync?.current, this.#catalogSync?.current, this.audit?.stop()]);
   }
 
   refreshCatalog(): void {
-    const catalog = this.#catalog;
-    if (!catalog || this.#signal.aborted) return;
-    this.#catalogWanted = true;
-    if (this.#catalogTask) return;
-    this.#catalogTask = (async () => {
-      while (this.#catalogWanted && !this.#signal.aborted) {
-        this.#catalogWanted = false;
-        try { await catalog.sync(this.#signal); }
-        catch { if (!this.#signal.aborted) this.#host.logger.warn("Loggie tool catalog sync failed"); }
-      }
-    })().finally(() => {
-      this.#catalogTask = undefined;
-      if (this.#catalogWanted) this.refreshCatalog();
-    });
+    this.#catalogSync?.trigger();
   }
 
   refreshBundle(): void {
-    const bundle = this.#bundle;
-    if (!bundle || this.#signal.aborted) return;
-    this.#bundleWanted = true;
-    if (this.#bundleTask) return;
-    clearTimeout(this.#retry);
-    this.#retry = undefined;
-    this.#bundleTask = (async () => {
-      while (this.#bundleWanted && !this.#signal.aborted) {
-        this.#bundleWanted = false;
-        try {
-          const changed = await bundle.sync(this.#signal, async () => {
-            this.#reloading = true;
-            try { return await this.#host.requestReload?.(); }
-            finally { this.#reloading = false; }
-          });
-          this.#retryMs = this.#config.reconnectMinMs;
-          if (changed) this.refreshCatalog();
-        } catch (error) {
-          if (error instanceof ControlBundleRollbackError) this.#host.logger.error(error.message);
-          if (!this.#signal.aborted) {
-            this.#host.logger.warn("Loggie control bundle sync failed; retrying");
-            this.#scheduleBundleRetry();
-          }
-        }
-      }
-    })().finally(() => {
-      this.#bundleTask = undefined;
-      if (this.#bundleWanted) this.refreshBundle();
-    });
+    this.#bundleSync?.trigger();
   }
 
   #scheduleBundleRetry(): void {
@@ -205,8 +207,7 @@ function register({ host, registerService, registerObservationSink }: OodaPlugin
         const previous = runtime;
         runtime = undefined;
         await previous?.stop();
-        disposeGuard?.();
-        disposeGuard = undefined;
+        configureGuard(false);
       });
     },
     onConfigReload: (next) => serialize(async () => {

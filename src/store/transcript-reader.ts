@@ -5,7 +5,19 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import type { HarnessEventBus } from "../core/events.ts";
 import { countChildStatuses, getChildRunBySession } from "./ledger.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, sqlLimit } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, listSessions, mapEvent, openReadOnly, receiptIdentitySql, sqlLimit } from "./records.ts";
+
+function boundedBranch(match: string, start: string, limit: string, anchorMatch = match): string {
+  const hit = (predicate: string) => `CASE WHEN ${predicate} THEN 1 ELSE 0 END`;
+  return `WITH RECURSIVE branch(event_id, parent_event_id, seq, depth, matched, hits) AS (
+    SELECT e.event_id, e.parent_event_id, e.seq, 0, ${hit(anchorMatch)}, ${hit(anchorMatch)}
+    FROM events e WHERE e.session_id = $sessionId AND e.event_id = $leaf
+    UNION ALL
+    SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1, ${hit(match)}, b.hits + ${hit(match)}
+    FROM branch b JOIN events e ON e.event_id = b.parent_event_id
+    WHERE b.hits < ${limit} AND e.seq < b.seq AND e.seq >= ${start}
+  )`;
+}
 
 export class OodaTranscriptReader implements TranscriptContract {
   readonly agentId: string;
@@ -108,19 +120,7 @@ export class OodaTranscriptReader implements TranscriptContract {
         AND coalesce(json_extract(e.visibility_json, '$.isSynthetic'), 0) = 0
         AND CASE WHEN $messageId IS NULL THEN json_extract(e.payload_json, '$.prompt') = $prompt
                  ELSE json_extract(e.payload_json, '$.messageId') = $messageId END`;
-      const row = this.db.prepare(`WITH RECURSIVE branch(event_id, parent_event_id, seq, depth, matched, hits) AS (
-        SELECT e.event_id, e.parent_event_id, e.seq, 0,
-          CASE WHEN ${match} THEN 1 ELSE 0 END,
-          CASE WHEN ${match} THEN 1 ELSE 0 END
-        FROM events e
-        WHERE e.session_id = $sessionId AND e.event_id = $leaf
-        UNION ALL
-        SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1,
-          CASE WHEN ${match} THEN 1 ELSE 0 END,
-          b.hits + CASE WHEN ${match} THEN 1 ELSE 0 END
-        FROM branch b JOIN events e ON e.event_id = b.parent_event_id
-        WHERE b.hits < 1 AND e.seq < b.seq AND e.seq >= 0
-      )
+      const row = this.db.prepare(`${boundedBranch(match, "0", "1")}
       SELECT e.* FROM branch b JOIN events e USING (event_id)
       WHERE b.matched = 1 ORDER BY b.depth ASC LIMIT 1`).get({
         $sessionId: sessionId,
@@ -147,20 +147,9 @@ export class OodaTranscriptReader implements TranscriptContract {
       const visible = opts.forContext ? VISIBLE : "";
       const limit = opts.limit ?? 0;
       const beforeUserSeq = opts.beforeUserSeq ?? null;
+      const match = `($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible}`;
       const rows = leaf === null ? [] : opts.tail && Number.isSafeInteger(limit) && limit > 0
-        ? this.db.prepare(`WITH RECURSIVE branch(event_id, parent_event_id, seq, depth, matched, hits) AS (
-          SELECT e.event_id, e.parent_event_id, e.seq, 0,
-            CASE WHEN e.seq >= $start AND ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END,
-            CASE WHEN e.seq >= $start AND ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END
-          FROM events e
-          WHERE e.session_id = $sessionId AND e.event_id = $leaf
-          UNION ALL
-          SELECT e.event_id, e.parent_event_id, e.seq, b.depth + 1,
-            CASE WHEN ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END,
-            b.hits + CASE WHEN ($beforeUserSeq IS NULL OR e.kind != 'user' OR e.seq < $beforeUserSeq)${visible} THEN 1 ELSE 0 END
-          FROM branch b JOIN events e ON e.event_id = b.parent_event_id
-          WHERE b.hits < $limit AND e.seq < b.seq AND e.seq >= $start
-        )
+        ? this.db.prepare(`${boundedBranch(match, "$start", "$limit", `e.seq >= $start AND ${match}`)}
         SELECT event_id FROM branch WHERE matched = 1 ORDER BY depth ASC LIMIT $limit`).iterate({
           $sessionId: sessionId,
           $leaf: leaf,
@@ -287,7 +276,7 @@ export class OodaTranscriptReader implements TranscriptContract {
       json_extract(target_json, '$.channelId') AS target,
       json_extract(target_json, '$.threadId') AS thread_id,
       json_extract(platform_receipt_json, '$.action') AS action,
-      coalesce(json_extract(platform_receipt_json, '$.externalId'), json_extract(platform_receipt_json, '$.messageId')) AS external_id,
+      ${receiptIdentitySql("platform_receipt_json")} AS external_id,
       json_extract(platform_receipt_json, '$.error') AS error_message
       FROM outbound_intents
       ${where.length ? "WHERE " + where.join(" AND ") : ""}

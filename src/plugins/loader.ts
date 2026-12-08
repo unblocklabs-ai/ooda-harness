@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertCompatibleSdkVersion, OODA_PLUGIN_API_MINOR } from "@unblocklabs/ooda-sdk";
 import type { OodaPluginApi, OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
+import { isPathInside } from "../core/paths.ts";
 import type { PluginConfig } from "../types.ts";
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -37,11 +38,6 @@ function checkManifest(value: unknown, id: string): asserts value is OodaPluginM
   }
 }
 
-function isOutside(root: string, target: string): boolean {
-  const rel = relative(root, target);
-  return rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel);
-}
-
 export type PluginSkillDir = { dir: string; packageRoot: string };
 
 function resolveSkillDirs(dir: string, manifest: OodaPluginManifest): PluginSkillDir[] {
@@ -50,12 +46,12 @@ function resolveSkillDirs(dir: string, manifest: OodaPluginManifest): PluginSkil
   return manifest.skills.map((skillDir) => {
     const entry = resolve(root, skillDir);
     const escaped = () => new Error(`Plugin "${manifest.id}" skills directory must be inside its package: ${skillDir}`);
-    if (isOutside(root, entry)) throw escaped();
+    if (!isPathInside(root, entry)) throw escaped();
     if (!statSync(entry, { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error(`Plugin "${manifest.id}" skills directory not found: ${skillDir}`);
     }
     const resolved = realpathSync(entry);
-    if (isOutside(root, resolved)) throw escaped();
+    if (!isPathInside(root, resolved)) throw escaped();
     return { dir: resolved, packageRoot: root };
   });
 }
@@ -140,7 +136,7 @@ async function resolvePlugin(config: PluginConfig, baseDir: string) {
   const manifest = readPluginManifest(dir, config.id);
   const skillDirs = resolveSkillDirs(dir, manifest);
   const entry = resolve(dir, manifest.entry);
-  if (isOutside(dir, entry)) {
+  if (!isPathInside(dir, entry)) {
     throw new Error(`Plugin entry must be inside its package: ${config.id}`);
   }
   if (![".js", ".mjs", ".cjs"].includes(extname(entry))) throw new Error(`Plugin entry must be compiled JavaScript: ${entry}`);

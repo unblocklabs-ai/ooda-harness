@@ -6,12 +6,11 @@ import { configFingerprint, loadCliConfig as loadConfig, readAuthored } from "..
 import { count, parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { assertLegacyWorkingDirectory, installedVersion, launcherFallback, prepareLauncher, runtimeEntry, runtimeIdentity, serviceFor, socketPath } from "../host.ts";
-import { ipcJson } from "../ipc.ts";
+import { reloadDaemon } from "../ipc.ts";
 import { followLogs, readLogs, type LogEntry } from "../logs.ts";
 import { Releases, takeGuardFlags, waitForHealth } from "../releases.ts";
 import { ownsDaemonPid, systemdUnitName } from "../service.ts";
 import { assertRestoreSettled } from "../snapshots.ts";
-import type { ReloadResult } from "./config.ts";
 
 export async function start(args: string[], { configPath }: CommandContext): Promise<void> {
   parseArgs({ args });
@@ -53,7 +52,7 @@ export async function reload(args: string[], { configPath }: CommandContext): Pr
       throw new CliError("SERVICE_OWNERSHIP_CONFLICT", `Service is not owned by ${configPath}: ${manager.unitPath()}`, EXIT.BUSY);
     }
     try {
-      const result = await ipcJson<ReloadResult>(socketPath(config), "POST", "/v1/reload", {}, { timeoutMs: 5_000 });
+      const result = await reloadDaemon(socketPath(config));
       const { reloaded, restartRequired, failedPlugins } = result;
       printJson({ reloaded, restartRequired, failedPlugins });
       return restartRequired.length || failedPlugins.length ? EXIT.ATTENTION : EXIT.OK;

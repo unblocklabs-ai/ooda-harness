@@ -148,6 +148,15 @@ export function collapseErrorDetails(details: unknown, maxChars: number): unknow
   return walk(details, (text) => collapseInto(stripPiReceivedArguments(text), allotted[next++]), new Set());
 }
 
+export function boundedErrorResult<T extends { type: string }>(
+  parts: readonly T[], diagnostic: unknown, maxChars: number,
+): { content?: T[]; details?: unknown } | undefined {
+  const content = collapseToolErrorContent(parts, maxChars);
+  const details = collapseErrorDetails(diagnostic, maxChars);
+  if (!content && details === undefined) return;
+  return { ...(content && { content }), ...(details !== undefined && { details }) };
+}
+
 /**
  * Bounds Pi's echoes of a malformed tool call: `argumentsError` on an assistant tool call, and the
  * text and `details` of an error tool result. Pi's received-arguments dump is stripped regardless
@@ -162,10 +171,8 @@ export function collapseToolErrors<T extends AgentMessage>(message: T, maxChars:
       ? { ...part, argumentsError: collapseErrorText(part.argumentsError, maxChars) } : part) };
   }
   if (message.role !== "toolResult" || !message.isError) return;
-  const content = collapseToolErrorContent(message.content, maxChars);
-  const details = collapseErrorDetails(message.details, maxChars);
-  if (!content && details === undefined) return;
-  return { ...message, ...(content && { content }), ...(details !== undefined && { details }) };
+  const bounded = boundedErrorResult(message.content, message.details, maxChars);
+  return bounded ? { ...message, ...bounded } : undefined;
 }
 
 /** Entry-level {@link collapseToolErrors}, applied before journaling and canonical event mapping. */
@@ -177,6 +184,13 @@ export function withBoundedToolErrors<T extends SessionEntry>(entry: T, maxChars
 
 function sameImage(a: ImageContent, b: ImageContent): boolean {
   return a.data === b.data && a.mimeType === b.mimeType;
+}
+
+/** Move recaptured images to the end, keeping first occurrences within the incoming batch. */
+export function mergeRecentImages(previous: readonly ImageContent[], incoming: readonly ImageContent[]): ImageContent[] {
+  const retained = previous.filter((image) => !incoming.some((next) => sameImage(image, next)));
+  for (const image of incoming) if (!retained.some((other) => sameImage(other, image))) retained.push(image);
+  return retained;
 }
 
 /** Pi's codemode labels each script image with its saved path, in a text item just before it. */
@@ -192,12 +206,8 @@ function isImageLabel(part: { type: string } | undefined): boolean {
  */
 export function withNestedImages<T>(output: AgentToolResult<T>, nested?: readonly ImageContent[]): AgentToolResult<T> {
   if (!nested?.length) return output;
-  const captures: ImageContent[] = [];
-  for (const image of nested) {
-    const previous = captures.findIndex((other) => sameImage(other, image));
-    if (previous >= 0) captures.splice(previous, 1);
-    captures.push(image);
-  }
+  // Each capture counts separately here: reverse to dedupe on the last occurrence.
+  const captures = mergeRecentImages([], nested.toReversed()).reverse();
   const emitted = output.content.filter((part): part is ImageContent => part.type === "image");
   const pending = captures.filter((image) => !emitted.some((other) => sameImage(other, image)))
     .map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
@@ -487,8 +497,7 @@ export function withOriginalImages<T extends SessionEntry>(entry: T, original?: 
   const { message } = entry;
   if (message.role !== "user" && message.role !== "toolResult") return entry;
   const stored = typeof message.content === "string" ? [] : message.content.filter((part) => part.type === "image");
-  if (stored.length === original.length && stored.every(({ data, mimeType }, i) =>
-    data === original[i].data && mimeType === original[i].mimeType)) return entry;
+  if (stored.length === original.length && stored.every((image, i) => sameImage(image, original[i]))) return entry;
   return { ...entry, oodaOriginalImages: original };
 }
 

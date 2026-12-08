@@ -1,17 +1,15 @@
 import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   choice, classifyDecisionFailure, createDecisionClient, DecisionError, DEFAULT_DECISIONS_ENDPOINT,
   DEFAULT_DECISIONS_MODEL, noul, score, validateDecisionEndpoint,
   type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
 } from "@unblocklabs/decisions";
-import { defineOodaPlugin, MAX_TIMER_MS, startTimer } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, MAX_TIMER_MS, textResult, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 import {
-  holdSpillDirectory, isShieldEligible, markSpillSessionEnded, pruneExpiredSpills, relevanceCriteria,
+  expandHome, holdSpillDirectory, isShieldEligible, markSpillSessionEnded, pruneExpiredSpills, relevanceCriteria,
   removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
   type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldScoring,
 } from "./shield.js";
@@ -133,7 +131,7 @@ function setup(config: unknown) {
   const decisionConfig = {
     endpoint, extractionsEndpoint,
     model: options.model ?? DEFAULT_DECISIONS_MODEL,
-    apiKey, apiKeyFile: keyFile?.startsWith("~/") ? join(homedir(), keyFile.slice(2)) : keyFile,
+    apiKey, apiKeyFile: keyFile ? expandHome(keyFile) : keyFile,
     timeoutMs: resolveTimeout(options.timeoutMs),
     preDispatchRetryAfterOrigins: options.preDispatchRetryAfterOrigins?.map(origin =>
       new URL(validateDecisionEndpoint(origin, "preDispatchRetryAfterOrigins")).origin),
@@ -189,10 +187,7 @@ async function withPreDispatchRetry<T>(
     return response;
   } });
   const started = performance.now();
-  const deadline = new AbortController();
-  const signal = parent ? AbortSignal.any([parent, deadline.signal]) : deadline.signal;
-  const cancel = startTimer(timeoutMs, () => deadline.abort(new DOMException("Decision timed out", "TimeoutError")));
-  try {
+  return withTimeoutSignal(timeoutMs, parent, () => new DOMException("Decision timed out", "TimeoutError"), async (signal) => {
     for (let attempt = 0; ; attempt++) {
       try {
         return await request(client, signal);
@@ -204,17 +199,11 @@ async function withPreDispatchRetry<T>(
         if (waitMs > 0) await delay(waitMs, undefined, { signal });
       }
     }
-  } finally {
-    cancel();
-  }
+  });
 }
 
 interface DecisionsTool extends OodaTool {
   outputSchema: JsonSchemaObject;
-}
-
-function result(structuredContent: Record<string, unknown>): ToolExecutionResult & { structuredContent: Record<string, unknown> } {
-  return { content: [{ type: "text", text: JSON.stringify(structuredContent) }], structuredContent };
 }
 
 function createScorer(decisionConfig: DecisionModelConfig): ShieldScoring {
@@ -250,7 +239,7 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
 function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>) {
   return async ({ toolName, params, result, ctx }: Parameters<ToolResultTransform>[0], canPublish: () => boolean) => {
     const focus = typeof params.focus === "string" ? params.focus : undefined;
-    const hint = [params.query, params.command, params.url].find(value => typeof value === "string");
+    const hint = [params.query, params.command, params.url].find((value): value is string => typeof value === "string");
     const payloads = new Map<string, ShieldResult>();
     let firstShielded: ShieldResult | undefined;
     const preview = async (text: string) => {
@@ -258,7 +247,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       if (existing) return existing;
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
-        focus, hint: typeof hint === "string" ? hint : undefined, signal: ctx.signal,
+        focus, hint, signal: ctx.signal,
       }, canPublish);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
@@ -400,22 +389,33 @@ export default defineOodaPlugin({
     if (shieldConfig.enabled && api.registerToolResultTransform) registerShield(api, shieldConfig, decisionConfig);
     if (!options.exposeTools) return;
 
+    const executeTimed = async <T>(
+      timeoutMs: number | undefined, signal: AbortSignal | undefined,
+      request: (client: ReturnType<typeof createDecisionClient>, reqSignal: AbortSignal, timeout: number) => Promise<T>,
+      format: (response: T) => Record<string, unknown>,
+    ): Promise<ToolExecutionResult> => {
+      const start = performance.now();
+      const timeout = resolveTimeout(timeoutMs, decisionConfig.timeoutMs);
+      const response = await withPreDispatchRetry(decisionConfig, options.maxRetries, timeout, signal,
+        (client, reqSignal) => request(client, reqSignal, timeout));
+      const structuredContent = { ...format(response), latencyMs: Math.round(performance.now() - start) };
+      return { ...textResult(JSON.stringify(structuredContent)), structuredContent };
+    };
+
     const decide: DecisionsTool = {
       name: "decide", label: "Decide",
       description: "Ask calibrated yes/no (noul), choice, or ordinal score questions about supplied state.",
       parameters: jsonSchema(decideParams), outputSchema: jsonSchema(decisionOutput),
       async execute(params, { signal }) {
-        const start = performance.now();
         const { state, questions, images, timeoutMs } = decideParams.parse(params);
         const stateItems = Array.isArray(state) ? state : [state];
         const wireState = images?.length
           ? [...stateItems, ...images.map(image => ({ type: "image", ...image }))]
           : stateItems;
         const questionsMap = normalizeQuestions(questions);
-        const timeout = resolveTimeout(timeoutMs, decisionConfig.timeoutMs);
-        const { model, answers } = await withPreDispatchRetry(decisionConfig, options.maxRetries, timeout, signal,
-          (client, signal) => client.decide(wireState, questionsMap, { timeoutMs: timeout, signal }));
-        return result({ model, answers, latencyMs: Math.round(performance.now() - start) });
+        return executeTimed(timeoutMs, signal,
+          (client, reqSignal, timeout) => client.decide(wireState, questionsMap, { timeoutMs: timeout, signal: reqSignal }),
+          ({ model, answers }) => ({ model, answers }));
       },
     };
     const extract: DecisionsTool = {
@@ -423,26 +423,29 @@ export default defineOodaPlugin({
       description: "Extract typed values or verbatim spans from text. Image assets require estimate-only fields.",
       parameters: { ...jsonSchema(extractParams), required: ["state", "fields"] }, outputSchema: jsonSchema(extractionOutput),
       async execute(params, { signal }) {
-        const start = performance.now();
         const { state, fields, assets, timeoutMs } = extractParams.parse(params);
         if (assets?.length && Object.values(fields).some(field => field.type !== "estimate")) {
           throw new DecisionError("Image assets require estimate-only fields; send text fields in a separate extract call", "invalid_config");
         }
         const images = assets?.map((asset): ExtractionAsset => ({ ...asset, type: "image" }));
         const fieldsMap = Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, normalizeField(field)]));
-        const timeout = resolveTimeout(timeoutMs, decisionConfig.timeoutMs);
-        const { model, answers } = await withPreDispatchRetry(decisionConfig, options.maxRetries, timeout, signal,
-          (client, signal) => client.extract(state, fieldsMap, { assets: images, timeoutMs: timeout, signal }));
-        const spans: Record<string, [number, number] | [number, number][]> = {};
-        const confidences: Record<string, number[]> = {};
-        for (const [key, field] of Object.entries(answers)) {
-          if (field.type === "list") {
-            if (field.spans) spans[key] = field.spans;
-            if (field.confidences) confidences[key] = field.confidences;
-          } else if ("span" in field && field.span) spans[key] = field.span;
-        }
-        return result({ model, fields: answers, ...(Object.keys(spans).length && { spans }),
-          ...(Object.keys(confidences).length && { confidences }), latencyMs: Math.round(performance.now() - start) });
+        return executeTimed(timeoutMs, signal,
+          (client, reqSignal, timeout) => client.extract(state, fieldsMap, { assets: images, timeoutMs: timeout, signal: reqSignal }),
+          ({ model, answers }) => {
+            const spans: Record<string, [number, number] | [number, number][]> = {};
+            const confidences: Record<string, number[]> = {};
+            for (const [key, field] of Object.entries(answers)) {
+              if (field.type === "list") {
+                if (field.spans) spans[key] = field.spans;
+                if (field.confidences) confidences[key] = field.confidences;
+              } else if ("span" in field && field.span) spans[key] = field.span;
+            }
+            return {
+              model, fields: answers,
+              ...(Object.keys(spans).length && { spans }),
+              ...(Object.keys(confidences).length && { confidences }),
+            };
+          });
       },
     };
     api.registerTool(decide);

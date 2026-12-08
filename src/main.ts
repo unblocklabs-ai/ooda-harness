@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import path from "node:path";
 import { inspect } from "node:util";
+import { redactSecretText } from "@unblocklabs/ooda-sdk";
 import { loadConfig, loadEnvFileIfExists, resolveConfigPath } from "./config.ts";
 import { startTimer } from "./core/timer.ts";
 import { OodaDaemon } from "./daemon.ts";
@@ -71,9 +72,7 @@ async function main(): Promise<void> {
 
 function formatError(error: unknown): string {
   const raw = typeof error === "string" ? error : inspect(error, { depth: 4, breakLength: Infinity });
-  return raw
-    .replace(/\b(Bearer\s+)[^\s"',;]+/gi, "$1[REDACTED]")
-    .replace(/\b(xox[a-z]-[A-Za-z0-9-]+|sk-[A-Za-z0-9_-]{12,})\b/g, "[REDACTED]");
+  return redactSecretText(raw, { replacement: "[REDACTED]", includeBasicAuth: false });
 }
 
 function fatal(reason: string, error: unknown): never {

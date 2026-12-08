@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { startTimer, type MailboxSteer, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import { isSharedAudience } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
+import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
@@ -12,9 +13,9 @@ import type { RunToolGrant } from "../tools/registry.ts";
 import type { BackendKind, ChildRunRecord, ChildRunTelemetry, OodaConfig, OrchestratorResolution, Principal, SessionRecord, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
 import { LedgerCoordinator, type Deliver } from "./ledger-coordinator.ts";
 import { authoritySnapshot, childCeiling, dominatesToolAuthority, durableOrigin, intersectTools, rawAuthority, unionTools, uniqueAuthorities } from "./tool-authority.ts";
+import { orchestratorLifecycleTools, orchestratorTools } from "./tool-names.ts";
 
-const userLifecycleTools = new Set(["spawn_orchestrator", "orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]);
-const directLifecycleTools = ["subagents", "report_progress", "spawn_orchestrator", "message_orchestrator"];
+const directLifecycleTools = ["subagents", "report_progress", orchestratorTools.spawn, orchestratorTools.message];
 type Caller = Pick<ToolCallContext, "runId" | "sessionId" | "conversationId" | "principal" | "lane">;
 
 export function profileDirectTools(profile: SubagentProfileConfig | undefined, allows: (tool: string) => boolean): string[] | undefined {
@@ -123,8 +124,7 @@ type ChildState =
   | { kind: "queued" }
   | { kind: "executing" }
   | { kind: "stopping"; termination: Termination }
-  | { kind: "finalizing"; failure?: FinalizationFailure }
-  | { kind: "terminal" };
+  | { kind: "finalizing"; failure?: FinalizationFailure };
 type Subscriber = { kind: "observer"; notify: () => void } | { kind: "parentWait"; sessionId: string; notify: () => void };
 
 function acceptsWork({ state }: ChildWork): boolean {
@@ -195,7 +195,7 @@ export class SubagentManager {
     const allowedToolNames = toolCap === undefined ? expand(profile?.toolsAllow) : undefined;
     const deniedToolNames = toolCap === undefined ? expand(profile?.toolsDeny) : undefined;
     const directTools = profileDirectTools(profile, (tool) => toolCap?.includes(tool) ?? (
-      !deniedToolNames?.includes(tool) && (allowedToolNames?.includes(tool) ?? !userLifecycleTools.has(tool))
+      !deniedToolNames?.includes(tool) && (allowedToolNames?.includes(tool) ?? !orchestratorLifecycleTools.has(tool))
     ));
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
@@ -250,7 +250,7 @@ export class SubagentManager {
     const profileAllow = isOrchestrator || !profile?.toolsAllow ? undefined : this.engine.expandToolSelectors(profile.toolsAllow);
     const profileDeny = isOrchestrator || !profile?.toolsDeny ? undefined : this.engine.expandToolSelectors(profile.toolsDeny);
     const toolCap = parentToolCap && intersectTools(intersectTools(parentToolCap, profileAllow), profileGrant?.allowed)
-      .filter((name) => !userLifecycleTools.has(name) && !profileDeny?.has(name));
+      .filter((name) => !orchestratorLifecycleTools.has(name) && !profileDeny?.has(name));
     const guardTools = parentGrant && unionTools(parentGuardTools, profileGrant?.guarded,
       !isOrchestrator && profile?.toolsGuard ? this.engine.expandToolSelectors(profile.toolsGuard) : undefined);
     if (isOrchestrator && input.parentRunId && this.engine.getActiveInternalWake(input.parentSessionId, input.parentRunId) && !input.objective?.trim()) {
@@ -444,7 +444,7 @@ export class SubagentManager {
   resolve(parentSessionId: string, runId: string, resolution: OrchestratorResolution, note?: string, caller?: Caller) {
     if (caller) {
       const target = this.ownedChild(parentSessionId, runId);
-      this.assertSessionControl(caller, target.childSessionId, "resolve_orchestrator");
+      this.assertSessionControl(caller, target.childSessionId, orchestratorTools.resolve);
     }
     const receipt = this.db.resolveLedgerEntry(runId, resolution, note, { parentSessionId });
     if (!receipt) throw new Error(`Orchestrator not found: ${runId}`);
@@ -660,7 +660,7 @@ export class SubagentManager {
     if (!child || ((!caller || !this.callerScope(caller)) && child.parentSessionId !== parentSessionId)
       || (orchestratorOnly && !isLedgerOrchestrator(child))) throw notFound();
     if (!text.trim()) throw new Error("message is required");
-    const control = caller && this.sessionControl(caller, child.childSessionId, orchestratorOnly ? "message_orchestrator" : "subagents");
+    const control = caller && this.sessionControl(caller, child.childSessionId, orchestratorOnly ? orchestratorTools.message : "subagents");
     if (control?.canDeliver() === false) throw new Error("Insufficient tool authority to control target run");
     const terminal = ({ status, label, resultText, error }: ChildRunRecord): MessageReceipt => {
       if (control?.canDeliver() === false) throw new Error("Insufficient tool authority to control target run");
@@ -746,7 +746,7 @@ export class SubagentManager {
     if (!child || !isLedgerOrchestrator(child)) {
       throw new Error(`Orchestrator not found: ${runId}`);
     }
-    const count = this.killTree(runId, reason, caller, "terminate_orchestrator");
+    const count = this.killTree(runId, reason, caller, orchestratorTools.terminate);
     if (!count) throw new Error("Orchestrator is not running");
     return count;
   }
@@ -900,7 +900,7 @@ export class SubagentManager {
       outcome = result.aborted ? { status: "failed", error: "Agent turn aborted" }
         : { status: "completed", resultText: result.text };
     } catch (err) {
-      outcome = { status: "failed", error: err instanceof Error ? err.message : String(err) };
+      outcome = { status: "failed", error: errorMessage(err) };
     }
     this.finish(work, work.state.kind === "stopping" ? work.state.termination : outcome, turnRunId);
   }
@@ -944,7 +944,6 @@ export class SubagentManager {
     let stored: ChildRunRecord;
     try {
       stored = this.db.upsertChildRun(child);
-      work.state = { kind: "terminal" };
     } catch (cause) {
       // Keep ownership while SQLite still reports a running row. Later waits fail too.
       const failure = { cause };
@@ -952,12 +951,9 @@ export class SubagentManager {
       work.reject(cause);
       for (const { notify } of subscribers) notify();
       throw cause;
-    } finally {
-      if (work.state.kind === "terminal") {
-        this.work.delete(child.runId);
-        this.bySession.delete(child.childSessionId);
-      }
     }
+    this.work.delete(child.runId);
+    this.bySession.delete(child.childSessionId);
     const wake = work.telemetry.wakeOnComplete && !stopping && !this.stopping
       ? () => this.ledger.scheduleCompletion(stored, work.parentPrincipal) : undefined;
     if (this.hasParentWait(subscribers, child.parentSessionId)) {

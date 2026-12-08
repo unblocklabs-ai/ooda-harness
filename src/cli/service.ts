@@ -57,7 +57,6 @@ export interface ServiceManager {
   uninstall(): Promise<{ uninstalled: boolean; unitPath: string }>;
   start(): Promise<void>;
   stop(opts?: StopOptions): Promise<void>;
-  restart(opts?: StopOptions): Promise<void>;
   reloadSignal(): Promise<void>;
 }
 
@@ -678,16 +677,6 @@ export function createServiceManager({
       }
     },
     stop,
-    async restart(opts) {
-      if (mac) {
-        await stop(opts);
-        await bootstrap();
-      } else {
-        requireOwned();
-        requireEffective(await systemdStatus());
-        checked(await systemctl("restart", unitName), "systemctl --user restart");
-      }
-    },
     async reloadSignal() {
       const unit = requireOwned();
       if (mac) {

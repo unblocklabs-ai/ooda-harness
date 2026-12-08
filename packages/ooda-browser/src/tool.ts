@@ -1,9 +1,8 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { Page } from "playwright-core";
-import type { JsonSchemaObject, OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import { raceAbort } from "@unblocklabs/ooda-sdk";
+import type { JSHandle, Page } from "playwright-core";
+import { abortReason, errorMessage, raceAbort, textResult, type JsonSchemaObject, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { BrowserManager, ScreenshotFormat } from "./manager.ts";
 import { dialogPending } from "./manager.ts";
 
@@ -13,7 +12,7 @@ const kinds = ["click", "clickCoords", "type", "fill", "press", "hover", "scroll
   "wait", "evaluate"] as const;
 
 function result(value: unknown): ToolExecutionResult {
-  return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) ?? "null" }] };
+  return textResult(typeof value === "string" ? value : JSON.stringify(value) ?? "null");
 }
 
 function string(value: unknown): string | undefined {
@@ -55,16 +54,6 @@ const actRequestSchema: JsonSchemaObject = {
 function safePageUrl(page: Page): string {
   try { return page.url(); }
   catch { return ""; }
-}
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function abortError(signal: AbortSignal): Error {
-  return signal.reason instanceof Error
-    ? signal.reason
-    : new DOMException(signal.reason ? String(signal.reason) : "Aborted", "AbortError");
 }
 
 function screenshotFormat(value: unknown, fallback: ScreenshotFormat): ScreenshotFormat {
@@ -205,6 +194,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
             return manager.withTabBatch(owner, profile, id, refs, signal, async (tab, stepSignal, validateRef, holdLane) => {
               const initialRevision = tab.revision;
               const initialUrl = safePageUrl(tab.page);
+              const batchDocumentChanged = () => tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
               const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url: string }> = [];
               let stoppedReason: string | undefined;
               let inFlightEffectUnknown = false;
@@ -223,7 +213,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                   stoppedReason = dialogPending(tab.id).message;
                   break;
                 }
-                if (i > 0 && (tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl)) {
+                if (i > 0 && batchDocumentChanged()) {
                   stoppedReason = `Navigation or document change detected before step ${i + 1} (${stepKind})`;
                   break;
                 }
@@ -297,13 +287,13 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                 } finally {
                   tab.revisionListeners.delete(onRevisionChange);
                 }
-                if (i + 1 < requests.length && (tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl)) {
+                if (i + 1 < requests.length && batchDocumentChanged()) {
                   const nextKind = String(requests[i + 1].kind ?? "unknown");
                   stoppedReason = `Navigation or document change detected before step ${i + 2} (${nextKind})`;
                   break;
                 }
               }
-              const navigated = tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
+              const navigated = batchDocumentChanged();
               const receipt = {
                 ok: stoppedReason === undefined,
                 completedSteps: results.length,
@@ -315,7 +305,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                 url: safePageUrl(tab.page),
               };
               return {
-                content: [{ type: "text", text: JSON.stringify(receipt) }],
+                content: result(receipt).content,
                 details: receipt,
                 ...(receipt.ok ? {} : { isError: true }),
               };
@@ -355,15 +345,10 @@ async function raceSignalAndDeadline<T>(
   onLateResolve?: (value: T) => void,
 ): Promise<T> {
   let completed = false;
-  const guarded = promise.then(
-    (value) => {
-      if (completed) onLateResolve?.(value);
-      return value;
-    },
-    (error) => {
-      throw error;
-    },
-  );
+  const guarded = promise.then((value) => {
+    if (completed) onLateResolve?.(value);
+    return value;
+  });
   // Suppress unhandled rejection if caller abort or local deadline wins before RPC settlement.
   guarded.catch(() => undefined);
 
@@ -381,13 +366,9 @@ async function raceSignalAndDeadline<T>(
   }
 
   try {
-    const value = await raceAbort(guarded, raceController.signal, () => abortError(raceController.signal));
-    completed = true;
-    return value;
-  } catch (error) {
-    completed = true;
-    throw error;
+    return await raceAbort(guarded, raceController.signal, () => abortReason(raceController.signal));
   } finally {
+    completed = true;
     if (timer) clearTimeout(timer);
     signal.removeEventListener("abort", onSignalAbort);
   }
@@ -407,7 +388,7 @@ async function runUncancellableRpc<T>(
   holdLane?.(drained);
   let value: T;
   try {
-    value = await raceAbort(rpc, signal, () => abortError(signal));
+    value = await raceAbort(rpc, signal, () => abortReason(signal));
   } catch (error) {
     if (!settled) markInFlightUnknown?.();
     throw error;
@@ -541,6 +522,16 @@ async function executeActStep(
           void lateHandle.dispose().catch(() => undefined);
         }
       };
+      const readEvaluationResult = async (handle: JSHandle, readSignal: AbortSignal) => {
+        try {
+          const readRemaining = evalRemainingMs();
+          const value: unknown = await raceSignalAndDeadline(handle.jsonValue(), readSignal, readRemaining);
+          if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
+          return { hasValue: true as const, value: value[0] };
+        } finally {
+          disposeLater(handle);
+        }
+      };
       // Acquire a JSHandle for the current document via waitForFunction + client-side deadline/signal
       // race so acquisition, evaluation, and jsonValue readback ALL strictly honor timeoutMs, caller
       // abort, dialog interrupts, and document revision changes (even when Playwright 1.65.2 stalls on
@@ -600,18 +591,7 @@ async function executeActStep(
               runRemaining,
               disposeLater,
             );
-            try {
-              const readRemaining = evalRemainingMs();
-              const value: unknown = await raceSignalAndDeadline(
-                handle.jsonValue(),
-                evalController.signal,
-                readRemaining,
-              );
-              if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
-              return { hasValue: true, value: value[0] };
-            } finally {
-              disposeLater(handle);
-            }
+            return await readEvaluationResult(handle, evalController.signal);
           } finally {
             if (docAbortTimer) clearTimeout(docAbortTimer);
             signal.removeEventListener("abort", onCallerAbort);
@@ -631,18 +611,7 @@ async function executeActStep(
         runRemaining,
         disposeLater,
       );
-      try {
-        const readRemaining = evalRemainingMs();
-        const value: unknown = await raceSignalAndDeadline(
-          handle.jsonValue(),
-          docSignal,
-          readRemaining,
-        );
-        if (!Array.isArray(value)) throw new Error("Invalid browser evaluation result");
-        return { hasValue: true, value: value[0] };
-      } finally {
-        disposeLater(handle);
-      }
+      return readEvaluationResult(handle, docSignal);
     }
     default: throw new Error(`Unknown browser act kind: ${request.kind}`);
   }

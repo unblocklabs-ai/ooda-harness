@@ -126,20 +126,34 @@ test("decision guard redacts credentials embedded in file content and user text 
   const server = await mockHttp(t, () => ({ body: { model, answers: { legitimate: { type: "noul", noul: 0.9 } } } }));
   const fixture = await guardedRegistry(server.config);
   const content = [
-    JSON.stringify({ password: 'fake-password-prefix"fake-password-suffix', accessCode: 8473649, note: "report contents" }),
+    JSON.stringify({ password: 'fake-password-prefix"fake-password-suffix', db_password: "fake-db-pw", accessCode: 8473649, note: "report contents" }),
     'MY_PRIVATE_KEY="fake-assignment value"',
+    "DB_PASSWORD=}fixtureOnlySecret&tailPart",
+    "password=ab&secretAmpTail",
     "xoxz-fake-slack-credential",
     "sk-fake-api-credential",
     "-----BEGIN OPENSSH PRIVATE KEY-----\nfake-private-key-body\n-----END OPENSSH PRIVATE KEY-----",
   ].join("\n");
-  const result = await fixture.call("report.md", true, false, { content, userPrompt: "Write report. Authorization: Bearer fake.bearer-token" });
+  const result = await fixture.call("report.md", true, false, {
+    content,
+    userPrompt: "Write a basic script for report. Authorization: Bearer v1:fake.bearer-token|tail DB_PASSWORD=}promptSecret",
+  });
   assert.equal(result.isError, undefined);
   assert.equal(server.requests.length, 1);
   const request = JSON.stringify(server.requests[0]?.body);
   assert.match(request, /report contents/);
-  assert.match(request, /Write report/);
-  assert.doesNotMatch(request, /fake-password-prefix|fake-password-suffix/, "JSON password leaked in file preview");
-  assert.doesNotMatch(request, /8473649|fake-assignment|fake-slack-credential|fake-api-credential|fake-private-key-body|fake\.bearer-token/);
+  assert.match(request, /Write a basic script/);
+  assert.doesNotMatch(request, /fake-password-prefix|fake-password-suffix|fake-db-pw/, "JSON password leaked in file preview");
+  assert.doesNotMatch(request, /8473649|fake-assignment|fixtureOnlySecret|tailPart|secretAmpTail|promptSecret|fake-slack-credential|fake-api-credential|fake-private-key-body|fake\.bearer-token/);
+  const body = server.requests[0]?.body as { state?: Array<{ argumentsPreview?: string }> };
+  const previewObj = JSON.parse(String(body?.state?.[0]?.argumentsPreview ?? "{}")) as { content?: string };
+  const firstJsonLine = String(previewObj.content ?? "").split("\n")[0] ?? "";
+  assert.deepEqual(JSON.parse(firstJsonLine), {
+    password: "[redacted]",
+    db_password: "[redacted]",
+    accessCode: "[redacted]",
+    note: "report contents",
+  });
 });
 
 function structured(result: ToolExecutionResult) {
