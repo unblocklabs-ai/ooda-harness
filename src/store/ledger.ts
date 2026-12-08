@@ -7,6 +7,11 @@ export const LEDGER_SCOPE_SQL = `CASE WHEN json_valid(telemetry_json) THEN
   json_type(telemetry_json, '$.isOrchestrator') = 'true'
   AND json_type(telemetry_json, '$.depth') IN ('integer', 'real')
   AND json_extract(telemetry_json, '$.depth') = 1 END`;
+const waitPendingPath = "$.waitReceiptPending";
+const pendingWait = `CASE WHEN json_valid(telemetry_json) THEN json_type(telemetry_json, '${waitPendingPath}') = 'true' END`;
+const unreadWait = `(${pendingWait}) AND resolution IS NULL AND wake_delivered = 0`;
+const pendingTelemetry = (source: string) => `CASE WHEN json_valid(${source})
+  THEN json_set(${source}, '${waitPendingPath}', json('true')) ELSE ${source} END`;
 
 export function isLedgerOrchestrator(run: ChildRunRecord): boolean {
   return run.telemetry?.isOrchestrator === true && run.telemetry.depth === 1;
@@ -32,7 +37,8 @@ export function listDescendantSessionIds(db: DatabaseSync, sessionId: string): s
 }
 
 export function interruptChildRuns(db: DatabaseSync, now: number): void {
-  db.prepare("UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ? WHERE status = 'running'")
+  db.prepare(`UPDATE child_runs SET status = 'interrupted', ended_at = ?, error = ?,
+    telemetry_json = ${pendingTelemetry("telemetry_json")} WHERE status = 'running'`)
     .run(now, CHILD_RESTART_ERROR);
 }
 
@@ -48,7 +54,9 @@ export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunR
     ended_at = excluded.ended_at,
     result_text = excluded.result_text,
     error = excluded.error,
-    telemetry_json = COALESCE(excluded.telemetry_json, child_runs.telemetry_json),
+    telemetry_json = CASE WHEN excluded.status <> 'running' AND (child_runs.status = 'running' OR ${pendingWait})
+      THEN ${pendingTelemetry("COALESCE(excluded.telemetry_json, child_runs.telemetry_json)")}
+      ELSE COALESCE(excluded.telemetry_json, child_runs.telemetry_json) END,
     resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
     resolution = COALESCE(child_runs.resolution, excluded.resolution)
   RETURNING *`)
@@ -58,11 +66,21 @@ export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunR
   return mapChildRun(row!);
 }
 
-export function markChildReceiptsReturned(db: DatabaseSync, parentSessionId: string, runIds: readonly string[]): void {
-  db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolved_at = ?
+export function acknowledgeChildWaitReceipts(
+  db: DatabaseSync, parentSessionId: string, runIds: readonly string[], source: "implicit_wait" | "explicit_wait" | "wake",
+): string[] {
+  if (!runIds.length) return [];
+  const resolves = source === "wake" ? "0" : `status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`;
+  // Explicit waits can resolve historical completions that predate the optional unread marker.
+  const eligible = source === "implicit_wait" ? unreadWait
+    : source === "explicit_wait" ? `(${pendingWait}) OR (${resolves})` : pendingWait;
+  return db.prepare(`UPDATE child_runs SET
+    telemetry_json = CASE WHEN ${pendingWait} THEN json_remove(telemetry_json, '${waitPendingPath}') ELSE telemetry_json END,
+    resolution = CASE WHEN ${resolves} THEN 'resolved' ELSE resolution END,
+    resolved_at = CASE WHEN ${resolves} THEN ? ELSE resolved_at END
     WHERE parent_session_id = ? AND run_id IN (SELECT value FROM json_each(?))
-      AND status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`)
-    .run(Date.now(), parentSessionId, JSON.stringify(runIds));
+      AND status <> 'running' AND (${eligible}) RETURNING run_id`)
+    .all(Date.now(), parentSessionId, JSON.stringify(runIds)).map(({ run_id }) => String(run_id));
 }
 
 export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | null {
@@ -71,10 +89,13 @@ export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | n
 }
 
 export function markChildWakeDelivered(db: DatabaseSync, runId: string): void {
-  db.prepare(`UPDATE child_runs SET wake_delivered = 1,
-    resolved_at = CASE WHEN status = 'completed' AND resolution IS NULL THEN ? ELSE resolved_at END,
-    resolution = CASE WHEN status = 'completed' AND resolution IS NULL THEN 'resolved' ELSE resolution END
-    WHERE run_id = ? AND ${LEDGER_SCOPE_SQL}`).run(Date.now(), runId);
+  const resolves = `status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`;
+  db.prepare(`UPDATE child_runs SET
+    telemetry_json = CASE WHEN ${pendingWait} THEN json_remove(telemetry_json, '${waitPendingPath}') ELSE telemetry_json END,
+    wake_delivered = CASE WHEN ${LEDGER_SCOPE_SQL} THEN 1 ELSE wake_delivered END,
+    resolved_at = CASE WHEN ${resolves} THEN ? ELSE resolved_at END,
+    resolution = CASE WHEN ${resolves} THEN 'resolved' ELSE resolution END
+    WHERE run_id = ? AND (${LEDGER_SCOPE_SQL} OR ${pendingWait})`).run(Date.now(), runId);
 }
 
 export function resolveLedgerEntry(
@@ -149,6 +170,12 @@ export function listChildStatus(db: DatabaseSync, parentSessionId: string, histo
   `).all(parentSessionId, parentSessionId, sqlLimit(history)).map(mapChildRun);
 }
 
+export function listChildWaitTargets(db: DatabaseSync, parentSessionId: string): ChildRunRecord[] {
+  return db.prepare(`SELECT * FROM child_runs WHERE parent_session_id = ?
+    AND (status = 'running' OR (${unreadWait}))
+    ORDER BY started_at DESC, rowid DESC`).all(parentSessionId).map(mapChildRun);
+}
+
 export function countChildStatuses(db: DatabaseSync, parentSessionId: string) {
   return db.prepare("SELECT status, COUNT(*) AS count FROM child_runs WHERE parent_session_id = ? GROUP BY status")
     .all(parentSessionId).map(({ status, count }) => ({ status: String(status), count: Number(count) }));
@@ -156,7 +183,7 @@ export function countChildStatuses(db: DatabaseSync, parentSessionId: string) {
 
 export function listChildRuns(db: DatabaseSync, parentSessionId?: string, limit = 50): ChildRunRecord[] {
   return db.prepare(`SELECT * FROM child_runs ${parentSessionId ? "WHERE parent_session_id = ?" : ""}
-    ORDER BY started_at DESC LIMIT ?`).all(...(parentSessionId ? [parentSessionId] : []), sqlLimit(limit)).map(mapChildRun);
+    ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(...(parentSessionId ? [parentSessionId] : []), sqlLimit(limit)).map(mapChildRun);
 }
 
 export function setChildCardMessageId(db: DatabaseSync, runId: string, cardMessageId: string): void {
@@ -170,7 +197,11 @@ function mapChildRun(row: Row): ChildRunRecord {
 
 function readTelemetry(value: Row[string] | undefined): ChildRunTelemetry | undefined {
   if (typeof value !== "string") return;
-  try { return JSON.parse(value) ?? undefined; }
+  try {
+    const telemetry: (ChildRunTelemetry & { waitReceiptPending?: true }) | null = JSON.parse(value);
+    if (telemetry) delete telemetry.waitReceiptPending;
+    return telemetry ?? undefined;
+  }
   catch (error) { if (!(error instanceof SyntaxError)) throw error; }
 }
 

@@ -16,7 +16,7 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
 
-export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"] as const;
+export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 0;
 
@@ -115,6 +115,9 @@ export function defaultConfig(): OodaConfig {
       streamIdleTimeoutSec: 180,
       streamStallMaxRetries: 2,
       streamStallRetryDelayMs: 2000,
+      streamDegeneracyMaxWhitespaceChars: 512,
+      maxToolErrorChars: 4096,
+      persistWakeContext: true,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
@@ -156,7 +159,8 @@ export function defaultConfig(): OodaConfig {
     },
     prompt: { fleetFetchTimeoutMs: 5_000, fleetCacheTtlMs: 300_000, fleetErrorBackoffMs: 30_000 },
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
-      webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20 },
+      webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20,
+      readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760 },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -192,6 +196,7 @@ export function defaultConfig(): OodaConfig {
       defaultWaitCheckInSec: 120,
       maxStatusHistory: 10,
       historyDefaultLimit: 50,
+      listLimit: 20,
       statusPreviewChars: 400,
       labelMaxWords: 8,
       labelMaxChars: 60,
@@ -397,6 +402,7 @@ const reloadableSchemas = {
     thinkingLevel: thinkingLevelSchema,
     timeoutSec: seconds, streamIdleTimeoutSec: seconds,
     streamStallMaxRetries: nonnegativeInt, streamStallRetryDelayMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
+    streamDegeneracyMaxWhitespaceChars: nonnegativeInt, maxToolErrorChars: nonnegativeInt, persistWakeContext: Type.Boolean(),
     shutdownTimeoutMs: nonnegativeInt,
     foreignContext: Type.Object({
       maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
@@ -433,6 +439,8 @@ const reloadableSchemas = {
     processRetentionChars: nonnegativeInt, webSearchDefaultCount: nonnegativeInt, webSearchMaxCount: nonnegativeInt,
     processRunTimeoutSec: seconds, processLogTailChars: nonnegativeInt, webFetchMaxChars: nonnegativeInt,
     webFetchTimeoutSec: seconds, killGraceMs: nonnegativeInt,
+    readFileMaxChars: Type.Optional(nonnegativeInt), readFileMaxBytes: Type.Optional(nonnegativeInt),
+    readFileMaxImageBytes: Type.Optional(nonnegativeInt),
   }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
@@ -453,7 +461,8 @@ const reloadableSchemas = {
       targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty) }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
-    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt, statusPreviewChars: nonnegativeInt,
+    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt,
+    listLimit: Type.Optional(nonnegativeInt), statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
     ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
       remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
@@ -537,6 +546,9 @@ function applyEnv(config: OodaConfig): void {
       streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
       streamStallMaxRetries: numberEnv(env.OODA_STREAM_STALL_MAX_RETRIES),
       streamStallRetryDelayMs: numberEnv(env.OODA_STREAM_STALL_RETRY_DELAY_MS),
+      streamDegeneracyMaxWhitespaceChars: numberEnv(env.OODA_STREAM_DEGENERACY_MAX_WHITESPACE_CHARS),
+      maxToolErrorChars: numberEnv(env.OODA_MAX_TOOL_ERROR_CHARS),
+      persistWakeContext: boolEnv(env.OODA_PERSIST_WAKE_CONTEXT),
       maxRetainedImages: numberEnv(env.OODA_MAX_RETAINED_IMAGES),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
       foreignContext: {

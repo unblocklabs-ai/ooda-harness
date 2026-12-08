@@ -38,9 +38,159 @@ const pinnedTools = [
   ["edit_file", "tools.edit_file({ path: string, oldText: string, newText: string, replaceAll?: boolean })"],
 ] as const;
 
+/**
+ * Collapses an oversized error string to a bounded head + tail preview. Malformed arguments can be
+ * megabytes of whitespace that Pi echoes into argumentsError and validation errors; the diagnostic
+ * (error cause, field path, call ID) is at the head, and the end of the payload at the tail.
+ * The result never exceeds `maxChars`; below the marker's own length it is a plain head slice.
+ */
+export function collapseErrorText(text: string, maxChars: number): string {
+  if (!maxChars || text.length <= maxChars) return text;
+  const marker = (kept: number) => `\n... [truncated ${text.length - kept} of ${text.length} chars to ${maxChars}] ...\n`;
+  const longest = marker(0).length; // The longest marker, so the result fits.
+  if (longest >= maxChars) return text.slice(0, maxChars);
+  const budget = maxChars - longest;
+  const tail = Math.min(Math.floor(budget / 4), 512);
+  const head = budget - tail;
+  return text.slice(0, head) + marker(head + tail) + (tail ? text.slice(-tail) : "");
+}
+
+/**
+ * Splits one character budget across strings: short ones keep their full length, and the rest
+ * share what remains equally (water-filling). The allotments never sum past `budget`.
+ */
+function shareBudget(lengths: readonly number[], budget: number): number[] {
+  const allotted = lengths.map(() => 0);
+  let remaining = budget;
+  const order = lengths.map((length, index) => ({ length, index })).sort((a, b) => a.length - b.length);
+  for (const [rank, { length, index }] of order.entries()) {
+    const share = Math.min(length, Math.floor(remaining / (order.length - rank)));
+    allotted[index] = share;
+    remaining -= share;
+  }
+  return allotted;
+}
+
+/** Collapses `text` into exactly `allotted` chars or fewer; a zero allotment empties it. */
+function collapseInto(text: string, allotted: number): string {
+  return text.length <= allotted ? text : allotted ? collapseErrorText(text, allotted) : "";
+}
+
+/**
+ * Bounds error text parts to one combined `maxChars` budget across all of them. Images are never
+ * changed, and callers apply this only to error results. Returns undefined when nothing changed.
+ */
+export function collapseToolErrorContent<T extends { type: string }>(content: readonly T[], maxChars: number): T[] | undefined {
+  if (!maxChars) return;
+  const isText = (part: T): part is T & { text: string } => part.type === "text" && "text" in part && typeof part.text === "string";
+  const texts = content.filter(isText);
+  if (texts.reduce((total, { text }) => total + text.length, 0) <= maxChars) return;
+  const allotted = shareBudget(texts.map(({ text }) => text.length), maxChars);
+  let next = 0;
+  return content.map((part) => isText(part) ? { ...part, text: collapseInto(part.text, allotted[next++]) } : part);
+}
+
+/**
+ * Bounds the string leaves of an error result's `details` to one combined `maxChars` budget, so a
+ * diagnostic copy cannot keep the bytes that `content` dropped. Short leaves (paths, codes) survive
+ * intact. Returns undefined when nothing changed.
+ */
+export function collapseErrorDetails(details: unknown, maxChars: number): unknown {
+  if (!maxChars || details === null || typeof details !== "object") return;
+  // Every occurrence counts, as it would once serialized; only a cycle (unserializable) is cut.
+  const walk = (value: unknown, leaf: (text: string) => string, path: Set<object>): unknown => {
+    if (typeof value === "string") return leaf(value);
+    if (!value || typeof value !== "object") return value;
+    if (path.has(value)) return undefined;
+    path.add(value);
+    try {
+      return Array.isArray(value) ? value.map((child) => walk(child, leaf, path))
+        : Object.fromEntries(Object.entries(value).map(([key, child]) => [key, walk(child, leaf, path)]));
+    } finally { path.delete(value); }
+  };
+  const lengths: number[] = [];
+  walk(details, (text) => { lengths.push(text.length); return text; }, new Set());
+  if (lengths.reduce((total, length) => total + length, 0) <= maxChars) return;
+  const allotted = shareBudget(lengths, maxChars);
+  let next = 0;
+  return walk(details, (text) => collapseInto(text, allotted[next++]), new Set());
+}
+
+/**
+ * Bounds Pi's echoes of a malformed tool call: `argumentsError` on an assistant tool call, and the
+ * text and `details` of an error tool result. Valid arguments and successful results are left
+ * untouched. Returns undefined when nothing changed.
+ */
+export function collapseToolErrors<T extends AgentMessage>(message: T, maxChars: number): T | undefined {
+  if (!maxChars) return;
+  if (message.role === "assistant") {
+    if (!message.content.some((part) => part.type === "toolCall" && (part.argumentsError?.length ?? 0) > maxChars)) return;
+    return { ...message, content: message.content.map((part) => part.type === "toolCall" && part.argumentsError
+      ? { ...part, argumentsError: collapseErrorText(part.argumentsError, maxChars) } : part) };
+  }
+  if (message.role !== "toolResult" || !message.isError) return;
+  const content = collapseToolErrorContent(message.content, maxChars);
+  const details = collapseErrorDetails(message.details, maxChars);
+  if (!content && details === undefined) return;
+  return { ...message, ...(content && { content }), ...(details !== undefined && { details }) };
+}
+
+/** Entry-level {@link collapseToolErrors}, applied before journaling and canonical event mapping. */
+export function withBoundedToolErrors<T extends SessionEntry>(entry: T, maxChars: number): T {
+  if (entry.type !== "message") return entry;
+  const message = collapseToolErrors(entry.message, maxChars);
+  return message ? { ...entry, message } : entry;
+}
+
+function sameImage(a: ImageContent, b: ImageContent): boolean {
+  return a.data === b.data && a.mimeType === b.mimeType;
+}
+
+/** Pi's codemode labels each script image with its saved path, in a text item just before it. */
+function isImageLabel(part: { type: string } | undefined): boolean {
+  return part?.type === "text" && "text" in part && typeof part.text === "string" && /^\[Image (?:saved to |\()/.test(part.text);
+}
+
+/**
+ * Adds nested tool images to a codemode result, ranked by when each was last captured, so the
+ * newest screenshot sorts last and survives `maxRetainedImages`. An image the script emitted keeps
+ * its place (and label); a capture it did not emit goes before the first script image that is
+ * newer, or at the end. A script-only image (never captured) is newer than every capture.
+ */
+export function withNestedImages<T>(output: AgentToolResult<T>, nested?: readonly ImageContent[]): AgentToolResult<T> {
+  if (!nested?.length) return output;
+  const captures: ImageContent[] = [];
+  for (const image of nested) {
+    const previous = captures.findIndex((other) => sameImage(other, image));
+    if (previous >= 0) captures.splice(previous, 1);
+    captures.push(image);
+  }
+  const emitted = output.content.filter((part): part is ImageContent => part.type === "image");
+  const pending = captures.filter((image) => !emitted.some((other) => sameImage(other, image)))
+    .map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
+  if (!pending.length) return output;
+  const rank = (image: ImageContent) => {
+    const index = captures.findIndex((other) => sameImage(other, image));
+    return index < 0 ? Infinity : index;
+  };
+  const content: AgentToolResult<T>["content"] = [];
+  for (const [index, part] of output.content.entries()) {
+    const next = output.content[index + 1];
+    const image = part.type === "image" ? part : isImageLabel(part) && next?.type === "image" ? next : undefined;
+    if (image) {
+      const newer = rank(image);
+      while (pending.length && rank(pending[0]) < newer) content.push(pending.shift()!);
+    }
+    content.push(part);
+  }
+  return { ...output, content: [...content, ...pending] };
+}
+
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
   source?: (name: string) => string | undefined,
+  /** Images returned by tools called inside the script, keyed by the outer codemode call ID. */
+  nestedImages?: (toolCallId: string) => readonly ImageContent[] | undefined,
 ): ExtensionFactory {
   const directTools = new Set(config.directTools);
   const load = createCodemodeExtension({
@@ -97,7 +247,8 @@ export function codemodeExtension(
             // The same deadline covers both profile admission and Pi's worker pool.
             const directive = JSON.stringify({ max_output_tokens: budget });
             const source = `// @options: ${directive}${code.startsWith("\n") ? "" : "\n"}${code}`;
-            const output = await tool.execute(id, { ...params, code: source }, scriptSignal, update, ctx);
+            // Nested screenshots would otherwise reach only the audit log, never the model.
+            const output = withNestedImages(await tool.execute(id, { ...params, code: source }, scriptSignal, update, ctx), nestedImages?.(id));
             return await compactCodemodeOutput(output, config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();

@@ -70,6 +70,18 @@ const delivery = {
   delivered: Type.Boolean(),
   mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]),
 };
+const terminalDelivery = {
+  ok: Type.Literal(true), alreadyTerminal: Type.Literal(true), delivered: Type.Literal(false),
+  runId: text, status, label: Type.String(), resultText: nullableText, error: nullableText,
+};
+const messageReceipt = Type.Object({ delivered: Type.Boolean() }, {
+  anyOf: [Type.Object(delivery), Type.Object(terminalDelivery)],
+});
+const runningSummary = Type.Object({
+  runId: text, label: Type.String(), status, depth: Type.Optional(count),
+  phase: Type.Optional(Type.String()), progressNote: Type.Optional(Type.String()), lastTool: Type.Optional(Type.String()),
+  elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
+});
 const wakeOn = Type.Union([Type.Literal("all"), Type.Literal("any"), Type.Literal("first_error")]);
 const wakeReason = Type.Union(["completed", "any", "first_error", "parent_message", "check_in", "aborted"].map((value) => Type.Literal(value)));
 
@@ -106,9 +118,9 @@ export function createSubagentAndSessionTools(
         workers: Type.Array(childSummary),
       })),
     })),
-    tool(names.message, "Accept a correction or follow-up into the orchestrator mailbox. Queued does not mean the model has read it.", Type.Object({
+    tool(names.message, "Accept a correction into the orchestrator mailbox, or return its outcome if it already finished. Queued does not mean read.", Type.Object({
       runId: text, message: text,
-    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true, ctx)), Type.Object(delivery)),
+    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true, ctx)), messageReceipt),
     tool(names.terminate, "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
       runId: text, reason: Type.Optional(text),
     }), ({ runId, reason }, ctx) => result({
@@ -136,13 +148,17 @@ export function createSubagentAndSessionTools(
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
-    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Completion, steering, or cancellation wakes you. Omit runIds to wait for all active children. Steer accepts messages into a mailbox; queued does not mean read.", Type.Object({
+    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer queues a correction or returns the outcome if the child already finished.", Type.Object({
       action: Type.Union([Type.Literal("list"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("steer"), Type.Literal("kill")]),
       runId: Type.Optional(text), text: Type.Optional(text),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
+      limit: Type.Optional(Type.Integer({ minimum: 0, description: "List only: maximum terminal history rows (uses configured limit; 0 = unlimited)." })),
       checkInSec: Type.Optional(Type.Number({ minimum: 0, description: "Optional check-in in seconds. Omit to use the configured default; 0 parks without a timer. Never poll in 1–2s loops." })),
-    }), async ({ action, runId, runIds, wakeOn, checkInSec, text }, ctx, raw) => {
-      if (action === "list") return result({ children: subagents.list(ctx.sessionId) });
+    }), async ({ action, runId, runIds, wakeOn, checkInSec, text, limit }, ctx, raw) => {
+      if (action === "list") {
+        if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) return fail("limit must be a non-negative integer");
+        return result(subagents.listStatus(ctx.sessionId, limit));
+      }
       if (action === "wait") {
         if (ctx.isCodemodeNested) return fail("Call subagents wait directly so it does not hold a codemode worker");
         if (runId && runIds?.length) return fail("Use runId or runIds, not both");
@@ -151,18 +167,19 @@ export function createSubagentAndSessionTools(
           return fail("timeoutMs must be a non-negative integer");
         }
         const waited = await subagents.waitMany({
-          requesterSessionId: ctx.sessionId, runIds: runId ? [runId] : runIds, wakeOn, checkInSec, timeoutMs, signal: ctx.signal,
+          requesterSessionId: ctx.sessionId, runId, runIds, caller: ctx, wakeOn, checkInSec, timeoutMs, signal: ctx.signal,
         });
-        return result({
-          ...waited,
-          ...(runId ? { child: subagents.get(runId) } : !runIds?.length ? { children: subagents.listStatus(ctx.sessionId) } : {}),
-        });
+        if (waited.wakeReason === "check_in" && !waited.completed.length) {
+          const { wakeReason, completed, stillRunning, child } = waited;
+          return result({ wakeReason, completed, stillRunning, ...(child && { child }) });
+        }
+        return result(waited);
       }
       if (!runId) return fail("runId is required");
       if (action === "steer") {
         if (!text?.trim()) return fail("Steering requires nonempty text");
         const receipt = await subagents.message(runId, text, ctx.sessionId, false, ctx);
-        return result({ steered: receipt.delivered, ...receipt });
+        return result("alreadyTerminal" in receipt ? receipt : { steered: receipt.delivered, ...receipt });
       }
       const child = subagents.get(runId);
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
@@ -171,13 +188,16 @@ export function createSubagentAndSessionTools(
         case "kill": return subagents.kill(runId, ctx) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({
-      child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childRecord)),
+      child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childSummary)), totalCount: Type.Optional(count),
       steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
       accepted: Type.Optional(delivery.accepted), delivery: Type.Optional(delivery.delivery),
       delivered: Type.Optional(delivery.delivered), mode: Type.Optional(delivery.mode),
+      ok: Type.Optional(terminalDelivery.ok), alreadyTerminal: Type.Optional(terminalDelivery.alreadyTerminal),
+      runId: Type.Optional(text), status: Type.Optional(status), label: Type.Optional(terminalDelivery.label),
+      resultText: Type.Optional(nullableText), error: Type.Optional(nullableText),
       wakeReason: Type.Optional(wakeReason), interruptedByParent: Type.Optional(Type.Boolean()),
       parentMessages: Type.Optional(Type.Array(text)),
-      completed: Type.Optional(Type.Array(childSummary)), stillRunning: Type.Optional(Type.Array(childSummary)),
+      completed: Type.Optional(Type.Array(childSummary)), stillRunning: Type.Optional(Type.Array(runningSummary)),
     })),
     tool(names.sessions, "List recent sessions and whether a turn is active.", Type.Object({
       channel: Type.Optional(text), limit,

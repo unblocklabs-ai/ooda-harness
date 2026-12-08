@@ -1,7 +1,113 @@
 {
   "id": "ooda-mcp",
   "name": "OODA MCP",
-  "version": "0.0.16",
+  "version": "0.0.17",
   "sdkApiVersion": 1,
-  "entry": "./dist/index.js"
+  "entry": "./dist/index.js",
+  "configSchema": {
+    "type": "object",
+    "properties": {
+      "startupTimeoutMs": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 15000,
+        "description": "Maximum startup and tool discovery duration in milliseconds (0 = unlimited)."
+      },
+      "callTimeoutMs": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 300000,
+        "description": "Default per-call MCP tool timeout in milliseconds (0 = unlimited)."
+      },
+      "maxTotalTimeoutMs": {
+        "type": "integer",
+        "minimum": 0,
+        "default": 0,
+        "description": "Optional hard total timeout cap in milliseconds even when progress notifications arrive (0 = unlimited)."
+      },
+      "resetTimeoutOnProgress": {
+        "type": "boolean",
+        "default": true,
+        "description": "Attach an MCP progressToken and reset callTimeoutMs whenever the server sends notifications/progress."
+      },
+      "servers": {
+        "type": "object",
+        "additionalProperties": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "transport": {
+              "type": "string",
+              "enum": [
+                "stdio",
+                "http"
+              ]
+            },
+            "command": {
+              "type": "string"
+            },
+            "args": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "env": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "url": {
+              "type": "string"
+            },
+            "headers": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "string"
+              }
+            },
+            "toolFilter": {
+              "type": "object",
+              "properties": {
+                "include": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "exclude": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "startupTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Per-server override for startupTimeoutMs in milliseconds (0 = unlimited)."
+            },
+            "callTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Per-server override for callTimeoutMs in milliseconds (0 = unlimited)."
+            },
+            "maxTotalTimeoutMs": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Per-server override for maxTotalTimeoutMs in milliseconds (0 = unlimited)."
+            },
+            "resetTimeoutOnProgress": {
+              "type": "boolean",
+              "description": "Per-server override for resetTimeoutOnProgress."
+            }
+          }
+        }
+      }
+    }
+  }
 }

@@ -17,7 +17,9 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, gptStyle, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { isProviderProgress } from "../src/runners/pi-runner.ts";
+import { isProviderProgress, StreamDegeneracyError, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
+import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
@@ -1521,6 +1523,11 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.equal(wire[2]?.auth, "Bearer updated-key");
   assert.match(wire[2]?.body ?? "", /first prompt/);
   assert.match(wire[2]?.body ?? "", /new wake context/);
+  // On a shared channel the first turn's wake context was ephemeral: the resumed request replays the
+  // conversation in the same order, never one member's retrieval output (see the private-DM test for persistence).
+  const firstTurnInput = (JSON.parse(wire[1]?.body ?? "{}").input as unknown[])
+    .filter((item) => !JSON.stringify(item).includes("turn-local context"));
+  assert.deepEqual(JSON.parse(wire[2]?.body ?? "{}").input.slice(1, firstTurnInput.length), firstTurnInput.slice(1));
   assert.doesNotMatch(wire[2]?.body ?? "", /turn-local context/);
   assert.ok(piRows().length > firstRows.length);
   assert.deepEqual(piRows().slice(0, firstRows.length), firstRows);
@@ -1661,8 +1668,8 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
       assert.ok(declared.includes("codemode") && declared.includes("facts"));
       assert.ok(!declared.includes("scoped_secret") && !declared.includes("tool_search"));
     } else {
-      assert.deepEqual(declared, ["codemode"]);
-      assert.match(wire[0].body.tools[0].description, /\bfacts\(args:.*query: string/);
+      assert.deepEqual(declared, ["subagents", "codemode"]);
+      assert.match(wire[0].body.tools.find(({ name }: { name: string }) => name === "codemode")!.description, /\bfacts\(args:.*query: string/);
     }
     for (const { sessionHeader, body } of wire) {
       assert.equal(sessionHeader, result.sessionId);
@@ -1935,7 +1942,9 @@ test("internal wakes verify completion and need an explicit objective to fork", 
   assert.equal((await engine.runTurn({ ...parent, prompt: "Original reminder payload", internalWake: "orchestrator_reminder" })).text, "Follow-up queued");
   await subagents.settleSession(sessionId);
   assert.ok(prompts.regular.includes("call spawn_orchestrator directly right away"));
-  for (const key of ["restricted", "reminder"]) assert.ok(!prompts[key].includes("call spawn_orchestrator directly right away"));
+  assert.ok(!prompts.restricted.includes("call spawn_orchestrator directly right away"));
+  // Wakes keep the delegation policy in place, so the cached system prompt prefix is identical across turns.
+  assert.equal(prompts.reminder, prompts.regular);
   assert.equal(prompts.completion, prompts.regular);
   assert.equal(prompts.scheduledCompletion, prompts.regular);
   assert.match(completionUser ?? "", /Verify its result against the objective.*Do not delegate the completed work again/);
@@ -2636,23 +2645,45 @@ test("Pi projects recent screenshots, suppresses consecutive duplicates and reta
   });
 });
 
-test("codemode-only retains nested image-only screenshots on the outer native entry", { timeout: 10_000 }, async (t) => {
-  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
-  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5k0AAAAASUVORK5CYII=";
-  tools.register({ name: "browser", label: "Browser", description: "Capture a screenshot", parameters: { type: "object" },
-    async execute() { return { content: [{ type: "image", mimeType: "image/png", data: png }] }; } });
-  const wire: PiFixtureRequest[] = [];
-  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
-    wire.push(request);
-    return wire.length === 1 ? { name: "codemode", args: { code: 'await tools.browser({}); return "Captured";' } } : "Done";
-  }));
-  cfg.runtime.codemode.mode = "only";
-  await start();
-  const { sessionId } = await engine.runTurn({ sessionKey: "pi:nested-screenshot", principal, prompt: "Capture an image" });
-  const entries = db.loadPiSession(sessionId)?.entries as { oodaOriginalImages?: unknown; message?: { toolName?: string } }[];
-  assert.deepEqual(entries.find(({ message }) => message?.toolName === "codemode")?.oodaOriginalImages,
-    [{ type: "image", mimeType: "image/png", data: png }]);
-  assert.ok(!JSON.stringify(wire[1]).includes(png), "audit-only images must not be injected into script output");
+test("codemode forwards nested tool screenshots to the model, deduplicated and within maxRetainedImages", { timeout: 10_000 }, async (t) => {
+  for (const maxRetainedImages of [0, 1]) await t.test(`maxRetainedImages=${maxRetainedImages}`, async (t) => {
+    const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5k0AAAAASUVORK5CYII=";
+    const frames = { first: png, second: Buffer.from("second-frame").toString("base64"), later: Buffer.from("later-frame").toString("base64") };
+    tools.register({ name: "browser", label: "Browser", description: "Capture a screenshot", parameters: { type: "object" },
+      async execute({ frame }) {
+        return { content: [{ type: "image", mimeType: "image/png", data: frames[frame as keyof typeof frames] }] };
+      } });
+    const wire: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+      wire.push(request);
+      // Two captures of the same frame, a second frame, and an explicit image() of the first frame again.
+      if (wire.length === 1) return { name: "codemode", args: { code: `await tools.browser({ frame: "first" });
+        await tools.browser({ frame: "first" });
+        await tools.browser({ frame: "second" });
+        image(${JSON.stringify({ type: "image", data: png, mimeType: "image/png" })});
+        return "Captured";` } };
+      if (wire.length === 2) return { name: "codemode", args: { code: 'await tools.browser({ frame: "later" }); return "Again";' } };
+      return "Done";
+    }));
+    cfg.runtime.codemode.mode = "only";
+    cfg.runtime.maxRetainedImages = maxRetainedImages;
+    cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
+    await start();
+    const { sessionId } = await engine.runTurn({ sessionKey: "pi:nested-screenshot", principal, prompt: "Capture an image" });
+    const sent = (request: PiFixtureRequest) => [...JSON.stringify(request.input).matchAll(/data:image\/png;base64,([A-Za-z0-9+/=]+)/g)]
+      .map((match) => match[1]);
+    // The script's own image() and both nested captures of that frame collapse to one copy.
+    assert.deepEqual(sent(wire[1]), maxRetainedImages ? [frames.second] : [frames.first, frames.second]);
+    assert.deepEqual(sent(wire[2]), maxRetainedImages ? [frames.later] : [frames.first, frames.second, frames.later]);
+    if (maxRetainedImages) assert.match(JSON.stringify(wire[2].input), /Image omitted from model context/);
+    const entries = db.loadPiSession(sessionId)?.entries as { oodaOriginalImages?: { data: string }[];
+      message?: { toolName?: string; content?: { type: string; data?: string }[] } }[];
+    const codemode = entries.filter(({ message }) => message?.toolName === "codemode");
+    const stored = codemode.map(({ message, oodaOriginalImages }) =>
+      (oodaOriginalImages ?? message?.content?.filter(({ type }) => type === "image") ?? []).map(({ data }) => data));
+    assert.deepEqual(stored, [[frames.first, frames.second], [frames.later]]);
+  });
 });
 
 test("legacy worker profiles expose no codemode for an empty allow list and retain wildcard tools", { timeout: 10_000 }, async (t) => {
@@ -3131,14 +3162,17 @@ function userTexts(body: PiFixtureRequest, text: string) {
 test("Pi treats response.in_progress as a keepalive, not stream progress", () => {
   assert.equal(isProviderProgress({ type: "response.in_progress", response: { id: "resp_1", status: "in_progress" } }), false);
   assert.equal(isProviderProgress({ type: "response.queued" }), false);
-  for (const type of ["response.created", "response.completed", "response.output_item.added", "response.content_part.added"]) {
+  for (const type of ["response.created", "response.completed", "response.output_item.added", "response.output_item.done",
+    "response.content_part.added", "response.content_part.done", "content_block_start", "content_block_stop", "message_start", "message_stop"]) {
     assert.equal(isProviderProgress({ type }), true, type);
   }
-  assert.equal(isProviderProgress({ type: "response.output_text.delta", delta: "x" }), true);
-  assert.equal(isProviderProgress({ type: "response.output_text.delta", delta: "" }), false);
-  assert.equal(isProviderProgress({ type: "response.reasoning_summary_text.delta", delta: "x" }), true);
-  assert.equal(isProviderProgress({ type: "response.function_call_arguments.delta", delta: "{" }), true);
-  assert.equal(isProviderProgress({ type: "content_block_delta", delta: { type: "text_delta", text: "x" } }), true);
+  // Content deltas re-arm the watchdog only through Pi's stateful merged stream (message_update).
+  assert.equal(isProviderProgress({ type: "response.output_text.delta", delta: "x" }), false);
+  assert.equal(isProviderProgress({ type: "response.reasoning_summary_text.delta", delta: "x" }), false);
+  assert.equal(isProviderProgress({ type: "response.function_call_arguments.delta", delta: "{" }), false);
+  assert.equal(isProviderProgress({ type: "content_block_delta", delta: { type: "text_delta", text: "x" } }), false);
+  assert.equal(isProviderProgress({ type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null } }), false);
+  assert.equal(isProviderProgress({ type: "response.output_item.added.extra" }), false);
   assert.equal(isProviderProgress({ type: "ping" }), false);
 });
 
@@ -3322,6 +3356,569 @@ test("Pi fails cleanly after exhausting stall retries, and a caller abort cancel
     assert.equal(engine.activeTurnSignal(sessionId), undefined);
     assert.equal(db.getBackendHandle(sessionId, "pi"), null);
     assert.deepEqual(sessions(), { opened: requests, disposed: requests, leaked: 0 });
+  });
+});
+
+test("whitespace run tracker counts raw and JSON-escaped whitespace across chunk boundaries", () => {
+  const feed = (limit: number, chunks: string[]) => {
+    const tracker = new WhitespaceRunTracker(limit);
+    return chunks.map((chunk) => tracker.push(chunk));
+  };
+  // Raw whitespace and every escape form count as one unit each.
+  assert.deepEqual(feed(8, [" \t\r\n", "\\t\\r\\n", "\\u0020"]).map(({ degenerate }) => degenerate), [false, false, false]);
+  assert.equal(feed(8, [" \t\r\n", "\\t\\r\\n", "\\u0020\\u0009"]).at(-1)?.degenerate, true);
+  assert.equal(feed(3, ["\\u000A\\u000d\\U0020".replace("\\U", "\\u"), " "]).at(-1)?.degenerate, true);
+  // Escapes split mid-sequence across chunks still count, and only once the escape completes.
+  assert.deepEqual(feed(2, ["\\", "u0", "02", "0", "\\", "t", " "]).map(({ degenerate, meaningful }) => [degenerate, meaningful]),
+    [[false, false], [false, false], [false, false], [false, false], [false, false], [false, false], [true, false]]);
+  // Any other unit resets the run: text, an escaped backslash before "n", a non-whitespace escape, or a quote.
+  for (const breaker of ["x", "\\\\n", "\\u0041", "\\\"", "\\/"]) {
+    const [, middle, last] = feed(4, ["    ", breaker, "    "]);
+    assert.equal(middle.meaningful, true, breaker);
+    assert.equal(last.degenerate, false, breaker);
+  }
+  // A limit of 0 never latches, but still reports whether a chunk carried content.
+  assert.deepEqual(feed(0, [" ".repeat(100_000), "a"]), [{ meaningful: false, degenerate: false }, { meaningful: true, degenerate: false }]);
+  // Each content block is its own tracker; one push is linear in the chunk.
+  const huge = new WhitespaceRunTracker(512);
+  const started = performance.now();
+  assert.equal(huge.push("\\u0020 \\t".repeat(200_000)).degenerate, true);
+  assert.ok(performance.now() - started < 1_000);
+});
+
+test("Pi does not treat raw provider deltas as stream progress, whitespace or split escapes alike", () => {
+  for (const delta of [" ", "\n\n\t", "\\n\\t", "\\u0020\\u000a", "   \\r\\n  ", "\\u00", "20", '  {"code"']) {
+    assert.equal(isProviderProgress({ type: "response.function_call_arguments.delta", delta }), false, JSON.stringify(delta));
+    assert.equal(isProviderProgress({ type: "response.output_text.delta", delta }), false, JSON.stringify(delta));
+    assert.equal(isProviderProgress({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: delta } }), false);
+  }
+  // The stateful tracker that does judge content sees a split escape as the whitespace it is.
+  const tracker = new WhitespaceRunTracker(0);
+  assert.deepEqual([tracker.push("\\u00"), tracker.push("20")], [{ meaningful: false, degenerate: false }, { meaningful: false, degenerate: false }]);
+});
+
+test("tool error collapsing bounds argumentsError and error results without touching valid output", () => {
+  const junk = "Expected ',' or '}' after property value in JSON at position 9\n\nReceived arguments:\n{\"code\":\"" + " ".repeat(131_072);
+  const bounded = collapseErrorText(junk, 4096);
+  assert.ok(bounded.length <= 4096, `${bounded.length}`);
+  assert.ok(bounded.startsWith("Expected ',' or '}' after property value in JSON at position 9"));
+  assert.match(bounded, new RegExp(`\\[truncated \\d+ of ${junk.length} chars to 4096\\]`));
+  assert.equal(collapseErrorText(junk, 0), junk);
+  assert.equal(collapseErrorText("short", 4096), "short");
+  const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const assistant: AssistantMessage = { role: "assistant", api: "openai-responses", provider: "p", model: "m", usage, stopReason: "toolUse",
+    timestamp: 0, content: [{ type: "toolCall", id: "call_1", name: "codemode", arguments: {}, argumentsError: junk },
+      { type: "toolCall", id: "call_2", name: "lookup", arguments: { key: " ".repeat(10_000) } }] };
+  const collapsed = collapseToolErrors(assistant, 4096);
+  assert.ok(collapsed?.role === "assistant");
+  const [malformed, valid] = collapsed.content;
+  assert.ok(malformed.type === "toolCall" && malformed.id === "call_1" && (malformed.argumentsError?.length ?? 0) <= 4096);
+  assert.deepEqual(valid, assistant.content[1], "valid arguments are never mutated");
+  const result = (isError: boolean) => ({ role: "toolResult" as const, toolCallId: "call_1", toolName: "codemode", isError, timestamp: 0,
+    content: [{ type: "text" as const, text: junk }, { type: "image" as const, data: "AAAA", mimeType: "image/png" }] });
+  const failed = collapseToolErrors(result(true), 4096);
+  assert.ok(failed?.role === "toolResult" && failed.toolCallId === "call_1");
+  assert.ok(failed.content[0].type === "text" && failed.content[0].text.length <= 4096);
+  assert.deepEqual(failed.content[1], result(true).content[1]);
+  assert.equal(collapseToolErrors(result(false), 4096), undefined, "successful output is left to its own limits");
+  assert.equal(collapseToolErrors(result(true), 0), undefined);
+});
+
+test("codemode nested images merge into the outer result without duplicating script images", () => {
+  const image = (data: string) => ({ type: "image" as const, data, mimeType: "image/png" });
+  const output = { content: [{ type: "text" as const, text: "done" }, image("A")], details: {} };
+  assert.equal(withNestedImages(output, []), output);
+  assert.equal(withNestedImages(output, [image("A")]), output);
+  // Images rank by their last capture. The script re-emitted A, captured before B: B is newer and goes last.
+  assert.deepEqual(withNestedImages(output, [image("A"), image("B"), image("B"), { ...image("B"), mimeType: "image/jpeg" }]).content,
+    [...output.content, image("B"), { ...image("B"), mimeType: "image/jpeg" }]);
+  // The script re-emitted B, the newest capture: the older A goes before it, and before Pi's saved-path label.
+  const labelled = { content: [{ type: "text" as const, text: "done" }, { type: "text" as const, text: "[Image saved to /tmp/b.png (image/png, 1 KB)]" },
+    image("B"), { type: "text" as const, text: "tail" }], details: {} };
+  assert.deepEqual(withNestedImages(labelled, [image("A"), image("B")]).content,
+    [labelled.content[0], image("A"), ...labelled.content.slice(1)]);
+  // A, B, A ranks A newest.
+  assert.deepEqual(withNestedImages({ content: [], details: {} }, [image("A"), image("B"), image("A")]).content, [image("B"), image("A")]);
+  // An image only the script produced (never captured) is newer than every capture.
+  const generated = { content: [{ type: "text" as const, text: "[Image saved to /tmp/g.png (image/png, 1 KB)]" }, image("G")], details: {} };
+  assert.deepEqual(withNestedImages(generated, [image("A"), image("B")]).content, [image("A"), image("B"), ...generated.content]);
+});
+
+/** Streams raw function-call argument text and completes the response, unless the stream is left open. */
+function rawToolCallReply(name: string, callId: string, chunks: () => AsyncIterable<string>, sent?: { chunks: number }): PiFixtureReply {
+  return { text: "", async stream(res) {
+    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    const item = { type: "function_call", id: `fc_${callId}`, call_id: callId, name, arguments: "", status: "in_progress" };
+    emit("response.output_item.added", { output_index: 1, item });
+    let args = "";
+    for await (const delta of chunks()) {
+      if (res.destroyed) return;
+      args += delta;
+      if (sent) sent.chunks++;
+      emit("response.function_call_arguments.delta", { output_index: 1, item_id: item.id, delta });
+    }
+    const done = { ...item, arguments: args, status: "completed" };
+    emit("response.function_call_arguments.done", { output_index: 1, item_id: item.id, arguments: args });
+    emit("response.output_item.done", { output_index: 1, item: done });
+    emit("response.completed", { response: { id: `response_${callId}`, status: "completed", output: [done],
+      usage: { input_tokens: 10, output_tokens: 5 } } });
+    res.end();
+  } };
+}
+
+/** A degenerate codemode-style argument stream: raw and escaped whitespace, split escapes, forever. */
+function degenerateArguments(res: { destroyed: boolean }) {
+  return async function* () {
+    yield '{"code":"await tools.lookup({ key: \\"x\\" });';
+    const pieces = ["  ", "\\t\\n", "\\u00", "20", " \t", "\\r\\n", "\\u0009", "\n"];
+    for (let i = 0; !res.destroyed && i < 1_000_000; i++) {
+      yield pieces[i % pieces.length];
+      if (i % 4 === 3) await delay(1);
+    }
+  };
+}
+
+function degenerateReply(sent?: { chunks: number; closed?: Promise<boolean> }): PiFixtureReply {
+  const reply = { text: "", async stream(res: ServerResponse, emitDelta: (delta: string) => void) {
+    if (sent) sent.closed = new Promise((resolve) => res.once("close", () => resolve(!res.writableEnded)));
+    await (rawToolCallReply("lookup", `call_ws_${Math.random().toString(36).slice(2)}`, degenerateArguments(res), sent) as {
+      stream: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> }).stream(res, emitDelta);
+  } };
+  return reply;
+}
+
+test("Pi aborts degenerate whitespace tool arguments and resumes after the last completed tool", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, calls, start, transcripts } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const bodies: PiFixtureRequest[] = [];
+  const sent = { chunks: 0 } as { chunks: number; closed?: Promise<boolean> };
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return [{ name: "lookup", args: { key: "one" } }, degenerateReply(sent)][bodies.length - 1] ?? "finished";
+  }));
+  // The idle watchdog is far away: only the degeneracy guard can end the hung stream in time.
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 2, streamStallRetryDelayMs: 0,
+    streamDegeneracyMaxWhitespaceChars: 64 });
+  const sessions = trackPiSessions(t);
+  await start();
+  const events: TurnEvent[] = [];
+  const started = performance.now();
+  const result = await engine.runTurn({ sessionKey: "pi:degenerate", principal, prompt: "Look it up",
+    onEvent: (event) => events.push(event) });
+  assert.equal(result.text, "finished");
+  assert.ok(performance.now() - started < 5_000);
+  assert.equal(await sent.closed, true, "the degenerate transport is closed");
+  assert.ok(sent.chunks < 2_000, `${sent.chunks} chunks streamed before the abort`);
+  assert.equal(calls.length, 1, "completed tools are not executed again");
+  assert.deepEqual(statusTexts(events), ["Model provider emitted degenerate whitespace — reconnecting (retry 1/2)..."]);
+  // The retry sends exactly the request that degenerated, without the aborted partial.
+  assert.deepEqual(bodies[2].input, bodies[1].input);
+  assert.equal(bodies[2].input.at(-1)?.type, "function_call_output");
+  assert.doesNotMatch(JSON.stringify(bodies[2].input), /call_ws_|degenerate/);
+  assert.deepEqual(sessions(), { opened: 2, disposed: 2, leaked: 0 });
+  assertStalledRepliesOmitted(db, result.sessionId, 1);
+  const branch = transcripts.readActiveBranch(result.sessionId)?.events ?? [];
+  assert.equal(branch.filter(({ kind }) => kind === "tool_result").length, 1);
+});
+
+test("whitespace never re-arms the idle watchdog, and a zero degeneracy limit leaves only the watchdog", { timeout: 15_000 }, async (t) => {
+  for (const limit of [0, 64]) await t.test(`streamDegeneracyMaxWhitespaceChars=${limit}`, async (t) => {
+    const { cfg, engine, start } = await fixture(t, "pi");
+    let whitespace = 0;
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({ text: "unused", async stream(res, emitDelta) {
+      emitDelta("Thinking it over");
+      while (!res.destroyed) {
+        emitDelta(" \n\t  ");
+        whitespace++;
+        await delay(20);
+      }
+    } })));
+    Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 0, streamDegeneracyMaxWhitespaceChars: limit });
+    await start();
+    const started = performance.now();
+    await assert.rejects(engine.runTurn({ sessionKey: `pi:whitespace-${limit}`, principal, prompt: "Hang on whitespace" }),
+      limit ? StreamDegeneracyError : StreamIdleError);
+    const elapsed = performance.now() - started;
+    if (limit) assert.ok(elapsed < idleTimeoutSec * 1000, `the guard fired after ${elapsed}ms`);
+    else {
+      assert.ok(elapsed < idleTimeoutSec * 4000, `watchdog took ${elapsed}ms`);
+      assert.ok(whitespace >= idleTimeoutSec * 1000 / 20 / 2, `only ${whitespace} whitespace deltas were sent`);
+    }
+  });
+});
+
+test("a length-truncated tool call does not reset the consecutive degeneracy retry budget", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, calls, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const bodies: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return [degenerateReply(), { calls: [{ name: "lookup", args: { key: "cut" } }], truncated: true }, degenerateReply()][bodies.length - 1]
+      ?? "should not be reached";
+  }));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 1, streamStallRetryDelayMs: 0,
+    streamDegeneracyMaxWhitespaceChars: 64 });
+  await start();
+  const events: TurnEvent[] = [];
+  await assert.rejects(engine.runTurn({ sessionKey: "pi:degenerate-length", principal, prompt: "Try",
+    onEvent: (event) => events.push(event) }), StreamDegeneracyError);
+  assert.equal(bodies.length, 3);
+  assert.equal(calls.length, 0, "a truncated tool call never executes");
+  assert.match(JSON.stringify(bodies[2].input), /output token limit/);
+  assert.deepEqual(statusTexts(events), ["Model provider emitted degenerate whitespace — reconnecting (retry 1/1)..."]);
+});
+
+test("Pi collapses malformed-argument echoes before they reach the model or SQLite", { timeout: 15_000 }, async (t) => {
+  const garbage = "A".repeat(60_000);
+  for (const maxToolErrorChars of [4096, 0]) await t.test(`maxToolErrorChars=${maxToolErrorChars}`, async (t) => {
+    const { cfg, db, engine, calls, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    cfg.runtime.maxToolErrorChars = maxToolErrorChars;
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      switch (bodies.length) {
+        // Unterminated JSON: Pi records argumentsError with the full text and fails validation with it.
+        case 1: return rawToolCallReply("lookup", "call_malformed", async function* () { yield '{"key":"'; yield garbage; });
+        // Valid JSON that fails the schema: the validation error echoes the arguments.
+        case 2: return { name: "lookup", args: { key: { nested: true }, junk: garbage } };
+        default: return "Done";
+      }
+    }));
+    await start();
+    const result = await engine.runTurn({ sessionKey: `pi:tool-errors-${maxToolErrorChars}`, principal, prompt: "Call it" });
+    assert.equal(result.text, "Done");
+    assert.equal(calls.length, 0);
+    const outputs = bodies[2].input.filter(({ type }) => type === "function_call_output").map(({ output }) => String(output));
+    assert.equal(outputs.length, 2);
+    if (maxToolErrorChars) {
+      for (const output of outputs) {
+        assert.ok(output.length <= maxToolErrorChars, `${output.length}`);
+        assert.match(output, /\[truncated \d+ of \d+ chars to 4096\]/);
+      }
+      assert.match(outputs[0], /Invalid arguments for tool "lookup"/);
+      assert.match(outputs[1], /Validation failed for tool "lookup"[\s\S]*key/);
+    } else for (const output of outputs) assert.ok(output.includes(garbage));
+    // Valid arguments are kept verbatim on the replayed call; only the error echo is bounded.
+    assert.ok(bodies[2].input.some(({ type, ...item }) => type === "function_call" && JSON.stringify(item).includes(garbage)));
+    assert.ok(result.toolCalls?.every(({ resultText }) => maxToolErrorChars ? resultText.length <= maxToolErrorChars : resultText.includes(garbage)));
+    const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+    try {
+      const echoes = (query: string) => (sql.prepare(query).all(result.sessionId) as { text: string }[])
+        .reduce((count, { text }) => count + text.split(garbage).length - 1, 0);
+      const stored = {
+        entries: echoes("SELECT entry_json AS text FROM pi_entries WHERE session_id = ?"),
+        payloads: echoes("SELECT payload_json AS text FROM events WHERE session_id = ?"),
+        searchable: echoes("SELECT searchable_text AS text FROM events WHERE session_id = ?"),
+      };
+      // Bounded: only the valid call's own arguments keep the bytes (native entry + canonical tool_call payload).
+      assert.deepEqual(stored, maxToolErrorChars ? { entries: 1, payloads: 1, searchable: 0 }
+        : { entries: stored.entries, payloads: stored.payloads, searchable: stored.searchable });
+      if (!maxToolErrorChars) assert.ok(stored.entries > 1);
+    } finally { sql.close(); }
+  });
+});
+
+test("Pi anchors wake context to the turn's prompt through mid-turn steers and persists it for later turns", { timeout: 15_000 }, async (t) => {
+  for (const persistWakeContext of [true, false]) await t.test(`persistWakeContext=${persistWakeContext}`, async (t) => {
+    const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    cfg.runtime.persistWakeContext = persistWakeContext;
+    const sessionKey = `pi:wake-anchor-${persistWakeContext}`;
+    tools.register({ name: "steer_probe", label: "Steer probe", description: "Steer the running turn", parameters: { type: "object" },
+      async execute() {
+        assert.equal(await engine.steer(db.getSessionByKey(sessionKey)!.sessionId, "Mid-turn steer"), true);
+        return { content: [{ type: "text", text: "steered" }] };
+      } });
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      return [{ name: "steer_probe", args: {} }, "First done"][bodies.length - 1] ?? "Second done";
+    }));
+    engine.registerWakeContributor({ id: "anchor", async contribute({ prompt }) { return { contextBlocks: [`WAKE<${prompt}>`] }; } });
+    await start();
+    await engine.runTurn({ sessionKey, principal, prompt: "First turn" });
+    const text = (item: PiFixtureRequest["input"][number]) => JSON.stringify(item);
+    const index = (input: PiFixtureRequest["input"], marker: string) => input.findIndex((item) => text(item).includes(marker));
+    assert.equal(bodies.length, 2);
+    // The steer lands after the tool result, and the wake block keeps its place right after the original prompt.
+    assert.ok(index(bodies[1].input, "Mid-turn steer") > index(bodies[1].input, "function_call_output"));
+    assert.ok(index(bodies[1].input, "function_call_output") > 0);
+    assert.equal(index(bodies[1].input, "WAKE<First turn>"), index(bodies[1].input, "First turn") + 1);
+    assert.deepEqual(bodies[1].input.slice(0, bodies[0].input.length), bodies[0].input, "the steer did not rewrite the cached prefix");
+    await engine.runTurn({ sessionKey, principal, prompt: "Second turn" });
+    const [, , next] = bodies;
+    if (persistWakeContext) {
+      // The previous turn's exact request is a prefix of the next one: system prompt, prompt, wake context, tools, steer.
+      assert.deepEqual(next.input.slice(0, bodies[1].input.length), bodies[1].input);
+      assert.equal(index(next.input, "WAKE<Second turn>"), index(next.input, "Second turn") + 1);
+      const entries = db.loadPiSession(db.getSessionByKey(sessionKey)!.sessionId)?.entries as { type: string; customType?: string }[];
+      assert.equal(entries.filter(({ type, customType }) => type === "custom_message" && customType === "ooda-context").length, 2);
+    } else {
+      assert.equal(index(next.input, "WAKE<First turn>"), -1);
+      assert.equal(index(next.input, "WAKE<Second turn>"), index(next.input, "Second turn") + 1);
+    }
+  });
+});
+
+test("Pi persists wake context only for private audiences and replays it only to the same principal and tool grant", { timeout: 20_000 }, async (t) => {
+  const text = (item: PiFixtureRequest["input"][number]) => JSON.stringify(item);
+  const index = (input: PiFixtureRequest["input"], marker: string) => input.findIndex((item) => text(item).includes(marker));
+  const setup = async (t: TestContext) => {
+    const env = await fixture(t, "pi");
+    env.cfg.runtime.codemode.mode = "off";
+    env.cfg.runtime.persistWakeContext = true;
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(env.cfg, await piFixtureEndpoint(t, (body) => { bodies.push(body); return `Reply ${bodies.length}`; }));
+    env.engine.registerWakeContributor({ id: "wake", async contribute({ prompt }) { return { contextBlocks: [`WAKE<${prompt}>`] }; } });
+    await env.start();
+    const wakeEntries = (sessionKey: string) => (env.db.loadPiSession(env.db.getSessionByKey(sessionKey)!.sessionId)?.entries as {
+      type: string; customType?: string; details?: { principalKey?: unknown } }[])
+      .filter(({ type, customType }) => type === "custom_message" && customType === "ooda-context");
+    return { ...env, bodies, wakeEntries };
+  };
+
+  for (const chatType of ["channel", "group"] as const) await t.test(`shared ${chatType} keeps wake context ephemeral`, async (t) => {
+    const { engine, bodies, wakeEntries } = await setup(t);
+    const shared = { medium: "slack", workspaceId: "T1", chatType } as const;
+    const sessionKey = `pi:wake-shared-${chatType}`;
+    await engine.runTurn({ sessionKey, principal: { ...shared, userId: "UOWNER" }, prompt: "Owner turn" });
+    await engine.runTurn({ sessionKey, principal: { ...shared, userId: "UMEMBER" }, prompt: "Member turn" });
+    // Each turn still sees its own wake context, injected right after its prompt.
+    assert.equal(index(bodies[0].input, "WAKE<Owner turn>"), index(bodies[0].input, "Owner turn") + 1);
+    assert.equal(index(bodies[1].input, "WAKE<Member turn>"), index(bodies[1].input, "Member turn") + 1);
+    // The owner's retrieval never becomes history for the next member's turn.
+    assert.ok(index(bodies[1].input, "Owner turn") >= 0, "the shared conversation itself is still history");
+    assert.equal(index(bodies[1].input, "WAKE<Owner turn>"), -1);
+    assert.deepEqual(wakeEntries(sessionKey), []);
+  });
+
+  for (const medium of ["api", "cli"] as const) await t.test(`private ${medium} DM persists per principal and tool grant`, async (t) => {
+    const { engine, bodies, wakeEntries } = await setup(t);
+    const owner = { medium, chatType: "direct", userId: "owner" } as const;
+    const sessionKey = `pi:wake-private-${medium}`;
+    await engine.runTurn({ sessionKey, principal: owner, prompt: "First turn" });
+    await engine.runTurn({ sessionKey, principal: owner, prompt: "Second turn" });
+    // Same principal and grant: the previous request is a byte-identical prefix, wake context included.
+    assert.deepEqual(bodies[1].input.slice(0, bodies[0].input.length), bodies[0].input);
+    assert.equal(index(bodies[1].input, "WAKE<First turn>"), index(bodies[1].input, "First turn") + 1);
+    const stamped = wakeEntries(sessionKey);
+    assert.equal(stamped.length, 2);
+    assert.ok(stamped.every(({ details }) => typeof details?.principalKey === "string" && details.principalKey === stamped[0].details?.principalKey));
+
+    // Another principal resuming the same session sees the conversation, not the owner's retrieval.
+    await engine.runTurn({ sessionKey, principal: { ...owner, userId: "intruder" }, prompt: "Third turn" });
+    assert.ok(index(bodies[2].input, "Second turn") >= 0);
+    assert.equal(index(bodies[2].input, "WAKE<First turn>"), -1);
+    assert.equal(index(bodies[2].input, "WAKE<Second turn>"), -1);
+    assert.equal(index(bodies[2].input, "WAKE<Third turn>"), index(bodies[2].input, "Third turn") + 1);
+
+    // So does the owner under a narrower tool grant.
+    await engine.runTurn({ sessionKey, principal: owner, prompt: "Fourth turn", allowedToolNames: ["lookup"] });
+    for (const prior of ["First", "Second", "Third"]) assert.equal(index(bodies[3].input, `WAKE<${prior} turn>`), -1, prior);
+    assert.equal(index(bodies[3].input, "WAKE<Fourth turn>"), index(bodies[3].input, "Fourth turn") + 1);
+
+    // The original principal and grant get their own persisted context back, and nobody else's.
+    await engine.runTurn({ sessionKey, principal: owner, prompt: "Fifth turn" });
+    assert.equal(index(bodies[4].input, "WAKE<First turn>"), index(bodies[4].input, "First turn") + 1);
+    assert.equal(index(bodies[4].input, "WAKE<Second turn>"), index(bodies[4].input, "Second turn") + 1);
+    assert.equal(index(bodies[4].input, "WAKE<Third turn>"), -1);
+    assert.equal(index(bodies[4].input, "WAKE<Fourth turn>"), -1);
+  });
+});
+
+test("Pi keeps persisted wake context out of compaction summaries", { timeout: 12_000 }, async (t) => {
+  const inMemory = SettingsManager.inMemory;
+  t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
+    inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  cfg.runtime.persistWakeContext = true;
+  const summaries: string[] = [];
+  let replies = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    const input = JSON.stringify(body.input);
+    if (input.includes("<conversation>")) {
+      summaries.push(input);
+      return "compacted history";
+    }
+    return { text: ++replies === 1 ? "old history" : "current reply", inputTokens: replies === 1 ? 10 : 1000 };
+  }));
+  cfg.runtime.providers["idle-fixture"].models![0].contextWindow = 1024;
+  engine.registerWakeContributor({ id: "wake", async contribute({ prompt }) {
+    return { contextBlocks: [`WAKE<${prompt.slice(0, 8)}> retrieved owner notes`] };
+  } });
+  await start();
+  const owner = { medium: "api", chatType: "direct", userId: "owner" } as const;
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:wake-compaction", principal: owner, prompt });
+  const { sessionId } = await run("Old turn");
+  assert.equal((await run(`Current turn ${"context ".repeat(100)}`)).text, "current reply");
+  assert.ok(summaries.length > 0, "compaction ran");
+  assert.ok(summaries.every((input) => input.includes("Old turn")), "the conversation itself is summarized");
+  for (const input of summaries) assert.doesNotMatch(input, /WAKE<|retrieved owner notes/);
+  const entries = db.loadPiSession(sessionId)?.entries as { type: string; customType?: string }[];
+  assert.ok(entries.some(({ type }) => type === "compaction"));
+  assert.ok(entries.some(({ type, customType }) => type === "custom_message" && customType === "ooda-context"),
+    "the private branch still persists its wake context");
+});
+
+test("split JSON whitespace escapes never re-arm the idle watchdog with the degeneracy guard off", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, calls, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  let pairs = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({ text: "", async stream(res: ServerResponse, emitDelta: (delta: string) => void) {
+    // ` ` split as `\u00` + `20`: judged chunk by chunk, `20` would look like content.
+    await (rawToolCallReply("lookup", "call_split_escape", async function* () {
+      yield '{"key":"x';
+      while (!res.destroyed) {
+        yield "\\u00";
+        yield "20";
+        pairs++;
+        await delay(10);
+      }
+    }) as { stream: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> }).stream(res, emitDelta);
+  } })));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 0, streamDegeneracyMaxWhitespaceChars: 0 });
+  await start();
+  const started = performance.now();
+  await assert.rejects(engine.runTurn({ sessionKey: "pi:split-escape", principal, prompt: "Hang on split escapes" }), StreamIdleError);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < idleTimeoutSec * 4000, `watchdog took ${elapsed}ms`);
+  assert.ok(pairs >= idleTimeoutSec * 1000 / 10 / 4, `only ${pairs} split escapes were sent`);
+  assert.equal(calls.length, 0);
+});
+
+test("tool error bounds hold for tiny caps, combined text parts and error details", () => {
+  const long = "E".repeat(8_000);
+  for (const cap of [1, 2, 10, 50, 100, 101, 4096]) {
+    const out = collapseErrorText(long, cap);
+    assert.ok(out.length <= cap && out.length > 0, `cap ${cap}: ${out.length}`);
+  }
+  assert.equal(collapseErrorText(long, 1), "E");
+  assert.equal(collapseErrorText("Fatal: boom", 10), "Fatal: boo");
+
+  const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+  const parts = [{ type: "text" as const, text: "a".repeat(3000) }, image, { type: "text" as const, text: "b".repeat(3000) }];
+  const bounded = collapseToolErrorContent(parts, 4096);
+  assert.ok(bounded);
+  const texts = bounded.flatMap((part) => part.type === "text" ? [part.text] : []);
+  assert.ok(texts.reduce((sum, part) => sum + part.length, 0) <= 4096, "one budget across all text parts");
+  assert.ok(texts[0].startsWith("aaa") && texts[1].startsWith("bbb"), "every part keeps its head");
+  assert.deepEqual(bounded[1], image);
+  assert.equal(collapseToolErrorContent([{ type: "text", text: "x".repeat(2000) }, { type: "text", text: "y".repeat(2000) }], 4096), undefined);
+  const mixed = collapseToolErrorContent([{ type: "text", text: "Tool failed:" }, { type: "text", text: long }], 100)!;
+  assert.deepEqual(mixed[0], { type: "text", text: "Tool failed:" }, "short parts survive whole");
+  assert.ok(mixed.reduce((sum, part) => sum + part.text.length, 0) <= 100);
+  for (const cap of [1, 3]) {
+    const tiny = collapseToolErrorContent([{ type: "text", text: long }, { type: "text", text: long }, { type: "text", text: long }], cap)!;
+    assert.ok(tiny.reduce((sum, part) => sum + part.text.length, 0) <= cap, `cap ${cap}`);
+  }
+
+  const shared = { copy: long };
+  const details = { stderr: long, fullOutputPath: "/tmp/spill.txt", exitCode: 1, nested: [shared, shared] };
+  const result = (isError: boolean) => ({ role: "toolResult" as const, toolCallId: "call_1", toolName: "shell", isError, timestamp: 0,
+    content: [{ type: "text" as const, text: "Command failed" }, image], details });
+  const failed = collapseToolErrors(result(true), 100);
+  assert.ok(failed?.role === "toolResult");
+  assert.deepEqual(failed.content, result(true).content, "short content is untouched");
+  const kept = failed.details as typeof details;
+  assert.equal(kept.fullOutputPath, "/tmp/spill.txt");
+  assert.equal(kept.exitCode, 1);
+  const leaves = [kept.stderr, kept.nested[0].copy, kept.nested[1].copy, kept.fullOutputPath];
+  assert.ok(leaves.reduce((sum, leaf) => sum + leaf.length, 0) <= 100, "one budget across every details string");
+  assert.equal(details.stderr, long, "the input is not mutated");
+  assert.equal(collapseToolErrors(result(false), 100), undefined, "successful details are never touched");
+  assert.equal(collapseErrorDetails({ path: "/tmp/x" }, 100), undefined);
+  assert.equal(collapseErrorDetails(undefined, 100), undefined);
+  assert.equal(collapseErrorDetails(details, 0), undefined);
+});
+
+test("Pi bounds error details and historical error echoes, and keeps recovery screenshots of failed tools", { timeout: 15_000 }, async (t) => {
+  const garbage = "Z".repeat(8_000);
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5k0AAAAASUVORK5CYII=";
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  cfg.runtime.maxToolErrorChars = 0;
+  cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
+  tools.register({ name: "click", label: "Click", description: "Click and capture the screen", parameters: { type: "object" },
+    async execute() {
+      return { isError: true, details: { log: garbage, screenshotPath: "/tmp/recovery.png" },
+        content: [{ type: "text", text: `Click missed: ${garbage}` }, { type: "image", mimeType: "image/png", data: png }] };
+    } });
+  const bodies: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return body.input.at(-1)?.type === "function_call_output" || JSON.stringify(body.input.at(-1)).includes("Recap") ? "Done"
+      : { name: "click", args: {} };
+  }));
+  cfg.runtime.providers["idle-fixture"].models![0].input = ["text", "image"];
+  await start();
+  const sessionKey = "pi:error-details";
+  const first = await engine.runTurn({ sessionKey, principal, prompt: "Click it" });
+  assert.equal(first.text, "Done");
+  const errorOutput = (body: PiFixtureRequest) => JSON.stringify(body.input.filter(({ type }) => type === "function_call_output"));
+  // The failed action's recovery screenshot reaches the model with its error text.
+  assert.match(errorOutput(bodies[1]), /data:image\/png;base64,/);
+  assert.ok(errorOutput(bodies[1]).includes(garbage), "unbounded while maxToolErrorChars is 0");
+
+  // Turning the bound on protects the very next request on the existing branch.
+  cfg.runtime.maxToolErrorChars = 100;
+  assert.equal((await engine.runTurn({ sessionKey, principal, prompt: "Recap" })).text, "Done");
+  const historical = errorOutput(bodies[2]);
+  assert.ok(!historical.includes(garbage), "the historical error echo is bounded on the wire");
+  assert.match(historical, /Click missed/);
+  assert.match(historical, /data:image\/png;base64,/);
+
+  // A new failure under the bound keeps neither the echo nor its details copy in SQLite.
+  const fresh = await engine.runTurn({ sessionKey: "pi:error-details-bounded", principal, prompt: "Click it" });
+  assert.match(errorOutput(bodies[4]), /data:image\/png;base64,/);
+  assert.ok(!errorOutput(bodies[4]).includes(garbage));
+  const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+  try {
+    const rows = sql.prepare(`SELECT entry_json FROM pi_entries WHERE session_id = ?
+      AND json_extract(entry_json, '$.message.role') = 'toolResult'`).all(fresh.sessionId) as { entry_json: string }[];
+    assert.ok(rows.length >= 1);
+    for (const { entry_json } of rows) {
+      assert.ok(!entry_json.includes("Z".repeat(200)), "no error copy survives in content or details");
+      const { message } = JSON.parse(entry_json) as { message: { isError: boolean; details: { screenshotPath?: string; log?: string } } };
+      assert.equal(message.isError, true);
+      assert.equal(message.details.screenshotPath, "/tmp/recovery.png");
+      assert.ok((message.details.log?.length ?? 0) <= 100);
+    }
+    const payloads = sql.prepare("SELECT payload_json FROM events WHERE session_id = ?").all(fresh.sessionId) as { payload_json: string }[];
+    assert.ok(payloads.every(({ payload_json }) => !payload_json.includes("Z".repeat(200))));
+  } finally { sql.close(); }
+});
+
+test("codemode ranks nested screenshots by their last capture, so maxRetainedImages keeps the newest", { timeout: 15_000 }, async (t) => {
+  // Real PNGs (bytes after IEND keep them distinct): the sandbox's image() sniffs the type.
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5k0AAAAASUVORK5CYII=", "base64");
+  const frames = { A: Buffer.concat([png, Buffer.from("A")]).toString("base64"), B: Buffer.concat([png, Buffer.from("B")]).toString("base64") };
+  const scripts = {
+    // A is captured again after B: A is the newest screenshot.
+    recaptured: 'await tools.browser({ frame: "A" }); await tools.browser({ frame: "B" }); await tools.browser({ frame: "A" }); return "ok";',
+    // The script re-emits B, the newest capture; A must not jump ahead of it.
+    reemitted: `await tools.browser({ frame: "A" }); await tools.browser({ frame: "B" });
+      image(${JSON.stringify({ type: "image", data: frames.B, mimeType: "image/png" })}); return "ok";`,
+  };
+  for (const [name, code] of Object.entries(scripts)) await t.test(name, async (t) => {
+    const { cfg, engine, tools, start } = await fixture(t, "pi");
+    tools.register({ name: "browser", label: "Browser", description: "Capture a screenshot", parameters: { type: "object" },
+      async execute({ frame }) {
+        return { content: [{ type: "image", mimeType: "image/png", data: frames[frame as keyof typeof frames] }] };
+      } });
+    const wire: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+      wire.push(request);
+      return wire.length === 1 ? { name: "codemode", args: { code } } : "Done";
+    }));
+    cfg.runtime.codemode.mode = "only";
+    cfg.runtime.maxRetainedImages = 1;
+    cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
+    await start();
+    await engine.runTurn({ sessionKey: `pi:image-recency-${name}`, principal, prompt: "Capture" });
+    const sent = [...JSON.stringify(wire[1].input).matchAll(/data:image\/png;base64,([A-Za-z0-9+/=]+)/g)].map((match) => match[1]);
+    assert.deepEqual(sent, [name === "recaptured" ? frames.A : frames.B]);
   });
 });
 
@@ -3676,7 +4273,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       // Pi adds cwd metadata after the harness-authored prompt.
       const systemPrompt = system.map(({ content }) => content).join("\n\n").replace(/\n+<cwd>[\s\S]*?<\/cwd>$/, "");
       if (model === mainModel) {
-        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "report_progress",
+        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "read_file", "report_progress",
           "resolve_orchestrator", "sessions_spawn", "skills_read", "spawn_orchestrator", "subagents", "terminate_orchestrator", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
@@ -3714,7 +4311,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         assert.doesNotMatch(raw, /Please delegate the work/);
         assert.match(systemPrompt, /OODA Loop Orchestrator/);
         assert.ok(systemPrompt.includes("\n\n" + replyStyle));
-        assert.deepEqual(declared, ["codemode", "lookup", "sessions_spawn", "subagents"]);
+        assert.deepEqual(declared, ["codemode", "lookup", "report_progress", "sessions_spawn", "subagents"]);
         assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.write_file\(/);
         const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
         assert.ok(wait?.checkInSec);
@@ -3729,7 +4326,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       }
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, replyStyle, gptStyle].join("\n\n")));
-      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "report_progress", "sessions_spawn", "skills_read", "subagents", "write_file"]);
+      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "read_file", "report_progress", "sessions_spawn", "skills_read", "subagents",
+        "write_file"]);
       if (output) {
         assert.match(output, /worker script completed/);
         assert.ok(parentSessionId);

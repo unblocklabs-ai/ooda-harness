@@ -8,7 +8,7 @@ export type ToolAuthority = { principal: Principal; lane: TurnLane; policyName?:
 export type EffectiveToolPolicy = RunToolGrant;
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
-const hostReach = new Set(["process", "write_file", "edit_file"]);
+const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
 const toolName = /^[A-Za-z0-9_-]{1,64}$/;
 const namespace = /^[A-Za-z0-9_-]+__\*$/;
 const provenance = /^(plugin|mcp):([A-Za-z0-9_.-]+)$/;

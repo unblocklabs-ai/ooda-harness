@@ -161,6 +161,7 @@ export interface SubagentsConfig {
   defaultWaitCheckInSec: number; // 0 = no timer
   maxStatusHistory: number; // 0 = all
   historyDefaultLimit?: number; // 0 = all
+  listLimit?: number; // 0 = all
   statusPreviewChars: number; // 0 = full
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited
@@ -239,6 +240,9 @@ export interface OodaConfig {
     streamIdleTimeoutSec: number; // 0 = off
     streamStallMaxRetries: number; // Fresh-session retries after a stream idle stall; 0 = off
     streamStallRetryDelayMs: number; // Linear backoff base (delay * retry); 0 = immediate
+    streamDegeneracyMaxWhitespaceChars: number; // Consecutive streamed whitespace units before a stall retry; 0 = off
+    maxToolErrorChars: number; // Collapse longer tool errors / argument errors to a head+tail preview; 0 = unlimited
+    persistWakeContext: boolean; // Keep each turn's wake context in the native branch for a stable prompt-cache prefix
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely
@@ -262,6 +266,9 @@ export interface OodaConfig {
     killGraceMs: number;
     webSearchDefaultCount: number;
     webSearchMaxCount: number;
+    readFileMaxChars?: number; // 0 = unlimited
+    readFileMaxBytes?: number; // 0 = unlimited
+    readFileMaxImageBytes?: number; // 0 = unlimited
   };
   plugins: PluginConfig[];
   permissions: PermissionsConfig;

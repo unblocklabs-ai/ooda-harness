@@ -10,6 +10,9 @@
     "streamIdleTimeoutSec": 180,
     "streamStallMaxRetries": 2,
     "streamStallRetryDelayMs": 2000,
+    "streamDegeneracyMaxWhitespaceChars": 512,
+    "maxToolErrorChars": 4096,
+    "persistWakeContext": true,
     "maxRetainedImages": 2,
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
@@ -21,7 +24,7 @@
       "maxResultChars": 0,
       "spillRetentionSec": 86400,
       "models": false,
-      "directTools": ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"]
+      "directTools": ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"]
     }
   },
   "prompt": {

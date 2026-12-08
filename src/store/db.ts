@@ -1116,9 +1116,10 @@ export class StateDb {
   // --- Child Runs (Subagents) ---
   listDescendantSessionIds(sessionId: string) { return ledger.listDescendantSessionIds(this.db, sessionId); }
   upsertChildRun(run: ChildRunRecord) { return ledger.upsertChildRun(this.db, run); }
-  markChildReceiptsReturned(parentSessionId: string, runIds: readonly string[]) {
-    ledger.markChildReceiptsReturned(this.db, parentSessionId, runIds);
+  acknowledgeChildWaitReceipts(parentSessionId: string, runIds: readonly string[], source: Parameters<typeof ledger.acknowledgeChildWaitReceipts>[3]) {
+    return ledger.acknowledgeChildWaitReceipts(this.db, parentSessionId, runIds, source);
   }
+  listChildWaitTargets(parentSessionId: string) { return ledger.listChildWaitTargets(this.db, parentSessionId); }
   getChildRun(runId: string) { return ledger.getChildRun(this.db, runId); }
   getChildRunBySession(sessionId: string) { return ledger.getChildRunBySession(this.db, sessionId); }
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }

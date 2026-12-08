@@ -5,7 +5,7 @@ import path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { expandHome } from "../config.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
-import { fileTools, writeAtomic } from "./files.ts";
+import { createFileTools, writeAtomic } from "./files.ts";
 import { jsonResult, toolFailure as failure } from "./params.ts";
 import { deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
@@ -18,6 +18,7 @@ interface ManagedProcess {
   exitedAt: number | null;
   exitCode: number | null;
   output: string;
+  droppedChars: number;
   child: ChildProcess;
   closed: Promise<void>;
   killGraceMs: number;
@@ -124,6 +125,7 @@ export class ProcessManager {
           pid: { type: "integer" }, cwd: { type: "string" }, command: { type: "string" }, running: { type: "boolean" },
           exitCode: { type: ["integer", "null"] }, signal: { type: ["string", "null"] },
           timedOut: { type: "boolean" }, output: { type: "string" },
+          truncated: { type: "boolean" }, droppedChars: { type: "integer" },
           processes: { type: "array", items: { type: "object" } },
         },
       },
@@ -143,8 +145,11 @@ export class ProcessManager {
                 { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs });
               this.foreground.add(running);
               void running.then(() => this.foreground.delete(running), () => this.foreground.delete(running));
-              const { exitCode, signal, output } = await running;
-              const details = { exitCode, signal, timedOut: timer.timedOut(), output };
+              const { exitCode, signal, output, truncated, droppedChars } = await running;
+              const details = {
+                exitCode, signal, timedOut: timer.timedOut(), output, truncated,
+                ...(droppedChars > 0 && { droppedChars }),
+              };
               return jsonResult(details, { structuredContent: { action, ...details } });
             } finally {
               timer.clear();
@@ -162,6 +167,7 @@ export class ProcessManager {
             exitedAt: null,
             exitCode: null,
             output: "",
+            droppedChars: 0,
             child,
             closed,
             killGraceMs: cfg.tools.killGraceMs,
@@ -170,7 +176,10 @@ export class ProcessManager {
             rec.output += text;
             // Retention is measured in UTF-16 code units; zero keeps all output.
             const max = cfg.tools.processRetentionChars;
-            if (max > 0 && rec.output.length > max) rec.output = rec.output.slice(-max);
+            if (max > 0 && rec.output.length > max) {
+              rec.droppedChars += rec.output.length - max;
+              rec.output = rec.output.slice(-max);
+            }
           };
           child.stdout.setEncoding("utf8").on("data", appendOutput);
           child.stderr.setEncoding("utf8").on("data", appendOutput);
@@ -220,8 +229,14 @@ export class ProcessManager {
         if (action === "log") {
           const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
             ? params.tailChars : cfg.tools.processLogTailChars;
+          const tailDropped = tail > 0 && rec.output.length > tail ? rec.output.length - tail : 0;
           const snippet = tail ? rec.output.slice(-tail) : rec.output;
-          const details = { id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet };
+          const droppedChars = rec.droppedChars + tailDropped;
+          const truncated = droppedChars > 0;
+          const details = {
+            id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,
+            ...(droppedChars > 0 && { droppedChars }),
+          };
           return jsonResult(details, { structuredContent: { action, ...details, status: details.running ? "running" : "exited" }, pretty: true });
         }
         if (action === "write") {
@@ -467,5 +482,5 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
     },
   };
 
-  return [processes.tool(cfg), ...fileTools, webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
+  return [processes.tool(cfg), ...createFileTools(cfg.tools), webFetchTool, webSearchTool, skillsSearchTool, skillsReadTool];
 }

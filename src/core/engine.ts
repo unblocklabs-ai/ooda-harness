@@ -498,11 +498,15 @@ export class OodaEngine {
       const grant = scoped ? effective : undefined;
       // A legacy profile can narrow dispatch without opting into scoped ownership rules.
       const legacyToolCap = !scoped && allowedToolNames.length < laneToolNames.length ? allowedToolNames : undefined;
-      const codemodeOverride = mainTurn && cfg.subagents.enabled ? {
+      const extraDirect = [
+        ...(mainTurn && cfg.subagents.enabled ? orchestratorLifecycleTools : []),
+        ...(cfg.subagents.enabled && allowed.has("subagents") ? ["subagents"] : []),
+      ];
+      const codemodeOverride = extraDirect.length ? {
         ...input.codemodeOverride,
         directTools: [...new Set([
           ...(input.codemodeOverride?.directTools ?? cfg.runtime.codemode.directTools ?? []),
-          ...orchestratorLifecycleTools,
+          ...extraDirect,
         ])],
       } : input.codemodeOverride;
       stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
@@ -542,8 +546,10 @@ export class OodaEngine {
       const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
       const base = inherited ?? await buildSystemPrompt(cfg, bootstrapPrincipal, undefined, lane, signal, input.bootstrapFiles);
-      const delegate = !inherited && completionSink && allowedToolNames.includes("spawn_orchestrator")
-        && (internalWake === "child_completion" || (!internalWake && !principal.isBot && !ingress.visibility.isSynthetic));
+      // Invariant per main session, across user turns and internal wakes alike: toggling it would move
+      // every later byte of the system prompt and bust its cached prefix. Its own wording limits it to
+      // new user requests, and spawn_orchestrator separately refuses objective-less internal wakes.
+      const delegate = !inherited && completionSink && allowedToolNames.includes("spawn_orchestrator");
       const additions = [
         ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
         input.systemPromptAddition,

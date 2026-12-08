@@ -17,7 +17,6 @@ import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, findUnknownConfigKeys, getPackageVersion, loadConfig, loadEnvFileIfExists, redactConfig } from "../src/config.ts";
 import { loadAuthoritySnapshot } from "../src/control-bundle.ts";
-import { mainDelegation } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { inspectPlugin } from "../src/plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
@@ -223,7 +222,7 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
                 throw Error(JSON.stringify({background, inline}));
               }
               const waited = await host.executeTool('subagents', {action: 'wait', runId: inline.structuredContent.runId}, {runId: req.runId});
-              return reply(waited.details.child.resultText);
+              return reply(waited.details.completed[0].resultText);
             }
             if (req.lane === 'subagent' && req.prompt === 'Verify inline') return reply('Inline worker finished.');
             if (req.lane === 'subagent' && req.prompt.includes('Verify the standalone receipt')) {
@@ -671,7 +670,7 @@ test("codemode config merges partial JSON and environment overrides without drop
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
-  const directTools = ["sessions_spawn", "subagents", "report_progress", "write_file", "edit_file", "skills_read"];
+  const directTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"];
   assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
     defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 0, spillRetentionSec: 86_400, models: false, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
@@ -1854,7 +1853,7 @@ test("daemon boot recovers interrupted orchestrators once in their originating S
       assert.deepEqual(await recovered.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
       const prompts = details?.restartPrompts as Array<{ system: string; sessionId: string; prompt: string }>;
       assert.equal(prompts.length, 1);
-      assert.equal(prompts[0].system, system.replace(mainDelegation + "\n\n", ""));
+      assert.equal(prompts[0].system, system);
       assert.equal(prompts[0].sessionId, parent.sessionId);
       for (const part of [runId, "Restart probe", "verify", "One check left."]) assert.ok(prompts[0].prompt.includes(part), part);
       assert.deepEqual(details?.deliveries, [{
@@ -2413,6 +2412,7 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   assert.ok(address && typeof address !== "string");
   cfg.runtime.provider = "fixture-pi";
   cfg.runtime.foreignContext = { maxChars: 500, maxExcerptChars: 300, maxLabelChars: 9 };
+  cfg.runtime.persistWakeContext = false;
   cfg.runtime.providers["fixture-pi"] = {
     api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "test",
     models: [{ id: "fixture-pi", contextWindow: 32_000, maxTokens: 1024, input: ["text", "image"] }],

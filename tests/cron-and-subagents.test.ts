@@ -357,17 +357,21 @@ test("terminal child messaging reports owned outcomes and terminal progress desc
 
   const steer = (runId: string) => ({ action: "steer", runId, text: "Update" });
   const message = (runId: string) => ({ runId, message: "Update" });
-  for (const [name, params, status] of [
-    ["subagents", steer(worker), "completed"],
-    ["message_orchestrator", message(worker), "completed"],
-    ["message_orchestrator", message(orchestrator), "completed"],
-    ["subagents", steer(failed), "failed"],
+  for (const [name, params, status, expectedResult, expectedError] of [
+    ["subagents", steer(worker), "completed", "Verified", undefined],
+    ["message_orchestrator", message(orchestrator), "completed", "Verified", undefined],
+    ["subagents", steer(failed), "failed", undefined, "CAD unavailable"],
   ] as const) {
     const response = await f.call(name, params);
-    assert.equal(response.isError, true);
-    assert.match(response.content.find((item) => item.type === "text")?.text ?? "",
-      new RegExp(`Run ${params.runId} already ${status}; it cannot accept messages\\. Read its result or start a new run\\.`));
+    assert.equal(response.isError ?? false, false);
+    assert.equal(response.structuredContent?.alreadyTerminal, true);
+    assert.equal(response.structuredContent?.delivered, false);
+    assert.equal(response.structuredContent?.status, status);
+    assert.equal(response.structuredContent?.runId, params.runId);
+    if (expectedResult) assert.equal(response.structuredContent?.resultText, expectedResult);
+    if (expectedError) assert.equal(response.structuredContent?.error, expectedError);
   }
+  assert.equal((await f.call("message_orchestrator", message(worker))).isError, true);
   for (const [name, args, runId] of [["subagents", steer, worker], ["message_orchestrator", message, orchestrator]] as const) {
     for (const id of [runId, "missing"]) {
       const response = await f.registry.execute(name, args(id), { ...f.ctx, sessionId: "outsider" });
@@ -612,6 +616,8 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   const undelivered = await spawn("Delivery goes offline");
   await f.subagents.settleSession(f.parent.sessionId);
   assert.equal(f.db.getChildRun(undelivered)?.wakeDelivered, false);
+  assert.equal(f.db.getChildRun(undelivered)?.resolution, null);
+  assert.deepEqual((await f.call("subagents", { action: "wait" })).structuredContent?.completed, []);
   const failed = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
     isOrchestrator: true, task: "Fail work", wakeOnComplete: false }).runId;
   assert.equal((await f.subagents.wait(failed))?.status, "failed");
@@ -994,7 +1000,8 @@ test("wait modes ignore old terminal runs and implicit status bounds history", {
   assert.equal(summarized.find(({ runId }) => runId === recent)?.resultText, "A verified …");
   assert.equal(f.subagents.getStatus(f.parent.sessionId, recent)[0].resultText, longReply);
   const waited = await f.call("subagents", { action: "wait", timeoutMs: 0 });
-  assert.deepEqual((waited.structuredContent?.children as ChildRunInfo[]).map(({ runId }) => runId).sort(), [recent, active].sort());
+  assert.equal(waited.structuredContent?.children, undefined);
+  assert.deepEqual((waited.structuredContent?.stillRunning as ChildRunInfo[]).map(({ runId }) => runId), [active]);
   f.cfg.subagents.maxStatusHistory = 0;
   assert.equal(f.subagents.getStatus(f.parent.sessionId).length, 3);
   held.release();
@@ -1369,6 +1376,30 @@ test("a pre-ledger SQLite database opens read-only, then migrates in place witho
   finally { reopened.close(); }
 });
 
+test("explicit wait resolves v0.0.16 completions without an unread marker and returns one result", async (t) => {
+  const f = await fixture(t);
+  const ids = ["Marker absent", "Marker zero"].map((task) => f.subagents.spawn({ parentSessionId: f.parent.sessionId,
+    principal: f.ctx.principal, task, isOrchestrator: true, wakeOnComplete: false }).runId);
+  await f.subagents.settleSession(f.parent.sessionId);
+  const raw = new DatabaseSync(f.db.dbPath);
+  try {
+    raw.prepare("UPDATE child_runs SET telemetry_json = json_remove(telemetry_json, '$.waitReceiptPending') WHERE run_id = ?").run(ids[0]);
+    raw.prepare("UPDATE child_runs SET telemetry_json = json_set(telemetry_json, '$.waitReceiptPending', 0) WHERE run_id = ?").run(ids[1]);
+  } finally { raw.close(); }
+  assert.deepEqual((await f.call("subagents", { action: "wait" })).structuredContent?.completed, []);
+  for (const runId of ids) {
+    const waited = await f.call("subagents", { action: "wait", runId });
+    assert.deepEqual((waited.structuredContent?.completed as ChildRunInfo[]).map((child) => child.resultText), ["Agent output"]);
+    assert.equal(f.db.getChildRun(runId)?.resolution, "resolved");
+    assert.equal(f.db.getChildRun(runId)?.wakeDelivered, false);
+    assert.equal(waited.structuredContent?.child, undefined);
+    for (let i = 0; i < 2; i++) {
+      const status = await f.call("subagents", { action: "status", runId });
+      assert.equal((status.structuredContent?.child as ChildRunInfo).resultText, "Agent output");
+    }
+  }
+});
+
 test("legacy direct-message reminders check the stored peer against current policy", async (t) => {
   const delivered: string[] = [];
   const f = await fixture(t, async (_medium, { channelId }) => {
@@ -1644,8 +1675,9 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   assert.equal((await f.call("subagents", { action: "kill", runId: queuedId })).details?.killed, true);
   assert.equal((await f.call("subagents", { action: "kill", runId })).details?.killed, true);
   const all = await f.call("subagents", { action: "wait", runId: " " });
-  assert.ok(Array.isArray(all.details?.children));
-  assert.equal(all.details.children.length, 3);
+  assert.equal(all.details?.children, undefined);
+  assert.ok(Array.isArray(all.details?.completed));
+  assert.equal((all.details.completed as ChildRunInfo[]).length, 3);
   assert.equal(f.requests[0].signal?.aborted, true);
   assert.equal(f.requests.length, 2);
   assert.match(f.requests[1].prompt, /^next\b[\s\S]*Apply this before starting/);

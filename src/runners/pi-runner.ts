@@ -4,19 +4,22 @@ import {
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { startTimer } from "@unblocklabs/ooda-sdk";
-import type { MailboxSteer, OodaRunner, RunnerRecordedToolCall, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import type { MailboxSteer, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { configurePiCodemodeWorkers } from "../config.ts";
+import { configurePiCodemodeWorkers, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
-import { codemodeExtension, contentText, foreignToolContext, mapPiEntryToCanonicalEvents, piToolResultEvent, projectImages,
-  recoveredPiToolContext, terminalAssistantText, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
+import { codemodeExtension, collapseErrorDetails, collapseToolErrorContent, collapseToolErrors, contentText, foreignToolContext,
+  mapPiEntryToCanonicalEvents, piToolResultEvent, projectImages, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
 const WAKE_CONTEXT = "ooda-context";
@@ -24,16 +27,100 @@ const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
 const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
 
-// Only events that carry model output or settle the response count as progress. Proxies such as
-// codex-lb repeat `response.in_progress` as a keepalive while the upstream stream is hung; Pi
-// surfaces it only through `provider_stream_event`, so it must never re-arm the idle watchdog.
+const HEX = "0123456789abcdefABCDEF";
+const ESCAPED_HEX_WHITESPACE = new Set(["0020", "0009", "000a", "000d"]);
+
+/**
+ * Counts consecutive whitespace units in one streamed content block: raw ` `, `\t`, `\r`, `\n`,
+ * and their JSON escapes (`\t`, `\r`, `\n`, `\u0020`, `\u0009`, `\u000a`, `\u000d`), including
+ * escapes split across chunks. Each push is O(chunk.length); earlier output is never rescanned.
+ */
+export class WhitespaceRunTracker {
+  private run = 0;
+  private escape = ""; // Pending escape: "", "\\", or "\\u" plus up to three hex digits.
+  private readonly limit: number;
+
+  constructor(limit: number) { this.limit = limit; }
+
+  /** `meaningful`: the chunk completed a non-whitespace unit. `degenerate`: the run exceeded the limit. */
+  push(chunk: string): { meaningful: boolean; degenerate: boolean } {
+    let meaningful = false;
+    let degenerate = false;
+    const text = () => {
+      meaningful = true;
+      this.run = 0;
+    };
+    const space = () => {
+      if (this.limit > 0 && ++this.run > this.limit) degenerate = true;
+    };
+    for (let i = 0; i < chunk.length; i++) {
+      const char = chunk[i];
+      if (this.escape === "\\") {
+        this.escape = "";
+        if (char === "t" || char === "r" || char === "n") { space(); continue; }
+        if (char === "u") { this.escape = "\\u"; continue; }
+        text();
+        if (char === "\\") continue; // An escaped backslash.
+      } else if (this.escape) {
+        if (HEX.includes(char)) {
+          this.escape += char;
+          if (this.escape.length < 6) continue;
+          const hex = this.escape.slice(2).toLowerCase();
+          this.escape = "";
+          if (ESCAPED_HEX_WHITESPACE.has(hex)) space();
+          else text();
+          continue;
+        }
+        this.escape = "";
+        text();
+      }
+      if (char === " " || char === "\t" || char === "\r" || char === "\n") space();
+      else if (char === "\\") this.escape = "\\";
+      else text();
+    }
+    return { meaningful, degenerate };
+  }
+}
+
+export class StreamDegeneracyError extends Error {
+  readonly code = "STREAM_DEGENERATE_WHITESPACE";
+  readonly retryable = true;
+
+  constructor(maxWhitespaceChars: number) {
+    super(`Provider stream emitted more than ${maxWhitespaceChars} consecutive whitespace characters`);
+    this.name = "StreamDegeneracyError";
+  }
+}
+
+// Raw provider events re-arm the idle watchdog only for lifecycle transitions that settle part of
+// the response. Proxies such as codex-lb repeat `response.in_progress` as a keepalive while the
+// upstream stream is hung; Pi surfaces it only through `provider_stream_event`, so it never counts.
+// Nor does any `*_delta`: judged chunk by chunk, an escape split across chunks (`\u00` + `20`) reads
+// as text. Content progress comes from Pi's merged `message_update` stream, where one stateful
+// WhitespaceRunTracker per content block sees the whole escape.
 export function isProviderProgress(data: unknown): boolean {
   if (data === null || typeof data !== "object" || !("type" in data) || typeof data.type !== "string") return false;
-  if (!/^(?:response\.(?:created$|completed$|output_item\.|content_part\.|output_text\.|reasoning[_.]|function_call[_.]|refusal\.)|content_block_(?:start|delta|stop)$|message_(?:start|delta|stop)$)/.test(data.type)) return false;
-  if (!/(?:\.|_)delta$/.test(data.type)) return true;
-  const delta = "delta" in data ? data.delta : undefined;
-  return typeof delta === "string" ? delta.length > 0 : Boolean(delta && typeof delta === "object" &&
-    Object.entries(delta).some(([key, value]) => key !== "type" && value !== ""));
+  return /^(?:response\.(?:created|completed|output_item\.(?:added|done)|content_part\.(?:added|done))|content_block_(?:start|stop)|message_(?:start|stop))$/
+    .test(data.type);
+}
+
+/**
+ * Identifies who may see a persisted wake context: the audience and the tool grant it was
+ * retrieved under. A different principal, or a narrower grant, never replays it.
+ */
+export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[]): string {
+  const { medium, accountId, workspaceId, userId, chatType, trustTier } = principal;
+  const grant = allowedToolNames ? [...new Set(allowedToolNames)].sort() : null;
+  return createHash("sha256").update(JSON.stringify([medium, accountId ?? null, workspaceId ?? null, userId ?? null, chatType,
+    trustTier ?? null, grant])).digest("hex");
+}
+
+function isWakeContext(message: AgentMessage): boolean {
+  return message.role === "custom" && message.customType === WAKE_CONTEXT;
+}
+
+function wakePrincipalKey(details: unknown): unknown {
+  return details && typeof details === "object" && "principalKey" in details ? details.principalKey : undefined;
 }
 
 // A short, secret-free cause for retry status lines. Raw provider errors can carry
@@ -71,7 +158,7 @@ interface ActiveTurn {
   queuedSteers: Set<object>;
   authorizedSteers: { text: string; canDeliver: () => boolean }[];
   closing: boolean;
-  terminalCause?: { kind: "stall"; cause: StreamIdleError } | { kind: "abort" | "persistence" };
+  terminalCause?: { kind: "stall"; cause: StreamIdleError | StreamDegeneracyError } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
   forkPoint?: (toolCallId: string) => string | undefined;
 }
@@ -266,7 +353,8 @@ export class PiRunner implements OodaRunner {
         profileWorkers && profileWorkers > 0 ? (toolSignal) => this.reserveCodemodeSlot(
           req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
         ) : undefined,
-        (name) => this.tools.runAllows(req.runId, name) ? this.tools.source(name) : undefined);
+        (name) => this.tools.runAllows(req.runId, name) ? this.tools.source(name) : undefined,
+        (toolCallId) => originalToolImages.get(toolCallId)?.slice());
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -278,8 +366,18 @@ export class PiRunner implements OodaRunner {
         throw Object.assign(new Error(`Missing Pi native session: ${req.nativeHandleId}`), { code: "MISSING_NATIVE_HANDLE" });
       }
       // SQLite owns these bytes; Pi's current SDK owns the native entry format.
+      // A resumed private branch keeps its own persisted wake context, so the cached prompt prefix stays
+      // byte-identical. Shared audiences never persist it: one member's retrieval is not another's history.
+      // A context stamped for another principal or tool grant (or not stamped at all) is never replayed.
+      const sharedAudience = isSharedAudience(req.principal.chatType);
+      const principalKey = wakeContextPrincipalKey(req.principal, req.allowedToolNames);
+      const replayWakeContext = settings.persistWakeContext && !sharedAudience;
+      const keepWakeContext = resume && replayWakeContext;
       const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {
-        if (entry.type !== "custom_message" || (entry.customType !== WAKE_CONTEXT && entry.customType !== STALL_RETRY)) return entry;
+        if (entry.type !== "custom_message" || (entry.customType === WAKE_CONTEXT
+          ? keepWakeContext && wakePrincipalKey(entry.details) === principalKey : entry.customType !== STALL_RETRY)) {
+          return entry;
+        }
         // Keep graph and compaction anchors intact, without replaying old wake content or retry triggers.
         const { id, parentId, timestamp, customType } = entry;
         return { type: "custom", id, parentId, timestamp, customType };
@@ -331,6 +429,10 @@ export class PiRunner implements OodaRunner {
       const originalToolImages = new Map<string, ImageContent[]>();
       const images = req.images?.map((image) => ({ type: "image" as const, ...image }));
       let promptEntryId: string | undefined;
+      // Identifies the turn's own prompt in cloned context projections, even after a stall retry rebuilt them.
+      let promptAnchor: { timestamp: number; text: string } | undefined;
+      const persistWakeContext = !!context && !situated && replayWakeContext;
+      const maxToolErrorChars = settings.maxToolErrorChars;
       let assistantEntryId: string | undefined;
       // Bumped per session attempt, so a disposed session's late stream events cannot re-arm the
       // watchdog of the attempt that replaced it.
@@ -349,23 +451,62 @@ export class PiRunner implements OodaRunner {
         if (sessionHeader) pi.on("before_provider_headers", ({ headers }) => {
           if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = req.sessionId;
         });
-        pi.on("tool_result", ({ toolCallId, parentToolCallId, content }) => {
+        pi.on("tool_result", ({ toolCallId, parentToolCallId, content, structuredContent, isError, details }) => {
           const originals = content.filter((part) => part.type === "image");
-          if (!originals.length) return;
-          const owner = parentToolCallId ?? toolCallId;
-          const retained = originalToolImages.get(owner) ?? [];
-          for (const image of originals) if (!retained.some(({ data, mimeType }) => data === image.data && mimeType === image.mimeType)) {
-            retained.push(image);
+          if (originals.length) {
+            const owner = parentToolCallId ?? toolCallId;
+            // Last-occurrence order: a screenshot captured again (A, B, A) ranks as the newest.
+            const retained = (originalToolImages.get(owner) ?? []).filter(({ data, mimeType }) =>
+              !originals.some((image) => data === image.data && mimeType === image.mimeType));
+            for (const image of originals) if (!retained.some(({ data, mimeType }) => data === image.data && mimeType === image.mimeType)) {
+              retained.push(image);
+            }
+            originalToolImages.set(owner, retained);
           }
-          originalToolImages.set(owner, retained);
+          if (!isError) return;
+          // Never echo megabytes of a malformed call back to the model, nested or not, nor keep them in details.
+          const bounded = collapseToolErrorContent(content, maxToolErrorChars);
+          const boundedDetails = collapseErrorDetails(details, maxToolErrorChars);
+          if (bounded || boundedDetails !== undefined) return {
+            ...(bounded && { content: bounded, ...(structuredContent !== undefined && { structuredContent }) }),
+            ...(boundedDetails !== undefined && { details: boundedDetails }),
+          };
+        });
+        // Wake context is retrieval output for one turn's audience. Keep it out of compaction
+        // summaries, which would otherwise carry it to other principals and into forks.
+        pi.on("session_before_compact", ({ preparation }) => {
+          for (const messages of [preparation.messagesToSummarize, preparation.turnPrefixMessages]) {
+            for (let i = messages.length - 1; i >= 0; i--) if (isWakeContext(messages[i])) messages.splice(i, 1);
+          }
+        });
+        // Argument validation fails before tool_result hooks run, and argumentsError lives on the assistant
+        // message itself. Bound both before Pi persists the message or sends it to the model again.
+        if (maxToolErrorChars > 0) pi.on("message_end", ({ message }) => {
+          const bounded = collapseToolErrors(message, maxToolErrorChars);
+          if (bounded) return { message: bounded };
         });
         pi.on("context", ({ messages }) => {
           // This projection is used for the model call, not appended to the session.
           // Stall-retry triggers only start a run; the model continues from the committed branch.
-          const projected = projectImages(messages.filter((message) =>
-            message.role !== "custom" || message.customType !== STALL_RETRY), settings.maxRetainedImages);
+          // Error echoes already on the branch (e.g. from before maxToolErrorChars was set) are bounded too,
+          // and a persisted wake context is replayed only to the principal and tool grant it was stamped for.
+          const projected = projectImages(messages.flatMap((message) => {
+            if (message.role === "custom" && message.customType === STALL_RETRY) return [];
+            if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {
+              return [];
+            }
+            return [collapseToolErrors(message, maxToolErrorChars) ?? message];
+          }), settings.maxRetainedImages);
           if (!context) return { messages: projected };
-          const afterPrompt = projected.findLastIndex(({ role }) => role === "user") + 1;
+          // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
+          // (and with it every cached token after the prompt).
+          const anchor = promptAnchor;
+          let prompt = anchor ? projected.findIndex((message) => message.role === "user" && message.timestamp === anchor.timestamp &&
+            (typeof message.content === "string" ? message.content : contentText(message.content)) === anchor.text) : -1;
+          if (prompt < 0) prompt = projected.findLastIndex(({ role }) => role === "user");
+          const afterPrompt = prompt + 1;
+          const next = projected[afterPrompt];
+          if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: projected }; // Already persisted.
           return { messages: [...projected.slice(0, afterPrompt), {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
           }, ...projected.slice(afterPrompt)] };
@@ -389,6 +530,10 @@ export class PiRunner implements OodaRunner {
                 signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
               });
               if (output.isError && output.structuredContent === undefined) {
+                // A failed action may still return a recovery screenshot; the model needs to see it.
+                if (output.content.some((part) => part.type === "image")) {
+                  return { content: output.content, details: output.details ?? {}, isError: true };
+                }
                 throw new Error(contentText(output.content) || `Tool ${tool.name} failed`);
               }
               return {
@@ -460,7 +605,7 @@ export class PiRunner implements OodaRunner {
       const completedResultKeys = new Map<string, string>();
       const nativeResultKeys = new Map<string, string>();
       const nativeEntry = (entry: SessionEntry) => {
-        const clean = withoutNestedRecords(entry);
+        const clean = withBoundedToolErrors(withoutNestedRecords(entry), maxToolErrorChars);
         const originals = clean.type === "message" && clean.message.role === "toolResult"
           ? originalToolImages.get(clean.message.toolCallId) : clean.id === promptEntryId ? images : undefined;
         const restored = withOriginalImages(clean, originals);
@@ -495,7 +640,13 @@ export class PiRunner implements OodaRunner {
       const appendMessage = sessionManager.appendMessage.bind(sessionManager);
       sessionManager.appendMessage = (message) => {
         const id = appendMessage(message);
-        if (message.role === "user") promptEntryId ??= id;
+        if (message.role === "user" && promptEntryId === undefined) {
+          promptEntryId = id;
+          promptAnchor = { timestamp: message.timestamp,
+            text: typeof message.content === "string" ? message.content : contentText(message.content) };
+          // Persisted right after the prompt, the context keeps its position in later turns' cached prefix.
+          if (persistWakeContext) sessionManager.appendCustomMessageEntry(WAKE_CONTEXT, context, false, { principalKey });
+        }
         if (message.role === "assistant") assistantEntryId = id;
         if (message.role === "toolResult") {
           const key = completedResultKeys.get(message.toolCallId);
@@ -509,6 +660,7 @@ export class PiRunner implements OodaRunner {
       // Consecutive stall retries. Any cleanly completed model step resets it, so a long run
       // can recover from separate stalls far apart.
       let stallAttempt = 0;
+      const degeneracyLimit = settings.streamDegeneracyMaxWhitespaceChars;
       const attach = (modelSession: AgentSession): void => {
         const prepareRequest = modelSession.agent.prepareRequest;
         modelSession.agent.prepareRequest = (request, runSignal) => {
@@ -520,6 +672,15 @@ export class PiRunner implements OodaRunner {
         };
         let agentStarted = false;
         compacting = false;
+        // Whitespace runs per content block of the current assistant message. A new map per attempt
+        // (epoch), so a replaced session's partial output never counts toward the next one.
+        const whitespaceRuns = new Map<number, WhitespaceRunTracker>();
+        const latchDegenerate = (): void => {
+          if (turn.terminalCause || signal.aborted) return;
+          turn.terminalCause = { kind: "stall", cause: new StreamDegeneracyError(degeneracyLimit) };
+          idle?.stop();
+          stopSession(modelSession);
+        };
         idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
           if (turn.terminalCause || signal.aborted) return;
           turn.terminalCause = { kind: "stall", cause: err };
@@ -532,6 +693,7 @@ export class PiRunner implements OodaRunner {
               (event.type === "message_start" && event.message.role === "assistant")) {
             idle?.resetTools();
           }
+          if (event.type === "message_start" && event.message.role === "assistant") whitespaceRuns.clear();
           switch (event.type) {
             case "agent_start":
               agentStarted = true;
@@ -565,7 +727,19 @@ export class PiRunner implements OodaRunner {
               break;
             case "message_update": {
               const update = event.assistantMessageEvent;
-              if (!compacting && (!("delta" in update) || update.delta)) idle?.touch();
+              let progress = !("delta" in update) || !!update.delta;
+              // Pi's merged delta stream is the one authoritative source; provider_stream_event repeats it.
+              if (update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") {
+                let runs = whitespaceRuns.get(update.contentIndex);
+                if (!runs) whitespaceRuns.set(update.contentIndex, runs = new WhitespaceRunTracker(degeneracyLimit));
+                const fed = runs.push(update.delta);
+                if (fed.degenerate) {
+                  latchDegenerate();
+                  break;
+                }
+                progress = fed.meaningful; // Whitespace alone never proves the stream is alive.
+              }
+              if (!compacting && progress) idle?.touch();
               break;
             }
             default:
@@ -575,8 +749,10 @@ export class PiRunner implements OodaRunner {
             case "turn_end": {
               completedResultKeys.clear();
               if (turn.terminalCause || signal.aborted) break;
-              if (event.message.role === "assistant" && event.message.stopReason !== "aborted" &&
-                  event.message.stopReason !== "error") stallAttempt = 0;
+              // Only a cleanly completed step resets the budget. A `length` stop or a malformed tool call is
+              // how a degenerate stream ends when it slips past the guard; it is not progress.
+              if (event.message.role === "assistant" && !["aborted", "error", "length"].includes(event.message.stopReason) &&
+                  !event.message.content.some((part) => part.type === "toolCall" && part.argumentsError)) stallAttempt = 0;
               for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
                 if (!canDeliver()) continue;
                 const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
@@ -637,12 +813,17 @@ export class PiRunner implements OodaRunner {
               const started = toolStarts.get(event.toolCallId);
               const durationMs = started ? Date.now() - started.time : 0;
               const parentToolCallId = event.parentToolCallId;
-              const summary = parentToolCallId === undefined ? contentText(event.result.content) : undefined;
+              const resultContent = event.isError && collapseToolErrorContent(event.result.content ?? [], maxToolErrorChars) ||
+                event.result.content;
+              const resultDetails = event.isError ? collapseErrorDetails(event.result.details, maxToolErrorChars) : undefined;
+              const summary = parentToolCallId === undefined ? contentText(resultContent ?? []) : undefined;
               // Pi appends results to native history in request order after a parallel batch.
               // Publish each completed result to the canonical branch as soon as it is available.
               if (parentToolCallId === undefined && assistantEntryId && persistence.state.kind === "uncommitted") {
                 const key = `pi:${req.runId}:${assistantEntryId}:result:${event.toolCallId}`;
-                const { content = [], details, usage } = event.result;
+                const { usage } = event.result;
+                const details = resultDetails === undefined ? event.result.details : resultDetails;
+                const content = resultContent ?? [];
                 const message = { role: "toolResult" as const, toolName: event.toolName, toolCallId: event.toolCallId,
                   timestamp: Date.now(), isError: event.isError, durationMs, content, usage, details,
                 };
@@ -690,12 +871,13 @@ export class PiRunner implements OodaRunner {
       };
       attach(session);
       const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
+      let retryCause = "stalled";
       for (;;) {
         try {
           if (promptEntryId === undefined) await session.prompt(prompt, { images, expandPromptTemplates: false });
           // Continue from the committed branch. The trigger is audit-only; the context hook strips it.
           else await session.sendCustomMessage({ customType: STALL_RETRY, display: false,
-            content: "The model provider stream stalled; its incomplete response was discarded. Continue from the last completed step." },
+            content: `The model provider stream ${retryCause}; its incomplete response was discarded. Continue from the last completed step.` },
           { triggerTurn: true });
         } catch (err) {
           // Preserve the watchdog error even if Pi throws during cancellation.
@@ -705,14 +887,16 @@ export class PiRunner implements OodaRunner {
         }
         throwIfPersistenceFailed();
         if (turn.terminalCause?.kind !== "stall" || signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
+        const degenerate = turn.terminalCause.cause instanceof StreamDegeneracyError;
         await aborting;
         throwIfPersistenceFailed();
         if (signal.aborted || !omitStalledAttempt()) break;
         flushJournal(false); // Durably record the omission before the stalled transport is closed.
         throwIfPersistenceFailed();
         const attempt = ++stallAttempt;
-        req.onEvent?.({ type: "status", text: `Model provider stalled (${settings.streamIdleTimeoutSec}s) — reconnecting (retry ${
-          attempt}/${settings.streamStallMaxRetries})...` });
+        retryCause = degenerate ? "emitted degenerate whitespace" : "stalled";
+        req.onEvent?.({ type: "status", text: `Model provider ${degenerate ? "emitted degenerate whitespace"
+          : `stalled (${settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
         const stalled = session;
         session = turn.session = undefined;
         unsubscribe?.();
@@ -746,7 +930,7 @@ export class PiRunner implements OodaRunner {
       const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted || stall) {
-        const turnEntries = entries.slice(beforePrompt).map(withoutNestedRecords);
+        const turnEntries = entries.slice(beforePrompt).map((entry) => withBoundedToolErrors(withoutNestedRecords(entry), maxToolErrorChars));
         const representedRecovery = turnEntries.some((entry) => entry.type === "custom_message" && entry.customType === RECOVERED_TOOLS);
         const commitContext = req.commitContext && { ...req.commitContext, representedEventIds: !appendHistory ? []
           : [...missedHistory, ...(representedRecovery ? recoveredTools : [])].map(({ eventId }) => eventId) };

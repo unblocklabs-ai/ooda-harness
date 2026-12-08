@@ -911,12 +911,12 @@ test("process run returns exit and output in one call and reports timeouts", { t
     return direct;
   };
   assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), {
-    exitCode: 7, signal: null, timedOut: false, output: path.basename(dir),
+    exitCode: 7, signal: null, timedOut: false, output: path.basename(dir), truncated: false,
   });
   cfg.tools.processRunTimeoutSec = 0.5;
   cfg.tools.killGraceMs = 25;
   assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), {
-    exitCode: null, signal: "SIGKILL", timedOut: true, output: "started",
+    exitCode: null, signal: "SIGKILL", timedOut: true, output: "started", truncated: false,
   });
 });
 

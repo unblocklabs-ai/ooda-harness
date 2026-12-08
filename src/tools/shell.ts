@@ -37,7 +37,9 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
 ) {
   signal.throwIfAborted();
   return new Promise<{
-    stdout: string; stderr: string; output: string; exitCode: number | null; signal: NodeJS.Signals | null;
+    stdout: string; stderr: string; output: string;
+    truncated: boolean; droppedChars: number;
+    exitCode: number | null; signal: NodeJS.Signals | null;
   }>((resolve, reject) => {
     const child = spawn("bash", ["-lc", command], {
       cwd, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
@@ -45,14 +47,22 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     let stdout = "";
     let stderr = "";
     let output = "";
+    let droppedChars = 0;
     const retain = (text: string) => maxOutputChars > 0 ? text.slice(-maxOutputChars) : text;
+    const appendCombined = (chunk: string) => {
+      output += chunk;
+      if (maxOutputChars > 0 && output.length > maxOutputChars) {
+        droppedChars += output.length - maxOutputChars;
+        output = output.slice(-maxOutputChars);
+      }
+    };
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       stdout = retain(stdout + chunk);
-      output = retain(output + chunk);
+      appendCombined(chunk);
     });
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = retain(stderr + chunk);
-      output = retain(output + chunk);
+      appendCombined(chunk);
     });
     let termination: Promise<void> | undefined;
     const abort = () => { void (termination ??= terminateProcessGroup(child, killGraceMs)).catch(reject); };
@@ -62,7 +72,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
       signal.removeEventListener("abort", abort);
       // Clean up descendants that redirected their pipes and outlived the shell.
       void (termination ??= terminateProcessGroup(child, killGraceMs, true)).then(
-        () => resolve({ stdout, stderr, output, exitCode, signal: childSignal }), reject,
+        () => resolve({ stdout, stderr, output, truncated: droppedChars > 0, droppedChars, exitCode, signal: childSignal }), reject,
       );
     });
   });
