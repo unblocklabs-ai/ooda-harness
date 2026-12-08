@@ -113,6 +113,8 @@ export function defaultConfig(): OodaConfig {
       maxRetainedImages: 2,
       timeoutSec: 0,
       streamIdleTimeoutSec: 180,
+      streamStallMaxRetries: 2,
+      streamStallRetryDelayMs: 2000,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
       codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
@@ -394,6 +396,7 @@ const reloadableSchemas = {
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
     timeoutSec: seconds, streamIdleTimeoutSec: seconds,
+    streamStallMaxRetries: nonnegativeInt, streamStallRetryDelayMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
     shutdownTimeoutMs: nonnegativeInt,
     foreignContext: Type.Object({
       maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
@@ -532,6 +535,8 @@ function applyEnv(config: OodaConfig): void {
   const overlay = {
     runtime: {
       streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
+      streamStallMaxRetries: numberEnv(env.OODA_STREAM_STALL_MAX_RETRIES),
+      streamStallRetryDelayMs: numberEnv(env.OODA_STREAM_STALL_RETRY_DELAY_MS),
       maxRetainedImages: numberEnv(env.OODA_MAX_RETAINED_IMAGES),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
       foreignContext: {

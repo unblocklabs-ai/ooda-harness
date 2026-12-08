@@ -737,6 +737,27 @@ test("config helpers preserve env precedence, report typos in known sections, an
   assert.deepEqual(redactConfig(raw.plugins[0].config), raw.plugins[0].config);
 });
 
+test("stream stall retry config has defaults, env overrides, and rejects invalid values", (t) => {
+  const keys = ["OODA_STREAM_STALL_MAX_RETRIES", "OODA_STREAM_STALL_RETRY_DELAY_MS"] as const;
+  for (const key of keys) {
+    const value = process.env[key];
+    t.after(() => { if (value === undefined) delete process.env[key]; else process.env[key] = value; });
+    delete process.env[key];
+  }
+  const read = (authored = "{}") => loadConfig(undefined, { authored }).config.runtime;
+  assert.deepEqual([read().streamStallMaxRetries, read().streamStallRetryDelayMs], [2, 2000]);
+  const authored = JSON.stringify({ runtime: { streamStallMaxRetries: 5, streamStallRetryDelayMs: 0 } });
+  assert.deepEqual([read(authored).streamStallMaxRetries, read(authored).streamStallRetryDelayMs], [5, 0]);
+  process.env.OODA_STREAM_STALL_MAX_RETRIES = "0";
+  process.env.OODA_STREAM_STALL_RETRY_DELAY_MS = "750";
+  assert.deepEqual([read(authored).streamStallMaxRetries, read(authored).streamStallRetryDelayMs], [0, 750]);
+  for (const [key, value] of [[keys[0], "-1"], [keys[0], "1.5"], [keys[1], "-5"], [keys[1], "soon"]] as const) {
+    process.env[key] = value;
+    assert.throws(() => read(), /Invalid ooda config section: runtime/, `${key}=${value}`);
+    delete process.env[key];
+  }
+});
+
 test("config display hides nested credentials, URL userinfo and CLI secrets", () => {
   const redact = "[REDACTED]";
   assert.deepEqual(redactConfig({

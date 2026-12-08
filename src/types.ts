@@ -237,6 +237,8 @@ export interface OodaConfig {
     maxRetainedImages: number; // 0 = unlimited
     timeoutSec: number; // 0 = unlimited
     streamIdleTimeoutSec: number; // 0 = off
+    streamStallMaxRetries: number; // Fresh-session retries after a stream idle stall; 0 = off
+    streamStallRetryDelayMs: number; // Linear backoff base (delay * retry); 0 = immediate
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely

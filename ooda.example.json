@@ -8,6 +8,8 @@
     "responder": null,
     "contextStrategy": "append",
     "streamIdleTimeoutSec": 180,
+    "streamStallMaxRetries": 2,
+    "streamStallRetryDelayMs": 2000,
     "maxRetainedImages": 2,
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },

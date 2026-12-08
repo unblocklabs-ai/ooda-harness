@@ -4,6 +4,7 @@ import {
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
+import { startTimer } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, RunnerRecordedToolCall, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { join } from "node:path";
@@ -20,15 +21,46 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
+const STALL_RETRY = "ooda-stall-retry";
 const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs.";
 
-function isProviderProgress(data: unknown): boolean {
+// Only events that carry model output or settle the response count as progress. Proxies such as
+// codex-lb repeat `response.in_progress` as a keepalive while the upstream stream is hung; Pi
+// surfaces it only through `provider_stream_event`, so it must never re-arm the idle watchdog.
+export function isProviderProgress(data: unknown): boolean {
   if (data === null || typeof data !== "object" || !("type" in data) || typeof data.type !== "string") return false;
-  if (!/^(?:response\.(?:created$|in_progress$|completed$|output_item\.|content_part\.|output_text\.|reasoning[_.]|function_call[_.]|refusal\.)|content_block_(?:start|delta|stop)$|message_(?:start|delta|stop)$)/.test(data.type)) return false;
+  if (!/^(?:response\.(?:created$|completed$|output_item\.|content_part\.|output_text\.|reasoning[_.]|function_call[_.]|refusal\.)|content_block_(?:start|delta|stop)$|message_(?:start|delta|stop)$)/.test(data.type)) return false;
   if (!/(?:\.|_)delta$/.test(data.type)) return true;
   const delta = "delta" in data ? data.delta : undefined;
   return typeof delta === "string" ? delta.length > 0 : Boolean(delta && typeof delta === "object" &&
     Object.entries(delta).some(([key, value]) => key !== "type" && value !== ""));
+}
+
+// A short, secret-free cause for retry status lines. Raw provider errors can carry
+// request IDs, URLs, or echoed headers, so only well-known classes are surfaced.
+function retryReason(message: string): string {
+  if (/overload/i.test(message)) return " (provider overloaded)";
+  if (/rate.?limit|\b429\b|too many requests/i.test(message)) return " (rate limited)";
+  if (/timed? ?out|timeout/i.test(message)) return " (request timed out)";
+  const status = /(?:^|\b(?:http|status|code|error)\b[^\d]{0,4})(5\d\d)\b/i.exec(message)?.[1] ?? /\b(50[0234]|52\d)\b/.exec(message)?.[1];
+  if (status) return ` (server error ${status})`;
+  if (/network|socket|ECONN|fetch failed|terminated/i.test(message)) return " (connection error)";
+  return "";
+}
+
+/** Resolves after `ms`, or as soon as `signal` aborts. Never leaves a timer behind. */
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    let cancel: (() => void) | undefined;
+    const done = () => {
+      cancel?.();
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    signal.addEventListener("abort", done, { once: true });
+    cancel = startTimer(Math.min(ms, Number.MAX_SAFE_INTEGER), done);
+  });
 }
 
 interface ActiveTurn {
@@ -44,6 +76,7 @@ interface ActiveTurn {
   forkPoint?: (toolCallId: string) => string | undefined;
 }
 
+type SteerMessage = Parameters<AgentSession["agent"]["steer"]>[0];
 type Persistence = { kind: "uncommitted" } | { kind: "committed" } | { kind: "failed"; cause: unknown };
 
 export class PiRunner implements OodaRunner {
@@ -170,6 +203,10 @@ export class PiRunner implements OodaRunner {
     let unsubscribe: (() => void) | undefined;
     let aborting: Promise<void> | undefined;
     const persistence: { state: Persistence } = { state: { kind: "uncommitted" } };
+    // Callbacks change this state across awaits, so check it through a call TS cannot narrow.
+    const throwIfPersistenceFailed = (): void => {
+      if (persistence.state.kind === "failed") throw persistence.state.cause;
+    };
     const failPersistence = (cause: unknown): void => {
       persistence.state = { kind: "failed", cause };
       turn.terminalCause = { kind: "persistence" };
@@ -179,6 +216,15 @@ export class PiRunner implements OodaRunner {
     const stopSession = (current: AgentSession): void => {
       current.clearQueue();
       aborting ??= current.abort().catch(() => undefined);
+    };
+    const closeSession = async (current: AgentSession): Promise<void> => {
+      try {
+        current.clearQueue();
+        await aborting;
+        await current.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } finally {
+        current.dispose();
+      }
     };
     const abort = (): void => {
       if (this.active.get(req.sessionId) !== turn || !signal.aborted || !session) return;
@@ -233,8 +279,8 @@ export class PiRunner implements OodaRunner {
       }
       // SQLite owns these bytes; Pi's current SDK owns the native entry format.
       const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {
-        if (entry.type !== "custom_message" || entry.customType !== WAKE_CONTEXT) return entry;
-        // Keep graph and compaction anchors intact, without replaying old wake content.
+        if (entry.type !== "custom_message" || (entry.customType !== WAKE_CONTEXT && entry.customType !== STALL_RETRY)) return entry;
+        // Keep graph and compaction anchors intact, without replaying old wake content or retry triggers.
         const { id, parentId, timestamp, customType } = entry;
         return { type: "custom", id, parentId, timestamp, customType };
       }) : undefined;
@@ -284,14 +330,21 @@ export class PiRunner implements OodaRunner {
       const toolStarts = new Map<string, { time: number; args: Record<string, unknown>; parentToolCallId?: string }>();
       const originalToolImages = new Map<string, ImageContent[]>();
       const images = req.images?.map((image) => ({ type: "image" as const, ...image }));
+      let promptEntryId: string | undefined;
+      let assistantEntryId: string | undefined;
+      // Bumped per session attempt, so a disposed session's late stream events cannot re-arm the
+      // watchdog of the attempt that replaced it.
+      let epoch = 0;
       const turnExtension: ExtensionFactory = (pi) => {
+        const own = epoch;
         if (settings.streamIdleTimeoutSec > 0) pi.on("provider_stream_event", ({ data }) => {
-          if (!compacting && isProviderProgress(data)) idle?.touch();
+          if (own === epoch && !compacting && isProviderProgress(data)) idle?.touch();
         });
         pi.on("before_agent_start", (event) => {
           // Keep the harness prompt as the shared prefix even when a fork uses a different codemode profile.
           event.systemPromptOptions.customPrompt = codemodeFactory ? req.systemPrompt + "\n\n" + codemodePrompt : req.systemPrompt;
-          if (recoveredContext) return { message: { customType: RECOVERED_TOOLS, content: recoveredContext, display: false } };
+          // A stall retry resumes after the prompt, which already carries the recovered tools.
+          if (recoveredContext && promptEntryId === undefined) return { message: { customType: RECOVERED_TOOLS, content: recoveredContext, display: false } };
         });
         if (sessionHeader) pi.on("before_provider_headers", ({ headers }) => {
           if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = req.sessionId;
@@ -308,9 +361,11 @@ export class PiRunner implements OodaRunner {
         });
         pi.on("context", ({ messages }) => {
           // This projection is used for the model call, not appended to the session.
-          const projected = projectImages(messages, settings.maxRetainedImages);
+          // Stall-retry triggers only start a run; the model continues from the committed branch.
+          const projected = projectImages(messages.filter((message) =>
+            message.role !== "custom" || message.customType !== STALL_RETRY), settings.maxRetainedImages);
           if (!context) return { messages: projected };
-          const afterPrompt = messages.findLastIndex(({ role }) => role === "user") + 1;
+          const afterPrompt = projected.findLastIndex(({ role }) => role === "user") + 1;
           return { messages: [...projected.slice(0, afterPrompt), {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
           }, ...projected.slice(afterPrompt)] };
@@ -345,25 +400,33 @@ export class PiRunner implements OodaRunner {
           });
         }
       };
-      const resourceLoader = new DefaultResourceLoader({
-        cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noSkills: true,
-        disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
-        extensionFactories: codemodeFactory ? [turnExtension, codemodeFactory] : [turnExtension],
-      });
-      await resourceLoader.reload();
-      if (signal.aborted) return result("");
-      ({ session } = await createAgentSession({
-        cwd: workspace, agentDir, modelRuntime: runtime, model, settingsManager, sessionManager, resourceLoader,
-        noTools: "builtin",
-        thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
-        sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
-      }));
-      if (codemodeFactory) {
-        configurePiCodemodeWorkers(settings.codemode.maxWorkers);
-        // Keep script tools active; prepareLoadout hides all but the configured direct declarations.
-        session.setActiveToolsByName([...availableTools.map(({ name }) => name), "codemode"]);
-      }
-      if (situated) session.setAutoCompactionEnabled(false);
+      // Each attempt gets its own loader and session. A stalled session is disposed, and the
+      // next one resumes from the same SessionManager branch (see the stall loop below).
+      const openSession = async (): Promise<AgentSession | undefined> => {
+        epoch++;
+        const resourceLoader = new DefaultResourceLoader({
+          cwd: workspace, agentDir, settingsManager, noExtensions: true, noContextFiles: true, noSkills: true,
+          disabledBuiltinExtensions: ["mcp", "codemode", "tool_search"],
+          extensionFactories: codemodeFactory ? [turnExtension, codemodeFactory] : [turnExtension],
+        });
+        await resourceLoader.reload();
+        if (signal.aborted) return;
+        const { session: created } = await createAgentSession({
+          cwd: workspace, agentDir, modelRuntime: runtime, model, settingsManager, sessionManager, resourceLoader,
+          noTools: "builtin",
+          thinkingLevel: req.thinkingLevel ?? settings.thinkingLevel,
+          sessionStartEvent: { type: "session_start", reason: sessionManager.getEntries().length ? "resume" : "startup" },
+        });
+        if (codemodeFactory) {
+          configurePiCodemodeWorkers(settings.codemode.maxWorkers);
+          // Keep script tools active; prepareLoadout hides all but the configured direct declarations.
+          created.setActiveToolsByName([...availableTools.map(({ name }) => name), "codemode"]);
+        }
+        if (situated) created.setAutoCompactionEnabled(false);
+        return created;
+      };
+      session = await openSession();
+      if (!session) return result("");
       turn.session = session;
       if (signal.aborted) return result("");
       signal.addEventListener("abort", abort, { once: true });
@@ -372,11 +435,8 @@ export class PiRunner implements OodaRunner {
       let terminalText = "";
       let providerError: string | undefined;
       let providerAborted = false;
-      const modelSession = session;
       const header = sessionManager.getHeader();
       let journaledThrough = persistedCount;
-      let promptEntryId: string | undefined;
-      let assistantEntryId: string | undefined;
       if (!situated) turn.forkPoint = (toolCallId) => {
         if (signal.aborted || persistence.state.kind === "failed" ||
             this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) return;
@@ -413,7 +473,7 @@ export class PiRunner implements OodaRunner {
           return true;
         } catch (cause) {
           failPersistence(cause);
-          modelSession.agent.abort();
+          session?.agent.abort();
           return false;
         }
       };
@@ -445,166 +505,240 @@ export class PiRunner implements OodaRunner {
         if (message.role === "toolResult") originalToolImages.delete(message.toolCallId);
         return id;
       };
-      const prepareRequest = modelSession.agent.prepareRequest;
-      modelSession.agent.prepareRequest = (request, runSignal) => {
-        flushJournal(false); // A subsequent request means a previously held reply was intermediate.
-        if (persistence.state.kind === "failed") throw persistence.state.cause;
-        runSignal?.throwIfAborted();
-        mailboxRevision = req.parentMailbox?.revision();
-        return prepareRequest?.(request, runSignal);
-      };
-      let agentStarted = false;
-      idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
-        if (turn.terminalCause || signal.aborted) return;
-        turn.terminalCause = { kind: "stall", cause: err };
-        stopSession(modelSession);
-      });
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
-      unsubscribe = session.subscribe((event) => {
-        // Compaction can start before the next turn_start. These model phases
-        // cannot overlap top-level tools, even if Pi missed an end notification.
-        if (event.type === "turn_start" || event.type === "compaction_start" ||
-            (event.type === "message_start" && event.message.role === "assistant")) {
-          idle?.resetTools();
-        }
-        switch (event.type) {
-          case "agent_start":
-            agentStarted = true;
-            // Prompt auth/input preflight can outlive an abort, before Pi has
-            // a run controller. Forward the latched abort to the new run.
-            if (turn.terminalCause || signal.aborted) modelSession.agent.abort();
-            else idle?.touch();
-            break;
-          case "compaction_start":
-            compacting = true;
-            if (turn.terminalCause || signal.aborted) modelSession.abortCompaction();
-            else idle?.compaction();
-            break;
-          case "compaction_end":
-            compacting = false;
-            if (agentStarted) idle?.touch();
-            // Pre-prompt compaction can finish before image/input prep.
-            else idle?.pause();
-            break;
-          case "summarization_retry_scheduled":
-            if (compacting) idle?.compaction(event.delayMs);
-            break;
-          case "summarization_retry_attempt_start":
-            if (compacting) idle?.compaction();
-            break;
-          case "tool_execution_start":
-            if (event.parentToolCallId === undefined) idle?.toolStarted(event.toolCallId);
-            break;
-          case "tool_execution_end":
-            if (event.parentToolCallId === undefined) idle?.toolEnded(event.toolCallId);
-            break;
-          case "message_update": {
-            const update = event.assistantMessageEvent;
-            if (!compacting && (!("delta" in update) || update.delta)) idle?.touch();
-            break;
+      // Consecutive stall retries. Any cleanly completed model step resets it, so a long run
+      // can recover from separate stalls far apart.
+      let stallAttempt = 0;
+      const attach = (modelSession: AgentSession): void => {
+        const prepareRequest = modelSession.agent.prepareRequest;
+        modelSession.agent.prepareRequest = (request, runSignal) => {
+          flushJournal(false); // A subsequent request means a previously held reply was intermediate.
+          if (persistence.state.kind === "failed") throw persistence.state.cause;
+          runSignal?.throwIfAborted();
+          mailboxRevision = req.parentMailbox?.revision();
+          return prepareRequest?.(request, runSignal);
+        };
+        let agentStarted = false;
+        compacting = false;
+        idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
+          if (turn.terminalCause || signal.aborted) return;
+          turn.terminalCause = { kind: "stall", cause: err };
+          stopSession(modelSession);
+        });
+        unsubscribe = modelSession.subscribe((event) => {
+          // Compaction can start before the next turn_start. These model phases
+          // cannot overlap top-level tools, even if Pi missed an end notification.
+          if (event.type === "turn_start" || event.type === "compaction_start" ||
+              (event.type === "message_start" && event.message.role === "assistant")) {
+            idle?.resetTools();
           }
-          default:
-            if (agentStarted && !compacting) idle?.touch(event.type === "auto_retry_start" ? event.delayMs : 0);
-        }
-        switch (event.type) {
-          case "turn_end": {
-            completedResultKeys.clear();
-            if (turn.terminalCause || signal.aborted) break;
-            for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
-              if (!canDeliver()) continue;
-              const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
-              turn.queuedSteers.add(message);
-              modelSession.agent.steer(message);
+          switch (event.type) {
+            case "agent_start":
+              agentStarted = true;
+              // Prompt auth/input preflight can outlive an abort, before Pi has
+              // a run controller. Forward the latched abort to the new run.
+              if (turn.terminalCause || signal.aborted) modelSession.agent.abort();
+              else idle?.touch();
+              break;
+            case "compaction_start":
+              compacting = true;
+              if (turn.terminalCause || signal.aborted) modelSession.abortCompaction();
+              else idle?.compaction();
+              break;
+            case "compaction_end":
+              compacting = false;
+              if (agentStarted) idle?.touch();
+              // Pre-prompt compaction can finish before image/input prep.
+              else idle?.pause();
+              break;
+            case "summarization_retry_scheduled":
+              if (compacting) idle?.compaction(event.delayMs);
+              break;
+            case "summarization_retry_attempt_start":
+              if (compacting) idle?.compaction();
+              break;
+            case "tool_execution_start":
+              if (event.parentToolCallId === undefined) idle?.toolStarted(event.toolCallId);
+              break;
+            case "tool_execution_end":
+              if (event.parentToolCallId === undefined) idle?.toolEnded(event.toolCallId);
+              break;
+            case "message_update": {
+              const update = event.assistantMessageEvent;
+              if (!compacting && (!("delta" in update) || update.delta)) idle?.touch();
+              break;
             }
-            // Direct waits get first claim; otherwise project the remaining inbox in order.
-            const mailbox = turn.mailbox;
-            if (!mailbox || mailboxDelivery) break;
-            const pending = mailbox.peek();
-            if (pending.length) {
-              const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
-                timestamp: Date.now() };
-              mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
-              modelSession.agent.steer(message);
-            }
-            break;
+            default:
+              if (agentStarted && !compacting) idle?.touch(event.type === "auto_retry_start" ? event.delayMs : 0);
           }
-          case "message_start":
-            turn.queuedSteers.delete(event.message);
-            if (mailboxDelivery?.message === event.message) {
-              mailboxDelivery.acknowledge();
-              mailboxDelivery = undefined;
-            }
-            break;
-          case "message_update": {
-            const delta = event.assistantMessageEvent;
-            if (delta.type === "text_delta") req.onEvent?.({ type: "delta", text: delta.delta });
-            if (delta.type === "thinking_delta") req.onEvent?.({ type: "thinking", text: delta.delta });
-            break;
-          }
-          case "message_end": {
-            const message = event.message;
-            if (message.role !== "assistant") break;
-            providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
-            providerAborted = message.stopReason === "aborted";
-            terminalText = terminalAssistantText(message);
-            usage.inputTokens += message.usage.input;
-            usage.outputTokens += message.usage.output;
-            usage.cacheReadTokens += message.usage.cacheRead;
-            usage.cacheWriteTokens += message.usage.cacheWrite;
-            break;
-          }
-          case "tool_execution_start":
-            toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args, parentToolCallId: event.parentToolCallId });
-            req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args,
-              ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId, nested: true }),
-            });
-            break;
-          case "tool_execution_end": {
-            const started = toolStarts.get(event.toolCallId);
-            const durationMs = started ? Date.now() - started.time : 0;
-            const parentToolCallId = event.parentToolCallId;
-            const summary = parentToolCallId === undefined ? contentText(event.result.content) : undefined;
-            // Pi appends results to native history in request order after a parallel batch.
-            // Publish each completed result to the canonical branch as soon as it is available.
-            if (parentToolCallId === undefined && assistantEntryId && persistence.state.kind === "uncommitted") {
-              const key = `pi:${req.runId}:${assistantEntryId}:result:${event.toolCallId}`;
-              const { content = [], details, usage } = event.result;
-              const message = { role: "toolResult" as const, toolName: event.toolName, toolCallId: event.toolCallId,
-                timestamp: Date.now(), isError: event.isError, durationMs, content, usage, details,
-              };
-              // Keep the completed bytes even if the process dies before Pi assigns a native
-              // ID. This detached result can never become the resumable leaf.
-              const entry = withOriginalImages(
-                withoutNestedRecords({ type: "message", id: key, parentId: assistantEntryId,
-                  timestamp: new Date(message.timestamp).toISOString(), message }),
-                originalToolImages.get(event.toolCallId),
-              );
-              if (journal({ header, entries: [entry], events: [piToolResultEvent(entry.message, req, key)] })) {
-                completedResultKeys.set(event.toolCallId, key);
+          switch (event.type) {
+            case "turn_end": {
+              completedResultKeys.clear();
+              if (turn.terminalCause || signal.aborted) break;
+              if (event.message.role === "assistant" && event.message.stopReason !== "aborted" &&
+                  event.message.stopReason !== "error") stallAttempt = 0;
+              for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
+                if (!canDeliver()) continue;
+                const message = { role: "user" as const, content: [{ type: "text" as const, text }], timestamp: Date.now() };
+                turn.queuedSteers.add(message);
+                modelSession.agent.steer(message);
               }
+              // Direct waits get first claim; otherwise project the remaining inbox in order.
+              const mailbox = turn.mailbox;
+              if (!mailbox || mailboxDelivery) break;
+              const pending = mailbox.peek();
+              if (pending.length) {
+                const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
+                  timestamp: Date.now() };
+                mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
+                modelSession.agent.steer(message);
+              }
+              break;
             }
-            if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
-              args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
-            req.onEvent?.({
-              type: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError,
-              durationMs, summary,
-              ...(parentToolCallId !== undefined && { parentToolCallId, nested: true }),
-            });
-            toolStarts.delete(event.toolCallId);
-            break;
+            case "auto_retry_start":
+              req.onEvent?.({ type: "status", text: `Waiting on model provider${retryReason(event.errorMessage)} — retrying in ${
+                Math.max(1, Math.round(event.delayMs / 1000))}s (attempt ${event.attempt}/${event.maxAttempts})...` });
+              break;
+            case "auto_retry_end":
+              if (event.success) req.onEvent?.({ type: "status", text: "Model provider recovered — resuming..." });
+              break;
+            case "message_start":
+              turn.queuedSteers.delete(event.message);
+              if (mailboxDelivery?.message === event.message) {
+                mailboxDelivery.acknowledge();
+                mailboxDelivery = undefined;
+              }
+              break;
+            case "message_update": {
+              const delta = event.assistantMessageEvent;
+              if (delta.type === "text_delta") req.onEvent?.({ type: "delta", text: delta.delta });
+              if (delta.type === "thinking_delta") req.onEvent?.({ type: "thinking", text: delta.delta });
+              break;
+            }
+            case "message_end": {
+              const message = event.message;
+              if (message.role !== "assistant") break;
+              providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
+              providerAborted = message.stopReason === "aborted";
+              terminalText = terminalAssistantText(message);
+              usage.inputTokens += message.usage.input;
+              usage.outputTokens += message.usage.output;
+              usage.cacheReadTokens += message.usage.cacheRead;
+              usage.cacheWriteTokens += message.usage.cacheWrite;
+              break;
+            }
+            case "tool_execution_start":
+              toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args, parentToolCallId: event.parentToolCallId });
+              req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args,
+                ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId, nested: true }),
+              });
+              break;
+            case "tool_execution_end": {
+              const started = toolStarts.get(event.toolCallId);
+              const durationMs = started ? Date.now() - started.time : 0;
+              const parentToolCallId = event.parentToolCallId;
+              const summary = parentToolCallId === undefined ? contentText(event.result.content) : undefined;
+              // Pi appends results to native history in request order after a parallel batch.
+              // Publish each completed result to the canonical branch as soon as it is available.
+              if (parentToolCallId === undefined && assistantEntryId && persistence.state.kind === "uncommitted") {
+                const key = `pi:${req.runId}:${assistantEntryId}:result:${event.toolCallId}`;
+                const { content = [], details, usage } = event.result;
+                const message = { role: "toolResult" as const, toolName: event.toolName, toolCallId: event.toolCallId,
+                  timestamp: Date.now(), isError: event.isError, durationMs, content, usage, details,
+                };
+                // Keep the completed bytes even if the process dies before Pi assigns a native
+                // ID. This detached result can never become the resumable leaf.
+                const entry = withOriginalImages(
+                  withoutNestedRecords({ type: "message", id: key, parentId: assistantEntryId,
+                    timestamp: new Date(message.timestamp).toISOString(), message }),
+                  originalToolImages.get(event.toolCallId),
+                );
+                if (journal({ header, entries: [entry], events: [piToolResultEvent(entry.message, req, key)] })) {
+                  completedResultKeys.set(event.toolCallId, key);
+                }
+              }
+              if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
+                args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
+              req.onEvent?.({
+                type: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError,
+                durationMs, summary,
+                ...(parentToolCallId !== undefined && { parentToolCallId, nested: true }),
+              });
+              toolStarts.delete(event.toolCallId);
+              break;
+            }
+          }
+        });
+      };
+      // Hide the stalled attempt's partial reply from model projection, the way Pi's own
+      // auto-retry does: raw history keeps it, but the next request ends at the last
+      // completed tool result (or the prompt). Returns false when the turn cannot resume.
+      const omitStalledAttempt = (): boolean => {
+        // Nothing reached the model yet (e.g. a hung pre-prompt compaction): send the prompt again.
+        if (promptEntryId === undefined) return true;
+        const turnEntryIds = new Set(sessionManager.getEntries().slice(beforePrompt).map(({ id }) => id));
+        const projected = sessionManager.buildSessionProjection().entries;
+        for (let i = projected.length - 1; i >= 0; i--) {
+          const { sourceEntry, messages } = projected[i];
+          const message = messages.at(-1);
+          if (!message || (message.role === "custom" && message.customType === STALL_RETRY)) continue;
+          if (message.role !== "assistant") return true;
+          if ((message.stopReason !== "aborted" && message.stopReason !== "error") || !turnEntryIds.has(sourceEntry.id)) return false;
+          sessionManager.appendContextEdit(sourceEntry.id, null);
+        }
+        return false;
+      };
+      attach(session);
+      const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
+      for (;;) {
+        try {
+          if (promptEntryId === undefined) await session.prompt(prompt, { images, expandPromptTemplates: false });
+          // Continue from the committed branch. The trigger is audit-only; the context hook strips it.
+          else await session.sendCustomMessage({ customType: STALL_RETRY, display: false,
+            content: "The model provider stream stalled; its incomplete response was discarded. Continue from the last completed step." },
+          { triggerTurn: true });
+        } catch (err) {
+          // Preserve the watchdog error even if Pi throws during cancellation.
+          if (turn.terminalCause?.kind !== "stall") throw err;
+        } finally {
+          idle?.stop();
+        }
+        throwIfPersistenceFailed();
+        if (turn.terminalCause?.kind !== "stall" || signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
+        await aborting;
+        throwIfPersistenceFailed();
+        if (signal.aborted || !omitStalledAttempt()) break;
+        flushJournal(false); // Durably record the omission before the stalled transport is closed.
+        throwIfPersistenceFailed();
+        const attempt = ++stallAttempt;
+        req.onEvent?.({ type: "status", text: `Model provider stalled (${settings.streamIdleTimeoutSec}s) — reconnecting (retry ${
+          attempt}/${settings.streamStallMaxRetries})...` });
+        const stalled = session;
+        session = turn.session = undefined;
+        unsubscribe?.();
+        unsubscribe = undefined;
+        await closeSession(stalled);
+        aborting = undefined;
+        const delayMs = settings.streamStallRetryDelayMs * attempt;
+        if (delayMs > 0) await abortableDelay(delayMs, signal);
+        if (!signal.aborted) {
+          session = await openSession();
+          if (session) {
+            attach(session);
+            turn.session = session;
+            // Steering the stalled session never reached the model; hand it to the new one.
+            for (const message of turn.queuedSteers) session.agent.steer(message as SteerMessage);
+            if (mailboxDelivery) session.agent.steer(mailboxDelivery.message as SteerMessage);
+            turn.terminalCause = undefined;
           }
         }
-      });
-      const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
-      try {
-        await session.prompt(prompt, { images, expandPromptTemplates: false });
-      } catch (err) {
-        // Preserve the watchdog error even if Pi throws during cancellation.
-        if (turn.terminalCause?.kind !== "stall") throw err;
-      } finally {
-        idle?.stop();
+        // The abort listener ignored any abort while the stall was latched.
+        if (signal.aborted || !session) {
+          turn.terminalCause = { kind: "abort" };
+          break;
+        }
       }
-      if (persistence.state.kind === "failed") throw persistence.state.cause;
+      throwIfPersistenceFailed();
       const stall = turn.terminalCause?.kind === "stall" ? turn.terminalCause.cause : undefined;
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
@@ -645,15 +779,9 @@ export class PiRunner implements OodaRunner {
       signal.removeEventListener("abort", abort);
       unsubscribe?.();
       try {
-        session?.clearQueue();
-        await aborting;
-        await session?.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        if (session) await closeSession(session);
       } finally {
-        try {
-          session?.dispose();
-        } finally {
-          await runtime.settleCredentialWrites();
-        }
+        await runtime.settleCredentialWrites();
       }
     }
   }

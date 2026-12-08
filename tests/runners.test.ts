@@ -17,6 +17,7 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, gptStyle, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
+import { isProviderProgress } from "../src/runners/pi-runner.ts";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
@@ -1753,7 +1754,7 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
         } else if (response.stream) await response.stream(res, emitDelta);
         else emitDelta(response.text);
       }
-      if (res.destroyed) return;
+      if (res.destroyed || res.writableEnded) return; // A custom stream may end or fail the response itself.
       for (const [output_index, item] of output.entries()) emit("response.output_item.done", { output_index, item });
       emit(truncated ? "response.incomplete" : "response.completed", { response: { id: `response_${id}`,
         status: truncated ? "incomplete" : "completed", ...(truncated && { incomplete_details: { reason: "max_output_tokens" } }), output,
@@ -2888,6 +2889,7 @@ test("Pi rejects silent and keepalive-only streams, even during a late abort", {
     assert.ok(previous);
     assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId);
     cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    cfg.runtime.streamStallMaxRetries = 0; // Fresh-session stall retries are covered separately.
     let steering: Promise<boolean> | undefined;
     if (scenario === "late abort") {
       const abort = AgentSession.prototype.abort;
@@ -3009,6 +3011,7 @@ test("Pi's stream idle watchdog recovers from missing tool end events", { timeou
   for (const scenario of ["nested", "assistant restart", "turn restart"] as const) await t.test(scenario, async (t) => {
     const { cfg, engine, calls, start } = await fixture(t, "pi");
     cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    cfg.runtime.streamStallMaxRetries = 0;
     cfg.runtime.codemode.mode = scenario === "nested" ? "on" : "off";
     let request = 0;
     configurePiFixture(cfg, await piFixtureEndpoint(t, () => {
@@ -3082,6 +3085,270 @@ test("steady Pi SSE deltas keep a slow stream alive", { timeout: 10_000 }, async
   const turn = await engine.runTurn({ sessionKey: "pi:idle-deltas", principal, prompt: "Stream a slow reply" });
   assert.equal(turn.text, parts.join(""));
   assert.ok(turn.nativeHandleId);
+});
+
+function statusTexts(events: TurnEvent[]): string[] {
+  return events.flatMap((event) => event.type === "status" ? [event.text] : []);
+}
+
+// Every Pi session that starts a model run must be disposed by the time the turn settles.
+function trackPiSessions(t: TestContext) {
+  const { prompt, sendCustomMessage, dispose } = AgentSession.prototype;
+  const opened = new Set<AgentSession>();
+  const disposed = new Set<AgentSession>();
+  t.mock.method(AgentSession.prototype, "prompt", function (this: AgentSession, ...args: Parameters<typeof prompt>) {
+    opened.add(this);
+    return prompt.apply(this, args);
+  });
+  t.mock.method(AgentSession.prototype, "sendCustomMessage", function (this: AgentSession, ...args: Parameters<typeof sendCustomMessage>) {
+    opened.add(this);
+    return sendCustomMessage.apply(this, args);
+  });
+  t.mock.method(AgentSession.prototype, "dispose", function (this: AgentSession) {
+    disposed.add(this);
+    return dispose.call(this);
+  });
+  return () => ({ opened: opened.size, disposed: disposed.size, leaked: [...opened].filter((s) => !disposed.has(s)).length });
+}
+
+// Raw history keeps each stalled partial reply for audit, while a Pi context edit omits it from projection.
+function assertStalledRepliesOmitted(db: { loadPiSession(sessionId: string): { entries: unknown[] } | null | undefined }, sessionId: string,
+  expected: number) {
+  const entries = (db.loadPiSession(sessionId)?.entries ?? []) as Array<{ id: string; type: string; targetId?: string;
+    replacement?: unknown; message?: { role: string; stopReason?: string } }>;
+  const stalled = entries.filter(({ type, message }) => type === "message" && message?.role === "assistant" && message.stopReason === "aborted");
+  assert.equal(stalled.length, expected);
+  for (const { id } of stalled) {
+    assert.ok(entries.some((entry) => entry.type === "context_edit" && entry.targetId === id && entry.replacement === null),
+      `stalled reply ${id} is omitted from model context`);
+  }
+}
+
+function userTexts(body: PiFixtureRequest, text: string) {
+  return body.input.filter(({ role, content }) => role === "user" && JSON.stringify(content).includes(text)).length;
+}
+
+test("Pi treats response.in_progress as a keepalive, not stream progress", () => {
+  assert.equal(isProviderProgress({ type: "response.in_progress", response: { id: "resp_1", status: "in_progress" } }), false);
+  assert.equal(isProviderProgress({ type: "response.queued" }), false);
+  for (const type of ["response.created", "response.completed", "response.output_item.added", "response.content_part.added"]) {
+    assert.equal(isProviderProgress({ type }), true, type);
+  }
+  assert.equal(isProviderProgress({ type: "response.output_text.delta", delta: "x" }), true);
+  assert.equal(isProviderProgress({ type: "response.output_text.delta", delta: "" }), false);
+  assert.equal(isProviderProgress({ type: "response.reasoning_summary_text.delta", delta: "x" }), true);
+  assert.equal(isProviderProgress({ type: "response.function_call_arguments.delta", delta: "{" }), true);
+  assert.equal(isProviderProgress({ type: "content_block_delta", delta: { type: "text_delta", text: "x" } }), true);
+  assert.equal(isProviderProgress({ type: "ping" }), false);
+});
+
+test("Pi's stream idle watchdog fires through repeated response.in_progress keepalives", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  let keepalives = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({
+    text: "never finishes",
+    async stream(res, emitDelta) {
+      res.write(`event: response.reasoning_summary_text.delta\ndata: ${JSON.stringify({
+        type: "response.reasoning_summary_text.delta", output_index: 0, delta: "thinking" })}\n\n`);
+      emitDelta("partial");
+      // Like codex-lb while the upstream Responses stream hangs: a synthetic in_progress every tick, forever.
+      while (!res.destroyed) {
+        res.write(`event: response.in_progress\ndata: ${JSON.stringify({
+          type: "response.in_progress", response: { id: "resp_hung", status: "in_progress" } })}\n\n`);
+        keepalives++;
+        await delay(20);
+      }
+    },
+  })));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 0 });
+  await start();
+  const started = performance.now();
+  const deadline = new AbortController();
+  t.after(() => deadline.abort());
+  await assert.rejects(Promise.race([
+    engine.runTurn({ sessionKey: "pi:in-progress", principal, prompt: "Hang politely" }),
+    delay(idleTimeoutSec * 8000, undefined, { signal: deadline.signal })
+      .then(() => assert.fail("response.in_progress keepalives kept resetting the stream idle watchdog")),
+  ]), (error) => error instanceof StreamIdleError && error.message === `Provider stream stalled for ${idleTimeoutSec}s`);
+  deadline.abort();
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < idleTimeoutSec * 4000, `watchdog took ${elapsed}ms`);
+  assert.ok(keepalives >= idleTimeoutSec * 1000 / 20 / 2, `only ${keepalives} keepalives were sent`);
+});
+
+test("Pi retries a stalled first model call on a fresh session without duplicating the prompt", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  const bodies: PiFixtureRequest[] = [];
+  let stalledClosed: Promise<boolean> | undefined;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    if (bodies.length > 1) return bodies.length === 2 ? "recovered" : "follow-up reply";
+    return { text: "unused", async stream(res, emitDelta) {
+      stalledClosed = new Promise((resolve) => res.once("close", () => resolve(!res.writableEnded)));
+      emitDelta("partial stalled draft");
+      await stallFixtureStream(res, "silent", idleTimeoutSec * 20_000);
+    } };
+  }));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 2, streamStallRetryDelayMs: 50 });
+  const sessions = trackPiSessions(t);
+  await start();
+  const events: TurnEvent[] = [];
+  const sessionKey = "pi:stall-first-call";
+  const result = await engine.runTurn({ sessionKey, principal, prompt: "Answer once", onEvent: (event) => events.push(event) });
+  assert.equal(result.text, "recovered");
+  assert.ok(result.nativeHandleId);
+  assert.equal(await stalledClosed, true, "the stalled transport is closed");
+  assert.deepEqual(statusTexts(events), [`Model provider stalled (${idleTimeoutSec}s) — reconnecting (retry 1/2)...`]);
+  assert.equal(bodies.length, 2);
+  assert.equal(userTexts(bodies[1], "Answer once"), 1);
+  assert.doesNotMatch(JSON.stringify(bodies[1].input), /partial stalled draft|stream stalled/);
+  assert.equal(bodies[1].input.at(-1)?.role, "user");
+  assert.deepEqual(sessions(), { opened: 2, disposed: 2, leaked: 0 });
+  assertStalledRepliesOmitted(db, result.sessionId, 1);
+  assert.match(JSON.stringify(db.loadPiSession(result.sessionId)), /partial stalled draft/, "raw audit history keeps the partial reply");
+
+  // The omission and the hidden retry trigger stay out of the resumed native session.
+  assert.equal((await engine.runTurn({ sessionKey, principal, prompt: "Follow up" })).text, "follow-up reply");
+  assert.equal(userTexts(bodies[2], "Answer once"), 1);
+  assert.equal(userTexts(bodies[2], "Follow up"), 1);
+  assert.match(JSON.stringify(bodies[2].input), /recovered/);
+  assert.doesNotMatch(JSON.stringify(bodies[2].input), /partial stalled draft|stream stalled/);
+});
+
+test("Pi resumes stalls after completed tools without re-running them, resetting the retry budget on progress",
+  { timeout: 10_000 }, async (t) => {
+    const { cfg, db, engine, calls, transcripts, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    const bodies: PiFixtureRequest[] = [];
+    const stall: PiFixtureReply = { text: "unused", async stream(res, emitDelta) {
+      emitDelta("half-written answer");
+      await stallFixtureStream(res, "silent", idleTimeoutSec * 20_000);
+    } };
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      return [{ name: "lookup", args: { key: "one" } }, stall, { name: "lookup", args: { key: "two" } }, stall][bodies.length - 1] ?? "finished";
+    }));
+    // One retry per stall: the second stall only recovers if the first step's progress reset the budget.
+    Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 1, streamStallRetryDelayMs: 0 });
+    const sessions = trackPiSessions(t);
+    await start();
+    const events: TurnEvent[] = [];
+    const result = await engine.runTurn({ sessionKey: "pi:stall-mid-turn", principal, prompt: "Look up two values",
+      onEvent: (event) => events.push(event) });
+    assert.equal(result.text, "finished");
+    assert.equal(bodies.length, 5);
+    assert.equal(calls.length, 2, "completed tools are not executed again");
+    assert.deepEqual(result.toolCalls?.map(({ args, resultText }) => [args.key, resultText]), [["one", "test-user:one"], ["two", "test-user:two"]]);
+    assert.equal(events.filter(({ type }) => type === "tool_start").length, 2);
+    assert.deepEqual(statusTexts(events), Array(2).fill(`Model provider stalled (${idleTimeoutSec}s) — reconnecting (retry 1/1)...`));
+    // Each retry sends exactly the request that stalled: it continues from the last tool result.
+    assert.deepEqual(bodies[2].input, bodies[1].input);
+    assert.deepEqual(bodies[4].input, bodies[3].input);
+    assert.equal(bodies[2].input.at(-1)?.type, "function_call_output");
+    assert.equal(bodies[4].input.filter(({ type }) => type === "function_call_output").length, 2);
+    assert.equal(userTexts(bodies[4], "Look up two values"), 1);
+    assert.doesNotMatch(JSON.stringify(bodies[4].input), /half-written answer|stream stalled/);
+    assert.deepEqual(sessions(), { opened: 3, disposed: 3, leaked: 0 });
+    assertStalledRepliesOmitted(db, result.sessionId, 2);
+    const branch = transcripts.readActiveBranch(result.sessionId)?.events ?? [];
+    assert.equal(branch.filter(({ kind }) => kind === "tool_result").length, 2);
+    assert.equal(branch.filter(({ kind }) => kind === "user").length, 1);
+  });
+
+test("Pi keeps wake context aligned after stall retries without splitting tool call pairs", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const bodies: PiFixtureRequest[] = [];
+  const stall: PiFixtureReply = { text: "unused", async stream(res, emitDelta) {
+    emitDelta("partial");
+    await stallFixtureStream(res, "silent", idleTimeoutSec * 20_000);
+  } };
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return [{ name: "lookup", args: { key: "ctx" } }, stall][bodies.length - 1] ?? "done";
+  }));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec, streamStallMaxRetries: 1, streamStallRetryDelayMs: 0 });
+  engine.registerWakeContributor({ id: "ctx-test", contribute: async () => ({ contextBlocks: ["WAKE_CONTEXT_MARKER"] }) });
+  await start();
+  const result = await engine.runTurn({ sessionKey: "pi:stall-wake-ctx", principal, prompt: "Check wake ctx" });
+  assert.equal(result.text, "done");
+  assert.equal(bodies.length, 3);
+  // After the stall retry, the wake context must stay right after the user prompt, never between function_call and function_call_output.
+  const input = bodies[2].input;
+  const wakeIdx = input.findIndex((item) => JSON.stringify(item).includes("WAKE_CONTEXT_MARKER"));
+  const callIdx = input.findIndex((item) => item.type === "function_call");
+  const outIdx = input.findIndex((item) => item.type === "function_call_output");
+  assert.ok(wakeIdx > 0 && wakeIdx < callIdx && callIdx + 1 === outIdx, `unexpected message order: wake=${wakeIdx}, call=${callIdx}, out=${outIdx}`);
+});
+
+test("Pi fails cleanly after exhausting stall retries, and a caller abort cancels the retry delay", { timeout: 15_000 }, async (t) => {
+  for (const scenario of ["exhausted", "disabled", "abort during delay"] as const) await t.test(scenario, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    let requests = 0;
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => {
+      requests++;
+      return { text: "unused", async stream(res, emitDelta) {
+        emitDelta("draft");
+        await stallFixtureStream(res, "silent", idleTimeoutSec * 20_000);
+      } };
+    }));
+    const retryDelayMs = scenario === "abort during delay" ? 5_000 : 10;
+    Object.assign(cfg.runtime, { streamIdleTimeoutSec: idleTimeoutSec,
+      streamStallMaxRetries: scenario === "disabled" ? 0 : 2, streamStallRetryDelayMs: retryDelayMs });
+    const sessions = trackPiSessions(t);
+    await start();
+    const user = new AbortController();
+    const events: TurnEvent[] = [];
+    const sessionKey = `pi:stall-${scenario}`;
+    const run = engine.runTurn({ sessionKey, principal, prompt: "Keep trying", signal: user.signal, onEvent(event) {
+      events.push(event);
+      if (event.type === "status" && scenario === "abort during delay") setTimeout(() => user.abort(), 30);
+    } });
+    const started = performance.now();
+    if (scenario === "abort during delay") {
+      const result = await run;
+      assert.equal(result.aborted, true);
+      assert.ok(performance.now() - started < retryDelayMs / 2, "the retry delay is cancelled");
+      assert.equal(requests, 1);
+      assert.equal(statusTexts(events).length, 1);
+    } else {
+      await assert.rejects(run, (error) => error instanceof StreamIdleError && error.message === `Provider stream stalled for ${idleTimeoutSec}s`);
+      const retries = scenario === "disabled" ? 0 : 2;
+      assert.equal(requests, retries + 1);
+      assert.deepEqual(statusTexts(events), Array.from({ length: retries }, (_, i) =>
+        `Model provider stalled (${idleTimeoutSec}s) — reconnecting (retry ${i + 1}/2)...`));
+    }
+    const { sessionId } = db.getSessionByKey(sessionKey)!;
+    assert.equal(engine.activeTurnSignal(sessionId), undefined);
+    assert.equal(db.getBackendHandle(sessionId, "pi"), null);
+    assert.deepEqual(sessions(), { opened: requests, disposed: requests, leaked: 0 });
+  });
+});
+
+test("Pi reports its built-in provider retries as visible status events", { timeout: 10_000 }, async (t) => {
+  const inMemory = SettingsManager.inMemory;
+  t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
+    inMemory({ ...settings, retry: { enabled: true, maxRetries: 2, baseDelayMs: 10 } }));
+  const { cfg, engine, start } = await fixture(t, "pi");
+  let requests = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests > 1 ? "after retry" : {
+    text: "unused",
+    async stream(res) {
+      res.end(`event: response.failed\ndata: ${JSON.stringify({ type: "response.failed", response: { id: "resp_failed", status: "failed",
+        error: { code: "server_is_overloaded", message: "Overloaded. request_id=req_SECRET123 key=sk-test-SECRET" } } })}\n\n`);
+    },
+  }));
+  await start();
+  const events: TurnEvent[] = [];
+  const result = await engine.runTurn({ sessionKey: "pi:auto-retry", principal, prompt: "Retry me", onEvent: (event) => events.push(event) });
+  assert.equal(result.text, "after retry");
+  assert.equal(requests, 2);
+  const statuses = statusTexts(events);
+  assert.deepEqual(statuses, [
+    "Waiting on model provider (provider overloaded) — retrying in 1s (attempt 1/2)...",
+    "Model provider recovered — resuming...",
+  ]);
+  assert.doesNotMatch(statuses.join("\n"), /SECRET|req_|sk-/);
 });
 
 test("Pi codemode script deadlines include profile admission", { timeout: 12_000 }, async (t) => {

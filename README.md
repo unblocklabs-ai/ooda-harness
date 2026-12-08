@@ -76,7 +76,13 @@ that database before starting `0.0.3` and migrating it.
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
 - `runtime.streamIdleTimeoutSec` bounds Pi stream inactivity (default `180`;
-  `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`.
+  `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`. Provider
+  keepalives such as `response.in_progress` do not count as stream progress.
+  After a stall, Pi drops the partial reply and continues on a fresh session from
+  the last completed tool result, up to `runtime.streamStallMaxRetries` times in a
+  row (default `2`; `0` disables it). Retry `n` waits
+  `runtime.streamStallRetryDelayMs * n` (default `2000`; `0` retries immediately).
+  Override with `OODA_STREAM_STALL_MAX_RETRIES` and `OODA_STREAM_STALL_RETRY_DELAY_MS`.
 - `runtime.maxRetainedImages` keeps the newest two images in Pi model requests by default
   (`0` removes the limit; consecutive duplicate screenshots are still projected once).
   Original images stay in SQLite. Override with `OODA_MAX_RETAINED_IMAGES`.

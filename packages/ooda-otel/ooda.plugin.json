@@ -1,7 +1,7 @@
 {
   "id": "ooda-otel",
   "name": "OODA OpenTelemetry",
-  "version": "0.0.15",
+  "version": "0.0.16",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }
