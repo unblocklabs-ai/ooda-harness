@@ -1,0 +1,39 @@
+{
+  "name": "@unblocklabs/ooda-macos",
+  "version": "0.0.13",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./dist/index.js",
+    "./ooda.plugin.json": "./ooda.plugin.json"
+  },
+  "files": [
+    "dist",
+    "ooda.plugin.json"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test tests/*.test.ts"
+  },
+  "dependencies": {
+    "@unblocklabs/ooda-sdk": "0.0.13"
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unblocklabs-ai/ooda-harness.git",
+    "directory": "packages/ooda-macos"
+  },
+  "homepage": "https://github.com/unblocklabs-ai/ooda-harness#readme",
+  "bugs": {
+    "url": "https://github.com/unblocklabs-ai/ooda-harness/issues"
+  }
+}

@@ -1,5 +1,6 @@
 import path from "node:path";
 import { getPackageVersion } from "../../config.ts";
+import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "../authored.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
@@ -54,7 +55,8 @@ export async function doctor(args: string[], { configPath }: CommandContext): Pr
   const { values } = parseArgs({ args, options: { preflight: { type: "boolean" }, permissions: { type: "boolean" } } });
   if (values.permissions && values.preflight) throw usage("Use either --preflight or --permissions");
   if (values.permissions) {
-    printJson(loadConfig(configPath).config.permissions);
+    const { config } = loadConfig(configPath);
+    printJson((config.controlBundle ? loadAuthoritySnapshot(config, configPath).config : config).permissions);
     return EXIT.OK;
   }
   authoredObject(configPath, readAuthored(configPath));

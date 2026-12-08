@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
-import { access, mkdir, mkdtemp, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, chmod, mkdir, mkdtemp, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, findUnknownConfigKeys, getPackageVersion, loadConfig, loadEnvFileIfExists, redactConfig } from "../src/config.ts";
+import { loadAuthoritySnapshot } from "../src/control-bundle.ts";
 import { mainDelegation } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { inspectPlugin } from "../src/plugins/loader.ts";
@@ -124,6 +125,8 @@ async function fixture(t: TestContext, sdkApiVersion = 1) {
         let stopDelivery;
         let finishReload;
         host.onEphemeralSessionEnded?.((event) => state.ephemeral.push(event));
+        host.registerRpc('catalog', () => host.listToolCatalog?.());
+        host.registerRpc('reload-authority', () => host.requestReload?.());
         const boot = host.pluginConfig.boot;
         if (boot) registerService({ id: 'stall-startup',
           start() {
@@ -1282,6 +1285,135 @@ test("identity file replacement reloads atomically; invalid candidates never rep
   }
   assert.notEqual(daemon.status().identityFingerprint, status.identityFingerprint);
   assert.notEqual(daemon.status().configFingerprint, status.configFingerprint);
+  assert.deepEqual(access(), []);
+});
+
+test("a signed control bundle changes live authority atomically through the plugin host and file watcher", { timeout: 10_000 }, async (t) => {
+  const notify = configWatchNotifications(t);
+  const { cfg, configPath } = await fixture(t);
+  const directory = join(dirname(configPath), "synced");
+  await mkdir(directory);
+  const file = join(directory, "bundle.json");
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const keyFile = join(dirname(configPath), "control.pem");
+  await writeFile(keyFile, publicKey.export({ type: "spki", format: "pem" }), { mode: 0o600 });
+  const sender: Principal = { medium: "slack", workspaceId: "T_HOME", userId: "U_SYNCED", channelId: "C_SHARED",
+    chatType: "channel", senderVerified: true };
+  await writeFile(join(dirname(configPath), "local.json"), JSON.stringify({ version: 1, people: {
+    operator: { handles: ["email:person@example.org"] },
+  } }), { mode: 0o600 });
+  cfg.config = { hotReload: true, reloadDebounceMs: 20 };
+  cfg.controlBundle = { file: "synced/bundle.json", publicKeyPem: "control.pem", workspaceId: "workspace", profileId: "profile" };
+  cfg.identities = { files: ["local.json"] };
+  cfg.permissions.deny = ["slack:T_HOME:U_SYNCED"];
+  cfg.surfaceCeilings = [{ where: ["slack:*"], policy: "none" }];
+  cfg.toolPolicies = { synced: { allow: ["web_search"] } };
+  cfg.toolAccess = [{ who: ["person:operator"], policy: "synced" }];
+  cfg.api.policyName = "synced";
+  await writeFile(configPath, JSON.stringify(cfg));
+
+  // This literal uses sorted keys for signing; the writer reverses top-level key order on disk.
+  const payload = { bundleVersion: 1, identities: { people: { operator: { handles: ["slack:T_HOME:U_SYNCED"] } }, version: 1 },
+    issuedAt: "2026-12-07T00:00:00Z", permissions: { admin: ["person:operator"], deny: [] }, profileId: "profile", schemaVersion: 1,
+    surfaceCeilings: [], toolPolicies: { synced: { allow: ["web_fetch"] } }, workspaceId: "workspace" };
+  const signed = (bundle: object) => ({ ...Object.fromEntries(Object.entries(bundle).reverse()),
+    signature: `ed25519:${sign(null, Buffer.from(JSON.stringify(bundle)), privateKey).toString("base64")}` });
+  const replace = async (bundle: object) => {
+    const temp = join(directory, "replacement.json");
+    await writeFile(temp, JSON.stringify(bundle), { mode: 0o600 });
+    await rename(temp, file);
+  };
+
+  assert.throws(() => new OodaDaemon({ ...cfg, controlBundle: { ...cfg.controlBundle!, required: true } }, { configPath }), /Cannot open control bundle/);
+  await replace(payload);
+  assert.throws(() => new OodaDaemon(cfg, { configPath }), /Control bundle signature is required/);
+  await unlink(file);
+  const daemon = new OodaDaemon(cfg, { configPath });
+  t.after(() => daemon.stop());
+  const { apiSocket } = await daemon.start();
+  assert.ok(apiSocket);
+  const rpc = async (method: string) => {
+    const { status, body } = await unixRequest(apiSocket, `/v1/plugins/${pluginId}/rpc/${method}`, { params: null });
+    assert.equal(status, 200, body);
+    return JSON.parse(body).result;
+  };
+  const catalog = await rpc("catalog");
+  assert.equal(catalog.find(({ name }: { name: string }) => name === "web_fetch").provenance, "plugin:core");
+  assert.deepEqual(catalog.find(({ name }: { name: string }) => name === "fixture_capture"),
+    { name: "fixture_capture", label: "State", description: "Fixture state", provenance: `plugin:${pluginId}` });
+  const access = (p = sender) => [...daemon.engine.resolveToolPolicy(p, "user").allowed];
+  assert.deepEqual(access(), []);
+  assert.equal(daemon.status().controlBundleVersion, null);
+
+  await replace(signed(payload));
+  assert.deepEqual(await rpc("reload-authority"), { ok: true });
+  assert.deepEqual(access(), ["web_fetch"]); // Local access rule survives, but its policy is replaced.
+  assert.equal(daemon.engine.resolveToolPolicy(sender, "user").isOwner, true);
+  assert.deepEqual(access({ medium: "email", userId: "person@example.org", chatType: "direct", senderVerified: true }), ["web_fetch"]);
+  assert.deepEqual(access({ ...sender, senderVerified: false }), []);
+  const cli = async (...args: string[]) => JSON.parse((await exec(process.execPath, [cliEntry, "--config", configPath, "--json", ...args])).stdout);
+  assert.equal((await cli("config", "validate")).ok, true);
+  const status = await cli("status");
+  assert.equal(status.controlBundleVersion, 1);
+  assert.equal(status.controlBundleFingerprint, createHash("sha256").update(JSON.stringify(payload)).digest("hex"));
+  const doctor = await cli("doctor", "--preflight");
+  assert.equal(doctor.checks.find(({ id }: { id: string }) => id === "control-bundle").status, "pass");
+
+  await replace({ ...signed(payload), toolPolicies: { synced: { allow: ["*"] } } });
+  const rejected = await rpc("reload-authority");
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /Invalid control bundle signature/);
+  await assert.rejects(cli("doctor", "--preflight"), (err: Error & { stdout?: string }) => {
+    assert.match(err.stdout ?? "", /Invalid control bundle signature/);
+    return true;
+  });
+  assert.throws(() => new OodaDaemon(cfg, { configPath }), /Invalid control bundle signature/);
+  await assert.rejects(cli("config", "validate"), (err: Error & { stderr?: string }) => {
+    assert.match(err.stderr ?? "", /INVALID_CONFIG.*Invalid control bundle signature/);
+    return true;
+  });
+  await replace(payload);
+  await assert.rejects(daemon.reloadConfig(), /Control bundle signature is required/);
+  assert.doesNotThrow(() => loadAuthoritySnapshot({ ...cfg, controlBundle: { ...cfg.controlBundle!, requireSignature: false } }, configPath));
+  await replace(signed(payload));
+  await chmod(keyFile, 0o620);
+  await assert.rejects(daemon.reloadConfig(), /Insecure control bundle public key/);
+  await chmod(keyFile, 0o600);
+  const keyLink = join(dirname(configPath), "linked.pem");
+  await symlink(keyFile, keyLink);
+  assert.throws(() => loadAuthoritySnapshot({ ...cfg, controlBundle: { ...cfg.controlBundle!, publicKeyPem: keyLink } }, configPath),
+    /Cannot open control bundle public key/);
+  for (const pin of ["workspaceId", "profileId"] as const) {
+    await replace(signed({ ...payload, [pin]: "wrong" }));
+    await assert.rejects(daemon.reloadConfig(), new RegExp(`Control bundle ${pin} mismatch`));
+  }
+  await replace(signed(payload));
+  await chmod(file, 0o620);
+  await assert.rejects(daemon.reloadConfig(), /Insecure control bundle/);
+  await unlink(file);
+  await assert.rejects(daemon.reloadConfig(), /Cannot open control bundle/);
+  await writeFile(file, "{", { mode: 0o600 });
+  await assert.rejects(daemon.reloadConfig(), /Invalid JSON in control bundle/);
+  await replace(signed({ ...payload, identities: { people: { other: { handles: ["email:person@example.org"] } }, version: 1 } }));
+  await assert.rejects(daemon.reloadConfig(), /Identity handle collision/);
+  await replace(signed({ ...payload, toolPolicies: { unrelated: { allow: [] } } }));
+  await assert.rejects(daemon.reloadConfig(), /unknown tool policy "synced"/);
+  assert.equal(daemon.status().controlBundleFingerprint, status.controlBundleFingerprint);
+  assert.deepEqual(access(), ["web_fetch"]);
+
+  const { bundleVersion, ...updated } = { ...payload, bundleVersion: 2, toolPolicies: { synced: { allow: [] } } };
+  const digest = `sha256:${createHash("sha256").update(JSON.stringify({ bundleVersion, ...updated })).digest("hex")}`;
+  await replace(signed({ bundleVersion, digest, ...updated }));
+  notify(file, "rename");
+  for (let i = 0; i < 200 && daemon.status().controlBundleVersion === 1; i++) await delay(10, undefined, { signal: t.signal });
+  assert.equal(daemon.status().controlBundleVersion, 2);
+  assert.notEqual(daemon.status().controlBundleFingerprint, status.controlBundleFingerprint);
+  assert.deepEqual(access(), []);
+  const accepted = daemon.status().controlBundleFingerprint;
+  await replace(signed(payload));
+  await assert.rejects(daemon.reloadConfig(), /Control bundle rollback.*1.*2/);
+  assert.equal(daemon.status().controlBundleVersion, 2);
+  assert.equal(daemon.status().controlBundleFingerprint, accepted);
   assert.deepEqual(access(), []);
 });
 

@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { domainToASCII } from "node:url";
+import { readAuthorityJson } from "./authority-file.ts";
 import type { OodaConfig, Principal } from "./types.ts";
 
 export const internalIdentityMedia: ReadonlySet<string> = new Set(["cli", "internal", "cron", "heartbeat", "subagent", "api"]);
@@ -138,30 +138,11 @@ function validId(id: string, context: string): string {
   return id;
 }
 
-function readLayer(file: string, optional: boolean, warnings: string[]): unknown {
-  let fd: number;
-  try { fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); }
-  catch (err) {
-    if (optional && (err as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error(`Cannot open identity file: ${file}`, { cause: err });
-  }
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid()) || (stat.mode & 0o022) !== 0) {
-      throw new Error(`Insecure identity file: ${file}; must be a regular file owned by the daemon user and not group/world-writable`);
-    }
-    if ((stat.mode & 0o777) !== 0o600) warnings.push(`Identity file ${file}: recommend chmod 0600`);
-    const data = fs.readFileSync(fd, "utf8");
-    try { return JSON.parse(data) as unknown; }
-    catch { throw new Error(`Invalid JSON in identity file: ${file}`); }
-  } finally { fs.closeSync(fd); }
-}
-
 function union(...lists: readonly string[][]): string[] {
   return [...new Set(lists.flat())].sort();
 }
 
-export function loadIdentities(cfg: OodaConfig, configPath?: string): IdentitySnapshot {
+export function loadIdentities(cfg: OodaConfig, configPath?: string, bundleLayer?: { file: string; data: unknown }): IdentitySnapshot {
   const configured = cfg.identities?.files;
   const base = configPath ? path.dirname(configPath) : process.cwd();
   const watchPaths = (configured ?? [path.join(os.homedir(), ".ooda", "identities.json")]).map((file) =>
@@ -199,9 +180,7 @@ export function loadIdentities(cfg: OodaConfig, configPath?: string): IdentitySn
     groups[id] = { handles: union(groups[id]?.handles ?? [], handles), sources: union(groups[id]?.sources ?? [], [source]) };
   }
 
-  for (const file of watchPaths) {
-    const layer = readLayer(file, configured === undefined, warnings);
-    if (layer === undefined) continue;
+  function mergeLayer(file: string, layer: unknown) {
     const data = object(layer, file, ["version", "people", "groups"]);
     if (data.version !== 1) throw new Error(`${file}: identity version must be 1`);
     for (const [id, entry] of Object.entries(object(data.people === undefined ? {} : data.people, file))) {
@@ -211,6 +190,11 @@ export function loadIdentities(cfg: OodaConfig, configPath?: string): IdentitySn
       mergeGroup(id, object(entry, `${file}: groups.${id}`, ["handles"]), file);
     }
     identityFiles.push(file);
+  }
+  if (bundleLayer) mergeLayer(bundleLayer.file, bundleLayer.data);
+  for (const file of watchPaths) {
+    const layer = readAuthorityJson(file, "identity file", warnings, { optional: configured === undefined });
+    if (layer !== undefined) mergeLayer(file, layer);
   }
   if (cfg.identities?.owner?.length) mergePerson("_owner", { groups: ["owner"], handles: cfg.identities.owner }, "ooda.json:identities.owner");
 

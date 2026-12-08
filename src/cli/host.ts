@@ -25,6 +25,8 @@ export interface DaemonStatus extends Record<string, unknown> {
   failedPlugins?: string[];
   runtimePath?: string;
   configFingerprint?: string | null;
+  controlBundleVersion?: number | null;
+  controlBundleFingerprint?: string | null;
   restartRequired?: string[];
   plugins?: Array<{ id: string; package?: string; enabled?: boolean; loaded?: boolean; version?: string | null }>;
 }

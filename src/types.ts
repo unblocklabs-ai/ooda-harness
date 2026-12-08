@@ -205,6 +205,7 @@ export interface ToolAccessRule {
 }
 
 export interface OodaConfig {
+  controlBundle?: { file: string; publicKeyPem?: string; requireSignature?: boolean; required?: boolean; workspaceId?: string; profileId?: string };
   identities?: { files?: string[]; owner?: string[] };
   toolPolicies?: Record<string, ToolPolicyConfig>;
   toolAccess?: ToolAccessRule[];

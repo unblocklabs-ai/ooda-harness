@@ -143,6 +143,20 @@ Set `api.policyName` to assign tools to API turns. It defaults to `full` without
 
 Use `ooda identity list`, `ooda identity resolve <handle> [--unverified]`, `ooda tools --handle <handle>` and `ooda doctor` to check access. Guards call registered pre-tool hooks, such as the optional OODA Decisions plugin. Granting `process`, `write_file`, or `edit_file` may confer daemon-level host access even when guarded. Restrictions on tools do not limit automatic memory recall or narrow the data visible through allowed read tools.
 
+### Synced control bundle
+
+Set `controlBundle` in `ooda.json` to use a synced authority file:
+
+```json
+{ "controlBundle": { "file": "~/.ooda/loggie-control-bundle.json", "publicKeyPem": "control-public.pem", "requireSignature": true, "required": true } }
+```
+
+The bundle has `schemaVersion: 1`, a positive integer `bundleVersion`, `workspaceId`, `profileId`, and `issuedAt`. Its optional `identities` is a version-1 identity layer merged with the local layers; a handle assigned to different people is an error. Present `permissions.admin`, `permissions.deny`, `toolPolicies`, `toolAccess`, and `surfaceCeilings` replace their local counterparts. Omitted fields keep local values; empty arrays and maps replace them. `surfaceCeilings` uses the same array of `{where, policy}` rules as `ooda.json`.
+
+The daemon must own the file, which must be a regular file (not a symlink) and not writable by group or other users (`0600` recommended). Publish updates by atomic rename. An absent file may use local settings before first sync unless `required` is true. An invalid file prevents startup; invalid updates or disappearance after a successful load leave the running revision unchanged. Use `required: true` to prevent missing-file fallback across restarts.
+
+`publicKeyPem` accepts an inline Ed25519 SPKI PEM or a path relative to `ooda.json`. With a key set, any signature must verify; `requireSignature` also rejects unsigned bundles and requires a key. Sign the UTF-8 JSON payload without `signature`, with object keys sorted recursively by UTF-16 code units, array order preserved, and no whitespace between tokens. Encode the signature as `ed25519:<standard-base64>`. If supplied, `digest` must be `sha256:<hex>` of the canonical payload without `digest` or `signature`; include `digest` when signing. `ooda doctor` checks the on-disk candidate; `ooda status --json` reports the live `controlBundleVersion` and `controlBundleFingerprint` (the unprefixed digest).
+
 ## Cron
 
 `ooda cron test <id> [--persist-state] [--sample-text <text>]` runs the trigger only

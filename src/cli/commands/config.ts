@@ -1,5 +1,5 @@
 import { redactConfig, retiredRuntimeKeys, stateDbPath } from "../../config.ts";
-import { authoredObject, backupAuthored, loadCliConfig, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
+import { authoredObject, backupAuthored, loadCliAuthority, loadCliConfig, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
 import { checkUnknownKeys } from "../checks.ts";
 import { getAtPath, parseCliValue, parsePath, setAtPath, unsetAtPath } from "../config-file.ts";
 import { parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
@@ -33,7 +33,8 @@ export async function configCommand([sub = "path", ...args]: string[], { configP
     if (explicitConfig !== undefined && text === null) {
       throw new CliError("INVALID_CONFIG", `Config file not found: ${configPath}`, EXIT.ATTENTION);
     }
-    const { warnings } = loadCliConfig(configPath, { authored: text });
+    const { config, warnings } = loadCliConfig(configPath, { authored: text });
+    warnings.push(...loadCliAuthority(config, configPath).identities.warnings);
     const unknown = checkUnknownKeys(parse(text));
     if (unknown.status === "warn") warnings.push(unknown.detail);
     printJson({ ok: true, path: configPath, warnings });

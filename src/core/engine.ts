@@ -9,7 +9,7 @@ import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { childCeiling, childProfileCeiling, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
 import { ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
-import type { RunToolGrant, ToolRegistry } from "../tools/registry.ts";
+import type { ActionObservation, RunToolGrant, ToolRegistry } from "../tools/registry.ts";
 import { isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
@@ -75,6 +75,7 @@ type ActiveRun = {
   unScopePolicy?: () => void;
   userPrompt: string;
   toolCalled: boolean;
+  recordAction: (action: ActionObservation) => void;
   systemPrompt?: AssembledPrompt;
   internalWake?: WakeContext["internalWake"];
   cleanUserText: string;
@@ -139,6 +140,7 @@ export class OodaEngine {
   private readonly db: StateDb;
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
+  private readonly detachToolObserver: () => void;
   private policy: ToolPolicyResolver;
   readonly hasCompletionSink: (principal: Principal) => boolean;
   private stopping = false;
@@ -154,6 +156,11 @@ export class OodaEngine {
     this.db = db;
     this.transcripts = transcripts;
     this.tools = tools;
+    this.detachToolObserver = tools.observeActions((action) => {
+      const active = this.activeByRunId.get(action.runId);
+      if (active) active.recordAction(action);
+      else this.observe(action);
+    });
     this.policy = policy;
     this.hasCompletionSink = hasCompletionSink;
   }
@@ -423,8 +430,20 @@ export class OodaEngine {
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
     // Emit completed actions in start order so a tool's span precedes its children.
-    const actions = new Map<string, Extract<ObservationSignal, { kind: "action" }> | undefined>();
+    const actions = new Map<string | symbol, ActionObservation | undefined>();
     const correlatedCalls = new Set<string>();
+    const recordAction = (action: ActionObservation) => {
+      const { toolCallId, parentToolCallId } = action;
+      if (parentToolCallId !== undefined) {
+        correlatedCalls.add(parentToolCallId);
+        if (toolCallId !== undefined) correlatedCalls.add(toolCallId);
+      }
+      actions.set(toolCallId ?? Symbol(), action);
+    };
+    const runnerAction = (run: ActiveRun, toolName: string) => ({
+      kind: "action" as const, agentId, runId, sessionId, toolName, disposition: "executed" as const,
+      ...this.tools.actionMetadata(run.context, toolName, run.grant?.policyName),
+    });
     let outputStarted = false;
     let afterTool = false;
     let terminalText = "";
@@ -442,13 +461,11 @@ export class OodaEngine {
       if (event.type === "tool_start" && !actions.has(event.toolCallId)) actions.set(event.toolCallId, undefined);
       if (event.type === "delta" && afterTool) terminalText += event.text;
       if (event.type === "tool_end") {
-        if (event.parentToolCallId !== undefined) {
-          correlatedCalls.add(event.parentToolCallId);
-          correlatedCalls.add(event.toolCallId);
-        }
-        actions.set(event.toolCallId, {
-          kind: "action", agentId, runId, sessionId, toolName: event.toolName, isError: event.isError,
-          disposition: "executed", durationMs: event.durationMs, timestampMs: Date.now(),
+        // Host dispatch has the actual policy/guard outcome; runner events also
+        // cover native tools and supply existing timing and span correlation.
+        recordAction({
+          ...(actions.get(event.toolCallId) ?? runnerAction(active, event.toolName)),
+          toolCallId: event.toolCallId, isError: event.isError, durationMs: event.durationMs, timestampMs: Date.now(),
           ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId }),
           ...(event.nested !== undefined && { nested: event.nested }),
         });
@@ -496,7 +513,7 @@ export class OodaEngine {
       const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
         : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
       active = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
-        allowedToolNames, toolCalled: false, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId, laneAllowsTool,
+        allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId, laneAllowsTool,
         grant, legacyToolCap, userPrompt: cleanUserText };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
@@ -584,9 +601,8 @@ export class OodaEngine {
           ? { ...result, nativeHandleId: null } : result);
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
-        if (!actions.get(toolCallId)) actions.set(toolCallId, {
-          kind: "action", agentId, sessionId, runId, toolName, isError, durationMs,
-          disposition: "executed", timestampMs: Date.now(),
+        if (!actions.get(toolCallId)) recordAction({
+          ...runnerAction(active, toolName), toolCallId, isError, durationMs, timestampMs: Date.now(),
         });
       }
       this.observe({
@@ -609,8 +625,10 @@ export class OodaEngine {
       this.active.delete(sessionId);
       this.activeByRunId.delete(runId);
       if (error !== undefined || result?.aborted) this.db.settleIngressDispatch(ingress.eventId, "interrupted");
-      for (const [toolCallId, action] of actions) {
-        if (action) this.observe(correlatedCalls.has(toolCallId) ? { ...action, toolCallId } : action);
+      for (const action of actions.values()) {
+        if (!action) continue;
+        const { toolCallId, ...uncorrelated } = action;
+        this.observe(toolCallId !== undefined && correlatedCalls.has(toolCallId) ? action : uncorrelated);
       }
       this.observe({
         kind: "turn", phase: "end", ...turn, model: result?.model ?? model, isError: error !== undefined,
@@ -632,7 +650,10 @@ export class OodaEngine {
     name: string, params: Record<string, unknown>, { runId, toolCallId, signal }: Parameters<OodaHostContext["executeTool"]>[2],
   ) {
     const active = this.activeByRunId.get(runId);
-    if (!active || !active.allowedToolNames.includes(name)) throw new Error(`Tool ${name} is not available for run ${runId}`);
+    if (!active || !active.allowedToolNames.includes(name)) {
+      if (active) this.tools.observePolicyDenial(name, params, { ...active.context, toolCallId });
+      throw new Error(`Tool ${name} is not available for run ${runId}`);
+    }
     const turnSignal = active.context.signal ?? active.abort.signal;
     const runSignal = signal ? AbortSignal.any([turnSignal, signal]) : turnSignal;
     runSignal.throwIfAborted();
@@ -694,6 +715,7 @@ export class OodaEngine {
     await Promise.allSettled([...this.active.keys()].map((id) => this.abort(id)));
     await Promise.allSettled(this.pending);
     await Promise.allSettled([...this.runners.values()].map((runner) => runner.dispose()));
+    this.detachToolObserver();
     await new Promise<void>((resolve) => setImmediate(resolve));
     await Promise.allSettled([...this.observers.values()].map((observer) => observer.dispose?.()));
     this.observers.clear();

@@ -10,6 +10,8 @@ export const PACKAGES = [
   { dir: "packages/ooda-sdk", manifest: null },
   { dir: "packages/ooda-browser", manifest: "packages/ooda-browser/ooda.plugin.json" },
   { dir: "packages/ooda-decisions", manifest: "packages/ooda-decisions/ooda.plugin.json" },
+  { dir: "packages/ooda-loggie", manifest: "packages/ooda-loggie/ooda.plugin.json" },
+  { dir: "packages/ooda-macos", manifest: "packages/ooda-macos/ooda.plugin.json" },
   { dir: "packages/ooda-mcp", manifest: "packages/ooda-mcp/ooda.plugin.json" },
   { dir: "packages/ooda-otel", manifest: "packages/ooda-otel/ooda.plugin.json" },
   { dir: "packages/ooda-runner-claude", manifest: "packages/ooda-runner-claude/ooda.plugin.json" },

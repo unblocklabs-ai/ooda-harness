@@ -2501,7 +2501,14 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   const { cfg, engine, tools, calls, daemon, start } = await fixture(t, "pi", "lookup", { configPath, localOnly: true });
   cfg.toolAccess = [{ who: ["*"], policy: "external" }];
   cfg.toolPolicies = { external: { allow: ["lookup", "slack_probe", "mcp_probe"] } };
+  const identityPath = join(configDir, "people.json");
+  await writeFile(identityPath, JSON.stringify({ version: 1, people: { reporter: { handles: ["slack:T_LOCAL:U_REPORT"] } } }), { mode: 0o600 });
+  cfg.identities = { files: [identityPath] };
   cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "on", inlineBudget: 1 };
+  const actions: Extract<ObservationSignal, { kind: "action" }>[] = [];
+  engine.registerObservationSink({ id: "policy-audit", offer(signal) {
+    if (signal.kind === "action") actions.push(signal);
+  } });
   const executions: string[] = [];
   for (const [name, pluginId, mcpServer] of [
     ["slack_probe", "ooda-slack", undefined], ["mcp_probe", "ooda-mcp", "docs"], ["forbidden_probe", "other", undefined],
@@ -2517,7 +2524,7 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   tools.registerToolGuard(async ({ toolName, ctx }) => {
     guarded.push([toolName, ctx.isCodemodeNested === true]);
     if (toolName === "mcp_probe") {
-      await rewrite([]);
+      if (!ctx.isCodemodeNested) await rewrite([]);
       return { allow: true };
     }
     return { allow: false, reason: "fixture not approved" };
@@ -2530,11 +2537,12 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
         const description = request.tools.find(({ name }) => name === "codemode")?.description;
         assert.match(description ?? "", /Available in codemode: core\(lookup\), mcp:docs\(mcp_probe\), ooda-slack\(slack_probe\)/);
         assert.doesNotMatch(description ?? "", /forbidden_probe/);
-        await rewrite(["slack_probe", "mcp_probe"], ["slack_probe"]);
+        await rewrite(["slack_probe", "mcp_probe"], ["slack_probe", "mcp_probe"]);
         const [{ runId }] = engine.listActiveTurns();
         const host = await engine.executeTool("lookup", { key: "host" }, { runId });
         assert.equal(host.isError, true);
-        return { name: "lookup", args: { key: "direct" } };
+        await assert.rejects(engine.executeTool("forbidden_probe", {}, { runId }), /not available for run/);
+        return { name: "lookup", args: { key: "RAW_TOOL_ARGUMENT" } };
       }
       case 2: return { name: "codemode", args: { code: 'return await tools.lookup({ key: "nested" });' } };
       case 3: return { name: "codemode", args: { code: "return await tools.slack_probe({});" } };
@@ -2554,14 +2562,36 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   }));
   await writeFile(configPath, JSON.stringify(cfg));
   await start();
-  const result = await engine.runTurn({ sessionKey: "slack:policy", lane: "user", prompt: "Look up the report",
-    principal: { medium: "slack", userId: "U_REPORT", workspaceId: "T_LOCAL", senderVerified: true, chatType: "direct" } });
+  const result = await engine.runTurn({ sessionKey: "slack:policy", lane: "user", prompt: "RAW_USER_PROMPT",
+    principal: { medium: "slack", userId: "U_REPORT", workspaceId: "T_LOCAL", senderVerified: true,
+      channelId: "D_REPORT", chatType: "direct" } });
   assert.equal(result.text, "Done");
   assert.deepEqual(calls, []);
   assert.deepEqual(executions, ["mcp_probe"]);
-  assert.deepEqual(guarded, [["slack_probe", true], ["mcp_probe", false]]);
+  assert.deepEqual(guarded, [["slack_probe", true], ["mcp_probe", true], ["mcp_probe", false]]);
   assert.match(JSON.stringify(wire[1].input), /Tool not available: lookup/);
   assert.match(JSON.stringify(wire[3].input), /blocked by guard: fixture not approved/);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const registryActions = actions.filter(({ toolName }) => toolName !== "codemode");
+  assert.deepEqual(registryActions.map(({ toolName, disposition, blockSource, toolProvenance, guarded }) =>
+    [toolName, disposition, blockSource, toolProvenance, guarded]), [
+    ["lookup", "blocked", "policy", "plugin:core", false],
+    ["forbidden_probe", "blocked", "policy", "plugin:other", false],
+    ["lookup", "blocked", "policy", "plugin:core", false],
+    ["lookup", "blocked", "policy", "plugin:core", false],
+    ["slack_probe", "blocked", "guard", "plugin:ooda-slack", true],
+    ["mcp_probe", "executed", undefined, "mcp:docs", true],
+    ["mcp_probe", "blocked", "policy", "mcp:docs", true],
+  ]);
+  for (const { personId, senderHandle, policyName, medium, channelId, lane, targetSummary } of registryActions) {
+    assert.deepEqual([personId, senderHandle, policyName, medium, channelId, lane],
+      ["reporter", "slack:T_LOCAL:U_REPORT", "external", "slack", "D_REPORT", "user"]);
+    assert.ok(targetSummary);
+  }
+  const guardedAction = registryActions.find(({ blockSource }) => blockSource === "guard");
+  assert.equal(guardedAction?.guardReason, "action not approved");
+  assert.ok(guardedAction?.parentToolCallId);
+  assert.doesNotMatch(JSON.stringify(actions), /RAW_USER_PROMPT|RAW_TOOL_ARGUMENT|fixture not approved/);
   const empty = await engine.runTurn({ sessionKey: "slack:no-access", lane: "user", prompt: "No tool grant",
     principal: { medium: "slack", chatType: "direct" } });
   assert.equal(empty.text, "No tools");
@@ -2645,6 +2675,10 @@ test("a guarded Pi tool does not dispatch when no guard is registered", { timeou
   cfg.toolPolicies = { guarded: { allow: ["lookup"], guard: ["lookup"] } };
   cfg.toolAccess = [{ who: ["*"], policy: "guarded" }];
   const wire: PiFixtureRequest[] = [];
+  const actions: Extract<ObservationSignal, { kind: "action" }>[] = [];
+  engine.registerObservationSink({ id: "guard-audit", offer(signal) {
+    if (signal.kind === "action") actions.push(signal);
+  } });
   configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
     wire.push(request);
     return wire.length === 1 ? { name: "lookup", args: { key: "denial probe" } } : "Done";
@@ -2654,6 +2688,9 @@ test("a guarded Pi tool does not dispatch when no guard is registered", { timeou
   assert.equal(result.text, "Done");
   assert.match(JSON.stringify(wire[1].input), /lookup.*is guarded by policy, but no tool guard is registered/);
   assert.deepEqual(calls, []);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(actions.map(({ disposition, blockSource, guardReason }) => [disposition, blockSource, guardReason]),
+    [["blocked", "guard", "no tool guard registered"]]);
 });
 
 test("codemode-only offers direct file and skill tools and keeps large output by default", { timeout: 10_000 }, async (t) => {

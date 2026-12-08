@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 5;
+export const OODA_PLUGIN_API_MINOR = 6;
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 
@@ -549,6 +549,21 @@ export type ObservationSignal =
       parentToolCallId?: string;
       nested?: boolean;
       disposition: "executed" | "blocked" | "duplicate" | "reconciled";
+      /** Whether policy required a guard for this action (SDK 1.6). */
+      guarded?: boolean;
+      personId?: string | null;
+      senderHandle?: string | null;
+      policyName?: string | null;
+      medium?: string;
+      channelId?: string | null;
+      lane?: TurnLane;
+      /** Host-assigned plugin or MCP provenance, when the tool is registered. */
+      toolProvenance?: string;
+      blockSource?: "policy" | "guard";
+      /** Safe host-classified reason; never the guard's free-form response. */
+      guardReason?: string;
+      /** Short action summary without raw arguments or content. */
+      targetSummary?: string;
       isError: boolean;
       durationMs: number;
       timestampMs: number;
@@ -778,6 +793,12 @@ export interface OodaHostContext {
 
   /** List tool descriptors without executable callbacks. */
   listTools(allowedNames?: string[]): OodaToolDescriptor[];
+
+  /** Snapshot of live tool descriptors with host-assigned provenance (SDK 1.6). */
+  listToolCatalog?(): Array<{ name: string; label: string; description: string; provenance: string }>;
+
+  /** Re-read and validate the daemon's configuration and authority files (SDK 1.6). */
+  requestReload?(): Promise<{ ok: boolean; error?: string }>;
 
   /** Record or update an outbound intent/receipt in SQLite for crash reconciliation. */
   recordOutboundIntent(intent: {

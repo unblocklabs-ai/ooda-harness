@@ -1,0 +1,406 @@
+import { Worker } from "node:worker_threads";
+import type { OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { MacosConfig } from "./config.ts";
+import { sleep, startDeadline } from "./deadline.ts";
+import { getFrontmostState, inspectDesktop, parseRunningApps } from "./desktop.ts";
+import type { DesktopLease } from "./desktop-lease.ts";
+import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
+import {
+  PeekabooError,
+  asRecord,
+  bool,
+  num,
+  str,
+  type CaptureFrame,
+  type CapturedScreen,
+  type FrameStore,
+  type MacDriver,
+} from "./driver.ts";
+import {
+  captureAndRecord,
+  checkAppPolicy,
+  filterUiReadout,
+  formatFrameHeader,
+  quitWithIdentity,
+  runFileDialog,
+  splitKeys,
+} from "./shared.ts";
+
+export interface MacosExecDeps {
+  driver: MacDriver;
+  config: MacosConfig;
+  getFrames: (sessionId: string) => FrameStore;
+  getLease: () => DesktopLease;
+}
+
+interface SessionState {
+  state: string;
+}
+
+function scriptError(err: unknown): ScriptError {
+  return {
+    message: err instanceof Error ? err.message : String(err),
+    ...(err instanceof PeekabooError && { code: err.code, retrySafe: err.retrySafe, mutationDispatched: err.mutationDispatched }),
+  };
+}
+
+async function runWorker(data: ExecWorkerData, handlers: Map<string, (...args: never[]) => unknown>,
+  logs: string[], signal: AbortSignal, cancel: () => void): Promise<ExecResult> {
+  const inFlight = new Set<Promise<void>>();
+  let worker: Worker | undefined;
+  let revoke: (() => void) | undefined;
+  try {
+    signal.throwIfAborted();
+    const running = worker = new Worker(new URL(import.meta.url.endsWith(".ts") ? "./exec-worker.ts" : "./exec-worker.js", import.meta.url), {
+      workerData: data, env: {}, execArgv: [],
+    });
+    return await new Promise<ExecResult>((resolve, reject) => {
+      let accepting = true;
+      revoke = () => { accepting = false; signal.removeEventListener("abort", abort); };
+      const abort = () => { revoke?.(); reject(signal.reason); };
+      signal.addEventListener("abort", abort, { once: true });
+      running.once("error", reject);
+      running.once("exit", (code) => reject(new Error(`macos_exec worker exited without a result (code ${code})`)));
+      running.on("message", (message: WorkerMessage) => {
+        if (!accepting || signal.aborted) return;
+        if (message.kind === "done") { revoke?.(); return resolve(message.result); }
+        if (message.kind === "log") { logs.push(message.line); return; }
+        if (message.kind !== "rpc") return;
+        const { id, op, args } = message;
+        const handler = handlers.get(op);
+        const reply = (response: RpcReply) => {
+          if (accepting && !signal.aborted) running.postMessage(JSON.stringify(response));
+        };
+        const task = Promise.resolve().then(() => {
+          signal.throwIfAborted();
+          if (!accepting) return;
+          if (!handler || !Array.isArray(args)) throw new Error(`Unknown macos_exec operation: ${op}`);
+          return handler(...args as never[]);
+        }).then((value) => reply({ id, value })).catch((err: unknown) => reply({ id, error: scriptError(err) }));
+        inFlight.add(task);
+        void task.then(() => inFlight.delete(task), (err: unknown) => { inFlight.delete(task); reject(err); });
+      });
+    });
+  } finally {
+    revoke?.();
+    const stopped = worker?.terminate();
+    cancel();
+    // Worker termination cannot cancel a daemon-side call that already entered the driver.
+    // Keep the lease until those calls have settled, including fire-and-forget actions.
+    await Promise.allSettled([stopped, ...inFlight]);
+  }
+}
+
+export class MacosExecRuntime {
+  private readonly sessions = new Map<string, SessionState>();
+
+  getSession(sessionId: string): SessionState {
+    let s = this.sessions.get(sessionId);
+    if (!s) {
+      s = { state: "{}" };
+      this.sessions.set(sessionId, s);
+    }
+    return s;
+  }
+
+  clearSession(sessionId: string): void {
+    this.sessions.delete(sessionId);
+  }
+
+  clearAll(): void {
+    this.sessions.clear();
+  }
+}
+
+export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExecRuntime()): OodaTool {
+  return {
+    name: "macos_exec",
+    label: "macOS Exec",
+    description:
+      "Execute async JavaScript directly against this Mac with a persistent per-session `state` object and automatic desktop lock (OpenAI code-CUA pattern). " +
+      "Combine multiple actions, loops, polling (`waitFor`), and conditional recovery in ONE turn, calling `await display()` whenever you want to inspect pixels.\n" +
+      "Available async globals:\n" +
+      "- Observation: `display(opts?)` ({ mode?: 'frontmost'|'screen'|'window'|'region', app?, windowId?, screenIndex?, region?: {x,y,width,height}, savePath? }) -> returns frame `{ frameId, app, windowId, windowTitle, imageWidth, imageHeight, logicalBounds }` and attaches the screenshot; `desktop()` (apps, duplicate PIDs, displays, dialogs, OS popups); `apps()`; `windows(appOrPid)`; `displays()`; `readUi(opts?)` ({ app?, windowId?, query?, maxElements? }); `log(...args)`.\n" +
+      "- Control (click/drag/scroll x,y are exact pixels of the latest `display()` frame or `frameId`): `focus(app)`, `launch(app, opts?)`, `quit({ pid?, app?, force? })`, `click(x, y, opts?)`, `doubleClick(x, y, frameId?)`, `rightClick(x, y, frameId?)`, `drag(fromX, fromY, toX, toY, opts?)`, `scroll(dir, amount?, opts?)`, `key(chords)`, `type(text)`, `paste(text)` (atomic clipboard paste preserving tabs/newlines/formulas), `fileDialog(path, submit?)` (Cmd+Shift+G + paste + Return), `sleep(ms)`, `waitFor(fn, timeoutMs?, pollMs?)`.\n" +
+      "- Speed tip: prefer `waitFor(() => ...)` checking window title / dialog / UI text over long blind `sleep(3000+)` calls.\n" +
+      "- Persistence: store JSON-serializable values on `state` across turns. If you mutate without calling `display()` afterwards (or on error), one final screenshot is attached automatically.",
+    parameters: {
+      type: "object",
+      required: ["code"],
+      properties: {
+        code: {
+          type: "string",
+          description: "Async JavaScript body to run (top-level `await` and `return` supported).",
+        },
+      },
+    },
+    async execute(params, ctx): Promise<ToolExecutionResult> {
+      const code = typeof params.code === "string" ? params.code : "";
+      if (!code.trim()) throw new Error("code must be a non-empty string");
+
+      return deps.getLease().withLease(
+        ctx.sessionId,
+        { reason: "macos_exec", timeoutMs: deps.config.leaseTimeoutMs, signal: ctx.signal },
+        async (_handle, leaseSignal) => {
+          const run = new AbortController();
+          const cancelExecTimeout = startDeadline(deps.config.execTimeoutMs, () => {
+            run.abort(new Error(`macos_exec timed out after ${deps.config.execTimeoutMs}ms`));
+          });
+          const execSignal = AbortSignal.any([leaseSignal, run.signal]);
+
+          const session = runtime.getSession(ctx.sessionId);
+          const frames = deps.getFrames(ctx.sessionId);
+          const logs: string[] = [];
+          const displayed: Array<{ captured: CapturedScreen; protectedAuth: boolean }> = [];
+          let mutatedSinceLastDisplay = false;
+          let actionCount = 0;
+          const guardActive = () => execSignal.throwIfAborted();
+
+          const captureOne = async (opts: {
+            mode?: "frontmost" | "window" | "screen" | "region";
+            app?: string;
+            pid?: number;
+            windowId?: number;
+            screenIndex?: number;
+            region?: { x: number; y: number; width: number; height: number };
+            savePath?: string;
+          } = {}, capSignal: AbortSignal = execSignal): Promise<CaptureFrame> => {
+            capSignal.throwIfAborted();
+            const { captured, protectedAuth } = await captureAndRecord(
+              deps.driver,
+              deps.config,
+              frames,
+              { ...opts, workspace: ctx.workspace },
+              capSignal,
+            );
+            displayed.push({ captured, protectedAuth });
+            mutatedSinceLastDisplay = false;
+            return captured.frame;
+          };
+
+          const markMutated = () => {
+            mutatedSinceLastDisplay = true;
+            actionCount += 1;
+          };
+
+          const actions = {
+            display: (opts?: Parameters<typeof captureOne>[0]) => {
+              guardActive();
+              return captureOne(opts, execSignal);
+            },
+            desktop: async () => {
+              guardActive();
+              return inspectDesktop(deps.driver, deps.config, execSignal);
+            },
+            apps: async () => {
+              guardActive();
+              const raw = await deps.driver.listApps(execSignal);
+              const { apps, totalInstances, frontmost } = parseRunningApps(raw, deps.config.protectedAuthApps);
+              return { frontmost, totalUniqueApps: apps.length, totalAppInstances: totalInstances, apps };
+            },
+            windows: async (appOrPid: string | number) => {
+              guardActive();
+              const target = typeof appOrPid === "number" ? { pid: appOrPid } : { app: String(appOrPid) };
+              const raw = await deps.driver.listWindows(target, execSignal);
+              const list = Array.isArray(asRecord(raw)?.windows) ? (asRecord(raw)!.windows as unknown[]) : [];
+              return list.map((w) => {
+                const rec = asRecord(w) ?? {};
+                return {
+                  windowId: num(rec.window_id ?? rec.windowId),
+                  title: str(rec.window_title ?? rec.title) ?? "",
+                  subrole: str(rec.subrole),
+                  isKey: bool(rec.is_key),
+                  isFrontmost: bool(rec.is_frontmost),
+                  isOnScreen: bool(rec.is_on_screen),
+                  bounds: rec.bounds,
+                };
+              });
+            },
+            displays: async () => {
+              guardActive();
+              return deps.driver.listScreens ? deps.driver.listScreens(execSignal) : [];
+            },
+            readUi: async (opts: { app?: string; pid?: number; windowId?: number; query?: string; maxElements?: number } = {}) => {
+              guardActive();
+              const readout = await deps.driver.readUi({ app: opts.app, pid: opts.pid, windowId: opts.windowId }, execSignal);
+              return filterUiReadout(readout, deps.config, opts);
+            },
+            focus: async (app: string) => {
+              guardActive();
+              checkAppPolicy(deps.config, app);
+              markMutated();
+              await deps.driver.appFocus(app, execSignal);
+              return getFrontmostState(deps.driver, deps.config, execSignal);
+            },
+            launch: async (app: string, opts: { openPaths?: string[]; newInstance?: boolean } = {}) => {
+              guardActive();
+              checkAppPolicy(deps.config, app);
+              markMutated();
+              await deps.driver.appLaunch({ app, openPaths: opts.openPaths, newInstance: opts.newInstance }, execSignal);
+              return getFrontmostState(deps.driver, deps.config, execSignal);
+            },
+            quit: async (target: string | { app?: string; pid?: number; force?: boolean }) => {
+              guardActive();
+              const opts = typeof target === "string" ? { app: target } : target;
+              markMutated();
+              return quitWithIdentity(deps.driver, deps.config, opts, execSignal);
+            },
+            click: async (x: number, y: number, opts: { frameId?: string; button?: "left" | "right" | "middle"; count?: 1 | 2 | 3; modifiers?: string[] } = {}) => {
+              guardActive();
+              const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
+              markMutated();
+              await deps.driver.clickGlobal({
+                x: globalX,
+                y: globalY,
+                button: opts.button ?? "left",
+                count: opts.count ?? 1,
+                modifiers: opts.modifiers,
+              }, execSignal);
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+            },
+            doubleClick: async (x: number, y: number, frameId?: string) => {
+              guardActive();
+              const { frame, globalX, globalY } = frames.resolvePoint(x, y, frameId);
+              markMutated();
+              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "left", count: 2 }, execSignal);
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+            },
+            rightClick: async (x: number, y: number, frameId?: string) => {
+              guardActive();
+              const { frame, globalX, globalY } = frames.resolvePoint(x, y, frameId);
+              markMutated();
+              await deps.driver.clickGlobal({ x: globalX, y: globalY, button: "right", count: 1 }, execSignal);
+              return { frameId: frame.frameId, imageXY: [x, y], globalXY: [globalX, globalY] };
+            },
+            drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } = {}) => {
+              guardActive();
+              const from = frames.resolvePoint(fromX, fromY, opts.frameId);
+              const to = frames.resolvePoint(toX, toY, from.frame.frameId);
+              markMutated();
+              await deps.driver.dragGlobal({
+                fromX: from.globalX,
+                fromY: from.globalY,
+                toX: to.globalX,
+                toY: to.globalY,
+                durationMs: opts.durationMs,
+                modifiers: opts.modifiers,
+              }, execSignal);
+              return { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY] };
+            },
+            scroll: async (direction: "up" | "down" | "left" | "right", amount?: number, opts: { x?: number; y?: number; frameId?: string } = {}) => {
+              guardActive();
+              let gx: number | undefined;
+              let gy: number | undefined;
+              if (opts.x !== undefined || opts.y !== undefined) {
+                if (opts.x === undefined || opts.y === undefined) {
+                  throw new Error("scroll() requires both x and y when positioning");
+                }
+                const resolved = frames.resolvePoint(opts.x, opts.y, opts.frameId);
+                gx = resolved.globalX;
+                gy = resolved.globalY;
+              }
+              const ticks = amount ?? deps.config.defaultScrollAmount;
+              markMutated();
+              await deps.driver.scrollGlobal({ direction, amount: ticks, x: gx, y: gy }, execSignal);
+              return { direction, amount: ticks };
+            },
+            key: async (chords: string | string[], opts?: { delayMs?: number; holdMs?: number }) => {
+              guardActive();
+              const keys = splitKeys(chords);
+              markMutated();
+              await deps.driver.pressKeys(keys, opts, execSignal);
+              return { keys };
+            },
+            type: async (text: string) => {
+              guardActive();
+              markMutated();
+              await deps.driver.typeText(String(text), execSignal);
+              return { chars: String(text).length };
+            },
+            paste: async (text: string) => {
+              guardActive();
+              markMutated();
+              await deps.driver.pasteText(String(text), execSignal);
+              return { chars: String(text).length };
+            },
+            fileDialog: async (targetPath: string, submit = true) => {
+              guardActive();
+              const p = str(targetPath);
+              if (!p) throw new Error("fileDialog(path) requires a non-empty path");
+              markMutated();
+              return runFileDialog(deps.driver, deps.config, p, submit, execSignal);
+            },
+            sleep: async (ms: number) => {
+              guardActive();
+              await sleep(ms, execSignal);
+            },
+          };
+
+          let outcome: ExecResult;
+          try {
+            const handlers = new Map(Object.entries(actions));
+            const { waitForTimeoutMs, waitForPollMs, waitForMinPollMs, inspectDepth, inspectMaxStringLength,
+              inspectMaxArrayLength, inspectBreakLength } = deps.config;
+            outcome = await runWorker({ code, state: session.state, operations: [...handlers.keys()], config: {
+              waitForTimeoutMs, waitForPollMs, waitForMinPollMs, inspectDepth, inspectMaxStringLength, inspectMaxArrayLength, inspectBreakLength,
+            } }, handlers, logs, execSignal, () => {
+              cancelExecTimeout();
+              run.abort(new Error("macos_exec invocation has ended"));
+            });
+            if (outcome.state !== undefined) session.state = outcome.state;
+          } catch (err) {
+            outcome = { error: scriptError(err) };
+          }
+          const { value: returnValue, error } = outcome;
+          const ok = error === undefined;
+          const { message: errorMessage, code: errorCode, retrySafe, mutationDispatched } = error ?? {};
+
+          // Auto-capture ONE final screenshot if the script mutated after its last display(), or errored without displaying.
+          if ((mutatedSinceLastDisplay || (!ok && displayed.length === 0)) && !leaseSignal.aborted) {
+            try {
+              if (deps.config.postActionSettleMs > 0) {
+                await sleep(deps.config.postActionSettleMs, leaseSignal);
+              }
+              await captureOne({ mode: ok ? deps.config.defaultCaptureMode : "screen" }, leaseSignal);
+            } catch {
+              // Best-effort post-capture; preserve script result/error.
+            }
+          }
+
+          const attached = deps.config.maxExecImages > 0 && displayed.length > deps.config.maxExecImages
+            ? displayed.slice(-deps.config.maxExecImages)
+            : displayed;
+          const headers = attached.map((d) => formatFrameHeader(d.captured.frame, d.protectedAuth));
+          const summary: Record<string, unknown> = {
+            ok,
+            actions: actionCount,
+            ...(returnValue !== undefined ? { result: returnValue } : {}),
+            ...(logs.length ? { logs } : {}),
+            ...(errorMessage ? { error: errorMessage } : {}),
+            ...(errorCode ? { code: errorCode } : {}),
+            ...(retrySafe !== undefined ? { retrySafe } : {}),
+            ...(mutationDispatched !== undefined ? { mutationDispatched } : {}),
+            frames: attached.map((d) => d.captured.frame),
+          };
+
+          const content: ToolExecutionResult["content"] = [
+            {
+              type: "text",
+              text: (headers.length ? headers.join("\n") + "\n" : "") + JSON.stringify(summary),
+            },
+            ...attached.map((d) => ({
+              type: "image" as const,
+              data: d.captured.bytes.toString("base64"),
+              mimeType: d.captured.mimeType,
+            })),
+          ];
+
+          return {
+            ...(ok ? {} : { isError: true }),
+            content,
+          };
+        },
+      );
+    },
+  };
+}

@@ -1,7 +1,8 @@
 import type { Principal, TurnLane } from "@unblocklabs/ooda-sdk";
 import { stateDbPath } from "../../config.ts";
+import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, readCronJobs } from "../../cron/read.ts";
-import { loadIdentities, principalFromHandle } from "../../identities.ts";
+import { principalFromHandle } from "../../identities.ts";
 import { hostReachTools, ToolPolicyResolver } from "../../tool-policy.ts";
 import { loadCliConfig } from "../authored.ts";
 import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
@@ -12,8 +13,7 @@ const handleLane = (principal: Principal): TurnLane => principal.medium === "cli
 
 export function identity(args: string[], { configPath }: CommandContext): void {
   const [sub, ...rest] = args;
-  const { config } = loadCliConfig(configPath);
-  const identities = loadIdentities(config, configPath);
+  const { config, identities } = loadAuthoritySnapshot(loadCliConfig(configPath).config, configPath);
   const { identityFingerprint } = identities;
   if (sub === "list") {
     parseArgs({ args: rest });
@@ -39,8 +39,7 @@ export async function tools(args: string[], { configPath, json }: CommandContext
   const string = { type: "string" } as const;
   const { values } = parseArgs({ args, options: { handle: string, person: string, cron: string, profile: string } });
   if (Object.keys(values).length > 1) throw usage("Use one of --handle, --person, --cron, or --profile");
-  const { config } = loadCliConfig(configPath);
-  const identities = loadIdentities(config, configPath);
+  const { config, identities } = loadAuthoritySnapshot(loadCliConfig(configPath).config, configPath);
   const catalog = await inspectToolCatalog(config);
   const resolver = new ToolPolicyResolver(config, identities, () => catalog.tools);
   const profileName = values.profile;

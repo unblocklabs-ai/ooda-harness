@@ -59,6 +59,7 @@
   },
   "plugins": [
     { "id": "ooda-browser", "package": "@unblocklabs/ooda-browser" },
+    { "id": "ooda-macos", "package": "@unblocklabs/ooda-macos", "enabled": false },
     { "id": "ooda-runner-codex", "package": "@unblocklabs/ooda-runner-codex" },
     { "id": "ooda-runner-claude", "package": "@unblocklabs/ooda-runner-claude" },
     { "id": "ooda-mcp", "package": "@unblocklabs/ooda-mcp", "config": { "servers": {} } },

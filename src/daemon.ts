@@ -9,13 +9,15 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
 import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
+import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine } from "./core/engine.ts";
+import { errorMessage } from "./core/errors.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { validateCronPolicyReferences } from "./cron/read.ts";
 import { createCronTools } from "./cron/tools.ts";
-import { loadIdentities, type IdentitySnapshot } from "./identities.ts";
+import type { IdentitySnapshot } from "./identities.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
@@ -25,7 +27,7 @@ import { SubagentManager } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
-import { ToolPolicyResolver, validateToolPolicyConfig } from "./tool-policy.ts";
+import { ToolPolicyResolver } from "./tool-policy.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 
@@ -83,6 +85,7 @@ export class OodaDaemon {
   private readonly bootConfig: OodaConfig;
   private configFingerprint: string | null;
   private identities: IdentitySnapshot;
+  private controlBundle: ReturnType<typeof loadAuthoritySnapshot>["bundle"];
   private readonly startedAt = Date.now();
   private restartRequired: string[] = [];
   private failedPlugins: string[] = [];
@@ -113,13 +116,14 @@ export class OodaDaemon {
   private piSpillCleanup?: ReturnType<typeof startPiSpillCleanup>;
 
   constructor(cfg: OodaConfig, options: OodaDaemonOptions = {}) {
-    this.cfg = cfg;
     this.options = options;
     this.configPath = options.configPath;
+    const snapshot = loadAuthoritySnapshot(cfg, this.configPath);
+    this.cfg = cfg = snapshot.config;
+    this.identities = snapshot.identities;
+    this.controlBundle = snapshot.bundle;
     this.bootConfig = structuredClone(cfg);
     this.configFingerprint = options.configFingerprint ?? null;
-    validateToolPolicyConfig(cfg);
-    this.identities = loadIdentities(cfg, this.configPath);
     ensureHarnessDirs(cfg);
     this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
@@ -194,6 +198,8 @@ export class OodaDaemon {
       configFingerprint: this.configFingerprint,
       identityFingerprint: this.identities.identityFingerprint,
       identityFiles: this.identities.identityFiles.length,
+      controlBundleVersion: this.controlBundle.version,
+      controlBundleFingerprint: this.controlBundle.fingerprint,
       restartRequired: [...this.restartRequired],
       failedPlugins: [...this.failedPlugins],
       plugins: this.loadedPlugins.map((plugin) => ({ ...plugin })),
@@ -412,6 +418,14 @@ export class OodaDaemon {
         name, label, description, parameters: structuredClone(parameters),
         ...(outputSchema && { outputSchema: structuredClone(outputSchema) }),
       })),
+      listToolCatalog: () => tools.list().map(({ name, label, description }) => ({
+        name, label, description, provenance: tools.toolProvenance(name)!,
+      })),
+      requestReload: async () => {
+        if (rpc.staging) return { ok: false, error: "Cannot request reload from a config reload handler" };
+        try { await this.reloadConfig(); return { ok: true }; }
+        catch (err) { return { ok: false, error: errorMessage(err) }; }
+      },
       recordOutboundIntent: (intent) => this.db.recordOutboundIntent(intent),
     };
     return {
@@ -451,8 +465,13 @@ export class OodaDaemon {
   private async applyReload(): Promise<ReloadResult> {
     const { configPath } = this;
     if (!configPath) throw new Error("No config file was configured for this daemon");
-    const { config: next, configFingerprint } = loadConfig(configPath, { required: true });
-    const identities = loadIdentities(next, configPath);
+    const { config: local, configFingerprint } = loadConfig(configPath, { required: true });
+    const { config: next, identities, bundle } = loadAuthoritySnapshot(local, configPath, this.controlBundle.version !== null);
+    const currentVersion = this.controlBundle.version;
+    if (currentVersion !== null) {
+      if (bundle.version === null) throw new Error("Cannot remove the loaded control bundle during reload");
+      if (bundle.version < currentVersion) throw new Error(`Control bundle rollback: version ${bundle.version} is older than ${currentVersion}`);
+    }
     validateCronPolicyReferences(next, this.db.listCronJobs(true));
     const { bootConfig, cfg } = this;
     const { workspace, stateDir, id, name, timezone } = bootConfig.agent;
@@ -466,9 +485,9 @@ export class OodaDaemon {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
       runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
       service: next.service, update: next.update,
-      identities: next.identities, toolPolicies: next.toolPolicies, toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
+      controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
+      toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
-    validateToolPolicyConfig(applied);
     const candidatePolicy = this.policyResolver(applied, identities);
     candidatePolicy.validateCatalog();
     const reloaded: string[] = [];
@@ -506,6 +525,7 @@ export class OodaDaemon {
     const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
     Object.assign(cfg, applied);
     this.identities = identities;
+    this.controlBundle = bundle;
     this.configFingerprint = configFingerprint;
     this.engine.updateToolPolicy(this.policyResolver());
     for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
@@ -523,8 +543,9 @@ export class OodaDaemon {
       return;
     }
     const directories = new Map<string, Set<string>>();
-    for (let watched of [configPath, ...this.identities.watchPaths]) {
-      // The optional default identity file and its directory may not exist yet.
+    const bundlePaths = this.controlBundle.file ? [this.controlBundle.file] : [];
+    for (let watched of [configPath, ...this.identities.watchPaths, ...bundlePaths]) {
+      // Optional authority files and their directories may not exist yet.
       while (!existsSync(path.dirname(watched))) watched = path.dirname(watched);
       const dir = path.dirname(watched);
       const names = directories.get(dir) ?? new Set<string>();

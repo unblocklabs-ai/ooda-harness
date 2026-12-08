@@ -2,7 +2,9 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { loadConfig } from "../config.ts";
+import { loadAuthoritySnapshot } from "../control-bundle.ts";
 import { errorMessage } from "../core/errors.ts";
+import type { OodaConfig } from "../types.ts";
 import { atomicWrite, syncDirectory } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
 
@@ -43,7 +45,14 @@ export function loadCliConfig(file: string, { required = false, authored = readA
 }
 
 export function validateAuthored(file: string, authored: string) {
-  return loadCliConfig(file, { authored }).config;
+  const { config, configPath } = loadCliConfig(file, { authored });
+  if (!config.controlBundle) return config;
+  return loadCliAuthority(config, configPath).config;
+}
+
+export function loadCliAuthority(config: OodaConfig, configPath: string) {
+  try { return loadAuthoritySnapshot(config, configPath); }
+  catch (err) { throw new CliError("INVALID_CONFIG", `${configPath}: ${errorMessage(err)}`, EXIT.ATTENTION); }
 }
 
 export async function withCandidateConfig<T>(file: string, text: string | undefined, run: (file: string) => Promise<T>): Promise<T> {

@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config.ts";
+import { loadAuthoritySnapshot } from "../control-bundle.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "./authored.ts";
 import { errorMessage } from "../core/errors.ts";
 import { readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
-import { loadIdentities } from "../identities.ts";
 import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
@@ -69,13 +69,17 @@ export async function doctorReport(configPath: string, preflight: boolean) {
   };
   if (config) {
     try {
-      const identities = loadIdentities(config, configPath);
-      const catalog = await inspectToolCatalog(config, preflight).catch(() => inspectToolCatalog(config, true));
+      const authority = loadAuthoritySnapshot(config, configPath);
+      const { identities, bundle } = authority;
+      config = authority.config;
+      const catalog = await inspectToolCatalog(config, preflight).catch(() => inspectToolCatalog(authority.config, true));
       const resolver = new ToolPolicyResolver(config, identities, () => catalog.tools);
       if (catalog.complete) resolver.validateCatalog();
       const warnings = resolver.diagnostics(catalog.complete);
       checks.push({ id: "identity-and-tool-policy", status: warnings.length ? "warn" : "pass", detail: warnings.length
         ? warnings.join("\n") : `${identities.identityFiles.length} identity file(s); ${catalog.source} tool catalog checked` });
+      if (bundle.file) checks.push({ id: "control-bundle", status: bundle.version === null ? "warn" : "pass",
+        detail: bundle.version === null ? `Optional bundle absent: ${bundle.file}` : `Version ${bundle.version}; SHA-256 ${bundle.fingerprint}` });
     } catch (err) {
       checks.push({ id: "identity-and-tool-policy", status: "fail", detail: errorMessage(err) });
     }

@@ -357,12 +357,19 @@ const subagentProfileSchema = Type.Object({
   bootstrapFiles: Type.Optional(Type.Array(profileBootstrapFileSchema)),
   directTools: Type.Optional(strings),
 }, { additionalProperties: false });
-const reloadableSchemas = {
-  identities: Type.Optional(Type.Object({ files: Type.Optional(Type.Array(nonempty, { maxItems: 2 })), owner: Type.Optional(strings) }, { additionalProperties: false })),
+export const controlPolicySchemas = {
   toolPolicies: Type.Optional(Type.Record(nonempty, Type.Object({ allow: strings, deny: Type.Optional(strings),
     guard: Type.Optional(strings), allowUnenforcedRunners: Type.Optional(Type.Boolean()) }, { additionalProperties: false }))),
-  toolAccess: Type.Optional(Type.Array(Type.Object({ who: Type.Optional(strings), where: Type.Optional(strings), policy: nonempty }, { additionalProperties: false }))),
+  toolAccess: Type.Optional(Type.Array(Type.Object({ who: Type.Optional(strings), where: Type.Optional(strings),
+    policy: nonempty }, { additionalProperties: false }))),
   surfaceCeilings: Type.Optional(Type.Array(Type.Object({ where: strings, policy: nonempty }, { additionalProperties: false }))),
+};
+const reloadableSchemas = {
+  controlBundle: Type.Optional(Type.Object({ file: nonempty, publicKeyPem: Type.Optional(nonempty),
+    workspaceId: Type.Optional(nonempty), profileId: Type.Optional(nonempty),
+    requireSignature: Type.Optional(Type.Boolean()), required: Type.Optional(Type.Boolean()) }, { additionalProperties: false })),
+  identities: Type.Optional(Type.Object({ files: Type.Optional(Type.Array(nonempty, { maxItems: 2 })), owner: Type.Optional(strings) }, { additionalProperties: false })),
+  ...controlPolicySchemas,
   config: Type.Object({
     hotReload: Type.Boolean(),
     reloadDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
@@ -633,7 +640,8 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   cfg.api.token = cfg.api.token.trim();
   if (new Set(cfg.plugins.map(({ id }) => id)).size !== cfg.plugins.length) throw new Error("Duplicate plugin id");
   for (const handle of cfg.identities?.owner ?? []) normalizeIdentityHandle(handle);
-  validateToolPolicyConfig(cfg);
+  // Bundle policy names and references must be validated together at the authority-loading boundary.
+  if (!cfg.controlBundle) validateToolPolicyConfig(cfg);
   for (const { path: file } of cfg.agent.bootstrapFiles) {
     if (path.isAbsolute(file) || path.normalize(file).split(path.sep)[0] === "..") {
       throw new Error("agent.bootstrapFiles paths must be relative to the workspace");
