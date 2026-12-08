@@ -1,7 +1,7 @@
 {
   "id": "ooda-macos",
   "name": "OODA macOS",
-  "version": "0.0.13",
+  "version": "0.0.14",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }
