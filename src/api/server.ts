@@ -2,19 +2,22 @@ import fs from "node:fs";
 import http from "node:http";
 import { createConnection, type ListenOptions } from "node:net";
 import { dirname } from "node:path";
-import { Type, type TSchema } from "typebox";
+import { Type, type Static, type TSchema } from "typebox";
 import { Check } from "typebox/value";
-import { thinkingLevels } from "../config.ts";
+import { getPackageVersion, thinkingLevels } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
 import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/schema.ts";
 import { DaemonDrainingError, type CronScheduler } from "../cron/scheduler.ts";
+import { rawPrincipal } from "../identities.ts";
 import { objectiveCloseStatuses, type ObjectivesOperatorApi } from "../objectives/tools.ts";
 import { ObjectiveConflictError } from "../store/db.ts";
 import type { StateDb } from "../store/db.ts";
+import { isLedgerOrchestrator } from "../store/ledger.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
+import { rawAuthority, readAuthoritySnapshot } from "../subagents/tool-authority.ts";
 import { orchestratorResolutionSchema } from "../subagents/tools.ts";
 import type { ToolCatalogEntry } from "../tools/registry.ts";
 import type { OodaConfig, Principal } from "../types.ts";
@@ -22,6 +25,8 @@ import { reloadIpc, type ReloadResponse, type ReloadResult } from "./reload.ts";
 
 export interface ApiStatusProvider {
   getStatus(): Record<string, unknown>;
+  /** Cheap public projection for anonymous `/status` (no DB reads); the full status is never computed for it. */
+  getPublicStatus?(): { ok: boolean; agent: string; version?: string; pid: number; uptimeSec?: number };
   toolCatalog?(): ToolCatalogEntry[];
   reloadConfig?(): Promise<ReloadResult>;
   quiesce?(options?: { leaseMs?: number; leaseToken?: string; stopPid?: number }): {
@@ -34,6 +39,8 @@ export interface ApiStatusProvider {
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
   objectives?: ObjectivesOperatorApi;
+  adoptLedger?(input: LedgerAdoptionRequest): ReturnType<StateDb["adoptLegacyOrchestrator"]> | Promise<ReturnType<StateDb["adoptLegacyOrchestrator"]>>;
+  listHealthIncidents?: StateDb["listHealthIncidents"];
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
 }
 
@@ -41,6 +48,22 @@ const ledgerResolutionInput = Type.Object({
   runId: Type.String({ minLength: 1 }), resolution: orchestratorResolutionSchema,
   note: Type.Optional(Type.Union([Type.String(), Type.Null()])),
 }, { additionalProperties: false });
+/** A tool name: any non-blank string (no arbitrary length or count cap; durable state validates it is known). */
+const toolName = Type.String({ minLength: 1, pattern: "\\S" });
+const ledgerAdoptionInput = Type.Object({
+  runId: Type.String({ minLength: 1 }), title: Type.Optional(Type.String({ minLength: 1 })),
+  objective: Type.Optional(Type.String({ minLength: 1 })),
+  /**
+   * Explicit operator overrides (Unix socket only) for a legacy run whose provenance cannot be proven. They are
+   * validated against durable state: the conversation must exist, the ceiling may only name known
+   * tools, and an override ceiling never grants owner authority. Without them adoption stays fail-closed.
+   */
+  originConversationId: Type.Optional(Type.String({ minLength: 1, maxLength: 128 })),
+  toolCeiling: Type.Optional(Type.Array(toolName, { uniqueItems: true })),
+  guardTools: Type.Optional(Type.Array(toolName, { uniqueItems: true })),
+}, { additionalProperties: false });
+export type LedgerAdoptionRequest = Static<typeof ledgerAdoptionInput>;
+
 const objectiveCloseInput = Type.Object({
   status: Type.Optional(Type.Union(objectiveCloseStatuses.map((status) => Type.Literal(status)))),
   note: Type.Optional(Type.String({ minLength: 1 })),
@@ -230,15 +253,38 @@ export class LocalApiServer {
     "GET /health": this.health,
     "GET /healthz": this.health,
     "GET /status": { access: "public", handle: ({ req, unix }) => {
-      const status = this.statusProvider.getStatus();
-      if (unix || this.isAuthorized(req)) return status;
-      const { ok, agent, version, pid, uptimeSec } = status;
-      return { ok, agent, version, pid, uptimeSec };
+      // Anonymous callers get a cheap public projection; the full private status (DB counts, plugins, config
+      // fingerprints) is computed only for an authorized caller.
+      if (!unix && !this.isAuthorized(req)) {
+        const { ok, agent, version, pid, uptimeSec } = this.statusProvider.getPublicStatus?.()
+          ?? { ok: true, agent: this.cfg.agent.id, version: getPackageVersion(), pid: process.pid, uptimeSec: Math.floor(process.uptime()) };
+        return { ok, agent, version, pid, uptimeSec };
+      }
+      return this.statusProvider.getStatus();
     } },
     "GET /v1/tools/catalog": { handle: () => ({ tools: this.statusProvider.toolCatalog?.() ?? [] }) },
     "GET /v1/ledger": { handle: ({ url }) => ({
-      entries: this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" }),
+      entries: url.searchParams.get("unlinked") === "1" ? this.db.listUnlinkedUnresolvedOrchestrators()
+        : this.db.listOrchestratorLedger({ unresolvedOnly: url.searchParams.get("unresolved") === "1" }),
     }) },
+    "GET /v1/health/incidents": { handle: ({ url }) => {
+      const options = { openOnly: url.searchParams.get("openOnly") === "1" };
+      return { incidents: this.statusProvider.listHealthIncidents?.(options) ?? this.db.listHealthIncidents(options) };
+    } },
+    "POST /v1/ledger/adopt": { access: "unix", handle: async ({ req }) => {
+      const input = validate(ledgerAdoptionInput, await this.readJsonBody(req), "Invalid ledger adoption options");
+      if (!input.runId.trim() || input.title?.trim() === "" || input.objective?.trim() === "" || input.originConversationId?.trim() === "") {
+        throw new HttpError(400, "Run ID, title, objective and origin conversation must not be blank");
+      }
+      if (input.guardTools && !input.toolCeiling) throw new HttpError(400, "guardTools requires an explicit toolCeiling");
+      if (this.statusProvider.getStatus().quiescing === true) throw new DaemonDrainingError();
+      try {
+        return await (this.statusProvider.adoptLedger ? this.statusProvider.adoptLedger(input) : this.adoptLedger(input));
+      } catch (err) {
+        if (err instanceof ObjectiveConflictError) throw new HttpError(err.code === "not_found" ? 404 : 409, err.message);
+        throw err;
+      }
+    } },
     "POST /v1/ledger/resolve": { handle: async ({ req }) => {
       const { runId, resolution, note } = validate(ledgerResolutionInput, await this.readJsonBody(req), "invalid ledger resolution");
       if (!runId.trim()) throw new HttpError(400, "invalid ledger resolution");
@@ -351,6 +397,71 @@ export class LocalApiServer {
     } },
   };
 
+  private adoptLedger({ runId, title, objective, originConversationId, toolCeiling, guardTools }: LedgerAdoptionRequest):
+    ReturnType<StateDb["adoptLegacyOrchestrator"]> {
+    const run = this.db.getChildRun(runId);
+    if (!run || !isLedgerOrchestrator(run)) throw new HttpError(404, `Unknown orchestrator run ${runId}`);
+    if (run.objectiveId) {
+      const linked = this.db.getObjective(run.objectiveId);
+      if (!linked) throw new HttpError(409, `Orchestrator run ${runId} has a missing linked objective`);
+      return { objective: linked, created: false };
+    }
+    if (run.resolution != null) throw new HttpError(409, `Orchestrator run ${runId} is already resolved`);
+
+    const parent = this.db.getSessionById(run.parentSessionId);
+    const telemetry: Partial<NonNullable<typeof run.telemetry>> = run.telemetry ?? {};
+    const { spawnerPrincipal, spawnerLane, assignedPolicyName, policyName } = telemetry;
+    // Explicit operator override of the origin: the named conversation must exist; the origin identity is derived
+    // from that durable conversation row, never from request input.
+    const overrideConversation = originConversationId === undefined ? undefined : this.db.getConversation(originConversationId.trim());
+    if (originConversationId !== undefined && !overrideConversation) {
+      throw new HttpError(404, `Unknown origin conversation ${originConversationId}`);
+    }
+    const conversation = overrideConversation ?? (parent && this.db.getConversation(parent.conversationId));
+    const originPrincipal: Principal | undefined = overrideConversation ? {
+      medium: overrideConversation.medium, chatType: overrideConversation.chatType as Principal["chatType"],
+      ...(overrideConversation.accountId !== null && { accountId: overrideConversation.accountId }),
+      ...(overrideConversation.nativeChannelId !== null && { channelId: overrideConversation.nativeChannelId }),
+      ...(overrideConversation.threadId !== null && { threadId: overrideConversation.threadId }),
+      ...(overrideConversation.chatType === "direct" && overrideConversation.nativePeerId !== null && { userId: overrideConversation.nativePeerId }),
+    } : telemetry.originPrincipal;
+    // Explicit operator override of the ceiling: only known tools, guards within it, and never owner authority.
+    let ceiling = toolCeiling === undefined
+      ? readAuthoritySnapshot({ allowed: telemetry.toolCap, guarded: telemetry.guardTools, isOwner: spawnerPrincipal?.isOwner })
+      : undefined;
+    if (toolCeiling !== undefined) {
+      const known = new Set((this.statusProvider.toolCatalog?.() ?? []).map(({ name }) => name));
+      const unknown = [...toolCeiling, ...guardTools ?? []].filter((name) => !known.has(name));
+      if (unknown.length) throw new HttpError(400, `Unknown tool(s) in the override ceiling: ${unknown.slice(0, 10).join(", ")}`);
+      const allowed = new Set(toolCeiling);
+      if (guardTools?.some((name) => !allowed.has(name))) throw new HttpError(400, "guardTools must be within toolCeiling");
+      ceiling = { allowed, guarded: new Set(guardTools ?? []), isOwner: false };
+    }
+    const ceilingSpawner = toolCeiling !== undefined ? (spawnerPrincipal?.medium ? spawnerPrincipal : originPrincipal) : spawnerPrincipal;
+    const ceilingLane = spawnerLane ?? (toolCeiling !== undefined ? "user" : undefined);
+    const toolConstraints = telemetry.toolConstraints ?? (toolCeiling !== undefined ? [] : undefined);
+    // The operator authorizes adoption, not a new execution identity or tool grant.
+    if (!conversation || !originPrincipal || originPrincipal.medium !== conversation.medium ||
+        originPrincipal.chatType !== conversation.chatType || (originPrincipal.accountId ?? null) !== conversation.accountId ||
+        (originPrincipal.channelId ?? null) !== conversation.nativeChannelId || (originPrincipal.threadId ?? null) !== conversation.threadId ||
+        (originPrincipal.chatType === "direct" && (originPrincipal.userId ?? null) !== conversation.nativePeerId) ||
+        !ceiling || !ceilingSpawner?.medium || !ceilingLane || !Array.isArray(toolConstraints) ||
+        !toolConstraints.every(constraint => constraint?.principal?.medium && constraint.lane)) {
+      throw new HttpError(409, `Orchestrator run ${runId} lacks a provable origin or tool ceiling; an explicit operator override is required`
+        + " (--origin-conversation, --tool-ceiling)");
+    }
+    return this.db.adoptLegacyOrchestrator(runId, {
+      title: title ?? (run.label.trim() || runId), objective: objective ?? (run.task.trim() || run.label.trim() || runId),
+      originConversationId: conversation.conversationId, originMedium: conversation.medium, originChatType: conversation.chatType,
+      originAccountId: conversation.accountId, originChannelId: conversation.nativeChannelId, originThreadId: conversation.threadId,
+      originPrincipal: rawPrincipal(originPrincipal), authorityCeiling: {
+        spawnerPrincipal: { ...rawPrincipal(ceilingSpawner), isOwner: ceiling.isOwner }, spawnerLane: ceilingLane,
+        toolCap: [...ceiling.allowed], guardTools: [...ceiling.guarded], toolConstraints: toolConstraints.map(rawAuthority),
+        assignedPolicyName, policyName,
+      }, now: Date.now(), author: originConversationId !== undefined || toolCeiling !== undefined ? "operator:cli:override" : "operator:cli",
+    });
+  }
+
   private sessionSnapshot(session: ReturnType<StateDb["getSessionById"]>, limit: number) {
     const snapshot = session && this.transcripts.readActiveBranch(session.sessionId, { limit, tail: true, forContext: true });
     if (!snapshot) throw new HttpError(404, "session_not_found");
@@ -450,6 +561,8 @@ export class LocalApiServer {
     return this.engine.runTurn({
       sessionKey, lane: cli ? "cli" : "api", prompt: cli ? prompt : prompt.trim(), principal,
       runner, model, thinkingLevel, timeoutSec, signal: abort.signal,
+      // A caller that names its runner/model pinned that route: no inherited runtime.fallbacks.
+      ...((runner || model) && { explicitPin: true }),
     });
   }
 

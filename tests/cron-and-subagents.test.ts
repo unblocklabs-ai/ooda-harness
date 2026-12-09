@@ -11,7 +11,12 @@ import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { CronScheduler } from "../src/cron/scheduler.ts";
 import { createCronTools } from "../src/cron/tools.ts";
+import { loadIdentities } from "../src/identities.ts";
+import { createObjectiveTools } from "../src/objectives/tools.ts";
+import { createObjectivesWakeContributor } from "../src/objectives/wake.ts";
+import { ToolPolicyResolver } from "../src/tool-policy.ts";
 import { StateDb } from "../src/store/db.ts";
+import { LEDGER_REMINDER_WORK } from "../src/store/resilience.ts";
 import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
@@ -662,14 +667,21 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   assert.deepEqual(await f.subagents.sweepLedger(), empty);
   assert.equal(f.db.getChildRun(failed)?.remindCount, 2);
 
+  // v0.0.22 Ledger→Steward handoff: the last meaningful reminder released each run to the Steward, atomically.
+  for (const runId of [undelivered, stale, failed]) {
+    assert.equal(f.db.getRecoveryWork(LEDGER_REMINDER_WORK, runId)?.ownershipState, "released", runId);
+  }
+  // The handoff is one-way: a later budget change (0 = unlimited) never has the ledger re-own a Steward-owned run.
   f.cfg.subagents.ledger.maxRemindersPerRun = 0;
   dismiss = true;
-  assert.equal((await f.subagents.sweepLedger()).notifiedRuns, 3);
   t.mock.timers.tick(10000);
   assert.deepEqual(await f.subagents.sweepLedger(), empty);
-  assert.equal(ledgerTurns.length, 3);
-  assert.deepEqual(f.db.listOrchestratorLedger({ unresolvedOnly: true }), []);
-  assert.equal(f.db.getChildRun(undelivered)?.resolutionNote, "No follow-up needed");
+  assert.equal(ledgerTurns.length, 2);
+  // The Steward owns them now (their objectives became due); unlimited budgets are covered in resilience-e2e.
+  for (const runId of [undelivered, stale, failed]) {
+    const objectiveId = f.db.getChildRun(runId)?.objectiveId;
+    assert.ok(objectiveId && f.db.getObjective(objectiveId)?.nextCheckAt !== null, runId);
+  }
 });
 
 test("ledger resolution rejects workers and orchestrator tools reject nested orchestrators", async (t) => {
@@ -1050,8 +1062,10 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   await assert.rejects(f.scheduler.runNow(job.id), /already running/);
   const [running] = f.scheduler.listRuns(job.id);
   assert.equal(running.status, "running");
-  assert.equal(f.scheduler.getJob(job.id)?.enabled, false);
+  // v0.0.22: a fired one-shot keeps operator intent (enabled) and consumes its slot (nextRunAt = null).
+  assert.equal(f.scheduler.getJob(job.id)?.enabled, true);
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
+  assert.equal(f.scheduler.getJob(job.id)?.spent, true, "claim spends the slot before the run finishes");
   assert.deepEqual(ephemeral, []);
   assert.equal(f.requests.length, 1);
   assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${running.id}`);
@@ -1060,13 +1074,121 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   assert.equal(f.requests[0].principal.chatType, "channel");
   pending.release();
   await nextTick();
-  assert.equal(f.scheduler.getJob(job.id)?.enabled, false);
+  assert.equal(f.scheduler.getJob(job.id)?.enabled, true);
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, null);
+  assert.equal(f.scheduler.getJob(job.id)?.spent, true);
   assert.equal(f.scheduler.listRuns(job.id)[0].status, "ok");
+  // An unrelated edit keeps a spent one-shot spent.
+  assert.equal(f.scheduler.upsertJob({ id: job.id, name: "renamed" }).nextRunAt, null);
+  assert.equal(f.scheduler.getJob(job.id)?.spent, true);
   assert.deepEqual(ephemeral, [{ sessionId: f.requests[0].sessionId, sessionKey: f.requests[0].sessionKey, lane: "cron" }]);
   assert.deepEqual(f.deliveries, [["C2", "Shipped", "50.2"]]);
   t.mock.timers.tick(1000);
   assert.equal(f.scheduler.listRuns(job.id).length, 1);
+});
+
+test("spent one-shot recovers its objective after a failed write or a mid-run restart without replay", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  f.cfg.cron.pollIntervalMs = 60_000;
+  const snapshot = join(f.cfg.agent.workspace, "mid-run.db");
+  const sql = new DatabaseSync(f.db.dbPath);
+  t.after(() => sql.close());
+  const job = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(Date.now() - 1).toISOString(),
+    name: "renew", payloadKind: "agentTurn", payloadText: "Renew once" });
+  f.setResponse(async () => {
+    sql.prepare("VACUUM INTO ?").run(snapshot);
+    sql.exec("CREATE TRIGGER reject_objective BEFORE INSERT ON objectives BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
+    throw new Error("renewal failed");
+  });
+  f.scheduler.start();
+  while (f.scheduler.runningCount()) await nextTick();
+  f.scheduler.stop();
+  assert.equal(f.scheduler.listRuns(job.id)[0]?.status, "error");
+  assert.deepEqual(f.db.listObjectives({ cronJobId: job.id }), []);
+  sql.exec("DROP TRIGGER reject_objective");
+  f.scheduler.start();
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.db.listObjectives({ cronJobId: job.id }).length, 1);
+
+  const restarted = new StateDb(snapshot);
+  try {
+    restarted.sweepInterruptedOnBoot();
+    for (let i = 0; i < 2; i++) restarted.reconcileObjectivesOnStartup(Date.now(), 900);
+    const [run] = restarted.listCronRuns(job.id);
+    assert.equal(run.status, "interrupted");
+    assert.equal(restarted.getCronJob(job.id)?.nextRunAt, null);
+    const [goal] = restarted.listObjectives({ cronJobId: job.id });
+    const failures = restarted.listObjectiveNotes(goal.objectiveId).filter(note => note.kind === "cron_failure");
+    assert.equal(failures.length, 1);
+    assert.match(JSON.stringify(failures[0].detail), /Interrupted by daemon restart/);
+  } finally { restarted.close(); }
+});
+
+test("cron wake honors the claim's creator, execution venue and exact announcement, even across an edit", async t => {
+  const f = await fixture(t);
+  const identities = loadIdentities(f.cfg);
+  const deps = { db: f.db, cfg: f.cfg, identities, runAuthority: f.engine,
+    policyResolver: new ToolPolicyResolver(f.cfg, identities, () => f.registry.catalog()) };
+  f.registry.registerMany(createObjectiveTools(deps));
+  const creator = { ...f.ctx.principal, accountId: "A" };
+  for (const [title, accountId, threadId] of [["MATCH", "A", "1"], ["OTHER_THREAD", "A", "2"], ["OTHER_ACCOUNT", "B", "1"]]) {
+    const principal = { ...creator, accountId, threadId };
+    const conv = f.db.ensureSession({ sessionKey: title, principal });
+    f.db.createObjective({ title, objective: title, originConversationId: conv.conversationId,
+      originPrincipal: creator, originAccountId: accountId, originChannelId: creator.channelId!, originThreadId: threadId,
+      originChatType: "channel", originMedium: "slack", authorityCeiling: {}, now: Date.now() });
+  }
+  const job = f.scheduler.upsertJob({ payloadKind: "heartbeat", payloadText: "Review", scheduleKind: "every", scheduleExpr: "1h",
+    sessionTarget: "main", deliveryMode: "announce", deliveryMedium: "slack", deliveryChannel: creator.channelId,
+    deliveryThreadTs: "1", creatorPrincipal: { lane: "user", principal: { ...creator, threadId: "1" } } });
+  let edit = true;
+  f.engine.registerWakeContributor({ id: "edit-before-retrieval", async contribute() {
+    if (edit) { edit = false; f.scheduler.upsertJob({ id: job.id, deliveryThreadTs: "2" }); }
+    return null;
+  } });
+  f.engine.registerWakeContributor(createObjectivesWakeContributor(deps));
+  f.setResponse(async () => ({ text: "verified" }));
+  await f.scheduler.runNow(job.id);
+  const [first] = f.requests;
+  assert.match(first.wakeContextBlocks.join(""), /MATCH/);
+  assert.doesNotMatch(first.wakeContextBlocks.join(""), /OTHER_THREAD|OTHER_ACCOUNT/);
+  assert.equal(f.deliveries[0]?.[2], "1");
+  await f.scheduler.runNow(job.id);
+  assert.notEqual(f.requests[1].sessionId, first.sessionId);
+  assert.doesNotMatch(f.requests[1].wakeContextBlocks.join(""), /MATCH|OTHER_THREAD|OTHER_ACCOUNT/,
+    "delivery thread 2 alone cannot authorize execution in shared thread 1");
+
+  const anonymous = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "heartbeat", payloadText: "Review" });
+  f.db.createObjective({ title: "OWNER_ONLY", objective: "Private", originConversationId: f.parent.conversationId,
+    originPrincipal: { medium: "cli", chatType: "internal" }, originMedium: "cli", originAccountId: null,
+    originChannelId: null, originThreadId: null, originChatType: "direct", authorityCeiling: {}, now: Date.now() });
+  await f.scheduler.runNow(anonymous.id);
+  assert.doesNotMatch(f.requests.at(-1)!.wakeContextBlocks.join(""), /OWNER_ONLY/);
+});
+
+test("a Steward worker cannot pin its own route through sessions_spawn", { timeout: 5000 }, async t => {
+  const f = await fixture(t);
+  f.cfg.objectives.steward.profile = "steward-route";
+  f.cfg.subagents.profiles["steward-route"] = { runner: "fixture", provider: "configured", model: "configured-model",
+    thinkingLevel: "low", fallbacks: [] };
+  const parent = f.db.ensureSession({ sessionKey: "objective-steward:test", principal: f.ctx.principal, lane: "heartbeat" });
+  const result = await f.registry.execute("sessions_spawn", { task: "Check", profile: "worker", runner: "missing",
+    model: "wrong-model", provider: "wrong", thinkingLevel: "high", wakeOnComplete: false }, { ...f.ctx, ...parent, lane: "heartbeat" });
+  const child = f.db.getChildRun(spawnedId(result))!;
+  assert.equal(child.runner, "fixture");
+  while (!f.requests.length) await nextTick();
+  const [turn] = f.requests;
+  assert.deepEqual([turn.provider, turn.model, turn.thinkingLevel], ["configured", "configured-model", "low"]);
+  assert.deepEqual(f.subagents.parentTurnOptions(child.childSessionId)?.fallbacks, []);
+  await f.subagents.wait(child.runId);
+  // A later continuation has only the durable child as its parent; keep the worker's tool profile, not its route.
+  f.cfg.subagents.profiles.worker = { toolsAllow: ["report_progress"], runner: "missing", model: "worker-default" };
+  const nested = f.subagents.spawn({ parentSessionId: child.childSessionId, principal: turn.principal,
+    isOrchestrator: false, task: "Nested check", profile: "worker", model: "wrong", thinkingLevel: "high" });
+  await f.subagents.wait(nested.runId);
+  assert.equal(nested.telemetry?.profile, "worker");
+  assert.deepEqual([nested.runner, f.requests[1].model, f.requests[1].provider, f.requests[1].thinkingLevel],
+    ["fixture", "configured-model", "configured", "low"]);
 });
 
 test("command cron executes in the workspace without a model and records failures", { timeout: 5000 }, async (t) => {
@@ -1444,8 +1566,8 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
   assert.equal(f.scheduler.getJob(job.id)?.lastStatus, "ok");
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 3000);
   assert.equal(f.requests.length, 1);
-  assert.equal(f.requests[0].sessionId, f.parent.sessionId);
-  assert.equal(f.requests[0].sessionKey, f.parent.sessionKey);
+  assert.notEqual(f.requests[0].sessionId, f.parent.sessionId);
+  assert.equal(f.db.getSessionById(f.requests[0].sessionId)?.conversationId, f.parent.conversationId);
   const main = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(now + 100).toISOString(),
     payloadKind: "agentTurn", payloadText: "Reuse the cron session", sessionTarget: "main" });
   assert.ok((await f.scheduler.runNow(main.id)).sessionId);
@@ -1466,7 +1588,6 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   f.setResponse(async () => ({ text: " HEARTBEAT_OK\n" }));
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
   assert.equal(f.requests[0].prompt, "Check the queue");
-  assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${job.instanceId}:main`);
   assert.equal(f.requests[0].thinkingLevel, "medium");
   assert.deepEqual(f.deliveries, []);
 
@@ -1474,6 +1595,7 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   await writeFile(join(f.cfg.agent.workspace, f.cfg.cron.heartbeat.file), "Check the custom checklist");
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
   assert.equal(f.requests[1].prompt, "Check the custom checklist");
+  assert.equal(f.requests[1].sessionId, f.requests[0].sessionId, "unchanged job audience retains its session");
   const ready = gate();
   f.setResponse(async () => {
     f.scheduler.stop();

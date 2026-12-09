@@ -50,6 +50,8 @@ export async function chat(args: string[], { configPath: configPathArg, json }: 
       model,
       thinkingLevel,
       timeoutSec,
+      // `--runner` / `--model` pin this call's route: no inherited runtime.fallbacks.
+      ...((runner || model) && { explicitPin: true }),
     });
     if (!json) print(first);
     await daemon.subagents.settleSession(first.sessionId);

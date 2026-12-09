@@ -1965,6 +1965,8 @@ test("daemon starts the periodic ledger sweeper and skips archived parents", { t
   });
   const active = spawn(parent.sessionId);
   await seen;
+  // Reserve-then-settle (v0.0.22): the reminder is spent once its wake lands, just after the turn commits.
+  while (daemon.db.getChildRun(active.runId)?.remindCount !== 1) await new Promise((resolve) => setTimeout(resolve, 5));
   assert.equal(daemon.db.getChildRun(active.runId)?.remindCount, 1);
   assert.equal(daemon.db.getChildRun(inactive.runId)?.remindCount, 0);
 });
@@ -2348,7 +2350,11 @@ test("namespaced MCP tools validate centrally and reconnect after their stdio se
   t.after(() => daemon.stop());
   await daemon.start();
   const session = daemon.db.ensureSession({ sessionKey: "fixture:mcp", principal });
-  const call = (params: Record<string, unknown>) => daemon.tools.execute("local_test__echo_now", params, {
+  // Deterministic wire names (never arrival-order): a namespace or remote name outside [A-Za-z0-9_-] is digested.
+  const digest = (value: string) => createHash("sha256").update(value).digest("hex").slice(0, 28);
+  const wireName = `m-${digest("local.test")}__t-${digest("echo.now")}`;
+  assert.ok(daemon.tools.list().some(({ name }) => name === wireName), "the namespaced tool registers under its stable wire name");
+  const call = (params: Record<string, unknown>) => daemon.tools.execute(wireName, params, {
     sessionId: session.sessionId, sessionKey: session.sessionKey, conversationId: session.conversationId,
     agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, lane: "cli", runId: "mcp-reconnect",
   });

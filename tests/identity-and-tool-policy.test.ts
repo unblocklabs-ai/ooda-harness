@@ -167,6 +167,19 @@ test("verified sender facts, provenance, and ceilings produce an ordered externa
   assert.equal(resolver.resolve({ medium: "cli", chatType: "direct" }, "cli").allowed.size, 7);
 });
 
+test("exact denies survive a degraded catalog and take effect on live registration", t => {
+  const { configure, configPath } = fixture(t);
+  configure({ toolPolicies: { limited: { allow: ["*"], deny: ["docs__erase"] } } });
+  const { config } = loadConfig(configPath);
+  const catalog = [{ name: "docs__read", mcpServer: "docs", pluginId: "mcp" }];
+  const resolver = new ToolPolicyResolver(config, loadIdentities(config, configPath), () => catalog);
+  assert.throws(() => resolver.validateCatalog(["other"]), /unknown tool in deny/);
+  resolver.validateCatalog([{ namespace: "docs", toolPrefix: "docs__" }]);
+  catalog.push({ name: "docs__erase", mcpServer: "docs", pluginId: "mcp" });
+  resolver.validateCatalog();
+  assert.deepEqual([...resolver.resolve({ medium: "cli", chatType: "internal" }, "cli", { policyName: "limited" }).allowed], ["docs__read"]);
+});
+
 test("config rejects ambiguous grants, malformed selectors and unknown references", (t) => {
   const { configPath } = fixture(t);
   for (const [config, message] of [

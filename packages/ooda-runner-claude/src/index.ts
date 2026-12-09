@@ -4,8 +4,11 @@ import { readFileSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
-import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, startTimer } from "@unblocklabs/ooda-sdk";
-import type { OodaHostContext, OodaPluginManifest, OodaRunner, RunnerRecordedToolCall, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, isRecord, MAX_TIMER_MS, nonnegativeInteger, OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
+import type {
+  OodaHostContext, OodaPluginManifest, OodaRunner, RunnerFailureKind, RunnerFailureScope, RunnerFailureStage, RunnerRecordedToolCall,
+  RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult, TypedRunnerFailure,
+} from "@unblocklabs/ooda-sdk";
 import {
   buildRunnerPrompt, createStderrTail, killProcessGroup, recordHostToolCall, RunnerTurnSlots, stopChild, toError,
 } from "@unblocklabs/ooda-sdk/runner";
@@ -16,6 +19,59 @@ function object(value: unknown): Record<string, unknown> {
 }
 
 const mcpPrefix = `mcp__${HARNESS_MCP_NAME}__`;
+
+function typedFailure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
+  extra: { httpStatus?: number; code?: string; retryAfterMs?: number } = {}): TypedRunnerFailure {
+  const code = extra.code && /^[A-Za-z0-9_.:-]{1,64}$/.test(extra.code) ? extra.code : undefined;
+  return {
+    kind, scope, retryable, stage,
+    message: `${kind}${extra.httpStatus ? ` (HTTP ${extra.httpStatus})` : ""}${code ? ` [${code}]` : ""}`,
+    ...(extra.httpStatus !== undefined && { httpStatus: extra.httpStatus }),
+    ...(code && { code }), ...(extra.retryAfterMs !== undefined && { retryAfterMs: extra.retryAfterMs }),
+  };
+}
+
+/** Wraps a failure as an OodaRunnerError that keeps the original message for logs and callers. */
+function runnerError(failure: TypedRunnerFailure, message: string, cause?: unknown): OodaRunnerError {
+  const error = new OodaRunnerError(failure, cause === undefined ? undefined : { cause });
+  error.message = message;
+  return error;
+}
+
+/**
+ * Classifies a Claude CLI turn error from its API envelope (`API Error: 529 {"type":"error","error":{...}}`).
+ * Returns undefined when nothing structured identifies an outage; the host then classifies conservatively.
+ */
+export function claudeApiFailure(details: string, stage: RunnerFailureStage, now = Date.now()): TypedRunnerFailure | undefined {
+  const status = Number(/\bAPI Error:?\s*(\d{3})\b/i.exec(details)?.[1] ?? NaN);
+  let type: string | undefined;
+  const jsonStart = details.indexOf("{");
+  if (jsonStart >= 0) {
+    try {
+      const envelope = object(JSON.parse(details.slice(jsonStart)));
+      const inner = object(envelope.error);
+      type = typeof inner.type === "string" ? inner.type : typeof envelope.type === "string" && envelope.type !== "error" ? envelope.type : undefined;
+    } catch { /* Not a JSON envelope. */ }
+  }
+  const httpStatus = Number.isInteger(status) ? status : undefined;
+  const extra = { httpStatus, code: type };
+  // Subscription limits name their reset as an epoch: `Claude AI usage limit reached|1767225600`.
+  const reset = /usage limit reached\|(\d{9,})/i.exec(details)?.[1];
+  if (reset) return typedFailure("rate_limit", "credential", true, stage, { code: "usage_limit", retryAfterMs: Math.max(0, Number(reset) * 1000 - now) });
+  if (type === "rate_limit_error" || httpStatus === 429) return typedFailure("rate_limit", "endpoint", true, stage, extra);
+  if (type === "overloaded_error" || httpStatus === 529) return typedFailure("overload", "endpoint", true, stage, extra);
+  if (type === "authentication_error" || type === "permission_error" || httpStatus === 401 || httpStatus === 403) {
+    return typedFailure("auth_invalid", "credential", false, stage, extra);
+  }
+  if (type === "billing_error" || httpStatus === 402 || /credit balance is too low/i.test(details)) {
+    return typedFailure("billing", "credential", false, stage, extra);
+  }
+  if (/prompt is too long|context (?:window|length)/i.test(details)) return typedFailure("context_overflow", "turn", false, stage, extra);
+  if (type === "api_error" || (httpStatus !== undefined && httpStatus >= 500)) return typedFailure("server_error", "endpoint", true, stage, extra);
+  if (type === "invalid_request_error" || (httpStatus !== undefined && httpStatus >= 400)) return typedFailure("bad_request", "turn", false, stage, extra);
+  if (/\b(?:ECONNREFUSED|ECONNRESET|ENOTFOUND|ETIMEDOUT|fetch failed)\b/.test(details)) return typedFailure("network", "endpoint", true, stage, extra);
+  return undefined;
+}
 
 async function workspaceTool(name: string, input: Record<string, unknown>, workspace: string): Promise<boolean> {
   const location = (() => {
@@ -98,11 +154,18 @@ class ClaudeCliRunner implements OodaRunner {
     let usage: TurnResult["usage"];
     let sent = false;
     const toolCalls: RunnerRecordedToolCall[] = [];
-    const result = (): TurnResult & { idleTimedOut?: true } => ({
+    let assistantStarted = false;
+    // Post-submit from the moment the prompt is written to stdin: the CLI may already be running native tools
+    // the host never sees, so an idle timeout or error after that point must keep the opaque effect barrier.
+    const stage = (): RunnerFailureStage => !sent ? "connect" : toolCalls.length ? "tool" : "stream";
+    const result = (): TurnResult & { idleTimedOut?: true; failure?: TypedRunnerFailure } => ({
       runId: req.runId, sessionId: req.sessionId, runner: this.id, model, text, usage,
       nativeHandleId: sent ? expectedHandleId : nativeHandleId, toolCalls,
       durationMs: Date.now() - started, ...(signal.aborted && { aborted: true }),
+      // An idle expiry is an outage, not a user abort: hosts may route around it before any output.
       ...(idle.signal.aborted && { idleTimedOut: true }),
+      ...(idle.signal.aborted && !turnSignal.aborted && {
+        failure: typedFailure("timeout", "runner", true, stage(), { code: "idle_timeout" }) }),
     });
     if (signal.aborted) return result();
     const tools = wireTools(this.host.listTools(req.allowedToolNames));
@@ -171,7 +234,6 @@ class ClaudeCliRunner implements OodaRunner {
       const toolStarts = new Map<string, { name: string; time: number; args: Record<string, unknown> }>();
       const streamingNativeTools = new Map<string | undefined, Map<number, string>>();
       let streamedMessage = false;
-      let assistantStarted = false;
       const observeAssistantContent = (part: Record<string, unknown>) => {
         if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") {
           assistantStarted = true;
@@ -187,12 +249,12 @@ class ClaudeCliRunner implements OodaRunner {
         req.onEvent?.({ type: "delta", text: delta });
       };
       const turnError = (message: string, details: string): Error => {
-        const error = new Error(message);
         if (resuming && !assistantStarted && details.split("\n").some((line) =>
           /^(?:no (?:conversation|session) found with session id\b|no session found with id\b|session not found\s*(?::|$))/i.test(line.trim()))) {
-          Object.assign(error, { code: "MISSING_NATIVE_HANDLE" });
+          return Object.assign(new Error(message), { code: "MISSING_NATIVE_HANDLE" });
         }
-        return error;
+        const failure = claudeApiFailure(details, stage());
+        return failure ? runnerError(failure, message) : new Error(message);
       };
       let stop = (): void => {};
       let unexpectedEof = false;
@@ -211,7 +273,14 @@ class ClaudeCliRunner implements OodaRunner {
             killProcessGroup(child, "SIGINT");
           };
           const fail = (err: unknown) => settle(toError(err));
-          child.on("error", fail);
+          child.on("error", (err) => {
+            // A missing or non-executable CLI can never run this turn: skip the candidate.
+            const code = object(err).code;
+            if (code === "ENOENT" || code === "EACCES") {
+              settle(runnerError(typedFailure("candidate_unavailable", "runner", false, "preflight", { code: String(code) }),
+                `Claude CLI is not available: ${err.message}`, err));
+            } else fail(err);
+          });
           child.stdin.on("error", fail);
           lines.on("error", fail);
           lines.on("close", () => {
@@ -236,6 +305,8 @@ class ClaudeCliRunner implements OodaRunner {
                 const response = object(event.response);
                 if (sent || response.request_id !== initializeId) break;
                 if (response.subtype !== "success") throw new Error(`Claude initialize failed: ${String(response.error ?? response.subtype)}`);
+                // Submitted as soon as the write is attempted, not when output arrives.
+                sent = true;
                 write({
                   type: "user", session_id: expectedHandleId ?? "", parent_tool_use_id: null,
                   message: { role: "user", content: [
@@ -245,7 +316,6 @@ class ClaudeCliRunner implements OodaRunner {
                     })),
                   ] },
                 });
-                sent = true;
                 break;
               }
               case "control_request": {

@@ -568,6 +568,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
   const skillsSearchTool: HarnessTool = {
     name: "skills_search",
     label: "Search Skills",
+    readOnly: true,
     description: "List or search installed SKILL.md files, including each file's last modification time.",
     parameters: { type: "object", properties: { query: { type: "string" } } },
     async execute(params) {
@@ -604,6 +605,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
   const skillsReadTool: HarnessTool = {
     name: "skills_read",
     label: "Read Skill",
+    readOnly: true,
     description: "Read the full contents of a skill's SKILL.md by name.",
     parameters: { type: "object", required: ["name"], properties: { name: { type: "string" } } },
     async execute(params) {

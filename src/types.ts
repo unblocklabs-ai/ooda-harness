@@ -1,6 +1,7 @@
-import type { ChildRunInfo, ContextStrategy, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
+export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
@@ -38,6 +39,27 @@ export interface SubagentProfileConfig {
   systemPrompt?: string;
   bootstrapFiles?: ProfileBootstrapFile[];
   directTools?: string[];
+  /** Ordered fallback routes for this profile. Absent inherits `runtime.fallbacks`; `[]` disables fallback. */
+  fallbacks?: FallbackTarget[];
+}
+
+export interface FailoverConfig {
+  cooldownBaseSec: number; // 0 = no route cooldown (Retry-After is still honored)
+  cooldownMaxSec: number; // 0 = uncapped exponential cooldown
+}
+
+export interface TurnRetryConfig {
+  enabled: boolean;
+  baseDelaySec: number; // 0 = no automatic retry timer
+  maxDelaySec: number; // 0 = uncapped
+  maxRetries: number; // 0 = unlimited
+  maxAgeSec: number; // 0 = unlimited
+}
+
+export interface HealthAlertsConfig {
+  enabled: boolean;
+  failureThreshold: number; // 0 = detector off
+  notifyRecovery: boolean;
 }
 
 export interface ChildRunTelemetry {
@@ -45,6 +67,8 @@ export interface ChildRunTelemetry {
   profile: string | null;
   provider?: string;
   thinkingLevel?: ThinkingLevel;
+  /** The spawner explicitly pinned runner/provider/model: without a profile chain, never widen to runtime.fallbacks. */
+  explicitRoutePin?: boolean;
   forked?: boolean;
   isOrchestrator: boolean;
   phase: string | null;
@@ -363,6 +387,11 @@ export interface OodaConfig {
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely
     providers: Record<string, CustomProviderConfig>;
+    /** Ordered global fallback routes tried after the primary; `[]` = no fallback. */
+    fallbacks: FallbackTarget[];
+    failover: FailoverConfig;
+    turnRetry: TurnRetryConfig;
+    healthAlerts: HealthAlertsConfig;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;
   };
@@ -433,6 +462,10 @@ export interface CronJobSpec {
   deliveryThreadTs?: string | null;
   runner?: string | null;
   model?: string | null;
+  /** Pi provider override for this job; null/absent uses the runtime provider. */
+  provider?: string | null;
+  /** Ordered fallback routes. Absent inherits `runtime.fallbacks`; `[]` disables fallback. */
+  fallbacks?: FallbackTarget[];
   thinking?: ThinkingLevel | null;
   createdBy?: string | null;
   ownerPluginId?: string | null;
@@ -465,6 +498,8 @@ export interface CronJobRecord extends CronJobSpec {
   lastError: string | null;
   /** Per-job objective override; absent inherits `objectives.cron.mode`. */
   objectiveMode?: CronObjectiveMode;
+  /** Computed (never stored): an enabled one-shot `at` job whose slot was consumed and that has run. */
+  spent?: boolean;
 }
 
 export type CronJob = CronJobRecord;

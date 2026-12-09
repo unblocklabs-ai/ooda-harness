@@ -5,8 +5,12 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
+import type { KnownProvider } from "@earendil-works/pi-ai";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
-import { cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies, type OodaConfig, type Principal, type ThinkingLevel } from "./types.ts";
+import {
+  cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
+  type FallbackTarget, type OodaConfig, type Principal, type ThinkingLevel,
+} from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
 import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
 import { validateToolPolicyConfig } from "./tool-policy.ts";
@@ -142,6 +146,10 @@ export function defaultConfig(): OodaConfig {
           ],
         },
       },
+      fallbacks: [],
+      failover: { cooldownBaseSec: 30, cooldownMaxSec: 300 },
+      turnRetry: { enabled: true, baseDelaySec: 15, maxDelaySec: 300, maxRetries: 6, maxAgeSec: 1800 },
+      healthAlerts: { enabled: true, failureThreshold: 3, notifyRecovery: true },
       claudeCli: {
         command: "claude",
         model: "claude-opus-5-5",
@@ -365,6 +373,14 @@ const codemodeSchema = Type.Object({
   maxResultChars: Type.Optional(nonnegativeInt),
   models: Type.Boolean(), directTools: Type.Optional(strings),
 }, { additionalProperties: false });
+/** Pi requires provider + model; CLI runners forbid provider and may pin a model. */
+export const fallbackTargetSchema = Type.Union([
+  Type.Object({ runner: Type.Literal("pi"), provider: nonempty, model: nonempty }, { additionalProperties: false }),
+  Type.Object({
+    runner: Type.Union([Type.Literal("claude-cli"), Type.Literal("codex-cli")]), model: Type.Optional(nonempty),
+  }, { additionalProperties: false }),
+]);
+export const fallbackTargetsSchema = Type.Array(fallbackTargetSchema);
 const profileBootstrapFileSchema = Type.Union([
   nonempty,
   Type.Object({ path: nonempty, privateOnly: Type.Optional(Type.Boolean()) }, { additionalProperties: false }),
@@ -377,6 +393,7 @@ const subagentProfileSchema = Type.Object({
   timeoutSec: Type.Optional(seconds), systemPrompt: Type.Optional(Type.String()),
   bootstrapFiles: Type.Optional(Type.Array(profileBootstrapFileSchema)),
   directTools: Type.Optional(strings),
+  fallbacks: Type.Optional(fallbackTargetsSchema),
 }, { additionalProperties: false });
 export const controlPolicySchemas = {
   toolPolicies: Type.Optional(Type.Record(nonempty, Type.Object({ allow: strings, deny: Type.Optional(strings),
@@ -435,6 +452,14 @@ const reloadableSchemas = {
         cost: Type.Optional(Type.Object({ input: Type.Number(), output: Type.Number(), cacheRead: Type.Number(), cacheWrite: Type.Number() })),
       })),
     })),
+    fallbacks: fallbackTargetsSchema,
+    failover: Type.Object({ cooldownBaseSec: seconds, cooldownMaxSec: seconds }, { additionalProperties: false }),
+    turnRetry: Type.Object({
+      enabled: Type.Boolean(), baseDelaySec: seconds, maxDelaySec: seconds, maxRetries: nonnegativeInt, maxAgeSec: seconds,
+    }, { additionalProperties: false }),
+    healthAlerts: Type.Object({
+      enabled: Type.Boolean(), failureThreshold: nonnegativeInt, notifyRecovery: Type.Boolean(),
+    }, { additionalProperties: false }),
     claudeCli: Type.Object({
       command: Type.String(), model: Type.String(), permissionMode: nullableString, idleTimeoutSec: Type.Number({ minimum: 0 }),
       configDir: nullableString, extraArgs: Type.Optional(strings),
@@ -676,6 +701,7 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
     if (value === undefined && Type.IsOptional(schema)) continue;
     if (!Check(schema, value)) throw new Error(`Invalid ooda config section: ${section}`);
   }
+  validateConfig(cfg);
   for (const [index, { match }] of (cfg.prompt.modelStyles ?? []).entries()) {
     try {
       new RegExp(match, "i");
@@ -719,6 +745,46 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   // Return diagnostics for authored candidates without polluting CLI error envelopes.
   if (authored === undefined) for (const warning of warnings) console.warn(`[config] ${warning}`);
   return { config: cfg, configPath, configFingerprint: raw === undefined ? null : createHash("sha256").update(raw).digest("hex"), warnings };
+}
+
+/** Pi providers bundled with pi-ai; a fallback may name one even when it is not configured in runtime.providers. */
+export const builtinPiProviders: ReadonlySet<string> = new Set([
+  "amazon-bedrock", "ant-ling", "anthropic", "google", "google-vertex", "openai", "azure", "openai-codex", "radius", "typesafe",
+  "nvidia", "deepseek", "github-copilot", "xai", "groq", "cerebras", "openrouter", "vercel-ai-gateway", "zai", "zai-coding-cn",
+  "mistral", "minimax", "minimax-cn", "moonshotai", "moonshotai-cn", "huggingface", "fireworks", "together", "baseten",
+  "opencode", "opencode-go", "kimi-coding", "meta", "cloudflare-workers-ai", "cloudflare-ai-gateway", "qwen-token-plan",
+  "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn", "xiaomi", "xiaomi-token-plan-cn",
+  "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp",
+] satisfies KnownProvider[]);
+
+/**
+ * Validate fallback routes beyond their schema: strings must be non-blank and a Pi target must name a provider
+ * the runtime can resolve (configured in `runtime.providers`, the runtime primary, or a pi-ai built-in).
+ */
+export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, targets: readonly FallbackTarget[] | undefined, field: string): void {
+  if (targets === undefined) return;
+  if (!Array.isArray(targets)) throw new Error(`${field} must be an array of fallback targets`);
+  for (const [index, target] of targets.entries()) {
+    const where = `${field}[${index}]`;
+    if (!Check(fallbackTargetSchema, target)) throw new Error(`Invalid fallback target at ${where}`);
+    if (target.model !== undefined && !target.model.trim()) throw new Error(`${where}.model must not be blank`);
+    if (target.runner !== "pi") continue;
+    const provider = target.provider.trim();
+    if (!provider) throw new Error(`${where}.provider must not be blank`);
+    const configured = Object.keys(cfg.runtime.providers ?? {});
+    if (configured.length && !Object.hasOwn(cfg.runtime.providers, provider) && provider !== cfg.runtime.provider
+      && !builtinPiProviders.has(provider)) {
+      throw new Error(`${where}.provider references unknown Pi provider "${provider}"`);
+    }
+  }
+}
+
+/** Cross-field validation that the per-section schemas cannot express. */
+export function validateConfig(cfg: OodaConfig): void {
+  validateFallbackTargets(cfg, cfg.runtime.fallbacks, "runtime.fallbacks");
+  for (const [name, profile] of Object.entries(cfg.subagents.profiles)) {
+    validateFallbackTargets(cfg, profile.fallbacks, `subagents.profiles.${name}.fallbacks`);
+  }
 }
 
 export function ensureHarnessDirs(cfg: OodaConfig): void {

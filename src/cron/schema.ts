@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { thinkingLevelSchema } from "../config.ts";
+import { fallbackTargetsSchema, thinkingLevelSchema } from "../config.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
 import { cronJobObjectiveModes, type CronJobInstance } from "./read.ts";
 
@@ -45,6 +46,10 @@ export const cronJobFields = Type.Partial(Type.Object({
   deliveryThreadTs: nullableText,
   runner: nullableText,
   model: nullableText,
+  provider: Type.Union([text, Type.Null()], { description: "Pi provider override; null uses the runtime provider." }),
+  fallbacks: Type.Union([fallbackTargetsSchema, Type.Null()], {
+    description: "Ordered fallback routes; [] disables fallback, null removes the override (inherit runtime.fallbacks).",
+  }),
   policyName: Type.Union([text, Type.Null()], { description: "Owner-assigned tool policy. Null removes an explicit assignment." }),
   thinking: Type.Union([thinkingLevelSchema, Type.Null()]),
 }, { additionalProperties: false }));
@@ -76,8 +81,17 @@ export const cronTestInput = Type.Object({
 
 export type CronTestOptions = Static<typeof cronTestInput>;
 
-export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobInstance, "id" | "instanceId" | "sessionTarget">): string {
-  return sessionTarget === "main" ? `cron:${id}:${instanceId}:main` : sessionTarget;
+export function cronDelivery(job: CronJob) {
+  if (job.deliveryMode !== "announce" || !job.deliveryChannel) return null;
+  const creator = job.creatorPrincipal?.principal;
+  return { medium: job.deliveryMedium ?? "", channelId: job.deliveryChannel, threadId: job.deliveryThreadTs,
+    accountId: creator && creator.medium === job.deliveryMedium && creator.channelId === job.deliveryChannel ? creator.accountId ?? null : null };
+}
+
+export function cronSessionKey(job: CronJobInstance, liveAuthority?: unknown): string {
+  const hash = createHash("sha256").update(JSON.stringify([job.instanceId, job.sessionTarget, job.payloadKind, job.deliveryMode,
+    cronDelivery(job), job.createdBy, job.creatorPrincipal, job.policyName, job.toolCap, job.guardTools, liveAuthority])).digest("hex");
+  return `cron:${job.id}:${hash}:main`;
 }
 
 export function serializeCronJob({ instanceId: _instanceId, creatorPrincipal: _creatorPrincipal, ...job }: CronJob & { instanceId?: string }) {

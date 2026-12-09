@@ -114,8 +114,11 @@ export function createSubagentAndSessionTools(
       // Explicit allowlist: no model-supplied field outside the schema can reach the spawn input.
       const { fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints, model, thinkingLevel } = params;
       const { runId, childSessionId, status, objectiveId } = subagents.spawn({
-        fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints, model, thinkingLevel,
-        profile: profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
+        fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints,
+        ...(!stewardOrigin && { model, thinkingLevel }),
+        // A Steward attempt always runs under steward.profile (its briefing, ACLs, and outreach ceiling still apply).
+        profile: stewardOrigin ? cfg.objectives.steward.profile
+          : profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
         parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx, stewardOrigin,
         parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
         originPrincipal: ctx.originPrincipal,
@@ -160,7 +163,7 @@ export function createSubagentAndSessionTools(
       // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
       const { task, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
       const { runId, childSessionId, status } = subagents.spawn({
-        task, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete,
+        task, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
         isOrchestrator: false, fork: false, parentSessionId: ctx.sessionId,
         parentRunId: ctx.runId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });

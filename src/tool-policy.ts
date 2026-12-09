@@ -6,7 +6,7 @@ import { matchesJobScope } from "./tools/scope.ts";
 import type { OodaConfig, SubagentProfileConfig, ToolPolicyConfig } from "./types.ts";
 
 export type ToolAuthority = { principal: Principal; lane: TurnLane; policyName?: string };
-export type EffectiveToolPolicy = RunToolGrant;
+export type EffectiveToolPolicy = RunToolGrant & { identityFingerprint?: string };
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
 const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
@@ -201,7 +201,8 @@ export class ToolPolicyResolver {
           : "none";
       }
     }
-    const grant: RunToolGrant = { allowed: new Set(denied ? [] : tools.map((tool) => tool.name)), guarded: new Set(), isOwner, policyName: name };
+    const grant: EffectiveToolPolicy = { allowed: new Set(denied ? [] : tools.map((tool) => tool.name)), guarded: new Set(),
+      isOwner, policyName: name, identityFingerprint: this.identities.identityFingerprint };
     if (name !== undefined) {
       // A removed named policy on a durable cron is a denial, never a fall back to full.
       const policy = findToolPolicy(cfg, name) ?? builtinPolicies.none;
@@ -219,12 +220,33 @@ export class ToolPolicyResolver {
     return grant;
   }
 
-  validateCatalog(): void {
+  validateCatalog(degradedNamespaces: Iterable<string | { namespace: string; toolPrefix?: string }> = []): void {
     const names = new Set(this.catalog().map(({ name }) => name));
+    const prefixes = Array.from(degradedNamespaces, ns => typeof ns === "string" ? ns + "__" : ns.toolPrefix ?? ns.namespace + "__");
     for (const { path, selectors, deny } of toolSelectors(this.cfg)) {
       if (!deny) continue;
       for (const selector of selectors) {
-        if (toolName.test(selector) && !names.has(selector)) throw new Error(`${path}: unknown tool in deny: ${selector}`);
+        if (toolName.test(selector) && !names.has(selector) && !prefixes.some(p => selector.length > p.length && selector.startsWith(p))) {
+          throw new Error(`${path}: unknown tool in deny: ${selector}`);
+        }
+      }
+    }
+  }
+
+  /**
+   * Exact-deny continuity for one tool namespace published after boot validation (e.g. an MCP server that was
+   * degraded at boot and later rediscovered): an exact deny selector under `toolPrefix` that names none of the
+   * namespace's tools means the server's catalog changed (an upgrade renamed the denied tool). Throws, so the
+   * caller fails closed instead of exposing a renamed tool the operator meant to deny.
+   */
+  validateNamespaceDenies(toolPrefix: string, toolNames: Iterable<string>): void {
+    const names = new Set(toolNames);
+    for (const { path, selectors, deny } of toolSelectors(this.cfg)) {
+      if (!deny) continue;
+      for (const selector of selectors) {
+        if (toolName.test(selector) && selector.length > toolPrefix.length && selector.startsWith(toolPrefix) && !names.has(selector)) {
+          throw new Error(`${path}: unknown tool in deny: ${selector} (not in the ${toolPrefix.replace(/__$/, "")} catalog; refusing to expose it)`);
+        }
       }
     }
   }

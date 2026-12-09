@@ -106,14 +106,15 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       if (action !== "add" && !job) return denied(`Cron job not found: ${id ?? "missing ID"}`);
       if (action === "add" && job) return denied(`Cron job already exists: ${job.id}`);
       if (action === "add" && !grant.isOwner && !caller) return denied("Cron creation requires a verified handle");
+      if ((action === "add" || action === "update") && !grant.isOwner &&
+          (Object.hasOwn(raw, "provider") || Object.hasOwn(raw, "fallbacks") ||
+            (strict && (fields.policyName !== undefined || Object.hasOwn(raw, "runner") ||
+              Object.hasOwn(raw, "backend") || Object.hasOwn(raw, "model"))))) {
+        return denied("Cron runner, provider, model, fallback and policy overrides are owner-only");
+      }
       if (strict && !grant.isOwner) {
         if (action === "remove" && job?.toolCap?.some((name) => !grant.allowed.has(name))) {
           return denied("Cron job exceeds caller's tool authority");
-        }
-        if ((action === "add" || action === "update") &&
-          (fields.policyName !== undefined || Object.hasOwn(raw, "runner") || Object.hasOwn(raw, "backend") ||
-            Object.hasOwn(raw, "provider") || Object.hasOwn(raw, "model"))) {
-          return denied("Cron runner, model and policy overrides are owner-only");
         }
         if (action !== "remove") {
           const sessionTarget = fields.sessionTarget ?? job?.sessionTarget ?? "isolated";

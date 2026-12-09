@@ -1,14 +1,25 @@
 import fs from "node:fs";
+import { Check } from "typebox/value";
 import { stateDbPath, thinkingLevels } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { readCronJobs, readCronRuns } from "../../cron/read.ts";
-import { parseCronJobPatch, serializeCronJob, type CronJobPatch } from "../../cron/schema.ts";
+import { cronJobFields, parseCronJobPatch, serializeCronJob, type CronJobPatch } from "../../cron/schema.ts";
 import { isDuration } from "../../core/timer.ts";
 import { OodaDaemon } from "../../daemon.ts";
-import type { CronRunRecord } from "../../types.ts";
+import type { CronJob, CronRunRecord } from "../../types.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes } from "../../types.ts";
 import { cliChoice, count, parseArgs, printJson, unixRequest, usage, type CommandContext } from "../context.ts";
 import { CliError } from "../errors.ts";
+
+function parseFallbacks(raw: string | undefined): CronJobPatch["fallbacks"] {
+  if (raw === undefined) return undefined;
+  const invalid = () => usage("--fallbacks must be a JSON array of fallback routes, or null");
+  let value: unknown;
+  try { value = JSON.parse(raw); }
+  catch { throw invalid(); }
+  if (!Check(cronJobFields.properties.fallbacks, value)) throw invalid();
+  return value;
+}
 
 export async function cron(args: string[], { configPath: configPathArg }: CommandContext): Promise<void> {
   const sub = args[0] ?? "list";
@@ -21,7 +32,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     name: string, kind: string, expr: string, "payload-kind": string, payload: string,
       delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
     trigger: string, "trigger-script": string, "trigger-on-error": string, timeout: string, "timeout-sec": string,
-    timezone: string, "session-target": string, runner: string, model: string, policy: string,
+    timezone: string, "session-target": string, runner: string, provider: string, model: string, fallbacks: string, policy: string,
     enabled: { type: "boolean" }, disabled: { type: "boolean" },
   } }) : undefined;
   if (sub === "runs") {
@@ -72,20 +83,26 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
     timeoutSec,
     enabled: values.disabled ? false : values.enabled, timezone: values.timezone, sessionTarget: values["session-target"],
-    runner: nullable(values.runner), model: nullable(values.model),
+    runner: nullable(values.runner), provider: nullable(values.provider), model: nullable(values.model),
+    fallbacks: parseFallbacks(values.fallbacks),
     policyName: nullable(values.policy),
     thinking: values.thinking === "null" ? null : cliChoice("thinking", values.thinking, thinkingLevels),
     createdBy: sub === "add" ? process.env.USER ?? "cli" : undefined,
   }) : undefined;
   const { config, configPath } = loadConfig(configPathArg);
+  if (sub === "list") {
+    const remote = config.api.enabled ? await unixRequest<CronJob[]>(config.api.socketPath, "/v1/cron") : undefined;
+    const jobs = remote ?? readCronJobs(stateDbPath(config)).map(serializeCronJob);
+    return printJson(jobs.map(job => job.scheduleKind === "at" && job.spent === undefined
+      ? { ...job, spent: job.enabled && job.nextRunAt == null && job.lastRunAt != null }
+      : job));
+  }
   if (config.api.enabled) {
-    const path = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run"
-      : sub === "test" ? `/v1/cron/${encodeURIComponent(jobId)}/test` : "/v1/cron";
+    const path = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run" : `/v1/cron/${encodeURIComponent(jobId)}/test`;
     const remote = await unixRequest(config.api.socketPath, path,
       job ?? (sub === "run" ? { jobId } : sub === "test" ? testOptions : undefined));
     if (remote !== undefined) return printJson(remote);
   }
-  if (sub === "list") return printJson(readCronJobs(stateDbPath(config)).map(serializeCronJob));
   if (sub === "test" && !fs.existsSync(stateDbPath(config))) throw new Error(`Cron job not found: ${jobId}`);
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {

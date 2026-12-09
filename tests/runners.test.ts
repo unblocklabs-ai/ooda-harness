@@ -3086,6 +3086,9 @@ test("Pi rejects silent and keepalive-only streams, even during a late abort", {
     assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId);
     cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
     cfg.runtime.streamStallMaxRetries = 0; // Fresh-session stall retries are covered separately.
+    // A stall trips the route breaker and nothing bypasses a cooling route; this proof is about the runner's stall
+    // handling, so the "Recover" turn runs with no cooldown.
+    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
     let steering: Promise<boolean> | undefined;
     if (scenario === "late abort") {
       const abort = AgentSession.prototype.abort;

@@ -5,6 +5,15 @@ import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from 
 import { cronObjectiveModes, type CronJob, type CronJobRecord, type CronObjectiveMode, type CronRunRecord, type OodaConfig } from "../types.ts";
 
 export const HEARTBEAT_CRON_ID = "builtin:heartbeat";
+
+/** Preserve the instruction file's structure, but never run a headings/comments-only file. */
+export function heartbeatInstructions(text: string): string {
+  const instructions = text.replace(/<!--[\s\S]*?(?:-->|$)/g, "").trim();
+  return instructions.split(/\r?\n/).some(line => {
+    const value = line.trim();
+    return value && !/^(?:#{1,6}(?:\s+.*)?|[-*+](?:\s+\[[ xX]\])?)$/.test(value);
+  }) ? instructions : "";
+}
 /** Per-job objective modes. The legacy "always" value never had distinct behavior and is not accepted. */
 export const cronJobObjectiveModes: readonly CronObjectiveMode[] = cronObjectiveModes;
 export type CronJobObjectiveMode = CronObjectiveMode;
@@ -124,5 +133,24 @@ export function readCronJob(row: Row, mode?: "live"): CronJob | CronJobInstance 
     lastRunAt: numberOrNull("last_run_at"), nextRunAt: numberOrNull("next_run_at"),
     lastStatus: optionalText("last_status"), lastError: optionalText("last_error"),
     ...(cronJobObjectiveModes.includes(row.objective_mode as CronJobObjectiveMode) && { objectiveMode: row.objective_mode as CronJobObjectiveMode }),
+    ...readCronRouting(row),
+    // A one-shot keeps operator intent (enabled) separate from slot consumption (next_run_at = NULL).
+    ...(row.schedule_kind === "at" && {
+      spent: Number(row.enabled) === 1 && row.next_run_at == null,
+    }),
+  };
+}
+
+function readCronRouting(row: Row): Pick<CronJob, "provider" | "fallbacks"> {
+  let fallbacks: CronJob["fallbacks"];
+  if (typeof row.fallbacks_json === "string") {
+    try {
+      const parsed: unknown = JSON.parse(row.fallbacks_json);
+      if (Array.isArray(parsed)) fallbacks = parsed as NonNullable<CronJob["fallbacks"]>;
+    } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
+  }
+  return {
+    ...(typeof row.provider === "string" && row.provider && { provider: row.provider }),
+    ...(fallbacks !== undefined && { fallbacks }),
   };
 }

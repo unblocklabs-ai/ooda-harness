@@ -4,7 +4,7 @@ import { findUnknownConfigKeys, getPackageVersion, stateDbPath } from "../config
 import { loadAuthoritySnapshot } from "../control-bundle.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored } from "./authored.ts";
 import { errorMessage } from "../core/errors.ts";
-import { readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
+import { heartbeatInstructions, readCronJobs, validateCronPolicyReferences } from "../cron/read.ts";
 import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
@@ -82,6 +82,14 @@ export async function doctorReport(configPath: string, preflight: boolean) {
         detail: bundle.version === null ? `Optional bundle absent: ${bundle.file}` : `Version ${bundle.version}; SHA-256 ${bundle.fingerprint}` });
     } catch (err) {
       checks.push({ id: "identity-and-tool-policy", status: "fail", detail: errorMessage(err) });
+    }
+    const { cron, agent } = config;
+    if (cron.enabled && cron.heartbeat.enabled && cron.heartbeat.everySec > 0) {
+      const file = path.resolve(agent.workspace, cron.heartbeat.file);
+      let readable = false;
+      try { readable = fs.statSync(file).isFile() && Boolean(heartbeatInstructions(fs.readFileSync(file, "utf8"))); }
+      catch { /* An unreadable heartbeat file cannot provide instructions. */ }
+      if (!readable) checks.push({ id: "heartbeat-file", status: "warn", detail: `missing_instructions: heartbeat file missing, empty or unreadable: ${file}` });
     }
     const failures: string[] = [];
     for (const plugin of plugins) {

@@ -17,6 +17,15 @@ export type RunToolGrant = {
   allowUnenforcedRunners?: boolean;
 };
 type RunPolicy = { grant: RunToolGrant; principal?: Principal; userPrompt?: string };
+/**
+ * v0.0.22 effect fence for one run. `before` runs after authorization, immediately before a potentially
+ * mutating (not `readOnly`) tool executes; a returned string denies the call without running it. `after`
+ * settles the barrier: `confirmed` for a clean result, `uncertain` for an error result or a throw.
+ */
+export type ToolEffectFence = {
+  before(name: string, ctx: ToolCallContext): { denied: string } | { token: unknown };
+  after(token: unknown, outcome: "confirmed" | "uncertain"): void;
+};
 export type ActionObservation = Extract<ObservationSignal, { kind: "action" }>;
 type ActionBlock = { blockSource: "policy" } | { blockSource: "guard"; guardReason: string };
 type GuardDenial = { message: string; reason: "action not approved" | "no tool guard registered" };
@@ -272,6 +281,7 @@ export class ToolRegistry {
   private readonly provenance = new Map<string, Omit<ToolCatalogEntry, "name" | "scopedJobId">>();
   private readonly resultTransforms = new Set<ToolResultTransform>();
   private readonly guards = new Set<ToolGuard>();
+  private readonly effectFences = new Map<string, ToolEffectFence>();
   private actionObserver?: (action: ActionObservation) => void;
   private readonly cfg: OodaConfig;
 
@@ -386,6 +396,17 @@ export class ToolRegistry {
     if (prior) this.runPolicies.set(runId, { ...prior, grant, principal: principal ?? prior.principal });
   }
 
+  /** Whether a tool declared that it never mutates external state. Unknown and undeclared tools are potentially mutating. */
+  isReadOnly(name: string): boolean {
+    return this.tools.get(name)?.readOnly === true;
+  }
+
+  /** Fence every potentially mutating tool this run executes (see ToolEffectFence). */
+  scopeRunEffects(runId: string, fence: ToolEffectFence): () => void {
+    this.effectFences.set(runId, fence);
+    return () => { if (this.effectFences.get(runId) === fence) this.effectFences.delete(runId); };
+  }
+
   registerToolGuard(guard: ToolGuard): () => void {
     this.guards.add(guard);
     return () => this.guards.delete(guard);
@@ -438,7 +459,20 @@ export class ToolRegistry {
       }
       const call = policy?.principal ? { ...ctx, principal: { ...policy.principal, groups: policy.principal.groups?.slice() } } : ctx;
       if (policy) call.signal?.throwIfAborted();
-      let result = await tool.execute(args, call);
+      const fence = tool.readOnly === true ? undefined : this.effectFences.get(ctx.runId);
+      const barrier = fence?.before(name, call);
+      if (barrier && "denied" in barrier) {
+        block = { blockSource: "policy" };
+        return failure(barrier.denied);
+      }
+      let result: ToolExecutionResult;
+      try {
+        result = await tool.execute(args, call);
+      } catch (err) {
+        if (fence && barrier) fence.after(barrier.token, "uncertain");
+        throw err;
+      }
+      if (fence && barrier) fence.after(barrier.token, result.isError ? "uncertain" : "confirmed");
       for (const transform of this.resultTransforms) {
         try {
           const isError = result.isError;

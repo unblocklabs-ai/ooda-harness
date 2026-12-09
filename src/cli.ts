@@ -55,7 +55,8 @@ function help(json: boolean): void {
   cron list|runs|add|update|run|test
     cron runs [jobId] [--limit <N>] (0 = unlimited, default 50)
     --timeout-sec <seconds|null>, --trigger <script|null>, --thread-id <id>, --thinking <level|null>
-  ledger list [--unresolved] | clear <runId> [--resolution <name>] [--note <text>] | sweep
+  ledger list [--unresolved] [--unlinked] | clear <runId> [--resolution <name>] [--note <text>] | sweep
+  ledger adopt <runId> [--title <text>] [--objective <text>]
   objectives list [--all] [--limit <N>] | show <id> | sweep
   objectives close <id> [--status achieved|cancelled|parked] [--note <text>]`;
   if (json) console.log(JSON.stringify({ usage, commands: [...commands.keys()], help: help.trim() }));

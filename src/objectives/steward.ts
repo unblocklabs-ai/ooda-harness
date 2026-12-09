@@ -5,9 +5,11 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import type { DispatchTurnInput } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
+import { isDrainOrAbort, isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { ObjectiveConflictError, type StateDb } from "../store/db.ts";
-import { HARNESS_AUTHOR } from "../store/objectives.ts";
+import { HARNESS_AUTHOR, type ReservedObjectiveCheck } from "../store/objectives.ts";
+import { STEWARD_CHECK_WORK } from "../store/resilience.ts";
 import type { ToolPolicyResolver } from "../tool-policy.ts";
 import {
   objectiveBlockerKinds,
@@ -49,10 +51,25 @@ export interface ObjectiveDeliveryRequest {
  */
 export type ObjectiveDeliveryStatus = "committed" | "already_committed" | "unknown" | "unreachable";
 
+/** A delivery status plus the conversation the message landed in (the origin, or the resolved owner DM). */
+export interface ObjectiveDeliveryReceipt {
+  status: ObjectiveDeliveryStatus;
+  conversationId?: string | null;
+}
+
+function deliveryReceipt(value: ObjectiveDeliveryStatus | ObjectiveDeliveryReceipt): ObjectiveDeliveryReceipt {
+  return typeof value === "string" ? { status: value } : value;
+}
+
+/** Idempotency key of a mirrored Steward reply: one model-visible copy per committed delivery operation. */
+export function stewardReplyMirrorKey(operationId: string): string {
+  return `objective-steward-reply:${operationId}`;
+}
+
 export interface ObjectiveStewardOptions {
   cfg: Live<OodaConfig>;
   db: StateDb;
-  engine: { runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> };
+  engine: { runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult>; readonly daemonId?: string };
   identities: Live<IdentitySnapshot>;
   policyResolver: Live<ToolPolicyResolver>;
   isQuiescing: () => boolean;
@@ -60,7 +77,7 @@ export interface ObjectiveStewardOptions {
   getActiveConversationIds: () => Iterable<string>;
   /** `ooda.objectiveJudge.v1`, when a plugin registered it. */
   getJudgeCapability: () => ObjectiveOutcomeJudge | undefined;
-  deliverToTarget: (request: ObjectiveDeliveryRequest) => Promise<ObjectiveDeliveryStatus>;
+  deliverToTarget: (request: ObjectiveDeliveryRequest) => Promise<ObjectiveDeliveryStatus | ObjectiveDeliveryReceipt>;
   /** Called after an ephemeral Steward session is archived (e.g. to drop wake dedupe state). */
   onSessionArchived?: (sessionId: string, sessionKey: string) => void;
   logger?: Pick<OodaLogger, "info" | "warn" | "error">;
@@ -83,6 +100,8 @@ export interface JudgeTerminalRunInput {
 
 export interface ObjectiveSweepResult {
   skipped?: "disabled" | "stopping" | "quiescing";
+  /** Checks refunded by a retryable model outage (held via infra_not_before; no backoff spent). */
+  deferred?: number;
   checkinsSent: number;
   checkinsPending: number;
   parked: number;
@@ -149,6 +168,8 @@ function principalKey(objective: ObjectiveRecord, identities: IdentitySnapshot, 
 // --- Steward ---
 
 type Group = { objectives: ObjectiveRecord[]; authority: LiveObjectiveAuthority };
+type Reservation = Pick<ReservedObjectiveCheck, "claimToken" | "previous"> & { claimedVersion: number };
+type CheckSettlement = { kind: "spent" } | { kind: "outage"; holdUntil: number } | { kind: "released" };
 /** What a Steward turn claimed, so delivery can tell its own progress from an outside change. */
 type Claim = { version: number; lastProgressAt: number };
 type TurnScope = { claims: Map<string, Claim>; acted: Set<string> };
@@ -164,6 +185,8 @@ export class ObjectiveSteward {
   /** sessionKey → objectives that in-flight Steward turn claimed. */
   private readonly scopes = new Map<string, TurnScope>();
   private stopTimer?: () => void;
+  /** objectiveId → recovery_work claim held by the running sweep. */
+  private readonly reservations = new Map<string, Reservation>();
   private sweeping?: Promise<ObjectiveSweepResult>;
   private stopped = false;
 
@@ -352,29 +375,91 @@ export class ObjectiveSteward {
     if (!cfg.objectives.enabled || !cfg.objectives.steward.enabled) return { ...result, skipped: "disabled" };
     if (this.stopped || this.abort.signal.aborted) return { ...result, skipped: "stopping" };
     if (this.options.isQuiescing()) return { ...result, skipped: "quiescing" };
-    await this.checkinAndPark(result);
-    if (this.halted(result)) return result;
 
-    // Step B: zero-model claim. Nothing due means no model call at all.
+    // Step B: zero-model reserve-then-settle claim. Nothing due means no model call at all. Each claim holds a
+    // recovery_work reservation, so a model outage refunds the check instead of spending the Steward's backoff.
+    // Due checks run before stale check-in/auto-park (step A), so an objective coming off an outage hold is
+    // checked on fresh state before any stale-park evaluation can retire it.
     const { steward } = cfg.objectives;
-    const claimed = this.options.db.claimDueObjectives({
+    const reserved = this.options.db.reserveDueObjectives({
       now: Date.now(), minRecheckSec: steward.minRecheckSec, maxBackoffSec: steward.maxBackoffSec,
       initialBackoffSec: steward.initialCheckDelaySec, maxItems: 0, activeConversationIds: [...this.options.getActiveConversationIds()],
+      // Track B1 reconciliation: a disabled ledger, an exhausted reminder budget, or a one-shot cooldown releases
+      // ledger ownership atomically inside this claim, so the Steward can always pick the objective up.
+      ledgerEnabled: cfg.subagents.ledger.enabled,
+      maxRemindersPerRun: cfg.subagents.ledger.maxRemindersPerRun,
+      remindCooldownSec: cfg.subagents.ledger.remindCooldownSec,
+      daemonId: this.options.engine.daemonId ?? "objective-steward",
     });
+    for (const { objective, claimToken, previous } of reserved) {
+      this.reservations.set(objective.objectiveId, { claimToken, previous, claimedVersion: objective.version });
+    }
+    const claimed = reserved.map(({ objective }) => objective);
     result.claimed = claimed.length;
-    if (!claimed.length) return result;
 
-    // Step C: one isolated turn per authority group.
-    const groups = this.groupByAuthority(claimed, result);
-    result.groups = groups.length;
-    const outcomes = await Promise.allSettled(groups.map((group) => this.track(this.runGroup(group, result))));
-    for (const outcome of outcomes) {
-      if (outcome.status === "rejected") {
-        result.errors++;
-        if (!this.abort.signal.aborted) this.log.error("[objective steward] turn failed", { error: errorMessage(outcome.reason) });
+    if (claimed.length) {
+      try {
+        // Step C: one isolated turn per authority group.
+        const groups = this.groupByAuthority(claimed, result);
+        result.groups = groups.length;
+        const outcomes = await Promise.allSettled(groups.map((group) => this.track(this.runGroup(group, result))));
+        for (const outcome of outcomes) {
+          if (outcome.status === "rejected") {
+            result.errors++;
+            if (!this.abort.signal.aborted) this.log.error("[objective steward] turn failed", { error: errorMessage(outcome.reason) });
+          }
+        }
+      } finally {
+        // Paused, closed, or otherwise unsettled claims were checked (or refused): spend them.
+        this.settleChecks(claimed.map(({ objectiveId }) => objectiveId), { kind: "spent" });
       }
     }
+    if (this.halted(result)) return result;
+    // Step A: zero-model pre-park check-in and grace-expired auto-park, on state the checks above just refreshed.
+    await this.checkinAndPark(result);
     return result;
+  }
+
+  /** Settle this sweep's recovery_work reservations: spent, refunded on an outage (with a hold), or released. */
+  private settleChecks(objectiveIds: readonly string[], settlement: CheckSettlement): number {
+    const { db } = this.options;
+    let refunded = 0;
+    for (const objectiveId of objectiveIds) {
+      const reservation = this.reservations.get(objectiveId);
+      if (!reservation) continue;
+      this.reservations.delete(objectiveId);
+      const now = Date.now();
+      try {
+        if (settlement.kind === "spent") {
+          db.settleRecoveryWork(STEWARD_CHECK_WORK, objectiveId, reservation.claimToken, now);
+          continue;
+        }
+        const { refunded: ok } = db.refundObjectiveCheck({
+          objectiveId, claimToken: reservation.claimToken, claimedVersion: reservation.claimedVersion, previous: reservation.previous,
+          notBefore: settlement.kind === "outage" ? settlement.holdUntil : null, now,
+        });
+        if (ok) refunded++;
+      } catch (err) {
+        this.log.warn("[objective steward] could not settle check", { objectiveId, error: errorMessage(err) });
+      }
+    }
+    return refunded;
+  }
+
+  /**
+   * Steward check routing follows `objectives.steward.profile`: its runner, provider, model, and fallback chain.
+   * The briefing, scoped ACLs, tool ceiling, and outreach policy are the Steward's own and are never replaced.
+   */
+  private stewardRoute(): Pick<DispatchTurnInput, "runner" | "model" | "provider" | "fallbacks"> {
+    const { profiles } = this.cfg.subagents;
+    const name = this.cfg.objectives.steward.profile;
+    const profile = Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+    return {
+      ...(profile?.runner && { runner: profile.runner }),
+      ...(profile?.provider && { provider: profile.provider }),
+      ...(profile?.model && { model: profile.model }),
+      ...(profile?.fallbacks !== undefined && { fallbacks: profile.fallbacks }),
+    };
   }
 
   private halted(result: ObjectiveSweepResult): boolean {
@@ -469,13 +554,13 @@ export class ObjectiveSteward {
       return;
     }
     if (prior !== "committed" && this.inCooldown(fresh, Date.now())) return;
-    const status = await this.options.deliverToTarget({
+    const { status } = deliveryReceipt(await this.options.deliverToTarget({
       operationId, kind: "checkin", route,
       medium: route === "origin" ? fresh.originMedium : null, target, conversationId: fresh.originConversationId,
       objectives: [fresh],
       // Fixed wording: derived blocker text is untrusted and never echoed to a human channel.
       text: `Still want me to work on "${fresh.title}", or should I drop it?`, signal: this.abort.signal,
-    });
+    }));
     if (status === "unknown") {
       // Outcome of an earlier send is unknown: never resend, never park prematurely.
       result.checkinsPending++;
@@ -562,19 +647,44 @@ export class ObjectiveSteward {
     };
     this.scopes.set(sessionKey, scope);
     let turn: RunnerTurnResult | undefined;
+    const objectiveIds = group.objectives.map(({ objectiveId }) => objectiveId);
     try {
-      turn = await engine.runTurn({
-        sessionKey, lane: "heartbeat", title: "Objective steward",
-        prompt: this.briefing(group, policy), displayText: "Objective steward check", cleanUserText: "",
-        // A fresh, non-forked session with the origin's real audience, so shared origins never load private bootstrap files.
-        principal: { medium: "heartbeat", chatType: canonicalChatType(first.originChatType), isBot: true },
-        thinkingLevel: steward.thinkingLevel,
-        capToolNames, guardToolNames, toolAuthority: group.authority.toolAuthority, toolConstraints: group.authority.toolConstraints,
-        // A principal promoted since the objective froze its ceiling never lends it owner privileges.
-        maxIsOwner: group.authority.grant.isOwner,
-        originPrincipal: first.originPrincipal, signal: this.abort.signal,
-      });
+      try {
+        turn = await engine.runTurn({
+          ...this.stewardRoute(),
+          sessionKey, lane: "heartbeat", title: "Objective steward",
+          prompt: this.briefing(group, policy), displayText: "Objective steward check", cleanUserText: "",
+          // A fresh, non-forked session with the origin's real audience, so shared origins never load private bootstrap files.
+          principal: { medium: "heartbeat", chatType: canonicalChatType(first.originChatType), isBot: true },
+          thinkingLevel: steward.thinkingLevel,
+          capToolNames, guardToolNames, toolAuthority: group.authority.toolAuthority, toolConstraints: group.authority.toolConstraints,
+          // A principal promoted since the objective froze its ceiling never lends it owner privileges.
+          maxIsOwner: group.authority.grant.isOwner,
+          originPrincipal: first.originPrincipal, signal: this.abort.signal,
+          // Link each claim to this turn, so boot reclamation can see its effect barrier (never re-run a check that acted).
+          recoveryMeta: { recoveryWork: objectiveIds.flatMap((objectiveId) => {
+            const claimToken = this.reservations.get(objectiveId)?.claimToken;
+            return claimToken ? [{ kind: STEWARD_CHECK_WORK, subjectId: objectiveId, claimToken }] : [];
+          }) },
+        });
+      } catch (err) {
+        // Past an effect barrier the check may already have acted: spend it (falls through to the finally
+        // below). Refunding would launch a fresh Steward turn that could repeat the effect.
+        const barrier = isEffectBarrierTripped(err);
+        const outage = barrier ? undefined : retryableOutage(err);
+        if (outage) {
+          // A model outage is not a Steward check: refund it and hold the objectives until routes may recover.
+          const refunded = this.settleChecks(objectiveIds, { kind: "outage", holdUntil: outageHoldUntil(this.cfg, db, outage) });
+          result.deferred = (result.deferred ?? 0) + refunded;
+          this.log.warn("[objective steward] model outage; check deferred", { objectives: objectiveIds.length, failure: outage.message });
+          return;
+        }
+        if (barrier) this.settleChecks(objectiveIds, { kind: "spent" });
+        else if (isDrainOrAbort(err, this.abort.signal)) this.settleChecks(objectiveIds, { kind: "released" });
+        throw err;
+      }
       result.dispatched++;
+      this.settleChecks(objectiveIds, { kind: "spent" });
       if (turn.aborted || turn.noReply || !turn.text.trim() || policy === "none" || this.abort.signal.aborted) return;
       const stewardConversationId = db.getSessionById(turn.sessionId)?.conversationId ?? null;
       if (await this.deliverReply(group, turn, scope, stewardConversationId)) result.delivered++;
@@ -623,13 +733,20 @@ export class ObjectiveSteward {
     const [first] = current;
     const target = originTarget(first);
     const route: ObjectiveDeliveryRoute = livePolicy === "owner_only" ? "owner" : target ? "origin" : "owner";
-    const status = await this.options.deliverToTarget({
-      operationId: `obj_steward:${turn.runId}`, kind: "steward_reply", route,
+    const operationId = `obj_steward:${turn.runId}`;
+    const receipt = deliveryReceipt(await this.options.deliverToTarget({
+      operationId, kind: "steward_reply", route,
       medium: route === "origin" ? first.originMedium : null, target: route === "origin" ? target : null,
       conversationId: first.originConversationId, objectives: current, text: turn.text,
       source: { sessionId: turn.sessionId, runId: turn.runId }, signal: this.abort.signal,
-    });
-    if (status !== "committed") return false;
+    }));
+    // The Mouth must see what the Steward said: mirror the delivered text (never the private briefing) into the
+    // destination conversation's active root as an ordinary model-visible assistant event.
+    const destination = receipt.conversationId !== undefined ? receipt.conversationId : route === "origin" ? first.originConversationId : null;
+    if ((receipt.status === "committed" || receipt.status === "already_committed") && destination) {
+      this.mirrorReply(destination, operationId, turn.text);
+    }
+    if (receipt.status !== "committed") return false;
     for (const objective of current) {
       try {
         db.recordObjectiveOutreach({
@@ -642,6 +759,24 @@ export class ObjectiveSteward {
       }
     }
     return true;
+  }
+
+  /**
+   * Idempotent by operation ID (an `already_committed` replay re-mirrors as a no-op). A destination whose roots
+   * were all archived gets a canonical root minted on that exact conversation, so the mirror is never dropped.
+   */
+  private mirrorReply(conversationId: string, operationId: string, text: string): void {
+    const { db } = this.options;
+    try {
+      const root = db.getLatestActiveRootSessionForConversation(conversationId)
+        ?? db.mintRootSessionForConversation(conversationId);
+      db.appendEvent(root.sessionId, {
+        kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text },
+        payload: { text, source: "objective_steward", operationId }, idempotencyKey: stewardReplyMirrorKey(operationId),
+      });
+    } catch (err) {
+      this.log.warn("[objective steward] could not mirror delivered reply", { conversationId, operationId, error: errorMessage(err) });
+    }
   }
 
   private briefing(group: Group, policy: ObjectiveOutreachPolicy): string {

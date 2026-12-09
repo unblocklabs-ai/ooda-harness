@@ -10,9 +10,53 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 6;
+export const OODA_PLUGIN_API_MINOR = 7;
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
+
+// ---------------------------------------------------------------------------
+// Fallback routing & typed runner failures (SDK 1.7)
+// ---------------------------------------------------------------------------
+/** One candidate in an ordered `[primary, ...fallbacks]` route list. CLI targets omit `model` to use the plugin default. */
+export type FallbackTarget =
+  | { runner: "pi"; provider: string; model: string }
+  | { runner: "claude-cli" | "codex-cli"; model?: string };
+
+export type RunnerFailureKind =
+  | "rate_limit" | "overload" | "server_error" | "network" | "timeout"
+  | "pool_unavailable" | "auth_invalid" | "billing" | "candidate_unavailable"
+  | "context_overflow" | "bad_request" | "policy_denied" | "aborted" | "unknown";
+export type RunnerFailureStage = "preflight" | "connect" | "stream" | "tool" | "commit";
+export type RunnerFailureScope = "endpoint" | "credential" | "model" | "runner" | "turn";
+
+/** Safe, classified failure envelope. `message` must never carry secrets or user content. */
+export interface TypedRunnerFailure {
+  kind: RunnerFailureKind;
+  stage: RunnerFailureStage;
+  scope: RunnerFailureScope;
+  retryable: boolean;
+  retryAfterMs?: number;
+  httpStatus?: number;
+  code?: string;
+  message: string;
+}
+
+export class OodaRunnerError extends Error {
+  readonly failure: TypedRunnerFailure;
+
+  constructor(failure: TypedRunnerFailure, options?: { cause?: unknown }) {
+    super(failure.message, options);
+    this.name = "OodaRunnerError";
+    this.failure = failure;
+  }
+}
+
+export function isOodaRunnerError(error: unknown): error is OodaRunnerError {
+  if (error instanceof OodaRunnerError) return true;
+  // Plugins may bundle their own SDK copy; recognize the envelope structurally.
+  const failure: unknown = error instanceof Error && error.name === "OodaRunnerError" ? Reflect.get(error, "failure") : undefined;
+  return isRecord(failure) && typeof failure.kind === "string";
+}
 
 export const SILENT_SENTINELS = { NO_REPLY: "NO_REPLY", HEARTBEAT_OK: "HEARTBEAT_OK" } as const;
 
@@ -313,6 +357,12 @@ export interface OodaTool {
   description: string;
   parameters: JsonSchemaObject;
   outputSchema?: JsonSchemaObject;
+  /**
+   * SDK 1.7: explicit declaration that executing this tool never mutates external state, so a failed
+   * attempt may be replayed on a fallback route without a fenced effect barrier. Undeclared tools are
+   * treated as potentially mutating.
+   */
+  readOnly?: boolean;
   execute(
     params: Record<string, unknown>,
     ctx: ToolCallContext,
@@ -614,6 +664,8 @@ export interface WakeContext {
   allowedToolNames?: string[];
   /** Root ancestor for attribution, not permission checks. */
   originPrincipal?: Principal;
+  /** SDK 1.7: the cron job (or `builtin:heartbeat`) that dispatched a cron/heartbeat-lane turn. */
+  jobId?: string;
   recentEvents: CanonicalEvent[];
   deadlineMs: number;
   signal?: AbortSignal;
@@ -728,15 +780,32 @@ export interface MediumDeliveryTarget {
   accountId?: string | null;
 }
 
+export interface MediumDeliveryOptions {
+  native?: unknown;
+  runId?: string;
+  signal?: AbortSignal;
+  /**
+   * SDK 1.7: stable logical delivery ID (e.g. `turn:<eventId>:final`). A medium that sees the same ID
+   * again must not post a second copy; hosts retry delivery under the same ID, never inference.
+   */
+  operationId?: string;
+}
+
 export interface OodaMedium {
   readonly id: string; // e.g. "slack", "imessage"
   start(): Promise<void>;
   stop(): Promise<void>;
   /** runId, when present, identifies the turn that produced this reply. */
-  deliver(target: MediumDeliveryTarget, text: string, opts?: { native?: unknown; runId?: string; signal?: AbortSignal }): Promise<{ messageId?: string }>;
+  deliver(target: MediumDeliveryTarget, text: string, opts?: MediumDeliveryOptions): Promise<{ messageId?: string }>;
   /** Resolve delivery aliases without posting or creating outbound intents. */
   previewDelivery?(target: MediumDeliveryTarget, opts?: { signal?: AbortSignal }): Promise<MediumDeliveryTarget>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
+  /**
+   * v0.0.22: `deliver` dedupes on `opts.operationId` at the platform (a repeated call with the same operation
+   * never posts twice). Hosts retry an *ambiguous* delivery (outcome unknown after send) only when this is
+   * true; otherwise an ambiguous send parks instead of risking a duplicate post. Absent means false.
+   */
+  readonly supportsIdempotentDelivery?: boolean;
 }
 
 export interface OodaService {
@@ -937,6 +1006,12 @@ export interface OodaHostContext {
 
   registerCapability<T = unknown>(name: string, impl: T): void;
   capability<T = unknown>(name: string): T | undefined;
+  /**
+   * Optional (hosts ≥ v0.0.22). Validates a tool namespace a plugin is about to publish after boot (e.g. a recovered
+   * MCP server) against host policy: throws when an exact `deny` selector under `toolPrefix` names none of
+   * `toolNames`, so the plugin can fail closed instead of exposing a renamed tool the operator denied.
+   */
+  validateToolNamespace?(input: { namespace: string; toolPrefix: string; toolNames: readonly string[] }): void;
   /** Handlers may use the second argument to cancel their work on daemon shutdown. */
   registerRpc(method: string, handler: (params: unknown, ctx: { signal: AbortSignal }) => Promise<unknown> | unknown): void;
 

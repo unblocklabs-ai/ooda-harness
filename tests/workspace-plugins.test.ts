@@ -1051,9 +1051,11 @@ test("compiled MCP plugin infers stdio, filters paginated discovery by raw tool 
   t.after(() => daemon.stop());
   await daemon.start();
   const tools = daemon.tools.list();
+  // Deterministic (never arrival-order) sanitization: a remote name outside [A-Za-z0-9_-] gets a stable digest.
+  const inboxCheck = `t-${createHash("sha256").update("inbox.check").digest("hex").slice(0, 28)}`;
   assert.deepEqual(tools.map(({ name }) => name).filter((name) => name.includes("__")).sort(), [
-    "empty__echo", "empty__inbox_check", "exclude__echo", "include__inbox_check", "local__echo", "local__inbox_check",
-  ]);
+    "empty__echo", `empty__${inboxCheck}`, "exclude__echo", `include__${inboxCheck}`, "local__echo", `local__${inboxCheck}`,
+  ].sort());
   const tool = tools.find((entry) => entry.name === "local__echo");
   assert.ok(tool);
   assert.deepEqual(tool.parameters, { type: "object", properties: { text: { type: "string" } }, required: ["text"] });

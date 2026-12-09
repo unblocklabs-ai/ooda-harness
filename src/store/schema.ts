@@ -109,6 +109,157 @@ export const objectiveAdditiveColumns = {
 export const objectiveDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_objective
   ON child_runs(objective_id, started_at DESC) WHERE objective_id IS NOT NULL`;
 
+// Resilience & failover (v0.0.22). Additive only and installed as one all-or-nothing group: older
+// binaries ignore these tables and nullable columns, so v0.0.20/v0.0.21 snapshots and rollbacks stay valid.
+// No foreign keys: rows are keyed by IDs whose owners may be pruned or archived independently.
+export const turnRecoveryStates = ["pending", "running", "needs_review", "settled", "exhausted", "cancelled"] as const;
+export const turnAttemptStatuses = ["running", "succeeded", "failed", "interrupted", "superseded"] as const;
+export const turnEffectStates = ["reserved", "confirmed", "failed", "uncertain"] as const;
+export const pendingDeliveryStates = ["pending", "delivering", "delivered", "failed", "unknown", "cancelled"] as const;
+export const healthIncidentStates = ["observing", "open", "closed"] as const;
+const sqlSet = (values: readonly string[]) => `(${values.map((value) => `'${value}'`).join(", ")})`;
+export const resilienceAdditiveSchema = `
+  CREATE TABLE IF NOT EXISTS turn_recovery (
+    event_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ${sqlSet(turnRecoveryStates)}),
+    generation INTEGER NOT NULL DEFAULT 0,
+    admission_json TEXT,
+    round INTEGER NOT NULL DEFAULT 0,
+    active_attempt_id TEXT,
+    claim_owner TEXT,
+    reason TEXT,
+    next_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    settled_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_turn_recovery_due ON turn_recovery(next_at) WHERE state = 'pending' AND next_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_turn_recovery_session ON turn_recovery(session_id, created_at);
+
+  CREATE TABLE IF NOT EXISTS turn_attempts (
+    attempt_id TEXT PRIMARY KEY NOT NULL,
+    event_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    generation INTEGER NOT NULL,
+    runner TEXT NOT NULL,
+    provider TEXT,
+    model TEXT,
+    route_key TEXT,
+    run_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ${sqlSet(turnAttemptStatuses)}),
+    stage TEXT,
+    reason TEXT,
+    failure_json TEXT,
+    started_at INTEGER NOT NULL,
+    ended_at INTEGER,
+    UNIQUE (event_id, ordinal)
+  );
+  CREATE INDEX IF NOT EXISTS idx_turn_attempts_running ON turn_attempts(event_id) WHERE status = 'running';
+
+  CREATE TABLE IF NOT EXISTS turn_effects (
+    event_id TEXT NOT NULL,
+    operation_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    target TEXT,
+    state TEXT NOT NULL CHECK (state IN ${sqlSet(turnEffectStates)}),
+    receipt_ref TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (event_id, operation_id)
+  );
+
+  CREATE TABLE IF NOT EXISTS route_health (
+    scope_key TEXT PRIMARY KEY NOT NULL,
+    reason TEXT,
+    failure_count INTEGER NOT NULL DEFAULT 0,
+    first_failure_at INTEGER,
+    last_failure_at INTEGER,
+    last_success_at INTEGER,
+    not_before INTEGER,
+    probe_token TEXT,
+    probe_owner TEXT,
+    probe_started_at INTEGER,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS recovery_work (
+    kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL,
+    claim_token TEXT,
+    daemon_id TEXT,
+    version INTEGER,
+    episode INTEGER,
+    claimed_at INTEGER,
+    infra_not_before INTEGER,
+    infra_deferrals INTEGER NOT NULL DEFAULT 0,
+    ownership_state TEXT NOT NULL DEFAULT 'owned' CHECK (ownership_state IN ('owned', 'released')),
+    settled_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, subject_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_recovery_work_held ON recovery_work(subject_id) WHERE infra_not_before IS NOT NULL;
+
+  CREATE TABLE IF NOT EXISTS health_incidents (
+    scope_key TEXT NOT NULL,
+    episode INTEGER NOT NULL,
+    component TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ${sqlSet(healthIncidentStates)}),
+    reason TEXT,
+    failures INTEGER NOT NULL DEFAULT 0,
+    first_failure_at INTEGER,
+    last_failure_at INTEGER,
+    opened_at INTEGER,
+    closed_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (scope_key, episode)
+  );
+  CREATE INDEX IF NOT EXISTS idx_health_incidents_active ON health_incidents(scope_key) WHERE state <> 'closed';
+
+  CREATE TABLE IF NOT EXISTS pending_deliveries (
+    operation_id TEXT PRIMARY KEY NOT NULL,
+    session_id TEXT NOT NULL,
+    run_id TEXT,
+    event_id TEXT,
+    medium TEXT NOT NULL,
+    target_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ${sqlSet(pendingDeliveryStates)}),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    next_at INTEGER,
+    mirror_conversation_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_pending_deliveries_due ON pending_deliveries(next_at) WHERE state = 'pending';
+
+  CREATE TABLE IF NOT EXISTS builtin_schedules (
+    id TEXT PRIMARY KEY NOT NULL,
+    interval_ms INTEGER NOT NULL CHECK (interval_ms > 0),
+    next_fire_at INTEGER NOT NULL,
+    last_claimed_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS daemon_health (
+    id TEXT PRIMARY KEY NOT NULL,
+    daemon_id TEXT NOT NULL,
+    booted_at INTEGER NOT NULL,
+    last_tick_at INTEGER,
+    clean_stop_at INTEGER,
+    boot_count INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+  );
+`;
+/** Nullable columns the resilience group adds to baseline tables; required only once the group is present. */
+export const resilienceAdditiveColumns = {
+  cron_jobs: [["fallbacks_json", "TEXT"], ["provider", "TEXT"]],
+  cron_runs: [["claim_context_json", "TEXT"]],
+} as const satisfies Record<string, readonly (readonly [string, string])[]>;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,

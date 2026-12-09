@@ -1,7 +1,7 @@
 {
   "id": "ooda-mcp",
   "name": "OODA MCP",
-  "version": "0.0.21",
+  "version": "0.0.22",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {
@@ -24,6 +24,18 @@
         "minimum": 0,
         "default": 0,
         "description": "Optional hard total timeout cap in milliseconds even when progress notifications arrive (0 = unlimited)."
+      },
+      "rediscoveryBaseSec": {
+        "type": "number",
+        "minimum": 0,
+        "default": 30,
+        "description": "First retry delay for MCP servers that were unreachable at startup; doubles per attempt (0 = no rediscovery)."
+      },
+      "rediscoveryMaxSec": {
+        "type": "number",
+        "minimum": 0,
+        "default": 600,
+        "description": "Upper bound on the rediscovery retry delay in seconds (0 = uncapped)."
       },
       "resetTimeoutOnProgress": {
         "type": "boolean",

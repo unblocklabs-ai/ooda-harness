@@ -166,6 +166,11 @@ function acceptsWork({ state }: ChildWork): boolean {
   return state.kind === "queued" || state.kind === "executing";
 }
 
+function stewardRouteProfile(telemetry?: ChildRunTelemetry): string | undefined {
+  return telemetry && "stewardRouteProfile" in telemetry && typeof telemetry.stewardRouteProfile === "string"
+    ? telemetry.stewardRouteProfile : undefined;
+}
+
 export class SubagentManager {
   private readonly work = new Map<string, ChildWork>();
   private readonly bySession = new Map<string, ChildWork>();
@@ -212,14 +217,20 @@ export class SubagentManager {
     const { telemetry } = child;
     const { profile, isOrchestrator, originPrincipal } = telemetry ?? {};
     const name = profile ?? undefined;
-    const options = this.profileTurnOptions(this.profile(name), name, isOrchestrator, telemetry?.toolCap);
+    const profileConfig = this.profile(name);
+    const routeName = stewardRouteProfile(telemetry);
+    const route = routeName === undefined ? profileConfig : this.profile(routeName);
+    const options = this.profileTurnOptions(profileConfig, name, isOrchestrator, telemetry?.toolCap);
     return {
       ...options,
       ...childCeiling(telemetry),
       ...(telemetry?.forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
-      provider: telemetry?.provider ?? options.provider,
-      thinkingLevel: telemetry?.thinkingLevel ?? options.thinkingLevel,
+      provider: telemetry?.provider ?? route?.provider,
+      thinkingLevel: telemetry?.thinkingLevel ?? route?.thinkingLevel,
       runner: child.runner, model: child.model ?? undefined, originPrincipal,
+      // Continuations keep the spawn's route contract: the profile chain, else runtime.fallbacks unless pinned.
+      ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
+      ...(telemetry?.explicitRoutePin === true && { explicitPin: true }),
     };
   }
 
@@ -304,18 +315,27 @@ export class SubagentManager {
   spawn(input: SpawnInput): ChildRunRecord {
     const settings = this.cfg.subagents;
     if (this.stopping || !settings.enabled) throw new Error("Subagents are disabled");
+    const steward = input.stewardOrigin;
+    const parentSessionId = steward?.parentSessionId ?? input.parentSessionId;
+    const parentSession = this.db.getSessionById(parentSessionId);
+    const parent = this.bySession.get(parentSessionId);
+    const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(parentSessionId)?.telemetry;
+    // A Steward attempt always runs under the configured steward.profile, whatever the model asked for.
+    const directSteward = steward || parentSession?.sessionKey.startsWith("objective-steward:") || input.caller?.sessionKey.startsWith("objective-steward:");
+    const routeName = directSteward || stewardRouteProfile(parentTelemetry) !== undefined ? this.cfg.objectives.steward.profile : undefined;
+    if (routeName !== undefined) {
+      input = { ...input, ...(directSteward && { profile: routeName }),
+        backend: undefined, provider: undefined, model: undefined, thinkingLevel: undefined };
+    }
     const profile = this.profile(input.profile);
+    const route = routeName === undefined ? profile : this.profile(routeName);
     // An explicit false (sessions_spawn) wins over the profile name, so a worker never mints a tracked orchestrator.
     const isOrchestrator = input.isOrchestrator === true || (input.isOrchestrator !== false && input.profile === "orchestrator");
     const trackObjective = this.cfg.objectives.enabled && isOrchestrator;
     if (input.objectiveId !== undefined && !trackObjective) throw new Error("Objective tracking is not available for this spawn");
     const resumed = input.objectiveId === undefined ? null : this.db.getObjective(input.objectiveId);
     if (input.objectiveId !== undefined && !resumed) throw new Error("Objective not found or not accessible");
-    const steward = input.stewardOrigin;
-    const parentSessionId = steward?.parentSessionId ?? input.parentSessionId;
-    const parent = this.bySession.get(parentSessionId);
     if (parent && !acceptsWork(parent)) throw new Error("Parent subagent is terminating");
-    const parentSession = this.db.getSessionById(parentSessionId);
     const parentConversation = parentSession && this.db.getConversation(parentSession.conversationId);
     if (trackObjective && (!parentSession || !parentConversation)) throw new Error("Objective requires an originating conversation");
     if (steward && (!resumed || !parentSession || parentSession.status === "archived" ||
@@ -332,7 +352,6 @@ export class SubagentManager {
       && !this.engine.hasCompletionSink({ ...parentPrincipal, medium: "cli" })) {
       throw new Error("This CLI session has no completion sink. Spawn with wakeOnComplete: false and wait inline.");
     }
-    const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(parentSessionId)?.telemetry;
     const depth = (parentTelemetry?.depth ?? 0) + 1;
     if (settings.maxDepth > 0 && depth > settings.maxDepth) {
       throw new Error(`Subagent depth ${depth} exceeds maxDepth ${settings.maxDepth}`);
@@ -407,8 +426,10 @@ export class SubagentManager {
     if (isOrchestrator && input.parentRunId && this.engine.getActiveInternalWake(input.parentSessionId, input.parentRunId) && !resumed && !input.objective?.trim()) {
       throw new Error("An explicit objective is required when spawning an orchestrator from an internal wake");
     }
-    const backend = input.backend ?? profile?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
-    const model = input.model ?? profile?.model ?? settings.defaultModel;
+    const backend = input.backend ?? route?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
+    // Only a caller's own runner/provider/model choice pins the route; profile and default routing do not.
+    const explicitRoutePin = input.backend !== undefined || input.provider !== undefined || input.model !== undefined;
+    const model = input.model ?? route?.model ?? settings.defaultModel;
     const parentRunner = isOrchestrator && !steward && input.fork !== false && backend === "pi" && input.parentRunId
       ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
     const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
@@ -437,6 +458,7 @@ export class SubagentManager {
     const now = Date.now();
     const originPrincipal = durableOrigin(steward?.originPrincipal ?? input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal, !parentGrant);
     const telemetryInput: ChildRunTelemetry = {
+      ...(routeName !== undefined && { stewardRouteProfile: routeName }),
       depth, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
       lastActivityAt: now, progressNote: null, lastTool: null,
       ...(isOrchestrator && parentPrincipal.userId && { parentUserId: parentPrincipal.userId }),
@@ -451,6 +473,7 @@ export class SubagentManager {
       }),
       ...(input.provider !== undefined && { provider: input.provider }),
       ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+      ...(explicitRoutePin && { explicitRoutePin }),
       ...(suppressOriginWake ? { wakeOnComplete: false, suppressOriginWake: true } : input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
     const objectiveInput: ChildRunObjectiveInput | undefined = trackObjective && parentConversation ? {
@@ -485,7 +508,9 @@ export class SubagentManager {
       ...(forked && forkTurnOptions(prompt)),
       sessionKey: session.sessionKey, lane: "subagent", prompt: objectiveBlock + (forked ? handoff : task), runner: backend, model: model ?? undefined,
       ...(objectiveBlock && { cleanUserText: steward || fromInternalWake ? "" : task }),
-      provider: input.provider ?? profileOptions.provider, thinkingLevel: input.thinkingLevel ?? profileOptions.thinkingLevel,
+      provider: input.provider ?? route?.provider, thinkingLevel: input.thinkingLevel ?? route?.thinkingLevel,
+      ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
+      ...(explicitRoutePin && { explicitPin: true }),
       parentSessionId, title: label, principal, signal: abort.signal,
       originPrincipal,
       onRunStart: (turnRunId) => { work.activeTurnRunId = turnRunId; },

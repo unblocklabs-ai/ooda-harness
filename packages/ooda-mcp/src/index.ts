@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import timers from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -10,12 +11,43 @@ import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
 import { defineOodaPlugin, errorMessage, isRecord, MAX_TIMER_MS, raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
-import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, OodaPluginApi, OodaService, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_CALL_TIMEOUT_MS = 300_000;
 const DEFAULT_MAX_TOTAL_TIMEOUT_MS = 0;
 const DEFAULT_RESET_TIMEOUT_ON_PROGRESS = true;
+const DEFAULT_REDISCOVERY_BASE_SEC = 30;
+const DEFAULT_REDISCOVERY_MAX_SEC = 600;
+
+/** Backoff for servers that were down at daemon boot. baseSec 0 = off; maxSec 0 = uncapped. */
+export interface RediscoveryConfig {
+  baseSec: number;
+  maxSec: number;
+}
+
+function parseSeconds(value: unknown, fallback: number, field: string): number {
+  const resolved = value === undefined ? fallback : value;
+  if (typeof resolved !== "number" || !Number.isFinite(resolved) || resolved < 0 || resolved * 1000 > Number.MAX_SAFE_INTEGER) {
+    throw new Error(`MCP ${field} must be a non-negative representable duration in seconds`);
+  }
+  return resolved;
+}
+
+export function parseRediscoveryConfig(raw: Record<string, unknown>): RediscoveryConfig {
+  return {
+    baseSec: parseSeconds(raw.rediscoveryBaseSec, DEFAULT_REDISCOVERY_BASE_SEC, "rediscoveryBaseSec"),
+    maxSec: parseSeconds(raw.rediscoveryMaxSec, DEFAULT_REDISCOVERY_MAX_SEC, "rediscoveryMaxSec"),
+  };
+}
+
+/** Delay before rediscovery attempt `attempt` (1-based); null when rediscovery is off. */
+export function rediscoveryDelayMs({ baseSec, maxSec }: RediscoveryConfig, attempt: number): number | null {
+  if (baseSec === 0) return null;
+  let ms = baseSec * 1000 * 2 ** Math.min(Math.max(attempt - 1, 0), 1023);
+  if (maxSec > 0) ms = Math.min(ms, maxSec * 1000);
+  return Math.min(ms, Number.MAX_SAFE_INTEGER);
+}
 
 const UNKNOWN_RESPONSE_PREFIX = "Received a response for an unknown message ID:";
 const UNKNOWN_PROGRESS_PREFIX = "Received a progress notification for an unknown token:";
@@ -436,6 +468,15 @@ type Service =
   | { kind: "stopping"; drain: Promise<void> }
   | { kind: "stopped" };
 
+export const MCP_HEALTH_CAPABILITY = "mcp.health";
+export interface McpHealth {
+  degradedNamespaces(): Array<{ namespace: string; error: string; toolPrefix: string }>;
+  /** Absent = removed/disabled, never evidence of recovery. */
+  namespaceStatuses(): Array<{ namespace: string; toolPrefix: string; status: "pending" | "healthy" | "unreachable" | "registration_error"; error?: string }>;
+}
+
+type Catalog = Pick<ReadyConnection, "generation" | "catalog">;
+
 function convertResult(response: RemoteResult): ToolExecutionResult {
   if (!Array.isArray(response.content)) {
     return { content: [{ type: "text", text: JSON.stringify(response.toolResult) ?? "null" }] };
@@ -458,11 +499,31 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
   return { content, isError: response.isError === true };
 }
 
+function digest(value: string): string {
+  return createHash("sha256").update(value).digest("hex").slice(0, 28);
+}
+
+function toolPrefix(namespace: string): string {
+  const literal = /^[A-Za-z0-9_-]{1,31}$/.test(namespace) && !namespace.includes("__")
+    && !namespace.endsWith("_") && !namespace.startsWith("m-");
+  return (literal ? namespace : "m-" + digest(namespace)) + "__";
+}
+
 function wireName(namespace: string, remote: string): string {
-  const safe = (part: string) => part.replace(/[^A-Za-z0-9_-]/g, "_");
-  const tool = safe(remote) || "_";
-  const prefix = safe(namespace).slice(0, Math.max(31, 62 - tool.length));
-  return prefix ? `${prefix}__${tool.slice(0, 62 - prefix.length)}` : tool.slice(0, 64);
+  const prefix = toolPrefix(namespace);
+  return prefix + (/^[A-Za-z0-9_-]+$/.test(remote) && !remote.startsWith("t-") && prefix.length + remote.length <= 64
+    ? remote : "t-" + digest(remote));
+}
+
+function configuredServers(raw: unknown): Record<string, unknown> {
+  const servers = configObject(raw ?? {});
+  const prefixes = new Set<string>();
+  for (const namespace of Object.keys(servers)) {
+    const prefix = toolPrefix(namespace);
+    if (prefixes.has(prefix)) throw new Error(`MCP namespace prefix conflict: ${prefix}`);
+    prefixes.add(prefix);
+  }
+  return servers;
 }
 
 function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, name: string, remote: RemoteTool): OodaTool {
@@ -526,8 +587,13 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
 
 class McpManager {
   private readonly api: OodaPluginApi;
-  private readonly servers: Record<string, unknown>;
-  private readonly timings: ServerTimings;
+  private servers: Record<string, unknown>;
+  private timings: ServerTimings;
+  private rediscovery: RediscoveryConfig;
+  private rediscoveryEpoch = new AbortController();
+  private readonly degraded = new Map<string, string>();
+  private readonly registrationErrors = new Map<string, string>();
+  private readonly published = new Map<string, Set<string>>();
   private readonly connections = new Map<string, Connection>();
   private generation = 0;
   private readonly closing = new Set<Promise<void>>();
@@ -537,8 +603,9 @@ class McpManager {
   constructor(api: OodaPluginApi) {
     this.api = api;
     const cfg = api.host.pluginConfig;
-    this.servers = configObject(cfg.servers ?? {});
+    this.servers = configuredServers(cfg.servers);
     this.timings = parseServerTimings(cfg, DEFAULT_SERVER_TIMINGS);
+    this.rediscovery = parseRediscoveryConfig(cfg);
   }
 
   start(): Promise<void> {
@@ -556,38 +623,138 @@ class McpManager {
   }
 
   private async discoverAndRegister(): Promise<void> {
-    const discovered = await Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
+    const discovered = new Map<string, Catalog>();
+    await Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
       try {
-        if (configObject(input).enabled === false) return [];
-        const { generation, catalog } = await this.connect(namespace);
-        return Array.from(catalog.values(), remote => ({
-          namespace, generation, remote, base: wireName(namespace, remote.name), identity: JSON.stringify([namespace, remote.name]),
-        }));
-      } catch (err) { this.warn(namespace, err); return []; }
+        if (configObject(input).enabled === false) return;
+        discovered.set(namespace, await this.connect(namespace));
+      } catch (error) { this.markDegraded(namespace, error); }
     }));
     if (this.shutdown.signal.aborted) return;
-    const occupied = new Set(this.api.host.listTools().map(tool => tool.name));
-    const counts = new Map<string, number>();
-    const tools = discovered.flat();
-    for (const { base } of tools) counts.set(base, (counts.get(base) ?? 0) + 1);
-    // Reserve natural names before assigning aliases, independent of network, config or page order.
-    const direct: typeof tools = [];
-    const aliases: typeof tools = [];
-    for (const tool of tools) {
-      (counts.get(tool.base) === 1 && !occupied.has(tool.base) ? direct : aliases).push(tool);
+    this.publish(discovered);
+    for (const namespace of this.degraded.keys()) void this.rediscover(namespace);
+  }
+
+  degradedNamespaces(): ReturnType<McpHealth["degradedNamespaces"]> {
+    return Array.from(this.degraded, ([namespace, error]) => ({ namespace, error, toolPrefix: toolPrefix(namespace) }));
+  }
+
+  namespaceStatuses(): ReturnType<McpHealth["namespaceStatuses"]> {
+    return Object.entries(this.servers).filter(([, server]) => !isRecord(server) || server.enabled !== false)
+      .map(([namespace]) => {
+        const error = this.registrationErrors.get(namespace) ?? this.degraded.get(namespace);
+        return { namespace, toolPrefix: toolPrefix(namespace), error, status: this.registrationErrors.has(namespace) ? "registration_error"
+          : this.degraded.has(namespace) ? "unreachable" : this.published.has(namespace) ? "healthy" : "pending" };
+      });
+  }
+
+  async onConfigReload(cfg: Record<string, unknown>): Promise<void> {
+    if (this.service.kind === "starting") await this.service.ready;
+    if (this.shutdown.signal.aborted) return;
+    const servers = configuredServers(cfg.servers);
+    const timings = parseServerTimings(cfg, DEFAULT_SERVER_TIMINGS);
+    const rediscovery = parseRediscoveryConfig(cfg);
+    // A registered identity must not silently retarget to a different server or filter.
+    // The host has no unregister/replace operation; retain the boot contract until restart.
+    const resetEmpty: string[] = [];
+    for (const [namespace, tools] of this.published) {
+      if (!Object.hasOwn(servers, namespace) || !isDeepStrictEqual(servers[namespace], this.servers[namespace]) ||
+          !isDeepStrictEqual(timings, this.timings)) {
+        if (tools.size) throw new Error(`MCP namespace ${namespace} has published tools; restart required to change its server settings`);
+        resetEmpty.push(namespace);
+      }
     }
-    const publish = (name: string, { namespace, generation, remote }: typeof tools[number]) => {
-      occupied.add(name);
-      try { this.api.registerTool(wrapTool(() => this.connect(namespace), generation, name, remote), { mcpServer: namespace }); }
-      catch (error) { this.warn(namespace, error); }
-    };
-    for (const tool of direct) publish(tool.base, tool);
-    aliases.sort((a, b) => a.identity < b.identity ? -1 : a.identity > b.identity ? 1 : 0);
-    for (const tool of aliases) {
-      for (let attempt = 0; ; attempt++) {
-        const hash = createHash("sha256").update(tool.identity).update(`:${attempt}`).digest("hex").slice(0, 12);
-        const name = `${tool.base.slice(0, 51)}_${hash}`;
-        if (!occupied.has(name)) { publish(name, tool); break; }
+    for (const namespace of resetEmpty) this.published.delete(namespace);
+    this.rediscoveryEpoch.abort();
+    for (const [namespace, connection] of this.connections) {
+      // Do not let a new discovery reuse a connection from the cancelled epoch.
+      if (!this.published.has(namespace)) this.close(namespace, connection);
+    }
+    this.rediscoveryEpoch = new AbortController();
+    this.servers = servers;
+    this.timings = timings;
+    this.rediscovery = rediscovery;
+    for (const namespace of this.registrationErrors.keys()) {
+      if (!this.published.has(namespace)) this.registrationErrors.delete(namespace);
+    }
+    for (const namespace of this.degraded.keys()) {
+      if (!Object.hasOwn(servers, namespace) || (isRecord(servers[namespace]) && servers[namespace].enabled === false)) {
+        this.degraded.delete(namespace);
+      }
+    }
+    if (this.service.kind !== "running") return;
+    for (const [namespace, server] of Object.entries(servers)) {
+      if (isRecord(server) && server.enabled === false) continue;
+      if (this.degraded.has(namespace)) void this.rediscover(namespace);
+      else if (!this.published.has(namespace)) void this.rediscover(namespace, 0);
+    }
+  }
+
+  private markDegraded(namespace: string, error: unknown): void {
+    if (this.shutdown.signal.aborted) return;
+    this.degraded.set(namespace, errorMessage(error));
+    this.warn(namespace, error);
+  }
+
+  private async rediscover(namespace: string, attempt = 1): Promise<void> {
+    const { signal } = this.rediscoveryEpoch;
+    for (; !signal.aborted; attempt++) {
+      try {
+        const wait = attempt === 0 ? 0 : rediscoveryDelayMs(this.rediscovery, attempt);
+        if (wait === null) return;
+        for (let remaining = wait; remaining > 0; remaining -= MAX_TIMER_MS) {
+          await timers.setTimeout(Math.min(remaining, MAX_TIMER_MS), undefined, { signal, ref: false });
+        }
+        const catalog = await this.connect(namespace, signal);
+        if (signal.aborted) return;
+        try { this.publish(new Map([[namespace, catalog]]), { afterBoot: true }); }
+        catch (error) {
+          this.degraded.delete(namespace);
+          this.registrationErrors.set(namespace, errorMessage(error));
+          this.warn(namespace, error);
+        }
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        this.markDegraded(namespace, error);
+      }
+    }
+  }
+
+  /**
+   * Register a discovered catalog. `afterBoot`: the namespace missed the host's boot-time policy validation (it was
+   * degraded, or added by reload), so its exact deny selectors are revalidated against this catalog *before* any of
+   * its tools is exposed; a mismatch (e.g. an upgrade renamed a denied tool) fails the namespace closed.
+   */
+  private publish(discovered: ReadonlyMap<string, Catalog>, { afterBoot = false }: { afterBoot?: boolean } = {}): void {
+    const occupied = new Set(this.api.host.listTools().map(tool => tool.name));
+    for (const [namespace, { generation, catalog }] of discovered) {
+      this.degraded.delete(namespace); // Transport is reachable, even if registration fails.
+      const published = this.published.get(namespace) ?? new Set<string>();
+      try {
+        const entries = [...catalog.values()].filter(remote => !published.has(remote.name))
+          .map(remote => ({ remote, name: wireName(namespace, remote.name) }));
+        if (afterBoot) {
+          const toolNames = [...[...published].map(remote => wireName(namespace, remote)), ...entries.map(({ name }) => name)];
+          this.api.host.validateToolNamespace?.({ namespace, toolPrefix: toolPrefix(namespace), toolNames });
+        }
+        for (const { name } of entries) {
+          if (occupied.has(name)) throw new Error(`MCP tool name conflict: ${name}`);
+          occupied.add(name);
+        }
+        for (const { name, remote } of entries) {
+          this.api.registerTool(wrapTool(() => {
+            if (this.registrationErrors.has(namespace)) throw new Error(`MCP namespace ${namespace} failed registration`);
+            return this.connect(namespace);
+          }, generation, name, remote), { mcpServer: namespace });
+          published.add(remote.name);
+          this.published.set(namespace, published);
+        }
+        this.published.set(namespace, published);
+        this.registrationErrors.delete(namespace);
+      } catch (error) {
+        this.registrationErrors.set(namespace, errorMessage(error));
+        this.warn(namespace, error);
       }
     }
   }
@@ -672,8 +839,9 @@ class McpManager {
     return tools;
   }
 
-  private connect(namespace: string): Promise<ReadyConnection> {
+  private connect(namespace: string, signal = this.shutdown.signal): Promise<ReadyConnection> {
     this.shutdown.signal.throwIfAborted();
+    signal.throwIfAborted();
     let connection = this.connections.get(namespace);
     if (!connection) {
       const client = new Client(
@@ -709,13 +877,13 @@ class McpManager {
       connection.ready = undefined;
       connection.catalogRevision = undefined;
     }
-    return connection.ready ??= this.open(namespace, connection);
+    return connection.ready ??= this.open(namespace, connection, signal);
   }
 
-  private async open(namespace: string, connection: Connection): Promise<ReadyConnection> {
+  private async open(namespace: string, connection: Connection, parentSignal: AbortSignal): Promise<ReadyConnection> {
     const { client, transport, filter, startupTimeoutMs: timeout } = connection;
     try {
-      return await withTimeoutSignal(timeout, this.shutdown.signal, () => new Error(`MCP startup timed out after ${timeout} ms`), async (signal) => {
+      return await withTimeoutSignal(timeout, parentSignal, () => new Error(`MCP startup timed out after ${timeout} ms`), async (signal) => {
         signal.throwIfAborted();
         // The transport startup and initialized notification are not covered by MCP request timeouts.
         return await raceAbort((async () => {
@@ -755,6 +923,7 @@ class McpManager {
       this.service = { kind: "stopped" };
     });
     this.service = { kind: "stopping", drain };
+    this.rediscoveryEpoch.abort();
     this.shutdown.abort();
     return drain;
   }
@@ -776,6 +945,12 @@ export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
   register(api) {
     const manager = new McpManager(api);
-    api.registerService({ id: "ooda-mcp", start: () => manager.start(), stop: () => manager.stop() });
+    const health: McpHealth = { degradedNamespaces: () => manager.degradedNamespaces(), namespaceStatuses: () => manager.namespaceStatuses() };
+    api.host.registerCapability?.(MCP_HEALTH_CAPABILITY, health);
+    const service: OodaService & McpHealth = {
+      id: "ooda-mcp", start: () => manager.start(), stop: () => manager.stop(),
+      onConfigReload: cfg => manager.onConfigReload(cfg), ...health,
+    };
+    api.registerService(service);
   },
 });

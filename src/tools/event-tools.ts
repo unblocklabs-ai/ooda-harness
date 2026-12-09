@@ -86,7 +86,7 @@ function tool(
   execute: (params: Record<string, unknown>, isTrustedOperator: boolean, isExternalUntrusted: boolean) => Record<string, unknown>,
 ): OodaTool {
   return {
-    name, label, description,
+    name, label, description, readOnly: true,
     parameters: { type: "object", properties, required, additionalProperties: false },
     async execute(params, ctx) {
       if (ctx.signal?.aborted) throw ctx.signal.reason;

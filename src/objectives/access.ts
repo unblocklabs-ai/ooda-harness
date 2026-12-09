@@ -1,5 +1,6 @@
 import type { ChatType, Principal, ToolCallContext, TurnLane } from "@unblocklabs/ooda-sdk";
-import { classifyPrincipal } from "../config.ts";
+import { classifyPrincipal, isAdminPrincipal, matchesPrincipalList } from "../config.ts";
+import { HEARTBEAT_CRON_ID } from "../cron/read.ts";
 import { rawPrincipal, verifiedHandle, type IdentitySnapshot } from "../identities.ts";
 import type { StateDb } from "../store/db.ts";
 import { HARNESS_AUTHOR } from "../store/objectives.ts";
@@ -356,6 +357,81 @@ export function canDiscloseObjectiveToConversation(
   if (targetConversationId && linkedConversationIds?.has(targetConversationId)) return true;
   if (scope === "thread_only") return false;
   return scope === "same_principal_all" || privateTarget;
+}
+
+// --- Background (heartbeat / cron) wakes ---
+
+/** Who a heartbeat or cron turn speaks for, and who will read what it produces. */
+export interface BackgroundWakeAudience {
+  lane: "heartbeat" | "cron";
+  jobId: string;
+  /** The cron job's live incarnation; its own failure/recovery objective is always relevant to it. */
+  jobInstanceId: string;
+  /** The job's creator; null for the harness-owned builtin heartbeat (configured by the owner). */
+  creator: Principal | null;
+  /** Where the turn's output is announced, or null when it is not delivered anywhere. */
+  delivery: { medium: string; accountId: string | null; channelId: string; threadId: string | null } | null;
+  /** The conversation the turn runs in and its canonical (most shared) audience. */
+  conversationId: string;
+  conversationChatType: ChatType;
+}
+
+/** A medium-verified owner (identities.owner, else a permissions admin), or the local CLI operator. */
+export function isOwnerPrincipal(cfg: OodaConfig, identities: IdentitySnapshot, principal: Principal | null | undefined): boolean {
+  if (!principal) return false;
+  if (principal.medium === "cli") return true;
+  const live = resolveLivePrincipalIdentity(cfg, identities, principal);
+  if (live.denied || principal.senderVerified !== true) return false;
+  return cfg.identities?.owner?.length
+    ? live.personId === "_owner" || matchesPrincipalList(cfg.identities.owner, live.principal)
+    : isAdminPrincipal(cfg, live.principal);
+}
+
+/** The job's live tool policy must let this run use the objectives tool at all; otherwise it is shown none. */
+function policyAllowsObjectives(caller: ObjectiveCaller): boolean {
+  return caller.authority.allowed.has("objectives");
+}
+
+/**
+ * Whether a heartbeat or cron turn may see an objective in its `<open_objectives>` wake block. All of:
+ * - creator: the job's own cron objective, or an objective initiated by the job's creator (the configured owner for
+ *   the builtin heartbeat; the same live-verified principal for a cron job). An unverified creator sees only its own job's.
+ * - policy: the job's live tool policy (heartbeat/cron policy, job cap, creator ceiling) grants the objectives tool.
+ * - audience: an announced run only discloses objectives that originated in its delivery destination (unless
+ *   `same_principal_all` opts in); an undelivered internal run is private to its creator; a run inside a shared
+ *   conversation follows the normal disclosure rules for that conversation.
+ */
+export function canDiscloseObjectiveToBackgroundWake(
+  caller: ObjectiveCaller, objective: ObjectiveRecord, audience: BackgroundWakeAudience,
+): boolean {
+  if (objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) return false;
+  const { cfg, identities } = caller;
+  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal ?? ({} as Principal)).denied) return false;
+  if (audience.creator && resolveLivePrincipalIdentity(cfg, identities, audience.creator).denied) return false;
+  const ownJob = objective.source === "cron" && objective.cronJobId === audience.jobId
+    && objective.cronJobInstanceId === audience.jobInstanceId;
+  let creatorMay = ownJob;
+  if (!creatorMay) {
+    const ownerCreated = audience.creator === null ? audience.jobId === HEARTBEAT_CRON_ID : audience.creator.medium === "cli";
+    creatorMay = ownerCreated
+      ? isOwnerPrincipal(cfg, identities, objective.originPrincipal)
+      : audience.creator !== null && isSamePrincipal({ ...caller, principal: audience.creator, lane: "user", operator: false }, objective);
+  }
+  if (!creatorMay || !policyAllowsObjectives(caller)) return false;
+  if (audience.delivery) {
+    const { medium, accountId, channelId, threadId } = audience.delivery;
+    if (objective.originMedium !== medium || objective.originAccountId !== accountId ||
+      objective.originChannelId !== channelId || objective.originThreadId !== threadId) return false;
+  }
+  if (objective.originConversationId === audience.conversationId) return true;
+  // A named execution conversation is a second reader, independent of the announcement.
+  const execution = caller.db.getConversation(audience.conversationId);
+  if (!execution) return false;
+  if (execution.chatType === "direct" && (!audience.creator || !execution.nativePeerId ||
+    execution.medium !== audience.creator.medium || execution.accountId !== (audience.creator.accountId ?? null) ||
+    execution.nativePeerId !== audience.creator.userId)) return false;
+  const chatType = audience.conversationChatType === "internal" ? "direct" : audience.conversationChatType;
+  return canDiscloseObjectiveToConversation(cfg, objective, chatType, audience.conversationId);
 }
 
 // --- Notes ---

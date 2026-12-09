@@ -5,14 +5,15 @@ import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, Sessio
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { startTimer } from "@unblocklabs/ooda-sdk";
-import type { MailboxSteer, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
+import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
+import { classifyRunnerFailure } from "../core/failover.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
@@ -136,6 +137,38 @@ function retryReason(message: string): string {
   if (status) return ` (server error ${status})`;
   if (/network|socket|ECONN|fetch failed|terminated/i.test(message)) return " (connection error)";
   return "";
+}
+
+/**
+ * Classifies a Pi provider failure. pi-ai flattens provider errors to a string (`<Provider> API error (503): <body>`,
+ * `<code>: <message>` for a failed response event), so the status comes from the last provider response when
+ * Pi saw one, and the code from the provider's own error envelope. Only provider-produced text is parsed.
+ */
+export function piProviderFailure(errorMessage: string, response?: { status: number; headers: Record<string, string> },
+  stage: RunnerFailureStage = "stream"): TypedRunnerFailure {
+  const text = errorMessage.trim();
+  const textStatus = /\((\d{3})\):/.exec(text)?.[1] ?? /^(\d{3}):/.exec(text)?.[1];
+  const status = response && response.status >= 400 ? response.status : textStatus ? Number(textStatus) : undefined;
+  let body: unknown;
+  const jsonStart = text.indexOf("{");
+  if (jsonStart >= 0) {
+    try { body = JSON.parse(text.slice(jsonStart)); } catch { /* Not a JSON envelope. */ }
+  }
+  const code = /^(?:Error Code\s+)?([A-Za-z][A-Za-z0-9_.-]{2,63}):\s/.exec(text)?.[1];
+  const errno = /\b(E(?:CONN[A-Z]+|TIMEDOUT|NOTFOUND|AI_AGAIN|PIPE|HOSTUNREACH|NETUNREACH)|UND_ERR_[A-Z_]+)\b/.exec(text)?.[1]
+    ?? (/\btimed? ?out\b|\btimeout\b/i.test(text) && status === undefined ? "ETIMEDOUT" : undefined);
+  const transport = status === undefined && /fetch failed|connection error|socket hang up/i.test(text);
+  const evidence = Object.assign(new Error(transport ? "fetch failed" : "Pi provider error"), {
+    status, headers: response?.headers, body, ...(code && { code }), ...(errno && { cause: { code: errno } }),
+  });
+  return classifyRunnerFailure(evidence, { stage, runner: "pi" });
+}
+
+/** A Pi failure as an OodaRunnerError that keeps the provider's message for logs and callers. */
+function piRunnerError(failure: TypedRunnerFailure, message: string, cause?: unknown): OodaRunnerError {
+  const error = new OodaRunnerError(failure, cause === undefined ? undefined : { cause });
+  error.message = message;
+  return error;
 }
 
 /** Resolves after `ms`, or as soon as `signal` aborts. Never leaves a timer behind. */
@@ -338,7 +371,10 @@ export class PiRunner implements OodaRunner {
       const provider = req.provider ?? settings.provider;
       const sessionHeader = settings.providers[provider]?.sessionHeader ?? (provider === "codex-lb" ? "session_id" : false);
       const model = new ModelRegistry(runtime).find(provider, modelId);
-      if (!model) throw new Error(`Unknown Pi model: ${provider}/${modelId}`);
+      if (!model) {
+        throw piRunnerError({ kind: "candidate_unavailable", stage: "preflight", scope: "model", retryable: false,
+          message: "candidate_unavailable [unknown_pi_model]", code: "unknown_pi_model" }, `Unknown Pi model: ${provider}/${modelId}`);
+      }
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory();
@@ -454,8 +490,13 @@ export class PiRunner implements OodaRunner {
       // Bumped per session attempt, so a disposed session's late stream events cannot re-arm the
       // watchdog of the attempt that replaced it.
       let epoch = 0;
+      // The last HTTP response Pi saw: the structured status and Retry-After behind a flattened provider error.
+      let lastResponse: { status: number; headers: Record<string, string> } | undefined;
       const turnExtension: ExtensionFactory = (pi) => {
         const own = epoch;
+        pi.on("after_provider_response", ({ status, headers }) => {
+          if (own === epoch) lastResponse = { status, headers };
+        });
         if (settings.streamIdleTimeoutSec > 0) pi.on("provider_stream_event", ({ data }) => {
           if (own === epoch && !compacting && isProviderProgress(data)) idle?.touch();
         });
@@ -943,6 +984,7 @@ export class PiRunner implements OodaRunner {
       const stall = turn.terminalCause?.kind === "stall" ? turn.terminalCause.cause : undefined;
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
+      let deferredCommit: (() => void) | undefined;
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
@@ -959,16 +1001,30 @@ export class PiRunner implements OodaRunner {
           activeLeafId: sessionManager.getLeafId(),
           events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys)),
         };
-        try {
-          this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, delta);
-        } catch (cause) {
-          failPersistence(cause);
-          throw cause;
+        const commit = () => this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, delta);
+        if (req.deferTerminalCommit && providerError && !signal.aborted) {
+          // A failed attempt the engine may fail over: leave the last good handle and leaf untouched. Its
+          // journaled entries stay detached (quarantined); the engine commits it only if the turn ends here.
+          // Even then it records the failure only: `nativeHandleId: undefined` keeps the last good handle and its
+          // coverage watermark (null would delete them), and an aborted result never moves the active leaf.
+          deferredCommit = () => this.db.finishTurn({ ...req, signal, commitContext },
+            { ...final, aborted: true, nativeHandleId: undefined }, delta);
+        } else {
+          try {
+            commit();
+          } catch (cause) {
+            failPersistence(cause);
+            throw cause;
+          }
+          persistence.state = { kind: "committed" };
         }
-        persistence.state = { kind: "committed" };
       }
-      if (stall) throw stall;
-      if (providerError && !signal.aborted) throw new Error(providerError);
+      const failed = stall ?? (providerError && !signal.aborted ? piRunnerError(piProviderFailure(providerError, lastResponse,
+        toolCalls.length ? "tool" : lastResponse && lastResponse.status >= 400 ? "connect" : "stream"), providerError) : undefined);
+      if (failed) {
+        if (deferredCommit) Object.defineProperty(failed, "deferredCommit", { value: deferredCommit, configurable: true });
+        throw failed;
+      }
       return final;
     } catch (err) {
       if (persistence.state.kind === "failed") throw persistence.state.cause;

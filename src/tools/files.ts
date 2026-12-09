@@ -110,6 +110,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
     {
       name: "read_file",
       label: "Read File",
+      readOnly: true,
       description:
         "Read a UTF-8 text file (optionally sliced by 1-based startLine/endLine and maxChars, with 0 = unlimited) or a local image file (PNG, JPEG, WebP, GIF detected by magic bytes) directly as an image content block. Relative paths use the workspace.",
       parameters: {

@@ -6,7 +6,7 @@ import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTick, setTimeout as delay } from "node:timers/promises";
 import { createCodemodeExtension, type ExtensionAPI, type ExtensionToolContext, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -14,7 +14,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { OodaPluginApi, OodaService, OodaTool, ToolCallContext } from "@unblocklabs/ooda-sdk";
-import plugin from "../dist/index.js";
+import plugin, { type McpHealth } from "../dist/index.js";
 
 const ctx: ToolCallContext = {
   agentId: "agent", sessionId: "session", sessionKey: "session", conversationId: "conversation",
@@ -22,17 +22,20 @@ const ctx: ToolCallContext = {
   isCodemodeNested: true,
 };
 
-async function setupMcp(servers: Record<string, unknown>, listTools?: () => OodaTool[]) {
+async function setupMcp(servers: Record<string, unknown>, listTools?: () => OodaTool[], config = {}, register?: (tool: OodaTool) => void,
+  hostExtras: Partial<OodaPluginApi["host"]> = {}) {
   const tools = new Map<string, OodaTool>();
   const warnings: string[] = [];
-  let service: OodaService | undefined;
+  let service: (OodaService & Partial<McpHealth>) | undefined;
   await plugin.register({
     host: {
-      pluginConfig: { servers },
+      pluginConfig: { ...config, servers },
       listTools: listTools ?? (() => [...tools.values()]),
       logger: { warn: (message: string) => warnings.push(message) },
+      ...hostExtras,
     } as OodaPluginApi["host"],
     registerTool: tool => {
+      register?.(tool);
       assert(!tools.has(tool.name), `duplicate tool: ${tool.name}`);
       tools.set(tool.name, tool);
     },
@@ -61,6 +64,123 @@ async function listen(t: TestContext, handle: RequestListener) {
   assert(address && typeof address !== "string");
   return `http://127.0.0.1:${address.port}`;
 }
+
+test("MCP rediscovers a namespace down at boot without renaming published tools", { timeout: 5_000 }, async t => {
+  let state: "down" | "invalid" | "ready" = "down";
+  let unavailable = "/down";
+  const calls: string[] = [];
+  const endpoint = await listen(t, async (req, res) => {
+    if (req.url === unavailable && state === "down") {
+      res.writeHead(503).end("Not ready");
+      return;
+    }
+    const mcp = new Server({ name: "rediscovery", version: "1" }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: req.url === "/down" ? "find.item" : "find_item", inputSchema: { type: "object" },
+        ...(req.url === "/down" && state === "invalid" && {
+          outputSchema: { type: "object", properties: { count: { type: "not-a-type" } } },
+        }) },
+    ] }));
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+      const text = `${req.url}:${params.name}`;
+      calls.push(text);
+      return { content: [{ type: "text", text }] };
+    });
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.once("close", () => { void mcp.close(); });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const servers = {
+    "same.name": { url: `${endpoint}/down` }, same_name: { url: `${endpoint}/up` },
+  };
+  const { tools, service } = await setupMcp(servers, undefined, { rediscoveryBaseSec: 0.02 });
+  t.after(() => service.stop());
+  await service.start();
+  assert.deepEqual(service.degradedNamespaces?.().map(entry => entry.namespace), ["same.name"]);
+  const existing = tools.get("same_name__find_item");
+  assert(existing);
+  await existing.execute({}, ctx);
+  state = "invalid";
+  while (!service.degradedNamespaces?.().some(({ error }) => error.includes("not-a-type"))) {
+    await delay(10, undefined, { signal: t.signal });
+  }
+  assert.deepEqual([...tools.keys()], [existing.name]);
+  state = "ready";
+  while (tools.size === 1 && !t.signal.aborted) await delay(10, undefined, { signal: t.signal });
+  assert.equal(tools.get(existing.name), existing);
+  assert.deepEqual(calls, ["/up:find_item"]);
+  const recovered = [...tools.values()].find(tool => tool !== existing);
+  assert(recovered);
+  assert.deepEqual(await recovered.execute({}, ctx), { content: [{ type: "text", text: "/down:find.item" }], isError: false });
+  assert.deepEqual(service.degradedNamespaces?.(), []);
+  assert.ok(service.namespaceStatuses?.().every(s => s.status === "healthy"));
+  await service.stop();
+  // Reverse which namespace is reachable at boot. The *same grant* must call the same remote.
+  unavailable = "/up";
+  state = "down";
+  const reversed = await setupMcp(servers, undefined, { rediscoveryBaseSec: 0.02 });
+  t.after(() => reversed.service.stop());
+  await reversed.service.start();
+  assert.deepEqual([...reversed.tools.keys()], [recovered.name]);
+  state = "ready";
+  while (!reversed.tools.has(existing.name)) await delay(10, undefined, { signal: t.signal });
+  await reversed.tools.get(existing.name)!.execute({}, ctx);
+  assert.equal(calls.at(-1), "/up:find_item");
+});
+
+for (const mode of ["off", "stop", "reload"] as const) {
+  test(`MCP does not retry a degraded namespace with rediscovery ${mode}`, { timeout: 5_000 }, async t => {
+    let attempts = 0;
+    const endpoint = await listen(t, (_req, res) => {
+      attempts++;
+      res.writeHead(503).end("Not ready");
+    });
+    const servers = { down: { url: endpoint } };
+    const { service, tools } = await setupMcp(servers, undefined, { rediscoveryBaseSec: mode === "off" ? 0 : 0.05 });
+    t.after(() => service.stop());
+    await service.start();
+    assert.deepEqual(service.degradedNamespaces?.().map(entry => entry.namespace), ["down"]);
+    assert.equal(attempts, 1);
+    if (mode === "stop") await service.stop();
+    if (mode === "reload") {
+      assert(service.onConfigReload);
+      await service.onConfigReload({ servers: {} });
+      assert.deepEqual(service.namespaceStatuses?.(), [], "removal is not a healthy recovery");
+    }
+    await delay(125);
+    assert.equal(attempts, 1);
+    assert.equal(tools.size, 0);
+  });
+}
+
+test("uncapped rediscovery waits the full second backoff beyond Node's timer limit", async t => {
+  const max = 2_147_483_647;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const attempts = t.mock.method(Client.prototype, "connect", async () => { throw new Error("offline"); });
+  const { service } = await setupMcp({ docs: { url: "http://unused.invalid" } }, undefined,
+    { rediscoveryBaseSec: max / 1000, rediscoveryMaxSec: 0 });
+  t.after(() => service.stop());
+  await service.start();
+  assert.equal(attempts.mock.callCount(), 1);
+  for (const expected of [2, 2, 3]) {
+    t.mock.timers.tick(max);
+    await nextTick();
+    assert.equal(attempts.mock.callCount(), expected);
+  }
+});
+
+test("host registration errors remain distinct from unreachable servers and are not retried", async t => {
+  const fixture = stdioFixture(t);
+  const reject = t.mock.fn(() => { throw new Error("reserved by host"); });
+  const { service } = await setupMcp({ local: fixture.config }, undefined, { rediscoveryBaseSec: 0.01 }, reject);
+  t.after(() => service.stop());
+  await service.start();
+  assert.equal(service.namespaceStatuses?.()[0]?.status, "registration_error");
+  assert.deepEqual(service.degradedNamespaces?.(), []);
+  await delay(50);
+  assert.equal(reject.mock.callCount(), 1);
+});
 
 test("URL-only HTTP MCP exposes the server's schema and returns objects in QuickJS", async t => {
   const outputSchema = {
@@ -263,7 +383,7 @@ test("HTTP MCP aliases preserve colliding raw tools across discovery orders", as
       assert.deepEqual([...aliases.keys()].sort(), [
         ...firstNames.filter(name => name !== "filtered").map(name => `/first:${name}`), "/second:find_item",
       ].sort());
-      assert.equal(aliases.get("/first:plain"), "same_name__plain");
+      assert.equal(aliases.get("/second:find_item"), "same_name__find_item");
       return aliases;
     } finally { await stop(); }
   };
@@ -422,4 +542,45 @@ test("MCP caller cancellation detaches without aborting shared reconnect", async
     const result = await live;
     assert.deepEqual(result.content, [{ type: "text", text: String(fixture.replacementPid()) }]);
   } finally { fixture.release(); }
+});
+
+test("MCP fails a recovered namespace closed when its catalog no longer names an exact-denied tool", { timeout: 5_000 }, async t => {
+  let up = false;
+  const endpoint = await listen(t, async (req, res) => {
+    if (!up) {
+      res.writeHead(503).end("Not ready");
+      return;
+    }
+    const mcp = new Server({ name: "renamed", version: "2" }, { capabilities: { tools: {} } });
+    // The upgraded server renamed `delete_repo` (exact-denied by the operator) to `remove_repo`.
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [
+      { name: "list_issues", inputSchema: { type: "object" } }, { name: "remove_repo", inputSchema: { type: "object" } },
+    ] }));
+    const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    res.once("close", () => { void mcp.close(); });
+    await mcp.connect(transport);
+    await transport.handleRequest(req, res);
+  });
+  const checked: string[][] = [];
+  const { tools, service, warnings } = await setupMcp({ gh: { url: `${endpoint}/mcp` } }, undefined, { rediscoveryBaseSec: 0.02 }, undefined, {
+    // Same contract as the daemon: every exact deny under the prefix must still name one of the namespace's tools.
+    validateToolNamespace: ({ toolPrefix, toolNames }) => {
+      checked.push([...toolNames]);
+      const denied = `${toolPrefix}delete_repo`;
+      if (!toolNames.includes(denied)) throw new Error(`toolPolicies.limited.deny: unknown tool in deny: ${denied}`);
+    },
+  });
+  t.after(() => service.stop());
+  await service.start();
+  assert.deepEqual(service.degradedNamespaces?.().map(({ namespace }) => namespace), ["gh"]);
+  up = true;
+  while (service.namespaceStatuses?.()[0]?.status !== "registration_error" && tools.size === 0) {
+    await delay(10, undefined, { signal: t.signal });
+  }
+  assert.equal(service.namespaceStatuses?.()[0]?.status, "registration_error", "reported as a policy/registration error");
+  assert.deepEqual(checked, [["gh__list_issues", "gh__remove_repo"]], "revalidated before exposing any tool");
+  assert.equal(tools.size, 0, "fail closed: none of the recovered namespace's tools is exposed");
+  assert.ok(warnings.some(warning => warning.includes("unknown tool in deny: gh__delete_repo")));
+  await delay(60);
+  assert.equal(checked.length, 1, "a policy failure is not retried as an outage");
 });
