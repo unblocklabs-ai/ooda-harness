@@ -5,7 +5,7 @@ import {
   DEFAULT_DECISIONS_MODEL, noul, score, validateDecisionEndpoint,
   type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
 } from "@unblocklabs/decisions";
-import { defineOodaPlugin, MAX_TIMER_MS, textResult, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 import {
@@ -13,7 +13,10 @@ import {
   removeSessionSpills, resolveOutputShieldConfig, shieldResolvedOutput,
   type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldScoring,
 } from "./shield.js";
+import { createObjectiveJudge, objectiveJudgeOptions, type ObjectiveJudgeConfig } from "./objective-judge.js";
 import { createToolGuard, toolGuardOptions, type ToolGuardConfig } from "./tool-guard.js";
+export { createObjectiveJudge } from "./objective-judge.js";
+export type { ObjectiveJudgeConfig } from "./objective-judge.js";
 export type { ToolGuardConfig } from "./tool-guard.js";
 
 export { isDenseStructuredOrArt, resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
@@ -30,6 +33,7 @@ export interface OodaDecisionsConfig {
   exposeTools?: boolean;
   shield?: Partial<OutputShieldConfig>;
   toolGuard?: Partial<ToolGuardConfig>;
+  objectiveJudge?: Partial<ObjectiveJudgeConfig>;
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
@@ -48,6 +52,7 @@ const configOptions = z.object({
   exposeTools: z.boolean().default(true),
   shield: z.unknown().optional(),
   toolGuard: toolGuardOptions.default(() => toolGuardOptions.parse({})),
+  objectiveJudge: objectiveJudgeOptions.default(() => objectiveJudgeOptions.parse({})),
   preDispatchRetryAfterOrigins: z.array(z.string()).optional(),
 });
 
@@ -386,6 +391,9 @@ export default defineOodaPlugin({
   register(api) {
     const { options, decisionConfig, shieldConfig } = setup(api.host.pluginConfig);
     if (options.toolGuard.enabled) api.host.registerToolGuard?.(createToolGuard(options.toolGuard, decisionConfig));
+    if (options.objectiveJudge.enabled) {
+      api.host.registerCapability?.(OBJECTIVE_JUDGE_CAPABILITY, createObjectiveJudge(decisionConfig, options.objectiveJudge));
+    }
     if (shieldConfig.enabled && api.registerToolResultTransform) registerShield(api, shieldConfig, decisionConfig);
     if (!options.exposeTools) return;
 

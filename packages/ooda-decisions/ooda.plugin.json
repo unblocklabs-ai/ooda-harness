@@ -1,7 +1,7 @@
 {
   "id": "ooda-decisions",
   "name": "OODA Decisions",
-  "version": "0.0.20",
+  "version": "0.0.21",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }

@@ -2,7 +2,7 @@ import { Type, type Static } from "typebox";
 import { Clean } from "typebox/value";
 import { canManageAllCrons, canManageCron, canRunCommandCron } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
-import { verifiedHandle } from "../identities.ts";
+import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
 import { cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
@@ -162,9 +162,12 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         const security = strict ? scheduler.captureAuthority(job, authority, grant, assignedPolicy, constraints) : undefined;
         if (shell && security && !security.toolCap.includes("process")) return denied(processDenied);
         const createdBy = strict ? localOperator ? "cli" : caller : principal.userId;
-        if (id) return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, ...security, id, createdBy })) });
+        // Keep the attested route without opting legacy jobs into a new tool policy.
+        const creatorPrincipal = action === "add" && !security && cfg.objectives.enabled
+          ? { ...authority, principal: rawPrincipal(principal) } : undefined;
+        if (id) return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, creatorPrincipal, ...security, id, createdBy })) });
         if (!scheduleKind || !scheduleExpr || !payloadKind) return denied("scheduleKind, scheduleExpr and payloadKind are required");
-        return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, ...security, scheduleKind, scheduleExpr, payloadKind, createdBy })) });
+        return result({ job: serializeCronJob(scheduler.upsertJob({ ...fields, creatorPrincipal, ...security, scheduleKind, scheduleExpr, payloadKind, createdBy })) });
       } catch (err) {
         return denied(errorMessage(err));
       }

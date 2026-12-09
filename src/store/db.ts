@@ -13,13 +13,21 @@ import { errorMessage } from "../core/errors.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
-import type { ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, OodaConfig, OrchestratorResolution, RunnerTurnRequest } from "../types.ts";
+import type {
+  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronRunRecord, LedgerEntry, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
+  OrchestratorResolution, RunnerTurnRequest,
+} from "../types.ts";
 import * as ledger from "./ledger.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapEvent, openReadOnly, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import * as objectives from "./objectives.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapConversation, mapEvent, mapSession, openReadOnly, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
-import { childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, outboundIntentIndexes, schema, sessionColumns } from "./schema.ts";
+import {
+  childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
+  objectivesAdditiveSchema, outboundIntentIndexes, schema, sessionColumns,
+} from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
+export { ObjectiveConflictError, type ChildRunObjectiveInput } from "./objectives.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
 
 function getSchemaVersion(db: DatabaseSync): number {
@@ -80,20 +88,30 @@ function triggerNames(db: DatabaseSync): string[] {
 }
 
 // Derive the shared v0.0.2/v1 layout from the DDL, including the FTS table
-// and triggers, but not its SQLite-managed shadow tables.
-let requiredSchema: { tables: ReadonlyMap<string, string[]>; triggers: string[] } | undefined;
+// and triggers, but not its SQLite-managed shadow tables. Additive table groups
+// are optional as a whole (older snapshots lack them) but must not be partial.
+type TableColumns = ReadonlyMap<string, string[]>;
+type AdditiveGroup = { tables: TableColumns; columns: TableColumns };
+let requiredSchema: { tables: TableColumns; additiveGroups: AdditiveGroup[]; triggers: string[] } | undefined;
 function canonicalSchema() {
   if (requiredSchema) return requiredSchema;
   const canonical = new DatabaseSync(":memory:");
   try {
-    canonical.exec(schema);
-    const tables = canonical.prepare(`SELECT name FROM pragma_table_list
-      WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT GLOB 'sqlite_*'`).all();
-    const columns = canonical.prepare("SELECT name FROM pragma_table_info(?)");
-    return requiredSchema = {
-      tables: new Map(tables.map(({ name }) => [String(name), columns.all(name).map((row) => String(row.name))])),
-      triggers: triggerNames(canonical),
+    const listTables = (): TableColumns => {
+      const tables = canonical.prepare(`SELECT name FROM pragma_table_list
+        WHERE schema = 'main' AND type IN ('table', 'virtual') AND name NOT GLOB 'sqlite_*'`).all();
+      const columns = canonical.prepare("SELECT name FROM pragma_table_info(?)");
+      return new Map(tables.map(({ name }) => [String(name), columns.all(name).map((row) => String(row.name))]));
     };
+    canonical.exec(schema);
+    const tables = listTables();
+    const triggers = triggerNames(canonical);
+    canonical.exec(objectivesAdditiveSchema);
+    const objectiveTables = new Map([...listTables()].filter(([name]) => !tables.has(name)));
+    // Columns the group adds to pre-existing tables; required only once the group is present.
+    const objectiveColumns = new Map(Object.entries(objectiveAdditiveColumns)
+      .map(([table, columns]) => [table, columns.map(([column]) => column)]));
+    return requiredSchema = { tables, additiveGroups: [{ tables: objectiveTables, columns: objectiveColumns }], triggers };
   } finally { canonical.close(); }
 }
 
@@ -101,11 +119,19 @@ function schemaIssue(db: DatabaseSync, version: number): string | undefined {
   if (version < 0 || version > CURRENT_SCHEMA_VERSION) return `Unsupported OODA schema version ${version}`;
   const required = canonicalSchema();
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(({ name }) => name));
-  const missingTables = [...required.tables.keys()].filter((name) => !tables.has(name));
+  const expectedTables = new Map(required.tables);
+  for (const group of required.additiveGroups) {
+    if (![...group.tables.keys()].some((name) => tables.has(name))) continue;
+    for (const [name, columns] of group.tables) expectedTables.set(name, columns);
+    for (const [name, columns] of group.columns) {
+      expectedTables.set(name, [...new Set([...expectedTables.get(name) ?? [], ...columns])]);
+    }
+  }
+  const missingTables = [...expectedTables.keys()].filter((name) => !tables.has(name));
   if (missingTables.length) return `Not an OODA database: missing required table(s): ${missingTables.join(", ")}`;
   const columns = db.prepare("SELECT name FROM pragma_table_info(?)");
   const issues: string[] = [];
-  for (const [name, expected] of required.tables) {
+  for (const [name, expected] of expectedTables) {
     const actual = new Set(columns.all(name).map((row) => row.name));
     const missing = expected.filter((column) => !actual.has(column));
     if (missing.length) issues.push(`OODA table ${name} is missing required columns: ${missing.join(", ")}`);
@@ -325,6 +351,10 @@ export class StateDb {
     this.db.prepare("UPDATE cron_runs SET job_instance_id = ? WHERE job_id = ? AND job_instance_id IS NULL")
       .run(HEARTBEAT_CRON_ID, HEARTBEAT_CRON_ID);
     this.db.exec(cronOwnershipIndexes);
+    // Objectives: tables first so the child_runs foreign key column has a target, then dependent indexes.
+    this.db.exec(objectivesAdditiveSchema);
+    for (const [table, columns] of Object.entries(objectiveAdditiveColumns)) this.addMissingColumns(table, columns);
+    this.db.exec(objectiveDependentIndexes);
   }
 
   private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
@@ -377,7 +407,47 @@ export class StateDb {
 
   getSessionByKey(sessionKey: string) { return getSessionByKey(this.db, sessionKey); }
   getSessionById(sessionId: string) { return getSessionById(this.db, sessionId); }
+  getLatestActiveSessionForConversation(conversationId: string): SessionRecord | null {
+    const root = this.db.prepare(`SELECT * FROM sessions
+      WHERE conversation_id = ? AND status != 'archived' AND parent_session_id IS NULL
+      ORDER BY updated_at DESC, created_at DESC LIMIT 1`).get(conversationId);
+    if (root) return mapSession(root);
+    const any = this.db.prepare(`SELECT * FROM sessions
+      WHERE conversation_id = ? AND status != 'archived'
+      ORDER BY updated_at DESC, created_at DESC LIMIT 1`).get(conversationId);
+    return any ? mapSession(any) : null;
+  }
   getConversation(conversationId: string) { return getConversation(this.db, conversationId); }
+  /** Retire a session (idempotent); its key becomes reusable and pending ingress is retired by trigger. */
+  archiveSession(sessionId: string): boolean {
+    return this.write(() => this.db.prepare(`UPDATE sessions SET status = 'archived', updated_at = ?
+      WHERE session_id = ? AND status <> 'archived'`).run(Date.now(), sessionId).changes > 0);
+  }
+  /**
+   * Routable direct conversations paired with the attested principal of their latest medium-verified user
+   * event. Unverified DMs are omitted; callers must never fabricate `senderVerified`.
+   */
+  listVerifiedDirectConversations(): Array<{ conversation: ReturnType<typeof mapConversation>; principal: Principal }> {
+    const rows = this.db.prepare(`SELECT c.*, (
+        SELECT json_extract(e.payload_json, '$.principal') FROM events e JOIN sessions s ON s.session_id = e.session_id
+        WHERE s.conversation_id = c.conversation_id AND e.kind = 'user'
+          AND json_extract(e.payload_json, '$.principal.senderVerified') = 1
+        ORDER BY e.observed_at DESC, e.seq DESC LIMIT 1
+      ) AS verified_principal_json
+      FROM conversations c
+      WHERE c.chat_type = 'direct' AND c.native_channel_id IS NOT NULL
+      ORDER BY c.updated_at DESC, c.conversation_id`).all();
+    const verified: Array<{ conversation: ReturnType<typeof mapConversation>; principal: Principal }> = [];
+    for (const row of rows) {
+      if (typeof row.verified_principal_json !== "string") continue;
+      let principal: Principal;
+      try { principal = JSON.parse(row.verified_principal_json) as Principal; }
+      catch { continue; }
+      if (principal?.senderVerified !== true) continue;
+      verified.push({ conversation: mapConversation(row), principal });
+    }
+    return verified;
+  }
   listSessions(limit = 50, medium?: string) { return listSessions(this.db, { limit, medium }); }
   countSessions(): number { return Number(this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count); }
 
@@ -692,16 +762,37 @@ export class StateDb {
   }
 
   createChildRun(input: SessionInput, run: Omit<ChildRunRecord, "childSessionId"> & { telemetry: ChildRunTelemetry },
-    allowFresh: boolean, fork?: PiFork,
+    allowFresh: boolean, fork?: PiFork, objective?: objectives.ChildRunObjectiveInput,
   ) {
     return this.write((_, onCommit) => {
       const forked = fork ? this.copyPiFork(run.parentSessionId, input, fork, onCommit) : null;
       if (!forked && !allowFresh) throw new Error("An explicit task is required when no Pi conversation can be forked");
       const session = forked ?? this.getOrCreateSession(input, run.parentSessionId);
       const telemetry = { ...run.telemetry, ...(forked && { forked: true }) };
-      const child = { ...run, telemetry, childSessionId: session.sessionId };
-      this.upsertChildRun(child);
-      return { session, child, forked: !!forked };
+      const inserted = { ...run, telemetry, childSessionId: session.sessionId };
+      this.upsertChildRun(inserted);
+      // The attempt and its goal commit together: a conflict rolls back the spawn.
+      const bound = objective
+        ? objectives.bindChildRunObjective(this.db, inserted, session.conversationId, objective, run.startedAt)
+        : null;
+      const child = { ...inserted, ...(bound && { objectiveId: bound.objectiveId }) };
+      return { session, child, forked: !!forked, objective: bound };
+    });
+  }
+
+  /**
+   * Commit a child's terminal row and, in the same transaction, the pessimistic objective transition.
+   * Omit `objective` to leave goal state untouched (e.g. when objectives are disabled).
+   */
+  finishChildRun(run: ChildRunRecord, objective?: objectives.ObjectiveTerminalOptions & {
+    declaredOutcome?: ObjectiveOutcomeDeclaration | null;
+  }): { child: ChildRunRecord; objective: ObjectiveRecord | null } {
+    return this.write(() => {
+      const child = this.upsertChildRun(run);
+      const updated = objective && child.status !== "running"
+        ? objectives.recordChildOutcomeOnTerminal(this.db, child.runId, child.status, objective.declaredOutcome, objective)
+        : null;
+      return { child, objective: updated };
     });
   }
 
@@ -907,6 +998,32 @@ export class StateDb {
     if (!updated.changes) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
   }
 
+  getOutboundIntent(operationId: string): {
+    operationId: string;
+    sessionId: string;
+    runId: string | null;
+    medium: string;
+    target: MediumDeliveryTarget;
+    status: "in_flight" | "committed" | "unknown";
+    createdAt: number;
+    updatedAt: number;
+    committedAt: number | null;
+  } | null {
+    const row = this.db.prepare("SELECT * FROM outbound_intents WHERE operation_id = ?").get(operationId);
+    if (!row) return null;
+    return {
+      operationId: String(row.operation_id),
+      sessionId: String(row.session_id),
+      runId: textOrNull(row.run_id),
+      medium: String(row.medium),
+      target: JSON.parse(String(row.target_json)) as MediumDeliveryTarget,
+      status: String(row.status) as "in_flight" | "committed" | "unknown",
+      createdAt: Number(row.created_at),
+      updatedAt: Number(row.updated_at),
+      committedAt: row.committed_at == null ? null : Number(row.committed_at),
+    };
+  }
+
   hasSurvivingOutboundDelivery(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
     // A matching delete wins unless both commit clocks prove that the post came later.
     return !!this.db.prepare(`SELECT 1 FROM outbound_intents AS post
@@ -961,6 +1078,7 @@ export class StateDb {
       trigger_state_json: job.triggerState == null ? null : JSON.stringify(job.triggerState),
       timeout_sec: job.timeoutSec ?? null,
       thinking: job.thinking,
+      objective_mode: job.objectiveMode ?? null,
       instance_id: randomUUID(),
       policy_name: job.policyName ?? null,
       tool_cap_json: job.toolCap === undefined ? null : JSON.stringify(job.toolCap),
@@ -998,6 +1116,7 @@ export class StateDb {
           trigger_state_json = excluded.trigger_state_json,
           timeout_sec = excluded.timeout_sec,
           thinking = excluded.thinking,
+          objective_mode = excluded.objective_mode,
           policy_name = excluded.policy_name,
           tool_cap_json = excluded.tool_cap_json,
           guard_tools_json = excluded.guard_tools_json,
@@ -1115,13 +1234,27 @@ export class StateDb {
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }
   setChildCardMessageId(runId: string, cardMessageId: string) { ledger.setChildCardMessageId(this.db, runId, cardMessageId); }
 
-  resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null, opts?: { parentSessionId?: string }) {
-    const entry = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
+  resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null,
+    opts?: { parentSessionId?: string; initialCheckDelaySec?: number }) {
+    const entry = this.resolveLedgerAndObjective(runId, resolution, note, opts);
     return entry ? ledger.resolutionReceipt(entry) : null;
   }
 
-  resolveChildRun(runId: string, resolution: OrchestratorResolution, note?: string | null): LedgerEntry | null {
-    return ledger.resolveLedgerEntry(this.db, runId, resolution, note);
+  resolveChildRun(runId: string, resolution: OrchestratorResolution, note?: string | null,
+    opts?: { initialCheckDelaySec?: number }): LedgerEntry | null {
+    return this.resolveLedgerAndObjective(runId, resolution, note, opts);
+  }
+
+  /** Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction. */
+  private resolveLedgerAndObjective(runId: string, resolution: OrchestratorResolution, note: string | null | undefined,
+    { initialCheckDelaySec, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number } = {}) {
+    return this.write(() => {
+      const entry = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
+      if (entry?.status === "interrupted") {
+        objectives.scheduleObjectiveAfterInterruptedResolution(this.db, runId, Date.now(), initialCheckDelaySec);
+      }
+      return entry;
+    });
   }
 
   listOrchestratorLedger(opts?: ledger.LedgerOptions) { return ledger.listOrchestratorLedger(this.db, opts); }
@@ -1144,5 +1277,62 @@ export class StateDb {
   listChildRuns(parentSessionId?: string, limit = 50) { return ledger.listChildRuns(this.db, parentSessionId, limit); }
   countRunningChildRuns(): number {
     return Number(this.db.prepare("SELECT COUNT(*) AS count FROM child_runs WHERE status = 'running'").get()?.count);
+  }
+
+  // --- Objectives (see ./objectives.ts; every write runs in one IMMEDIATE transaction) ---
+  getObjective(objectiveId: string) { return objectives.getObjective(this.db, objectiveId); }
+  getObjectiveForRun(runId: string) { return objectives.getObjectiveForRun(this.db, runId); }
+  listObjectives(filter?: objectives.ObjectiveListFilter) { return objectives.listObjectives(this.db, filter); }
+  listObjectiveNotes(objectiveId: string, limit = 0) { return objectives.listObjectiveNotes(this.db, objectiveId, limit); }
+  listObjectiveConversations(objectiveId: string) { return objectives.listObjectiveConversations(this.db, objectiveId); }
+
+  createObjective(input: objectives.CreateObjectiveInput) { return this.write(() => objectives.createObjective(this.db, input)); }
+  updateObjective(input: objectives.ObjectiveUpdateInput) { return this.write(() => objectives.updateObjective(this.db, input)); }
+  addObjectiveNote(note: objectives.ObjectiveNoteInput) {
+    return this.write(() => {
+      if (!objectives.getObjective(this.db, note.objectiveId)) {
+        throw new objectives.ObjectiveConflictError("not_found", note.objectiveId, `Unknown objective ${note.objectiveId}`);
+      }
+      return objectives.addObjectiveNote(this.db, note);
+    });
+  }
+  linkObjectiveConversation(objectiveId: string, conversationId: string, now = Date.now(), role?: string) {
+    return this.write(() => objectives.linkObjectiveConversation(this.db, objectiveId, conversationId, now, role));
+  }
+
+  recordChildOutcomeOnTerminal(runId: string, runStatus: ChildRunRecord["status"],
+    declaredOutcome: ObjectiveOutcomeDeclaration | null | undefined, opts: objectives.ObjectiveTerminalOptions) {
+    return this.write(() => objectives.recordChildOutcomeOnTerminal(this.db, runId, runStatus, declaredOutcome, opts));
+  }
+  applyJudgeVerdictCas(input: objectives.JudgeVerdictInput) { return this.write(() => objectives.applyJudgeVerdictCas(this.db, input)); }
+  recordHumanIngressForConversation(conversationId: string, now = Date.now(), opts?: objectives.HumanIngressOptions) {
+    return this.write(() => objectives.recordHumanIngressForConversation(this.db, conversationId, now, opts));
+  }
+  reconcileObjectivesOnStartup(now: number, initialCheckDelaySec: number) {
+    return this.write(() => objectives.reconcileObjectivesOnStartup(this.db, now, initialCheckDelaySec));
+  }
+
+  upsertCronFailureObjective(input: objectives.CronFailureObjectiveInput) {
+    return this.write(() => objectives.upsertCronFailureObjective(this.db, input));
+  }
+  resolveCronObjectiveOnSuccess(cronJobId: string, cronJobInstanceId: string, runId: string, now = Date.now()) {
+    return this.write(() => objectives.resolveCronObjectiveOnSuccess(this.db, cronJobId, cronJobInstanceId, runId, now));
+  }
+  closeCronObjectivesForJob(cronJobId: string, reason: string, now = Date.now()) {
+    return this.write(() => objectives.closeCronObjectivesForJob(this.db, cronJobId, reason, now));
+  }
+
+  claimDueObjectives(opts: objectives.ClaimDueObjectivesOptions) { return this.write(() => objectives.claimDueObjectives(this.db, opts)); }
+  listStaleObjectivesForCheckinOrPark(opts: objectives.StaleObjectiveOptions) {
+    return objectives.listStaleObjectivesForCheckinOrPark(this.db, opts);
+  }
+  markFinalCheckinSentCas(input: Parameters<typeof objectives.markFinalCheckinSentCas>[1]) {
+    return this.write(() => objectives.markFinalCheckinSentCas(this.db, input));
+  }
+  recordObjectiveOutreach(input: Parameters<typeof objectives.recordObjectiveOutreach>[1]) {
+    return this.write(() => objectives.recordObjectiveOutreach(this.db, input));
+  }
+  autoParkObjectiveCas(input: Parameters<typeof objectives.autoParkObjectiveCas>[1]) {
+    return this.write(() => objectives.autoParkObjectiveCas(this.db, input));
   }
 }

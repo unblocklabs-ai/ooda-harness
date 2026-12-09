@@ -3,13 +3,13 @@ import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
+import { OBJECTIVE_JUDGE_CAPABILITY, SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
 import type {
-  MediumDeliveryTarget, OodaHostContext, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
+  MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
-import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
+import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, getPackageVersion, isAdminPrincipal, loadConfig, matchesPrincipalList, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
@@ -18,13 +18,18 @@ import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
 import { validateCronPolicyReferences } from "./cron/read.ts";
 import { createCronTools } from "./cron/tools.ts";
-import type { IdentitySnapshot } from "./identities.ts";
+import { rawPrincipal, type IdentitySnapshot } from "./identities.ts";
+import {
+  canControlObjective, captureAuthorityCeiling, createObjectivesOperatorApi, createObjectivesWakeContributor,
+  createObjectiveTools, objectiveCallerFromContext, ObjectiveSteward, resolveLiveObjectiveAuthority,
+  type ObjectiveDeliveryRequest, type ObjectiveDeliveryStatus, type ObjectiveRuntimeDeps, type ObjectivesWakeContributor,
+} from "./objectives/index.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
-import { SubagentManager } from "./subagents/manager.ts";
+import { SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
@@ -77,6 +82,8 @@ export class OodaDaemon {
   readonly tools: ToolRegistry;
   readonly engine: OodaEngine;
   readonly subagents: SubagentManager;
+  readonly steward: ObjectiveSteward;
+  private readonly objectivesWake: ObjectivesWakeContributor;
   readonly cron: CronScheduler;
   readonly api: LocalApiServer;
 
@@ -144,9 +151,102 @@ export class OodaDaemon {
       return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
+    this.steward = new ObjectiveSteward({
+      cfg: () => this.cfg,
+      db: this.db,
+      engine: this.engine,
+      identities: () => this.identities,
+      policyResolver: () => this.policyResolver(),
+      isQuiescing: () => this.isQuiesced(),
+      getActiveConversationIds: () => this.engine.activeConversationIds(),
+      getJudgeCapability: () => this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl as ObjectiveOutcomeJudge | undefined,
+      deliverToTarget: (req) => this.deliverObjective(req),
+      onSessionArchived: (sessionId) => this.objectivesWake.forget(sessionId),
+    });
+    const objectiveDeps: ObjectiveRuntimeDeps = {
+      cfg: () => this.cfg,
+      db: this.db,
+      identities: () => this.identities,
+      policyResolver: () => this.policyResolver(),
+      runAuthority: this.engine,
+      stewardScope: this.steward.stewardScope,
+    };
+    this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
+    this.engine.registerWakeContributor(this.objectivesWake);
+    // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.
+    this.engine.onTurnCommitted = (sessionId, runId) => this.objectivesWake.confirm(sessionId, runId);
+    this.bus.on("session.ephemeralEnded", ({ sessionId }) => this.objectivesWake.forget(sessionId));
+    // A human message is a check-in reply only for objectives in that conversation the speaker may control.
+    this.engine.canControlObjectiveForIngress = (ctx, objective) =>
+      canControlObjective(objectiveCallerFromContext(objectiveDeps, ctx), objective);
+    this.tools.registerMany(createObjectiveTools({
+      ...objectiveDeps,
+      onCancelObjective: async (objectiveId, reason, ctx) => {
+        this.subagents.cancelActiveRunsForObjective(objectiveId, reason, ctx ?? undefined);
+      },
+      onRecordChildOutcome: (runId, declaration, turnRunId) => {
+        this.subagents.recordChildOutcomeDeclaration(runId, declaration, turnRunId);
+      },
+    }));
+    this.subagents.hasJudgeCapability = () => Boolean(this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl);
+    this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome) => {
+      void this.steward.judgeTerminalRun({
+        runId: child.runId,
+        objectiveId: objective.objectiveId,
+        expectedVersion: objective.version,
+        runStatus: child.status,
+        resultText: child.resultText,
+        error: child.error,
+        lastPhase: child.telemetry?.phase ?? null,
+        progressNote: child.telemetry?.progressNote ?? null,
+        declaredOutcome,
+      });
+    };
+    this.subagents.assertObjectiveControl = (ctx, objective) => {
+      const caller = objectiveCallerFromContext(objectiveDeps, ctx);
+      if (!canControlObjective(caller, objective)) {
+        throw new Error("Objective not found or not accessible for control");
+      }
+    };
+    this.subagents.resolveStewardOrigin = (ctx, objectiveId): StewardOrigin | undefined => {
+      const scope = this.steward.stewardScope(ctx.sessionKey);
+      if (!scope) return undefined;
+      if (!objectiveId || !scope.has(objectiveId)) {
+        throw new Error("A steward turn may only spawn an orchestrator for an assigned objectiveId");
+      }
+      const objective = this.db.getObjective(objectiveId);
+      if (!objective || objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) {
+        throw new Error(`Objective ${objectiveId} is not active`);
+      }
+      // Someone else moved the objective on since this steward check claimed it: act on fresh state next sweep.
+      if (this.steward.stewardClaimedVersion(ctx.sessionKey, objectiveId) === undefined
+        || this.steward.stewardClaimIsStale(ctx.sessionKey, objective)) {
+        throw new Error(`Objective ${objectiveId} changed since this steward check; skipping`);
+      }
+      const authority = resolveLiveObjectiveAuthority(this.cfg, this.policyResolver(), this.identities, objective);
+      if (!authority) throw new Error(`Objective ${objectiveId} has no live authority`);
+      const originSession = this.db.getLatestActiveSessionForConversation(objective.originConversationId);
+      if (!originSession) throw new Error(`Objective ${objectiveId} has no active origin session`);
+      const { outreachPolicy } = this.cfg.objectives.steward;
+      const sessionKey = ctx.sessionKey;
+      return {
+        suppressOriginWake: outreachPolicy === "owner_only" || outreachPolicy === "none",
+        onSpawned: () => this.steward.recordStewardAction(sessionKey, objectiveId),
+        parentSessionId: originSession.sessionId,
+        originConversationId: objective.originConversationId,
+        principal: objective.originPrincipal,
+        originPrincipal: objective.originPrincipal,
+        authorityCeiling: captureAuthorityCeiling(authority.toolAuthority, authority.toolConstraints, authority.grant),
+        isOwner: authority.grant.isOwner,
+      };
+    };
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text, signal, turnRunId) =>
       this.deliverCron(job, run, text, signal, turnRunId), this.bus,
       async (id, target, signal) => this.cronMedium(id).previewDelivery?.(target, { signal }), () => this.isQuiesced());
+    // A deleted, disabled, or opted-out cron job closes its objective; stop any attempt still working on it.
+    this.cron.onCronObjectiveClosed = (objectiveId, reason) => {
+      this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
+    };
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
@@ -157,6 +257,7 @@ export class OodaDaemon {
         this.assertAdmission();
         return this.subagents.sweepLedger();
       } },
+      objectives: this.objectivesOperatorApi(),
       getStatus: () => this.status(),
       toolCatalog: () => this.tools.catalog(),
       invokePluginRpc: (pluginId, method, params, requestSignal) => this.invokePluginRpc(pluginId, method, params, requestSignal),
@@ -218,6 +319,7 @@ export class OodaDaemon {
       activeRpcs: this.activeRpcs.size,
       activeReloads: this.activeReloads,
       pendingWakes: this.subagents.pendingWakeCount,
+      pendingObjectives: this.steward.pendingCount,
     };
   }
 
@@ -342,6 +444,104 @@ export class OodaDaemon {
     }
     this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: receipt });
     return receipt;
+  }
+
+  private objectivesOperatorApi() {
+    const api = createObjectivesOperatorApi({
+      db: this.db,
+      sweep: () => {
+        this.assertAdmission();
+        return this.steward.sweep();
+      },
+      onCancelObjective: async (objectiveId, reason) => {
+        this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
+      },
+    });
+    return {
+      ...api,
+      close: (...args: Parameters<typeof api.close>) => {
+        this.assertAdmission();
+        return api.close(...args);
+      },
+    };
+  }
+
+  /**
+   * A medium-verified sender who is the owner: `identities.owner` when configured, otherwise a permissions
+   * admin. Never inferred from an unverified claim or a conversation's peer ID.
+   */
+  private isVerifiedOwner(principal: Principal): boolean {
+    if (principal.senderVerified !== true) return false;
+    const enriched = this.identities.enrichPrincipal(rawPrincipal(principal));
+    return this.cfg.identities?.owner?.length
+      ? enriched.personId === "_owner" || matchesPrincipalList(this.cfg.identities.owner, enriched)
+      : isAdminPrincipal(this.cfg, enriched);
+  }
+
+  private findOwnerDirectTarget(): { medium: string; target: MediumDeliveryTarget } | null {
+    for (const { conversation, principal } of this.db.listVerifiedDirectConversations()) {
+      if (!conversation.nativeChannelId || !this.mediums.has(conversation.medium) || principal.medium !== conversation.medium) continue;
+      // Ensure the verified owner event actually belongs to this DM (not a sessions_send from another conversation).
+      const matchesDest = (principal.channelId != null && principal.channelId === conversation.nativeChannelId)
+        || (conversation.nativePeerId != null && principal.userId === conversation.nativePeerId);
+      if (!matchesDest || !this.isVerifiedOwner(principal)) continue;
+      return {
+        medium: conversation.medium,
+        target: { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId },
+      };
+    }
+    return null;
+  }
+
+  private async deliverObjective(req: ObjectiveDeliveryRequest): Promise<ObjectiveDeliveryStatus> {
+    const existing = this.db.getOutboundIntent(req.operationId);
+    if (existing?.status === "committed") return "already_committed";
+    if (existing?.status === "unknown" || existing?.status === "in_flight") return "unknown";
+    // Aborted before dispatch: nothing was sent, so record no intent (an in_flight row would read as unknown forever).
+    if (req.signal.aborted) return "unreachable";
+    let medium = req.medium;
+    let target = req.target;
+    if (req.route === "owner") {
+      const first = req.objectives[0];
+      const originMatchesDest = Boolean(first && first.originPrincipal
+        && ((first.originPrincipal.channelId != null && first.originPrincipal.channelId === first.originChannelId)
+          || (first.originPrincipal.userId != null && first.originPrincipal.userId === this.db.getConversation(first.originConversationId)?.nativePeerId)));
+      const originIsOwnerDm = Boolean(first && first.originChatType === "direct"
+        && first.originMedium && first.originChannelId && this.mediums.has(first.originMedium)
+        && first.originPrincipal?.medium === first.originMedium && originMatchesDest && this.isVerifiedOwner(first.originPrincipal));
+      if (originIsOwnerDm && first) {
+        medium = first.originMedium;
+        target = { channelId: first.originChannelId!, threadId: first.originThreadId, accountId: first.originAccountId };
+      } else {
+        const ownerTarget = this.findOwnerDirectTarget();
+        if (!ownerTarget) return "unreachable";
+        medium = ownerTarget.medium;
+        target = ownerTarget.target;
+      }
+    }
+    if (!medium || !target) return "unreachable";
+    const adapter = this.mediums.get(medium);
+    if (!adapter) return "unreachable";
+    const sessionId = req.source?.sessionId
+      ?? this.db.getLatestActiveSessionForConversation(req.conversationId)?.sessionId
+      ?? this.db.ensureSession({
+        sessionKey: `objective-delivery:${req.conversationId}`,
+        lane: "heartbeat",
+        principal: { medium: "heartbeat", chatType: "internal", isBot: true },
+      }).sessionId;
+    try {
+      await this.deliverWithIntent(
+        { operationId: req.operationId, sessionId, ...(req.source?.runId && { runId: req.source.runId }), medium, target },
+        () => adapter.deliver(target!, req.text, { signal: req.signal, ...(req.source?.runId && { runId: req.source.runId }) }),
+      );
+      return "committed";
+    } catch (err) {
+      if (this.db.getOutboundIntent(req.operationId)?.status === "unknown") {
+        console.warn(`[objective delivery] ${req.operationId} failed with unknown outcome:`, errorMessage(err));
+        return "unknown";
+      }
+      throw err;
+    }
   }
 
   private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {
@@ -484,7 +684,7 @@ export class OodaDaemon {
     const applied: OodaConfig = {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
       runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
-      service: next.service, update: next.update,
+      service: next.service, update: next.update, objectives: next.objectives,
       controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
@@ -523,6 +723,8 @@ export class OodaDaemon {
     const restartRequired = (Object.keys(afterReload) as (keyof OodaConfig)[]).filter((section) =>
       (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section]));
     const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
+    const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
+      || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
     Object.assign(cfg, applied);
     this.identities = identities;
     this.controlBundle = bundle;
@@ -530,6 +732,7 @@ export class OodaDaemon {
     this.engine.updateToolPolicy(this.policyResolver());
     for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
+    if (stewardChanged && this.started && !this.options.localOnly) this.steward.restart();
     this.restartRequired = restartRequired;
     this.failedPlugins = failedPlugins;
     this.watchConfig();
@@ -618,6 +821,7 @@ export class OodaDaemon {
     this.db.migrate();
     validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
     this.db.sweepInterruptedOnBoot();
+    this.db.reconcileObjectivesOnStartup(Date.now(), this.cfg.objectives.steward.initialCheckDelaySec);
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
@@ -653,6 +857,7 @@ export class OodaDaemon {
     void this.subagents.recoverInterrupted()
       .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
+    this.steward.start();
     this.started = true;
     this.watchConfig();
     return { apiPort: bound.port, apiSocket: bound.socketPath };
@@ -664,6 +869,7 @@ export class OodaDaemon {
 
   private async shutdown(): Promise<void> {
     this.admission = { kind: "stopping" };
+    this.steward.stop();
     this.cancelLeaseExpiry?.();
     for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
     const rpcsDrained = Promise.allSettled(this.activeRpcs.values());
@@ -680,7 +886,7 @@ export class OodaDaemon {
     const mediaStopped = this.reloadTail.then(() => Promise.all([...this.startedMedia].reverse().map(async (medium) => {
       try { await medium.stop(); } catch (err) { console.warn(`[medium stop:${medium.id}]`, err); }
     })));
-    await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.engine.dispose(),
+    await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.steward.drain(), this.engine.dispose(),
       cronDrained, this.processes.stop()]);
     await this.piSpillCleanup?.stop();
     for (const stop of this.cleanups.reverse()) {

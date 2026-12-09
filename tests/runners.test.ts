@@ -4515,7 +4515,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
     const baseUrl = await piFixtureEndpoint(t, async ({ model, tools, input }) => {
       const declared = tools.map(({ name }) => name).sort();
       const raw = JSON.stringify(input);
-      const user = JSON.stringify(input.findLast(({ role }) => role === "user"));
+      const user = JSON.stringify(input.findLast(({ role, content }) =>
+        role === "user" && !JSON.stringify(content).includes("<open_objectives>")));
       const output = input.at(-1)?.output;
       const system = input.filter(({ role }) => role === "system" || role === "developer");
       // Pi adds cwd metadata after the harness-authored prompt.
@@ -4559,7 +4560,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         assert.doesNotMatch(raw, /Please delegate the work/);
         assert.match(systemPrompt, /OODA Loop Orchestrator/);
         assert.ok(systemPrompt.includes("\n\n" + replyStyle));
-        assert.deepEqual(declared, ["codemode", "lookup", "report_progress", "sessions_spawn", "subagents"]);
+        assert.deepEqual(declared, ["codemode", "lookup", "report_outcome", "report_progress", "sessions_spawn", "subagents"]);
         assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.write_file\(/);
         const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
         assert.ok(wait?.checkInSec);

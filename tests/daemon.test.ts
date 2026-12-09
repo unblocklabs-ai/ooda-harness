@@ -1010,7 +1010,7 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
     const response = await request("/v1/quiesce");
     assert.equal(response.status, 409);
     assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns,
-      pendingIngress, activeRpcs: 0, activeReloads: 0, pendingWakes: 0 });
+      pendingIngress, activeRpcs: 0, activeReloads: 0, pendingWakes: 0, pendingObjectives: 0 });
     assert.equal(daemon.status().quiescing, false);
   };
 
@@ -1092,7 +1092,7 @@ test("quiesce and shutdown count a child wake through outbound commit and ledger
     const busy = await unixRequest(apiSocket, "/v1/quiesce", null);
     assert.equal(busy.status, 409);
     assert.deepEqual(JSON.parse(busy.body), { ok: false, busy: true, activeTurns: 0, runningChildRuns: 0,
-      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, activeReloads: 0, pendingWakes: 1 });
+      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, activeReloads: 0, pendingWakes: 1, pendingObjectives: 0 });
     assert.equal(daemon.status().quiescing, false);
     let stopped = false;
     void daemon.stop().then(() => { stopped = true; });

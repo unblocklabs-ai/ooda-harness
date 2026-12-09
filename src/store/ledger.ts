@@ -144,6 +144,7 @@ export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts:
           AND run_id NOT IN (SELECT value FROM json_each(:active))))
       AND (last_reminded_at IS NULL OR (:cooldown > 0 AND last_reminded_at <= :now - :cooldown))
       AND (:max = 0 OR remind_count < :max)
+      AND COALESCE(json_extract(telemetry_json, '$.suppressOriginWake'), 0) NOT IN (1, 'true')
       AND run_id NOT IN (SELECT value FROM json_each(:excluded))
       ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
       AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
@@ -216,6 +217,7 @@ function mapChildRunBase(row: Row): ChildRunRecord {
     startedAt: Number(row.started_at), endedAt: row.ended_at == null ? null : Number(row.ended_at),
     resultText: row.result_text ? String(row.result_text) : null, error: row.error ? String(row.error) : null,
     ...(telemetry && { telemetry }),
+    ...(row.objective_id != null && { objectiveId: String(row.objective_id) }),
   };
 }
 

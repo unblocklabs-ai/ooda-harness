@@ -6,7 +6,7 @@ import { parseEnv } from "node:util";
 import { Type, type TSchema } from "typebox";
 import { Check } from "typebox/value";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
-import type { OodaConfig, Principal, ThinkingLevel } from "./types.ts";
+import { cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies, type OodaConfig, type Principal, type ThinkingLevel } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
 import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
 import { validateToolPolicyConfig } from "./tool-policy.ts";
@@ -214,6 +214,17 @@ export function defaultConfig(): OodaConfig {
     },
     service: { label: "ai.unblocklabs.ooda-harness", logMaxBytes: 10_485_760 },
     update: { healthTimeoutSec: 90, keepReleases: 3 },
+    objectives: {
+      enabled: true,
+      cron: { mode: "on_failure" },
+      wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10 },
+      judge: { enabled: true, minConfidence: 0.7, timeoutMs: 3000 },
+      steward: {
+        enabled: true, intervalSec: 900, minRecheckSec: 300, initialCheckDelaySec: 900, maxBackoffSec: 43_200,
+        profile: "orchestrator", thinkingLevel: "high", maxAutoAttempts: 3, maxNotesPerObjective: 8,
+        outreachPolicy: "agentic", outreachCooldownSec: 0, autoParkAfterDays: 5, parkGraceHours: 24,
+      },
+    },
   };
 }
 
@@ -346,6 +357,7 @@ const turnLane = Type.Union([...defaultBootstrapLanes, "subagent"].map((lane) =>
 const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const seconds = Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
+const literals = (values: readonly string[]) => Type.Union(values.map((value) => Type.Literal(value)));
 const codemodeSchema = Type.Object({
   mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
@@ -470,6 +482,21 @@ const reloadableSchemas = {
     ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
       remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
     profiles: Type.Record(nonempty, subagentProfileSchema) }),
+  objectives: Type.Object({
+    enabled: Type.Boolean(),
+    cron: Type.Object({ mode: literals(cronObjectiveModes) }),
+    wake: Type.Object({ crossThreadScope: literals(objectiveCrossThreadScopes),
+      maxThreadItems: nonnegativeInt, maxCrossThreadItems: nonnegativeInt }),
+    judge: Type.Object({ enabled: Type.Boolean(), minConfidence: Type.Number({ minimum: 0, maximum: 1 }),
+      timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }) }),
+    steward: Type.Object({
+      enabled: Type.Boolean(), intervalSec: seconds, minRecheckSec: seconds, initialCheckDelaySec: seconds, maxBackoffSec: seconds,
+      profile: nonempty, thinkingLevel: thinkingLevelSchema, maxAutoAttempts: nonnegativeInt, maxNotesPerObjective: nonnegativeInt,
+      outreachPolicy: literals(objectiveOutreachPolicies), outreachCooldownSec: seconds,
+      autoParkAfterDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+      parkGraceHours: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 3_600_000 }),
+    }),
+  }),
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);

@@ -23,6 +23,7 @@ const commands = new Map<string, Command>(Object.entries({
   tools: lazy(authority, "tools"),
   cron: lazy(() => import("./cli/commands/cron.ts"), "cron"),
   ledger: lazy(() => import("./cli/commands/ledger.ts"), "ledger"),
+  objectives: lazy(() => import("./cli/commands/objectives.ts"), "objectives"),
   plugin: lazy(() => import("./cli/commands/plugin.ts"), "plugin"),
   sessions: lazy(() => import("./cli/commands/sessions.ts"), "sessions"),
   update: lazy(() => import("./cli/commands/update.ts"), "update"),
@@ -54,7 +55,9 @@ function help(json: boolean): void {
   cron list|runs|add|update|run|test
     cron runs [jobId] [--limit <N>] (0 = unlimited, default 50)
     --timeout-sec <seconds|null>, --trigger <script|null>, --thread-id <id>, --thinking <level|null>
-  ledger list [--unresolved] | clear <runId> [--resolution <name>] [--note <text>] | sweep`;
+  ledger list [--unresolved] | clear <runId> [--resolution <name>] [--note <text>] | sweep
+  objectives list [--all] [--limit <N>] | show <id> | sweep
+  objectives close <id> [--status achieved|cancelled|parked] [--note <text>]`;
   if (json) console.log(JSON.stringify({ usage, commands: [...commands.keys()], help: help.trim() }));
   else console.log(`Usage: ${usage}\n${help}`);
 }

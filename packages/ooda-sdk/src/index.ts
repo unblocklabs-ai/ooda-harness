@@ -850,6 +850,49 @@ export interface ChildLifecycleEvents {
   setCardMessageId(runId: string, messageId: string): void;
 }
 
+// ---------------------------------------------------------------------------
+// Objective outcome judge capability
+// ---------------------------------------------------------------------------
+/** Capability name a plugin registers with `host.registerCapability` to classify finished objective attempts. */
+export const OBJECTIVE_JUDGE_CAPABILITY = "ooda.objectiveJudge.v1" as const;
+
+/** Open in SDK 1.x; tolerate unknown values. */
+export type ObjectiveBlockerKind = "needs_user" | "needs_third_party" | "external_state" | "missing_tool" | "failed_attempt";
+/** Open in SDK 1.x; tolerate unknown values. */
+export type ObjectiveJudgeOutcome = "achieved" | "blocked" | "incomplete";
+
+export interface ObjectiveJudgeInput {
+  objectiveId: string;
+  /** Short human label. */
+  title: string;
+  /** Concrete goal and acceptance criteria. */
+  objective: string;
+  runId: string;
+  runStatus: ChildRunInfo["status"];
+  /** Head and tail of the attempt's final text, already redacted by the host. */
+  resultText: string | null;
+  error: string | null;
+  /** What the child declared via `report_outcome`, if anything. */
+  declaredOutcome: ObjectiveJudgeOutcome | null;
+  declaredBlockerSummary?: string | null;
+}
+
+export interface ObjectiveJudgeResult {
+  outcome: ObjectiveJudgeOutcome;
+  /** In [0, 1]. Omitted means the judge did not report calibration. */
+  confidence?: number;
+  blockerKind?: ObjectiveBlockerKind;
+  blockerSummary?: string;
+  waitingOn?: string;
+  unblockHint?: string;
+}
+
+/**
+ * Resolves `null` when the judge abstains. Implementations must honor `ctx.signal`, which carries the
+ * host's single timeout budget and daemon shutdown.
+ */
+export type ObjectiveOutcomeJudge = (input: ObjectiveJudgeInput, ctx: { signal: AbortSignal }) => Promise<ObjectiveJudgeResult | null>;
+
 export interface OodaLogger {
   debug(msg: string, meta?: Record<string, unknown>): void;
   info(msg: string, meta?: Record<string, unknown>): void;

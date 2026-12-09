@@ -83,14 +83,16 @@ const limit = { type: "integer", minimum: 0, description: "0 returns all rows." 
 
 function tool(
   name: string, label: string, description: string, properties: Record<string, JsonSchemaObject>, required: string[],
-  execute: (params: Record<string, unknown>) => Record<string, unknown>,
+  execute: (params: Record<string, unknown>, isTrustedOperator: boolean, isExternalUntrusted: boolean) => Record<string, unknown>,
 ): OodaTool {
   return {
     name, label, description,
     parameters: { type: "object", properties, required, additionalProperties: false },
     async execute(params, ctx) {
       if (ctx.signal?.aborted) throw ctx.signal.reason;
-      try { return success(execute(params)); }
+      const isTrusted = ctx.lane === "cli" || ctx.principal.trustTier === "trusted_operator";
+      const isExternalUntrusted = ctx.principal.trustTier === "external_untrusted";
+      try { return success(execute(params, isTrusted, isExternalUntrusted)); }
       catch (error) {
         return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
       }
@@ -111,27 +113,29 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
   const db = openReadOnly(dbPath);
   const tools = [
     tool("events_list", "List sessions", "List sessions with medium, chat type, event count, and first/last event time.",
-      { medium: string, chatType: string, limit }, [], (params) => {
+      { medium: string, chatType: string, limit }, [], (params, isTrusted) => {
         const medium = optionalString(params, "medium") ?? null;
         const chatType = optionalString(params, "chatType") ?? null;
+        const stewardFilter = isTrusted ? "" : "AND s.session_key NOT LIKE 'objective-steward:%'";
         const rows = db.prepare(`SELECT s.session_id AS sessionId, s.session_key AS sessionKey, s.title, s.lane,
           c.medium, c.chat_type AS chatType, COUNT(e.event_id) AS eventCount,
           MIN(e.occurred_at) AS firstOccurredAt, MAX(e.occurred_at) AS lastOccurredAt
           FROM sessions s JOIN conversations c USING (conversation_id) LEFT JOIN events e USING (session_id)
-          WHERE (? IS NULL OR c.medium = ?) AND (? IS NULL OR c.chat_type = ?)
+          WHERE (? IS NULL OR c.medium = ?) AND (? IS NULL OR c.chat_type = ?) ${stewardFilter}
           GROUP BY s.session_id ORDER BY s.updated_at DESC, s.session_id LIMIT ?`)
           .all(medium, medium, chatType, chatType, intParam(params, "limit", 0, 50) || -1).map((row) => ({ ...row }));
         return { sessions: rows };
       }),
     tool("events_search", "Search events", "Run a full-text FTS5 query over canonical events with ranked snippets.",
-      { query: string, sessionId: string, limit }, ["query"], (params) => {
+      { query: string, sessionId: string, limit }, ["query"], (params, isTrusted) => {
         const query = stringParam(params, "query");
         const sessionId = optionalString(params, "sessionId") ?? null;
         const maxRows = intParam(params, "limit", 0, 30) || -1;
+        const stewardFilter = isTrusted ? "" : "AND s.session_key NOT LIKE 'objective-steward:%'";
         const search = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
           snippet(events_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(events_fts) AS rank
-          FROM events_fts JOIN events e USING (event_id)
-          WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?)
+          FROM events_fts JOIN events e USING (event_id) JOIN sessions s USING (session_id)
+          WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?) ${stewardFilter}
           ORDER BY rank, e.observed_at DESC LIMIT ?`);
         let rows;
         try {
@@ -146,16 +150,23 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
         return { matches: rows.map((row) => ({ ...row })) };
       }),
     tool("events_read", "Read events", "Read canonical events verbatim within an inclusive session sequence range.",
-      { sessionId: string, fromSeq: seq, toSeq: seq }, ["sessionId", "fromSeq", "toSeq"], (params) => {
+      { sessionId: string, fromSeq: seq, toSeq: seq }, ["sessionId", "fromSeq", "toSeq"], (params, isTrusted) => {
         const sessionId = stringParam(params, "sessionId");
         const fromSeq = intParam(params, "fromSeq", 1);
         const toSeq = intParam(params, "toSeq", fromSeq);
+        if (!isTrusted) {
+          const session = db.prepare("SELECT session_key FROM sessions WHERE session_id = ?").get(sessionId);
+          if (session && String(session.session_key).startsWith("objective-steward:")) {
+            return { events: [] };
+          }
+        }
         const rows = db.prepare("SELECT * FROM events WHERE session_id = ? AND seq BETWEEN ? AND ? ORDER BY seq")
           .all(sessionId, fromSeq, toSeq);
         return { events: rows.map(mapEvent) };
       }),
     tool("events_query", "Query events", EVENTS_QUERY_DESCRIPTION,
-      { sql: string, limit }, ["sql"], (params) => {
+      { sql: string, limit }, ["sql"], (params, _isTrusted, isExternalUntrusted) => {
+        if (isExternalUntrusted) throw new Error("events_query requires a trusted operator");
         const { sql, literals } = validateQuery(db, stringParam(params, "sql"));
         const rowLimit = intParam(params, "limit", 0, 200);
         try {

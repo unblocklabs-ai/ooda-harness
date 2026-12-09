@@ -2,9 +2,12 @@ import fs from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { inspectReadOnly, openReadOnly, sqlLimit, textOrNull, type Row } from "../store/records.ts";
 import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
-import type { CronJob, CronJobRecord, CronRunRecord, OodaConfig } from "../types.ts";
+import { cronObjectiveModes, type CronJob, type CronJobRecord, type CronObjectiveMode, type CronRunRecord, type OodaConfig } from "../types.ts";
 
 export const HEARTBEAT_CRON_ID = "builtin:heartbeat";
+/** Per-job objective modes. The legacy "always" value never had distinct behavior and is not accepted. */
+export const cronJobObjectiveModes: readonly CronObjectiveMode[] = cronObjectiveModes;
+export type CronJobObjectiveMode = CronObjectiveMode;
 export type CronJobInstance = CronJobRecord & { readonly instanceId: string };
 export type CronRunScope = string | readonly (string | Pick<CronJobInstance, "id" | "instanceId">)[];
 
@@ -120,5 +123,6 @@ export function readCronJob(row: Row, mode?: "live"): CronJob | CronJobInstance 
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
     lastRunAt: numberOrNull("last_run_at"), nextRunAt: numberOrNull("next_run_at"),
     lastStatus: optionalText("last_status"), lastError: optionalText("last_error"),
+    ...(cronJobObjectiveModes.includes(row.objective_mode as CronJobObjectiveMode) && { objectiveMode: row.objective_mode as CronJobObjectiveMode }),
   };
 }

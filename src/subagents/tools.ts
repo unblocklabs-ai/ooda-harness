@@ -3,7 +3,7 @@ import { isSharedAudience, thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
-import { orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
+import { objectiveStatuses, orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 import { orchestratorTools } from "./tool-names.ts";
 
@@ -39,6 +39,7 @@ const nullableTime = Type.Union([Type.Number(), Type.Null()]);
 const count = Type.Integer({ minimum: 0 });
 const status = Type.String(); // The SDK's child status is open.
 const childRef = { runId: text, childSessionId: text, status };
+const objectiveIdField = Type.Optional(text);
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
   progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText,
@@ -49,7 +50,7 @@ const childTelemetry = Type.Object({
   unconsumedParentMessages: Type.Optional(Type.Array(Type.String())),
 });
 const childRecord = Type.Object({
-  ...childRef, parentSessionId: text, label: Type.String(), task: Type.String(), runner: text, model: nullableText,
+  ...childRef, objectiveId: objectiveIdField, parentSessionId: text, label: Type.String(), task: Type.String(), runner: text, model: nullableText,
   medium: nullableText, accountId: Type.Optional(nullableText), channelId: nullableText, threadId: nullableText, cardMessageId: nullableText,
   startedAt: Type.Number(), endedAt: Type.Union([Type.Number(), Type.Null()]),
   resultText: nullableText, error: nullableText, telemetry: Type.Optional(childTelemetry),
@@ -95,21 +96,34 @@ export function createSubagentAndSessionTools(
   }
 
   return [
-    tool(names.spawn, "Start a background orchestrator and return immediately. Use focus only to narrow a Pi conversation fork. Supply an objective when starting fresh (fork: false or no append-mode Pi context) or during an internal wake.", Type.Object({
+    tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to narrow a Pi conversation fork. Supply an objective when starting fresh from an internal wake or without a user request.", Type.Object({
       fork: Type.Optional(Type.Boolean({ default: true })),
-      focus: Type.Optional(text), objective: Type.Optional(text), context: Type.Optional(Type.String()),
+      focus: Type.Optional(text), objective: Type.Optional(text), objectiveId: objectiveIdField, context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
       constraints: Type.Optional(text),
-      profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
-    }), ({ profile = "orchestrator", ...params }, ctx) => {
-      const { runId, childSessionId, status } = subagents.spawn({
-        ...params, profile, parentSessionId: ctx.sessionId, principal: ctx.principal,
+      profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(Type.Union(thinkingLevelSchema.anyOf, {
+        description: "Optional override. Omit to inherit the profile default; pass only when intentionally overriding.",
+      })),
+    }), (params, ctx) => {
+      const profile = params.profile ?? "orchestrator";
+      const stewardOrigin = subagents.resolveStewardOrigin?.(ctx, params.objectiveId);
+      // Locked-down outreach never wakes the origin; a CLI origin without a completion sink cannot be woken.
+      const wakeOnComplete = stewardOrigin?.suppressOriginWake ? false
+        : stewardOrigin && stewardOrigin.principal.medium === "cli"
+          && !engine.hasCompletionSink({ ...stewardOrigin.principal, medium: "cli" }) ? false : true;
+      // Explicit allowlist: no model-supplied field outside the schema can reach the spawn input.
+      const { fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints, model, thinkingLevel } = params;
+      const { runId, childSessionId, status, objectiveId } = subagents.spawn({
+        fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints, model, thinkingLevel,
+        profile: profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
+        parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx, stewardOrigin,
         parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
         originPrincipal: ctx.originPrincipal,
-        isOrchestrator: true, wakeOnComplete: true,
+        isOrchestrator: true, wakeOnComplete,
       });
-      return result({ runId, childSessionId, status });
-    }, Type.Object(childRef)),
+      stewardOrigin?.onSpawned?.();
+      return result({ runId, childSessionId, status, ...(objectiveId && { objectiveId }) });
+    }, Type.Object({ ...childRef, objectiveId: objectiveIdField })),
     tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({
       runId: Type.Optional(text),
     }), ({ runId }, ctx) => result({ orchestrators: subagents.getStatus(ctx.sessionId, runId) }), Type.Object({
@@ -142,8 +156,12 @@ export function createSubagentAndSessionTools(
       backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
+      if (params.profile === "orchestrator") return fail("Use spawn_orchestrator to start an orchestrator");
+      // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
+      const { task, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
       const { runId, childSessionId, status } = subagents.spawn({
-        ...params, backend: params.backend ?? params.runner, fork: false, parentSessionId: ctx.sessionId,
+        task, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete,
+        isOrchestrator: false, fork: false, parentSessionId: ctx.sessionId,
         parentRunId: ctx.runId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });
       return result({ runId, childSessionId, status });
@@ -197,19 +215,26 @@ export function createSubagentAndSessionTools(
       resultText: Type.Optional(nullableText), error: Type.Optional(nullableText),
       wakeReason: Type.Optional(wakeReason), interruptedByParent: Type.Optional(Type.Boolean()),
       parentMessages: Type.Optional(Type.Array(text)),
-      completed: Type.Optional(Type.Array(childSummary)), stillRunning: Type.Optional(Type.Array(runningSummary)),
+      completed: Type.Optional(Type.Array(Type.Object({
+        ...summaryFields, objectiveId: objectiveIdField, objectiveStatus: Type.Optional(Type.Enum(objectiveStatuses)),
+        blockerSummary: Type.Optional(nullableText), unblockHint: Type.Optional(nullableText),
+      }))), stillRunning: Type.Optional(Type.Array(runningSummary)),
     })),
     tool(names.sessions, "List recent sessions and whether a turn is active.", Type.Object({
       channel: Type.Optional(text), limit,
-    }), ({ channel, limit }) => result({
-      sessions: db.listSessions({ limit, medium: channel }).map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })),
-    })),
+    }), ({ channel, limit }, ctx) => {
+      // Authorize before limiting so hidden sessions never consume the caller's page.
+      const visible = db.listSessions({ limit: 0, medium: channel }).filter((session) => subagents.canDiscoverSession(ctx, session));
+      const page = limit !== undefined && limit > 0 ? visible.slice(0, limit) : visible;
+      return result({ sessions: page.map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })) });
+    }),
     tool(names.history, "Read recent canonical events on the active session branch.", Type.Object({
       ...targetFields, limit,
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
       subagents.assertSessionAccess(ctx, session);
+      if (!subagents.canDiscoverSession(ctx, session)) return fail("Session not found");
       const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? cfg.subagents.historyDefaultLimit ?? 50 })?.events ?? [];
       return result({ sessionId: session.sessionId, entries: events });
     }),
@@ -241,22 +266,26 @@ export function createSubagentAndSessionTools(
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
-        principal: ctx.principal }).catch((err: unknown) => {
+        principal: ctx.principal, suppressHumanIngress: true }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
       return result({ sessionId: session.sessionId, status: "queued" });
     }),
     tool(names.search, "Search session metadata and active transcript text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,
-    }), async ({ query, channel, limit = 20 }) => {
+    }), async ({ query, channel, limit = 20 }, ctx) => {
       const needle = query.trim().toLowerCase();
       if (!needle) return fail("query is required");
-      return result({ results: db.searchSessions(needle, channel, limit) });
+      return result({ results: db.searchSessions(needle, channel, limit, (session) => subagents.canDiscoverSession(ctx, session)) });
     }),
     tool(names.sessionStatus, "Inspect a session's backend, model, active state, and child count.", Type.Object(targetFields),
       async (params, ctx) => {
         const session = target(params, ctx);
         if (!session) return fail("Session not found");
+        if (session.sessionId !== ctx.sessionId) {
+          subagents.assertSessionAccess(ctx, session);
+          if (!subagents.canDiscoverSession(ctx, session)) return fail("Session not found");
+        }
         const child = session.parentSessionId ? db.getChildRunBySession(session.sessionId) : null;
         const backend = child?.runner ?? cfg.runtime.backend;
         return result({ session, backend, model: child?.model ?? cfg.runtime.model,

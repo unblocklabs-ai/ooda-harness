@@ -2,7 +2,7 @@ import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { thinkingLevelSchema } from "../config.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
-import type { CronJobInstance } from "./read.ts";
+import { cronJobObjectiveModes, type CronJobInstance } from "./read.ts";
 
 export function isScopedCronSession(target: string): boolean {
   return target === "isolated" || target === "main";
@@ -36,6 +36,9 @@ export const cronJobFields = Type.Partial(Type.Object({
     { description: "Timeout in seconds; 0 = unlimited, null = default." }),
   sessionTarget: text,
   deliveryMode: Type.Union(cronDeliveryModes.map((value) => Type.Literal(value))),
+  objectiveMode: Type.Enum(cronJobObjectiveModes, {
+    description: "Override failure tracking for this job (on_failure or off); omit to use the configured default.",
+  }),
   deliveryMedium: nullableText,
   deliveryChannel: nullableText,
   deliveryThreadId: nullableText,

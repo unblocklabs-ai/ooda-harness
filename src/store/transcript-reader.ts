@@ -169,7 +169,8 @@ export class OodaTranscriptReader implements TranscriptContract {
     });
   }
 
-  searchSessions(query: string, medium: string | undefined, limit: number) {
+  /** `include` filters sessions before the limit applies, so hidden sessions never consume a page. */
+  searchSessions(query: string, medium: string | undefined, limit: number, include?: (session: SessionRecord) => boolean) {
     return this.snapshot(() => {
       const phrase = `"${query.replaceAll('"', '""')}"`;
       const candidates = new Map<string, string[]>();
@@ -188,6 +189,7 @@ export class OodaTranscriptReader implements TranscriptContract {
       const matchBranch = this.db.prepare(`${ACTIVE_BRANCH}
         WHERE e.event_id IN (SELECT value FROM json_each(?)) ORDER BY b.depth DESC`);
       for (const session of this.listSessions({ medium })) {
+        if (include && !include(session)) continue;
         const matchedMetadata = Object.values(session).some((value) => typeof value === "string" && value.toLowerCase().includes(query));
         const ids = candidates.get(session.sessionId);
         const entries = ids && session.activeLeafEventId

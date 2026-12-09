@@ -13,11 +13,12 @@ import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import type { StateDb } from "../store/db.ts";
+import { rawAuthority, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
 import { deadline, runShell } from "../tools/shell.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
-import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, type CronJobInstance, type CronRunScope } from "./read.ts";
+import { capCronPolicy, cronJobObjectiveModes, cronPolicyInput, HEARTBEAT_CRON_ID, type CronJobInstance, type CronRunScope } from "./read.ts";
 import { cronSessionKey, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
@@ -128,6 +129,8 @@ export class CronScheduler {
   private cancelHeartbeat?: () => void;
   private readonly bus?: HarnessEventBus;
   private readonly isQuiescing: () => boolean;
+  /** Notified for each objective closed because its cron job was deleted, disabled, opted out, or recovered. */
+  onCronObjectiveClosed?: (objectiveId: string, reason: string) => void;
 
   constructor(
     cfg: OodaConfig,
@@ -285,7 +288,7 @@ export class CronScheduler {
   }
 
   private async dispatchProcess<T>(job: CronJobInstance, runId: string, params: Record<string, unknown>, execute: () => Promise<T>,
-    caller?: ToolCallContext, signal = this.shutdown.signal): Promise<T> {
+    caller?: ToolCallContext, signal = this.shutdown.signal, onDispatch?: (policy: ReturnType<CronScheduler["jobPolicy"]>) => void): Promise<T> {
     while (true) {
       const policy = this.processPolicy(job, caller);
       if (policy?.grant.guarded.has("process")) {
@@ -300,6 +303,7 @@ export class CronScheduler {
         if (!isDeepStrictEqual(policy, this.processPolicy(job, caller))) continue;
       }
       signal.throwIfAborted();
+      onDispatch?.(policy);
       return execute();
     }
   }
@@ -329,6 +333,7 @@ export class CronScheduler {
     const deliveryMedium = input.deliveryMedium === undefined ? previous?.deliveryMedium ?? null : input.deliveryMedium;
     const sameTarget = deliveryChannel === previous?.deliveryChannel && deliveryMedium === previous?.deliveryMedium;
     const triggerOnError = input.triggerOnError ?? previous?.triggerOnError;
+    const objectiveMode = input.objectiveMode ?? previous?.objectiveMode;
     const policyName = input.policyName === undefined ? previous?.policyName : input.policyName ?? undefined;
     if (policyName !== undefined) requireToolPolicy(this.cfg, policyName, "cron job");
     const toolCap = input.toolCap === undefined ? previous?.toolCap : input.toolCap.filter((name) => !previous?.toolCap || previous.toolCap.includes(name));
@@ -343,6 +348,7 @@ export class CronScheduler {
       payloadText: input.payloadText ?? previous?.payloadText ?? "",
       triggerScript: input.triggerScript === undefined ? previous?.triggerScript ?? null : input.triggerScript,
       ...(triggerOnError !== undefined && { triggerOnError }),
+      ...(objectiveMode !== undefined && { objectiveMode }),
       triggerState: input.triggerState === undefined ? previous?.triggerState ?? null : input.triggerState,
       timeoutSec: input.timeoutSec === undefined ? previous?.timeoutSec ?? null : input.timeoutSec,
       sessionTarget: input.sessionTarget ?? previous?.sessionTarget ?? "isolated",
@@ -362,6 +368,9 @@ export class CronScheduler {
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
     if (!cronDeliveryModes.includes(job.deliveryMode)) throw new Error("Invalid cron deliveryMode");
+    if (objectiveMode !== undefined && !(cronJobObjectiveModes as readonly string[]).includes(objectiveMode)) {
+      throw new Error("Invalid cron objectiveMode");
+    }
     if (job.triggerOnError !== undefined && !cronTriggerErrorModes.includes(job.triggerOnError)) {
       throw new Error("Invalid cron triggerOnError");
     }
@@ -378,7 +387,21 @@ export class CronScheduler {
     if (job.enabled) {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
     }
-    return this.db.upsertCronJob(job);
+    const saved = this.db.upsertCronJob(job);
+    if (!saved.enabled) this.closeCronObjectives(saved.id, "Cron job disabled");
+    else if (saved.objectiveMode === "off") this.closeCronObjectives(saved.id, "Cron job objective tracking turned off");
+    return saved;
+  }
+
+  private closeCronObjectives(jobId: string, reason: string): void {
+    for (const objective of this.db.closeCronObjectivesForJob(jobId, reason, Date.now())) {
+      this.notifyCronObjectiveClosed(objective.objectiveId, reason);
+    }
+  }
+
+  private notifyCronObjectiveClosed(objectiveId: string, reason: string): void {
+    try { this.onCronObjectiveClosed?.(objectiveId, reason); }
+    catch (err) { console.error(`[cron objective] close notify ${objectiveId}:`, errorMessage(err)); }
   }
 
   saveCliJob(patch: CronJobPatch): CronJob {
@@ -394,7 +417,9 @@ export class CronScheduler {
   }
 
   removeJob(id: string): boolean {
-    return this.db.deleteCronJob(id);
+    const removed = this.db.deleteCronJob(id);
+    this.closeCronObjectives(id, "Cron job deleted");
+    return removed;
   }
 
   async runNow(jobId: string, caller?: ToolCallContext): Promise<RunResult> {
@@ -481,6 +506,53 @@ export class CronScheduler {
     return trackPending(this.operations, this.execute(job, slot, caller));
   }
 
+  private recordObjectiveResult(job: CronJobInstance, run: RunResult, now: number,
+    policy: ReturnType<CronScheduler["jobPolicy"]>, policyResolved: boolean): void {
+    const config = this.cfg.objectives;
+    if (!config.enabled) return;
+    const currentJob = job.id === HEARTBEAT_CRON_ID ? job : this.getJob(job.id);
+    if (!currentJob || currentJob.instanceId !== job.instanceId) return;
+    // Only a clean green run recovers; an "ok" run with a fail-open trigger error still counts as failing.
+    if (run.status === "ok" && run.error === null) {
+      const closed = this.db.resolveCronObjectiveOnSuccess(job.id, job.instanceId, run.id, now);
+      if (closed) this.notifyCronObjectiveClosed(closed.objectiveId, "Cron job recovered");
+      return;
+    }
+    const failing = run.status === "error" || (run.status === "ok" && run.error !== null);
+    if (!failing || !currentJob.enabled || (currentJob.objectiveMode ?? config.cron.mode) === "off") return;
+
+    const originPolicy = cronPolicyInput(job);
+    const authority = policy?.authority ?? originPolicy.authority;
+    const constraints = policy?.constraints ?? originPolicy.constraints;
+    // If dispatch could not resolve a scoped policy, don't grant the Steward a second, broader path.
+    const grant = policy?.grant ?? (policyResolved
+      ? capCronPolicy(job, this.engine.resolveToolAuthority(authority, constraints, job.id), false) : undefined);
+    const originPrincipal = rawPrincipal(job.creatorPrincipal?.principal ?? authority.principal);
+    const { deliveryMode, deliveryMedium, deliveryChannel, deliveryThreadTs } = job;
+    const sameDestination = deliveryMedium === originPrincipal.medium && deliveryChannel === originPrincipal.channelId;
+    const route: Principal = deliveryMode === "announce" && deliveryMedium && deliveryChannel ? {
+      medium: deliveryMedium, channelId: deliveryChannel, threadId: deliveryThreadTs ?? undefined,
+      accountId: sameDestination ? originPrincipal.accountId : undefined,
+      userId: sameDestination ? originPrincipal.userId : undefined,
+      chatType: sameDestination ? originPrincipal.chatType : "channel",
+    } : originPrincipal;
+    const origin = this.db.ensureSession({
+      sessionKey: `cron:${job.id}:${job.instanceId}:objective-origin`, principal: route,
+      lane: route.medium === "cli" ? "cli" : route.channelId ? "user" : "cron",
+    });
+    this.db.upsertCronFailureObjective({
+      cronJobId: job.id, cronJobInstanceId: job.instanceId, cronRunId: run.id, title: job.name,
+      objective: `Restore cron job ${job.name} (${job.id}) and verify a successful run.`, error: run.error, now,
+      originConversationId: origin.conversationId, originMedium: route.medium, originAccountId: route.accountId ?? null,
+      originChannelId: route.channelId ?? null, originThreadId: route.threadId ?? null, originChatType: route.chatType,
+      originPrincipal, authorityCeiling: {
+        spawnerPrincipal: { ...rawAuthority(authority).principal, isOwner: grant?.isOwner ?? false }, spawnerLane: authority.lane,
+        assignedPolicyName: authority.policyName, policyName: grant?.policyName,
+        toolCap: [...grant?.allowed ?? []], guardTools: [...grant?.guarded ?? []], toolConstraints: uniqueAuthorities(constraints),
+      },
+    });
+  }
+
   private async execute(job: CronJobInstance, slot?: ClaimedSlot, caller?: ToolCallContext): Promise<RunResult> {
     if (this.runningJobs.has(job.instanceId)) throw new Error(`Cron job is already running: ${job.id}`);
     this.runningJobs.add(job.instanceId);
@@ -493,6 +565,8 @@ export class CronScheduler {
       }
       if (!slot) this.db.recordCronRun(run, job.instanceId); // Manual runs and heartbeat do not consume a persisted slot.
       const isolatedKey = job.sessionTarget === "isolated" ? `cron:${job.id}:${run.id}` : undefined;
+      let objectivePolicy: ReturnType<CronScheduler["jobPolicy"]>;
+      let policyResolved = false;
       try {
         let output = "";
         let turnRunId: string | undefined;
@@ -500,6 +574,8 @@ export class CronScheduler {
         let noReply = false;
         const lane = job.payloadKind === "heartbeat" ? "heartbeat" : "cron";
         const policy = this.liveJobPolicy(job, caller);
+        objectivePolicy = policy;
+        policyResolved = true;
         this.assertTargetScope(job, policy);
         if (policy && job.payloadKind !== "command") {
           this.engine.assertToolPolicyRunner(job.runner ?? undefined, policy.grant, { jobId: job.id });
@@ -519,7 +595,8 @@ export class CronScheduler {
           try {
             const maxOutputChars = this.cfg.cron.commandMaxOutputChars;
             const { stdout, stderr, output: combined, exitCode, signal } = await this.dispatchProcess(job, run.id, { command: job.payloadText },
-              () => runShell(job.payloadText, this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs }), caller, timer.signal);
+              () => runShell(job.payloadText, this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs }),
+              caller, timer.signal, (current) => { objectivePolicy = current; });
             this.shutdown.signal.throwIfAborted();
             run.command = { stdout, stderr, exitCode, signal };
             output = maxOutputChars ? combined.trimEnd() : [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
@@ -552,16 +629,20 @@ export class CronScheduler {
             const current = this.liveJobPolicy(job, caller);
             this.assertTargetScope(job, current);
             if (current) this.engine.assertToolPolicyRunner(job.runner ?? undefined, current.grant, { jobId: job.id });
+            const dispatchPolicy = current && { ...current, grant: {
+              ...current.grant, allowed: new Set([...current.grant.allowed].filter((name) => !policy || policy.grant.allowed.has(name))),
+              guarded: new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []]),
+            } };
+            objectivePolicy = dispatchPolicy;
             const turn = await this.engine.runTurn({
               sessionKey, prompt, cleanUserText: payload, runner: job.runner ?? undefined, model: job.model ?? undefined,
               thinkingLevel: job.thinking ?? undefined,
               lane, jobId: job.id,
               timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,
               principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: caller?.originPrincipal ?? source,
-              ...(current && {
-                capToolNames: [...current.grant.allowed].filter((name) => !policy || policy.grant.allowed.has(name)),
-                guardToolNames: [...new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []])],
-                toolAuthority: current.authority, toolConstraints: current.constraints,
+              ...(dispatchPolicy && {
+                capToolNames: [...dispatchPolicy.grant.allowed], guardToolNames: [...dispatchPolicy.grant.guarded],
+                toolAuthority: dispatchPolicy.authority, toolConstraints: dispatchPolicy.constraints,
               }),
             });
             run.sessionId = turn.sessionId;
@@ -592,6 +673,8 @@ export class CronScheduler {
       const skip = next != null && next <= run.endedAt
         ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
       this.db.finishCronRun(run, job, skip);
+      try { this.recordObjectiveResult(job, run, run.endedAt, objectivePolicy, policyResolved); }
+      catch (err) { console.error(`[cron objective] ${job.id}:`, errorMessage(err)); }
       if (isolatedKey && run.sessionId) {
         this.bus?.emit("session.ephemeralEnded", { sessionId: run.sessionId, sessionKey: isolatedKey, lane: "cron" });
       }

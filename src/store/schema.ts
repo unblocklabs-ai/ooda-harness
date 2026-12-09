@@ -32,6 +32,83 @@ export const cronAuthorityColumns = ["policy_name", "tool_cap_json", "guard_tool
 export const cronOwnershipIndexes = `CREATE INDEX IF NOT EXISTS idx_cron_runs_job_instance
   ON cron_runs(job_id, job_instance_id, started_at DESC)`;
 
+// Objective tracker (v0.0.21). Additive only: older binaries ignore these tables and columns.
+export const objectiveStatusSql = "('open', 'blocked', 'achieved', 'cancelled')";
+export const objectiveActiveStatusSql = "('open', 'blocked')";
+export const objectivesAdditiveSchema = `
+  CREATE TABLE IF NOT EXISTS objectives (
+    objective_id TEXT PRIMARY KEY NOT NULL,
+    source TEXT NOT NULL DEFAULT 'orchestrator' CHECK (source IN ('orchestrator', 'manual', 'cron')),
+    cron_job_id TEXT,
+    cron_job_instance_id TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    episode INTEGER NOT NULL DEFAULT 1,
+    title TEXT NOT NULL,
+    objective TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ${objectiveStatusSql}),
+    parked_at INTEGER,
+    blocker_kind TEXT CHECK (blocker_kind IS NULL OR blocker_kind IN
+      ('needs_user', 'needs_third_party', 'external_state', 'missing_tool', 'failed_attempt')),
+    blocker_summary TEXT,
+    unblock_hint TEXT,
+    waiting_on TEXT,
+    origin_conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    origin_medium TEXT,
+    origin_account_id TEXT,
+    origin_channel_id TEXT,
+    origin_thread_id TEXT,
+    origin_chat_type TEXT NOT NULL,
+    origin_principal_json TEXT NOT NULL,
+    authority_ceiling_json TEXT NOT NULL,
+    latest_run_id TEXT,
+    auto_attempt_count INTEGER NOT NULL DEFAULT 0,
+    last_progress_at INTEGER NOT NULL,
+    next_check_at INTEGER,
+    last_checked_at INTEGER,
+    last_outreach_at INTEGER,
+    outreach_count INTEGER NOT NULL DEFAULT 0,
+    final_checkin_sent_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    closed_at INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_objectives_due ON objectives(next_check_at)
+    WHERE status IN ${objectiveActiveStatusSql} AND parked_at IS NULL AND next_check_at IS NOT NULL;
+  CREATE INDEX IF NOT EXISTS idx_objectives_origin_conv ON objectives(origin_conversation_id, updated_at DESC);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_objectives_active_cron ON objectives(cron_job_id, cron_job_instance_id)
+    WHERE cron_job_id IS NOT NULL AND status IN ${objectiveActiveStatusSql};
+
+  CREATE TABLE IF NOT EXISTS objective_conversations (
+    objective_id TEXT NOT NULL REFERENCES objectives(objective_id),
+    conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id),
+    role TEXT NOT NULL DEFAULT 'linked',
+    linked_at INTEGER NOT NULL,
+    PRIMARY KEY (objective_id, conversation_id)
+  );
+  CREATE INDEX IF NOT EXISTS idx_objective_conversations_conv ON objective_conversations(conversation_id, linked_at DESC);
+
+  CREATE TABLE IF NOT EXISTS objective_notes (
+    note_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    objective_id TEXT NOT NULL REFERENCES objectives(objective_id),
+    kind TEXT NOT NULL,
+    author TEXT NOT NULL,
+    author_authority_json TEXT,
+    conversation_id TEXT,
+    run_id TEXT,
+    summary TEXT NOT NULL,
+    detail_json TEXT,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_objective_notes_objective ON objective_notes(objective_id, note_id DESC);
+`;
+/** Added after objectivesAdditiveSchema so the foreign key target exists. */
+export const objectiveAdditiveColumns = {
+  child_runs: [["objective_id", "TEXT REFERENCES objectives(objective_id)"]],
+  cron_jobs: [["objective_mode", "TEXT"]],
+} as const satisfies Record<string, readonly (readonly [string, string])[]>;
+export const objectiveDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_objective
+  ON child_runs(objective_id, started_at DESC) WHERE objective_id IS NOT NULL`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,

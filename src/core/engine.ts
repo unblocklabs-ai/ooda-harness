@@ -14,7 +14,7 @@ import { ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
-import type { OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
+import type { ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import { KeyedQueue, trackPending } from "./queue.ts";
@@ -50,6 +50,12 @@ type TurnOverrides = {
   parentMailbox?: TurnCommitRequest["parentMailbox"];
   bootstrapFiles?: ProfileBootstrapFile[];
   internalWake?: WakeContext["internalWake"];
+  /** false caps the run below owner: neither the grant nor the principal's trust tier may be owner. */
+  maxIsOwner?: boolean;
+  /** Called once the run is registered as active (before the runner starts). */
+  onRunStart?: (runId: string) => void;
+  /** Not a human message in this conversation (e.g. sessions_send); never counts as a check-in reply. */
+  suppressHumanIngress?: boolean;
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent" | "cleanUserText"> & TurnOverrides & {
@@ -80,7 +86,25 @@ type ActiveRun = {
   systemPrompt?: AssembledPrompt;
   internalWake?: WakeContext["internalWake"];
   cleanUserText: string;
+  /** Lane-gated objective tools this run's policy allows but its lane may not call (see laneGatedTools). */
+  authorityOnly: string[];
 };
+
+/**
+ * Objective tools gated purely by lane: `objectives` never runs in a child, `report_outcome` only runs in one.
+ * Where a run's lane cannot call them they still count toward its authority, so children inherit them and
+ * control checks compare like with like, but they are never presented or executable there.
+ */
+const laneGatedTools = new Set(["objectives", "report_outcome"]);
+function laneAllowsGatedTool(name: string, lane: TurnLane): boolean {
+  return name === "objectives" ? lane !== "subagent" : lane === "subagent";
+}
+
+function withAuthorityOnly(active: ActiveRun | undefined): RunToolGrant | undefined {
+  const grant = active?.grant;
+  if (!grant || !active.authorityOnly.length) return grant;
+  return { ...grant, allowed: new Set([...grant.allowed, ...active.authorityOnly]) };
+}
 
 async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
   const started = performance.now();
@@ -144,6 +168,13 @@ export class OodaEngine {
   private readonly detachToolObserver: () => void;
   private policy: ToolPolicyResolver;
   readonly hasCompletionSink: (principal: Principal) => boolean;
+  /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
+  onTurnCommitted?: (sessionId: string, runId: string) => void;
+  /**
+   * Whether a human speaking in a conversation may control an objective there; only those objectives treat
+   * the message as a check-in reply. Without it, human ingress touches no objective.
+   */
+  canControlObjectiveForIngress?: (ctx: ToolCallContext, objective: ObjectiveRecord) => boolean;
   private stopping = false;
   private admitting = 0;
 
@@ -212,11 +243,12 @@ export class OodaEngine {
     return this.policy.expandToolSelectors(selectors);
   }
 
-  getRunToolPolicy(runId: string): RunToolGrant | undefined { return this.activeByRunId.get(runId)?.grant; }
+  /** The run's authority: its executable grant plus lane-gated objective tools its policy allows. */
+  getRunToolPolicy(runId: string): RunToolGrant | undefined { return withAuthorityOnly(this.activeByRunId.get(runId)); }
   getRunLegacyToolCap(runId: string): readonly string[] | undefined { return this.activeByRunId.get(runId)?.legacyToolCap; }
   getRunToolAuthority(runId: string): ToolAuthority | undefined { return this.activeByRunId.get(runId)?.authority; }
   getRunToolConstraints(runId: string): ToolAuthority[] { return this.activeByRunId.get(runId)?.constraints ?? []; }
-  getSessionToolPolicy(sessionId: string): RunToolGrant | undefined { return this.active.get(sessionId)?.grant; }
+  getSessionToolPolicy(sessionId: string): RunToolGrant | undefined { return withAuthorityOnly(this.active.get(sessionId)); }
 
   resolveToolAuthority(authority: ToolAuthority, constraints: readonly ToolAuthority[] = [], jobId?: string): RunToolGrant {
     return this.policy.resolveAuthority(authority, constraints, jobId);
@@ -261,6 +293,7 @@ export class OodaEngine {
       const guarded = intersectTools([...current.guarded, ...active.grant?.guarded ?? []], allowed);
       const grant = { ...current, allowed, guarded, isOwner: current.isOwner && (active.grant?.isOwner ?? true) };
       active.grant = grant;
+      active.authorityOnly = active.authorityOnly.filter((name) => current.allowed.has(name));
       context.principal = this.runPrincipal(rawPrincipal, authority, grant);
       if (active.unScopePolicy) this.tools.updateRunPolicy(context.runId, grant, context.principal);
       else active.unScopePolicy = this.tools.scopeRunPolicy(context.runId, grant, context.principal, userPrompt);
@@ -290,6 +323,20 @@ export class OodaEngine {
     if (active?.context.sessionId === sessionId) return active.cleanUserText;
   }
 
+  latestAuthorizedUserPrompt(sessionId: string, principal: Principal, runId?: string): string | undefined {
+    const active = runId ? this.activeByRunId.get(runId) : undefined;
+    if (active?.context.sessionId === sessionId && !active.context.principal.isBot &&
+      (active.context.lane === "user" || active.context.lane === "cli") && active.cleanUserText.trim()) return active.cleanUserText;
+    return this.transcripts.readActiveBranch(sessionId, { forContext: true })?.events.findLast((event) => {
+      const author = event.payload.principal as Principal | undefined;
+      return event.kind === "user" && !!event.visibility.display?.trim() && !event.visibility.isSynthetic && !event.payload.internalWake && !author?.isBot &&
+        !event.payload.isBot && author?.medium === principal.medium && author.accountId === principal.accountId &&
+        author.workspaceId === principal.workspaceId && author.userId === principal.userId &&
+        (principal.senderVerified !== true || author.senderVerified === true) &&
+        !matchesPrincipalList(this.cfg.permissions.deny, this.resolvePrincipalIdentity(author));
+    })?.visibility.display ?? undefined;
+  }
+
   checkAdmission(): void {
     if (this.stopping) throw new Error("Engine is stopping");
   }
@@ -310,18 +357,19 @@ export class OodaEngine {
 
   async runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> {
     this.checkAdmission();
-    this.assertIngressAllowed(input.principal);
+    const { principal } = input;
+    this.assertIngressAllowed(principal);
     return this.enqueue(input.sessionKey, () => {
       input.signal?.throwIfAborted();
-      this.assertIngressAllowed(input.principal);
+      this.assertIngressAllowed(principal);
       if (input.toolAuthority) this.assertIngressAllowed(input.toolAuthority.principal);
       if (input.expectedSessionId !== undefined && this.db.getSessionByKey(input.sessionKey)?.sessionId !== input.expectedSessionId) {
         throw new Error("Target session is no longer active");
       }
       const prompt = input.parentMailbox?.appendToPrompt(input.prompt) ?? input.prompt;
-      const receipt = this.db.commitIngress({ ...input, prompt, displayText: input.displayText ?? input.prompt,
+      const receipt = this.db.commitIngress({ ...input, principal, prompt, displayText: input.displayText ?? input.prompt,
         eventKey: randomUUID() }, input.parentSessionId, this.cfg);
-      const turn = { ...input, prompt,
+      const turn = { ...input, principal, prompt,
         sessionId: receipt.sessionId, ingressEventId: receipt.eventId };
       const ingress = this.transcripts.findActiveIngress(turn.sessionId, turn.prompt, turn.principal, turn.ingressEventId);
       if (!ingress) throw new Error("Committed ingress event not found on active branch");
@@ -388,8 +436,10 @@ export class OodaEngine {
     const profile = childProfileCeiling(cfg, telemetry, (selectors) => this.expandToolSelectors(selectors));
     const constraints = uniqueAuthorities([...input.toolConstraints ?? [], persisted.toolAuthority, ...persisted.toolConstraints ?? []])
       .filter((constraint) => JSON.stringify(constraint) !== JSON.stringify(authority));
-    const current = this.resolveToolAuthority(authority, constraints, jobId);
-    const scoped = this.scopedAccess || current.policyName !== undefined || input.capToolNames !== undefined ||
+    const resolved = this.resolveToolAuthority(authority, constraints, jobId);
+    // A capped run (e.g. a Steward turn for a non-owner objective) never gains owner privileges.
+    const current = input.maxIsOwner === false ? { ...resolved, isOwner: false } : resolved;
+    const scoped = input.maxIsOwner === false || this.scopedAccess || current.policyName !== undefined || input.capToolNames !== undefined ||
       input.guardToolNames !== undefined || persisted.capToolNames !== undefined || profile.guard !== undefined || constraints.length > 0;
     const principal = this.runPrincipal(raw, authority, scoped ? current : undefined);
     const committedText = ingress.payload.prompt ?? ingress.payload.text;
@@ -475,6 +525,7 @@ export class OodaEngine {
     try {
       const completionSink = mainTurn && this.hasCompletionSink(principal);
       const laneAllowsTool = (name: string): boolean => {
+        if (laneGatedTools.has(name)) return laneAllowsGatedTool(name, lane);
         if (!orchestratorLifecycleTools.has(name)) return true;
         if (!cfg.subagents.enabled) return false;
         if (lane === "subagent") return name !== orchestratorTools.resolve && !!input.allowedToolNames?.includes(name);
@@ -482,13 +533,17 @@ export class OodaEngine {
         return true;
       };
       const explicitlyAllowed = input.allowedToolNames?.includes("*") ? undefined : input.allowedToolNames;
-      const laneToolNames = this.tools.available(principal, jobId).filter(laneAllowsTool);
-      const allowedToolNames = laneToolNames.filter((name) =>
+      const eligible = (name: string) =>
         (!explicitlyAllowed || explicitlyAllowed.includes(name)) &&
         !input.deniedToolNames?.includes(name) &&
         (!profile.allow || profile.allow.has(name)) && !profile.deny?.has(name) &&
         (!scoped || (current.allowed.has(name) && (!input.capToolNames || input.capToolNames.includes(name)) &&
-          (!persisted.capToolNames || persisted.capToolNames.includes(name)))));
+          (!persisted.capToolNames || persisted.capToolNames.includes(name))));
+      const availableToolNames = this.tools.available(principal, jobId);
+      const laneToolNames = availableToolNames.filter(laneAllowsTool);
+      const allowedToolNames = laneToolNames.filter(eligible);
+      const authorityOnly = scoped
+        ? availableToolNames.filter((name) => laneGatedTools.has(name) && !laneAllowsTool(name) && eligible(name)) : [];
       const allowed = new Set(allowedToolNames);
       const effective = { ...current, allowed, guarded: intersectTools([
         ...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? [],
@@ -517,12 +572,17 @@ export class OodaEngine {
         : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
       active = { runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
         allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId, laneAllowsTool,
-        grant, legacyToolCap, userPrompt: cleanUserText };
+        grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
       this.activeByRunId.set(runId, active);
+      try { input.onRunStart?.(runId); } catch (err) { console.warn("[turn start callback]", err); }
       unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
       signal.throwIfAborted();
+      if (cfg.objectives.enabled && mainTurn && !principal.isBot && !internalWake && !ingress.visibility.isSynthetic
+        && !input.suppressHumanIngress && !ingress.payload.isBot) {
+        this.recordHumanIngress(context, started);
+      }
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
 
       const candidate = contextStrategy === "append" && runner.capabilities.supportsNativeResume
@@ -631,6 +691,9 @@ export class OodaEngine {
         this.db.finishTurn(commitRequest, result.aborted && !outputStarted && !active.toolCalled
           ? { ...result, nativeHandleId: null } : result);
       }
+      if (!result.aborted && this.onTurnCommitted) {
+        try { this.onTurnCommitted(sessionId, runId); } catch (err) { console.warn("[turn commit callback]", err); }
+      }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
         if (!actions.get(toolCallId)) recordAction({
           ...runnerAction(active, toolName), toolCallId, isError, durationMs, timestampMs: Date.now(),
@@ -703,6 +766,34 @@ export class OodaEngine {
       sessionId: context.sessionId, sessionKey: context.sessionKey, runId: context.runId,
       runner: runner.id, startedAt, lastActivityAt,
     }));
+  }
+
+  /** A genuine human message is a check-in reply for objectives the speaker controls (in this thread, or in an owner DM for owner_only check-ins). */
+  private recordHumanIngress(ctx: ToolCallContext, now: number): void {
+    const canControl = this.canControlObjectiveForIngress;
+    if (!canControl) return;
+    const conv = this.db.getConversation(ctx.conversationId);
+    const ownerDmCross = (conv?.chatType ?? ctx.principal.chatType) === "direct"
+      && ctx.principal.trustTier === "trusted_operator"
+      && this.cfg.objectives.steward.outreachPolicy === "owner_only";
+    const candidates = this.db.listObjectives({
+      ...(ownerDmCross ? {} : { originConversationId: ctx.conversationId }),
+      statuses: ["open", "blocked"], includeParked: false,
+    });
+    const allowedObjectiveIds = new Set(candidates.filter((objective) => {
+      if (objective.finalCheckinSentAt === null) return false;
+      try { return canControl(ctx, objective); } catch { return false; }
+    }).map(({ objectiveId }) => objectiveId));
+    if (!allowedObjectiveIds.size) return;
+    this.db.recordHumanIngressForConversation(ctx.conversationId, now, {
+      initialCheckDelaySec: this.cfg.objectives.steward.initialCheckDelaySec,
+      allowedObjectiveIds,
+      includeCrossConversation: ownerDmCross,
+    });
+  }
+
+  activeConversationIds(): ReadonlySet<string> {
+    return new Set([...this.active.values()].map(({ context }) => context.conversationId));
   }
 
   async executeTool(

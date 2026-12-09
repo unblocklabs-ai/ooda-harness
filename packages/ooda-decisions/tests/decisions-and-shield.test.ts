@@ -6,7 +6,12 @@ import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
-import type { EphemeralSessionEndedEvent, OodaPluginApi, OodaService, OodaTool, ToolCallContext, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
+import {
+  OBJECTIVE_JUDGE_CAPABILITY,
+  type EphemeralSessionEndedEvent, type ObjectiveJudgeInput, type ObjectiveOutcomeJudge,
+  type OodaPluginApi, type OodaService, type OodaTool, type ToolCallContext,
+  type ToolExecutionResult, type ToolResultTransform,
+} from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
 import { shieldToolOutput, type ShieldResult } from "../dist/shield.js";
 import { defaultConfig } from "../../../src/config.ts";
@@ -771,4 +776,318 @@ test("retention skips a spill whose preview is still being published", { timeout
     finish.resolve();
     await pending;
   }
+});
+
+async function registerCapabilities(config: OodaDecisionsConfig) {
+  const capabilities = new Map<string, unknown>();
+  const tools = new Map<string, OodaTool>();
+  let toolGuardRegistered = false;
+  await plugin.register({
+    host: {
+      pluginConfig: { ...config, shield: { enabled: false } },
+      registerCapability(name: string, impl: unknown) { capabilities.set(name, impl); },
+      registerToolGuard() { toolGuardRegistered = true; return () => {}; },
+    } as unknown as OodaPluginApi["host"],
+    registerTool: tool => tools.set(tool.name, tool),
+    registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {}, registerService() {},
+  });
+  return { capabilities, tools, toolGuardRegistered };
+}
+
+const sampleJudgeInput = (overrides: Partial<ObjectiveJudgeInput> = {}): ObjectiveJudgeInput => ({
+  objectiveId: "obj-1",
+  title: "Post campaign update",
+  objective: "Publish the approved launch post to Instagram and verify the live permalink.",
+  runId: "run-1",
+  runStatus: "completed",
+  resultText: "Published post and verified live URL https://instagram.com/p/abc123.",
+  error: null,
+  declaredOutcome: "achieved",
+  declaredBlockerSummary: null,
+  ...overrides,
+});
+
+test("objective judge registers ooda.objectiveJudge.v1 and classifies achieved and incomplete in one call", async t => {
+  const server = await mockHttp(t, (_, index) => ({
+    body: {
+      model: returnedModel,
+      answers: {
+        outcome: index === 0
+          ? { type: "choice", choice: "achieved", confidence: 0.94, probabilities: { achieved: 0.94, blocked: 0.02, incomplete: 0.04 } }
+          : { type: "choice", choice: "incomplete", confidence: 0.68, probabilities: { achieved: 0.12, blocked: 0.2, incomplete: 0.68 } },
+      },
+    },
+  }));
+  const { capabilities } = await registerCapabilities(server.config);
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge | undefined;
+  assert.equal(typeof judge, "function");
+
+  const achieved = await judge!(sampleJudgeInput(), { signal: new AbortController().signal });
+  assert.deepEqual(achieved, { outcome: "achieved", confidence: 0.94 });
+  assert.equal(server.requests.length, 1);
+  assert.equal(server.requests[0]?.path, "/v1/decisions");
+
+  const incomplete = await judge!(sampleJudgeInput({
+    resultText: "Drafted caption, have not uploaded yet.",
+    declaredOutcome: "incomplete",
+  }), { signal: new AbortController().signal });
+  assert.deepEqual(incomplete, { outcome: "incomplete", confidence: 0.68 });
+  assert.equal(server.requests.length, 2);
+});
+
+test("objective judge classifies blocked with blockerKind and extracted blocker details", async t => {
+  const server = await mockHttp(t, ({ path, body }) => {
+    if (path === "/v1/decisions") {
+      const questions = body.questions as Record<string, unknown>;
+      if ("outcome" in questions) {
+        return {
+          body: {
+            model,
+            answers: {
+              outcome: { type: "choice", choice: "blocked", confidence: 0.91, probabilities: { achieved: 0.01, blocked: 0.91, incomplete: 0.08 } },
+            },
+          },
+        };
+      }
+      if ("blockerKind" in questions) {
+        return {
+          body: {
+            model,
+            answers: {
+              blockerKind: {
+                type: "choice", choice: "needs_user", confidence: 0.88,
+                probabilities: { needs_user: 0.88, needs_third_party: 0.04, external_state: 0.03, missing_tool: 0.03, failed_attempt: 0.02 },
+              },
+            },
+          },
+        };
+      }
+    }
+    if (path === "/v1/extractions") {
+      return {
+        body: {
+          model,
+          answers: {
+            blockerSummary: { type: "text", value: "Instagram 2FA SMS code is required to complete login.", confidence: 0.9 },
+            waitingOn: { type: "text", value: "User to provide the 6-digit SMS verification code", confidence: 0.86 },
+            unblockHint: { type: "text", value: "Reply with the 2FA code or approve login on the trusted device", confidence: 0.84 },
+          },
+        },
+      };
+    }
+    return { status: 404 };
+  });
+
+  const { capabilities } = await registerCapabilities(server.config);
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  const verdict = await judge(sampleJudgeInput({
+    resultText: "Login paused at Instagram 2FA challenge. Waiting for user SMS verification code.",
+    declaredOutcome: "blocked",
+    declaredBlockerSummary: "Need 2FA SMS code from user",
+  }), { signal: new AbortController().signal });
+
+  assert.deepEqual(verdict, {
+    outcome: "blocked",
+    confidence: 0.91,
+    blockerKind: "needs_user",
+    blockerSummary: "Instagram 2FA SMS code is required to complete login.",
+    waitingOn: "User to provide the 6-digit SMS verification code",
+    unblockHint: "Reply with the 2FA code or approve login on the trusted device",
+  });
+  assert.equal(server.requests.length, 3);
+  assert.deepEqual(server.requests.map(r => r.path).sort(), ["/v1/decisions", "/v1/decisions", "/v1/extractions"]);
+});
+
+test("objective judge returns blocked + blockerKind cleanly when extraction fails", async t => {
+  const server = await mockHttp(t, ({ path, body }) => {
+    if (path === "/v1/extractions") return { status: 500, body: { error: "extractor unavailable" } };
+    const questions = body.questions as Record<string, unknown>;
+    if ("outcome" in questions) {
+      return {
+        body: {
+          model,
+          answers: {
+            outcome: { type: "choice", choice: "blocked", confidence: 0.85, probabilities: { achieved: 0.05, blocked: 0.85, incomplete: 0.1 } },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        model,
+        answers: {
+          blockerKind: {
+            type: "choice", choice: "missing_tool", confidence: 0.92,
+            probabilities: { needs_user: 0.02, needs_third_party: 0.02, external_state: 0.02, missing_tool: 0.92, failed_attempt: 0.02 },
+          },
+        },
+      },
+    };
+  });
+
+  const { capabilities } = await registerCapabilities(server.config);
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  const verdict = await judge(sampleJudgeInput({
+    resultText: "Cannot post because no Instagram CLI or browser tool is installed.",
+    declaredOutcome: "blocked",
+  }), { signal: new AbortController().signal });
+
+  assert.deepEqual(verdict, {
+    outcome: "blocked",
+    confidence: 0.85,
+    blockerKind: "missing_tool",
+  });
+});
+
+test("objective judge redacts secrets across all fields and bounds long resultText with head+tail", async t => {
+  const server = await mockHttp(t, ({ path, body }) => {
+    if (path === "/v1/extractions") {
+      return {
+        body: {
+          model,
+          answers: {
+            blockerSummary: { type: "text", value: "Auth rejected" },
+            waitingOn: { type: "text", value: null },
+            unblockHint: { type: "text", value: null },
+          },
+        },
+      };
+    }
+    const questions = body.questions as Record<string, unknown>;
+    if ("outcome" in questions) {
+      return {
+        body: {
+          model,
+          answers: {
+            outcome: { type: "choice", choice: "blocked", confidence: 0.9, probabilities: { achieved: 0.02, blocked: 0.9, incomplete: 0.08 } },
+          },
+        },
+      };
+    }
+    return {
+      body: {
+        model,
+        answers: {
+          blockerKind: {
+            type: "choice", choice: "failed_attempt", confidence: 0.8,
+            probabilities: { needs_user: 0.05, needs_third_party: 0.05, external_state: 0.05, missing_tool: 0.05, failed_attempt: 0.8 },
+          },
+        },
+      },
+    };
+  });
+
+  const { capabilities } = await registerCapabilities(server.config);
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  const pemBoundary = "-----BEGIN OPENSSH PRIVATE KEY-----\nboundary-secret-key-body\n-----END OPENSSH PRIVATE KEY-----";
+  const longResult = `HEAD_MARKER ${"A".repeat(1980)}${pemBoundary}${"M".repeat(2500)} TAIL_MARKER DB_PASSWORD=}tailSecretVal&extra`;
+
+  const verdict = await judge(sampleJudgeInput({
+    title: "Sync DB with Authorization: Bearer fake-title-bearer-token",
+    objective: 'Connect using {"password":"fake-json-password","note":"keep me"} and sk-fake-openai-key',
+    resultText: longResult,
+    error: "Failed with xoxb-fake-slack-token and https://admin:urlsecret@db.internal/app",
+    declaredOutcome: "blocked",
+    declaredBlockerSummary: "MY_API_KEY=fake-declared-secret blocked deploy",
+  }), { signal: new AbortController().signal });
+
+  assert.equal(verdict?.outcome, "blocked");
+  assert.equal(server.requests.length, 3);
+  for (const request of server.requests) {
+    const serialized = JSON.stringify(request.body);
+    assert.doesNotMatch(
+      serialized,
+      /fake-title-bearer-token|fake-json-password|sk-fake-openai-key|boundary-secret-key-body|tailSecretVal|xoxb-fake-slack-token|urlsecret|fake-declared-secret/,
+      `Secret leaked in ${request.path} payload`,
+    );
+    assert.match(serialized, /HEAD_MARKER/);
+    assert.match(serialized, /TAIL_MARKER/);
+    assert.match(serialized, /… \[truncated\] …/);
+    assert.match(serialized, /keep me/);
+  }
+});
+
+test("objective judge always redacts Basic-auth credentials in headers and URLs before egress", async t => {
+  const server = await mockHttp(t, () => ({
+    body: {
+      model,
+      answers: {
+        outcome: { type: "choice", choice: "incomplete", confidence: 0.8, probabilities: { achieved: 0.1, blocked: 0.1, incomplete: 0.8 } },
+      },
+    },
+  }));
+  const { capabilities } = await registerCapabilities(server.config);
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  await judge(sampleJudgeInput({
+    title: "Call API with Authorization: Basic ZmFrZS11c2VyOmZha2UtYmFzaWMtcGFzcw==",
+    objective: "Fetch https://deploy-bot:fake-url-basic-pass@ci.internal/api",
+    resultText: "curl -H 'authorization: basic dXNlcjpmYWtlLWxvd2VyLWJhc2lj' returned 401",
+    error: "Proxy-Authorization: BASIC cHJveHk6ZmFrZS1wcm94eS1wYXNz rejected",
+  }), { signal: new AbortController().signal });
+  assert.ok(server.requests.length > 0);
+  for (const request of server.requests) {
+    const serialized = JSON.stringify(request.body);
+    assert.doesNotMatch(serialized,
+      /ZmFrZS11c2VyOmZha2UtYmFzaWMtcGFzcw|fake-url-basic-pass|dXNlcjpmYWtlLWxvd2VyLWJhc2lj|cHJveHk6ZmFrZS1wcm94eS1wYXNz/,
+      `Basic-auth credential leaked in ${request.path} payload`);
+    assert.match(serialized, /Authorization: \[redacted\]/);
+  }
+});
+
+test("objective judge fails open returning null on HTTP 500 or abort signal", async t => {
+  await t.test("http 500", async t => {
+    const server = await mockHttp(t, () => ({ status: 500, body: { error: "internal" } }));
+    const { capabilities } = await registerCapabilities(server.config);
+    const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+    const verdict = await judge(sampleJudgeInput(), { signal: new AbortController().signal });
+    assert.equal(verdict, null);
+    assert.equal(server.requests.length, 1);
+  });
+
+  await t.test("pre-aborted signal issues zero requests", async t => {
+    const server = await mockHttp(t, () => ({ status: 500 }));
+    const { capabilities } = await registerCapabilities(server.config);
+    const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+    const controller = new AbortController();
+    controller.abort(new Error("shutdown"));
+    const verdict = await judge(sampleJudgeInput(), { signal: controller.signal });
+    assert.equal(verdict, null);
+    assert.equal(server.requests.length, 0);
+  });
+
+  await t.test("mid-flight abort returns null", async t => {
+    const started = Promise.withResolvers<void>();
+    const server = await mockHttp(t, async () => {
+      started.resolve();
+      await delay(500);
+      return {
+        body: {
+          model,
+          answers: {
+            outcome: { type: "choice", choice: "achieved", confidence: 0.99, probabilities: { achieved: 0.99, blocked: 0.005, incomplete: 0.005 } },
+          },
+        },
+      };
+    });
+    const { capabilities } = await registerCapabilities(server.config);
+    const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+    const controller = new AbortController();
+    const pending = judge(sampleJudgeInput(), { signal: controller.signal });
+    await started.promise;
+    controller.abort(new Error("timeout"));
+    assert.equal(await pending, null);
+  });
+});
+
+test("objective judge is not registered when objectiveJudge.enabled is false", async t => {
+  const server = await mockHttp(t, () => ({ status: 500 }));
+  const { capabilities, tools, toolGuardRegistered } = await registerCapabilities({
+    ...server.config,
+    objectiveJudge: { enabled: false },
+  });
+  assert.equal(capabilities.has(OBJECTIVE_JUDGE_CAPABILITY), false);
+  assert.equal(tools.has("decide"), true);
+  assert.equal(tools.has("extract"), true);
+  assert.equal(toolGuardRegistered, true);
+  assert.equal(server.requests.length, 0);
 });

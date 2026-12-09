@@ -1,4 +1,4 @@
-import type { ChildRunInfo, ContextStrategy, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
@@ -55,6 +55,7 @@ export interface ChildRunTelemetry {
   parentAccountId?: string | null;
   originPrincipal?: Principal;
   wakeOnComplete?: boolean;
+  suppressOriginWake?: boolean;
   turnRunId?: string;
   unconsumedParentMessages?: string[];
   unconsumedParentMessageAuthors?: (ControlAuthoritySnapshot | null)[];
@@ -82,8 +83,122 @@ interface ChildRunLedgerFields {
   remindCount: number;
 }
 
-export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry } & Partial<ChildRunLedgerFields>;
+export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry; objectiveId?: string | null } & Partial<ChildRunLedgerFields>;
 export type LedgerEntry = ChildRunRecord & ChildRunLedgerFields;
+
+// --- Objectives (goal lifecycle, separate from child_runs process lifecycle) ---
+export const objectiveStatuses = ["open", "blocked", "achieved", "cancelled"] as const;
+export type ObjectiveStatus = typeof objectiveStatuses[number];
+export const objectiveSources = ["orchestrator", "manual", "cron"] as const;
+export type ObjectiveSource = typeof objectiveSources[number];
+export const objectiveBlockerKinds = [
+  "needs_user", "needs_third_party", "external_state", "missing_tool", "failed_attempt",
+] as const satisfies readonly ObjectiveBlockerKind[];
+export const objectiveCrossThreadScopes = ["off", "thread_only", "private_same_principal", "same_principal_all"] as const;
+export type ObjectiveCrossThreadScope = typeof objectiveCrossThreadScopes[number];
+export const objectiveOutreachPolicies = ["agentic", "origin_and_owner_only", "owner_only", "none"] as const;
+export type ObjectiveOutreachPolicy = typeof objectiveOutreachPolicies[number];
+export const cronObjectiveModes = ["on_failure", "off"] as const;
+export type CronObjectiveMode = typeof cronObjectiveModes[number];
+
+/** Frozen spawn-time authority. Always intersected with live policy before use; never a grant on its own. */
+export type ObjectiveAuthorityCeiling = Pick<ChildRunTelemetry,
+  "spawnerPrincipal" | "spawnerLane" | "assignedPolicyName" | "policyName" | "toolCap" | "guardTools" | "toolConstraints">;
+
+/** A child's structured `report_outcome` declaration. */
+export interface ObjectiveOutcomeDeclaration {
+  outcome: ObjectiveJudgeOutcome;
+  blockerKind?: ObjectiveBlockerKind;
+  blockerSummary?: string;
+  waitingOn?: string;
+  unblockHint?: string;
+}
+
+export interface ObjectiveRecord {
+  objectiveId: string;
+  source: ObjectiveSource;
+  cronJobId: string | null;
+  cronJobInstanceId: string | null;
+  version: number;
+  episode: number;
+  title: string;
+  objective: string;
+  status: ObjectiveStatus;
+  parkedAt: number | null;
+  blockerKind: ObjectiveBlockerKind | null;
+  blockerSummary: string | null;
+  unblockHint: string | null;
+  waitingOn: string | null;
+  originConversationId: string;
+  originMedium: string | null;
+  originAccountId: string | null;
+  originChannelId: string | null;
+  originThreadId: string | null;
+  originChatType: string;
+  originPrincipal: Principal;
+  authorityCeiling: ObjectiveAuthorityCeiling;
+  latestRunId: string | null;
+  autoAttemptCount: number;
+  lastProgressAt: number;
+  nextCheckAt: number | null;
+  lastCheckedAt: number | null;
+  lastOutreachAt: number | null;
+  outreachCount: number;
+  finalCheckinSentAt: number | null;
+  createdAt: number;
+  updatedAt: number;
+  closedAt: number | null;
+}
+
+export interface ObjectiveNoteRecord {
+  noteId: number;
+  objectiveId: string;
+  kind: string;
+  author: string;
+  authorAuthority: unknown;
+  conversationId: string | null;
+  runId: string | null;
+  summary: string;
+  detail: unknown;
+  createdAt: number;
+}
+
+export interface ObjectiveConversationLink {
+  objectiveId: string;
+  conversationId: string;
+  role: string;
+  linkedAt: number;
+}
+
+export interface ObjectivesConfig {
+  enabled: boolean;
+  cron: { mode: CronObjectiveMode };
+  wake: {
+    crossThreadScope: ObjectiveCrossThreadScope;
+    maxThreadItems: number; // 0 = unlimited
+    maxCrossThreadItems: number; // 0 = unlimited
+  };
+  judge: {
+    enabled: boolean;
+    minConfidence: number;
+    timeoutMs: number; // 0 = unlimited (still aborted on daemon shutdown)
+  };
+  steward: {
+    enabled: boolean;
+    intervalSec: number; // 0 = disabled
+    minRecheckSec: number; // 0 = no floor
+    initialCheckDelaySec: number;
+    maxBackoffSec: number; // 0 = uncapped
+    profile: string;
+    thinkingLevel: ThinkingLevel;
+    maxAutoAttempts: number; // 0 = unlimited
+    maxNotesPerObjective: number; // 0 = all
+    outreachPolicy: ObjectiveOutreachPolicy;
+    outreachCooldownSec: number; // 0 = model decides
+    autoParkAfterDays: number; // 0 = never auto-park
+    parkGraceHours: number;
+  };
+}
 
 export interface CustomModelConfig {
   id: string;
@@ -286,6 +401,7 @@ export interface OodaConfig {
     healthTimeoutSec: number; // 0 = unlimited
     keepReleases: number; // 0 = keep all
   };
+  objectives: ObjectivesConfig;
 }
 
 export const cronScheduleKinds = ["cron", "every", "at"] as const;
@@ -347,6 +463,8 @@ export interface CronJobRecord extends CronJobSpec {
   nextRunAt: number | null;
   lastStatus: string | null;
   lastError: string | null;
+  /** Per-job objective override; absent inherits `objectives.cron.mode`. */
+  objectiveMode?: CronObjectiveMode;
 }
 
 export type CronJob = CronJobRecord;

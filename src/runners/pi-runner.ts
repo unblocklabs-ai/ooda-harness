@@ -109,13 +109,13 @@ export function isProviderProgress(data: unknown): boolean {
  * Identifies who may see a persisted wake context: the audience (including group membership,
  * sender verification, and person identity) and the tool grant it was retrieved under. A different principal, or a narrower grant, never replays it.
  */
-export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[]): string {
+export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[], objectiveScope?: string): string {
   const { medium, accountId, workspaceId, userId, chatType, trustTier, senderVerified, personId } = principal;
   const grant = allowedToolNames ? [...new Set(allowedToolNames)].sort() : null;
-  // Contributors gate on group membership, sender verification, and person identity too.
+  // Contributors gate on group membership, sender verification, person identity, and objective visibility policy too.
   const groups = [...new Set(principal.groups ?? [])].sort();
   return createHash("sha256").update(JSON.stringify([medium, accountId ?? null, workspaceId ?? null, userId ?? null, chatType,
-    trustTier ?? null, grant, groups, senderVerified ?? null, personId ?? null])).digest("hex");
+    trustTier ?? null, grant, groups, senderVerified ?? null, personId ?? null, objectiveScope ?? null])).digest("hex");
 }
 
 function isWakeContext(message: AgentMessage): boolean {
@@ -386,7 +386,8 @@ export class PiRunner implements OodaRunner {
       // byte-identical. Shared audiences never persist it: one member's retrieval is not another's history.
       // A context stamped for another principal or tool grant (or not stamped at all) is never replayed.
       const sharedAudience = isSharedAudience(req.principal.chatType);
-      const principalKey = wakeContextPrincipalKey(req.principal, req.allowedToolNames);
+      const objectiveScope = this.cfg.objectives.enabled ? `on:${this.cfg.objectives.wake.crossThreadScope}` : "disabled";
+      const principalKey = wakeContextPrincipalKey(req.principal, req.allowedToolNames, objectiveScope);
       const replayWakeContext = settings.persistWakeContext && !sharedAudience;
       const keepWakeContext = resume && replayWakeContext;
       const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {

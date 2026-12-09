@@ -15,7 +15,7 @@ export function durableOrigin(principal: Principal, legacy: boolean): Principal 
   return legacyPrincipal;
 }
 
-type TurnCeiling = Pick<DispatchTurnInput, "capToolNames" | "guardToolNames" | "toolAuthority" | "toolConstraints">;
+type TurnCeiling = Pick<DispatchTurnInput, "capToolNames" | "guardToolNames" | "toolAuthority" | "toolConstraints" | "maxIsOwner">;
 
 export function childCeiling(telemetry: ChildRunTelemetry | undefined, parent = false): TurnCeiling {
   if (!telemetry) return {};
@@ -27,6 +27,7 @@ export function childCeiling(telemetry: ChildRunTelemetry | undefined, parent = 
       principal: spawnerPrincipal, lane: spawnerLane, policyName: assignedPolicyName,
     }),
     toolConstraints: parent ? telemetry.parentToolConstraints ?? telemetry.toolConstraints : telemetry.toolConstraints,
+    ...(spawnerPrincipal?.isOwner === false && { maxIsOwner: false }),
   };
 }
 

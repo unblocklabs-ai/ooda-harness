@@ -10,6 +10,8 @@ import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
 import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/schema.ts";
 import { DaemonDrainingError, type CronScheduler } from "../cron/scheduler.ts";
+import { objectiveCloseStatuses, type ObjectivesOperatorApi } from "../objectives/tools.ts";
+import { ObjectiveConflictError } from "../store/db.ts";
 import type { StateDb } from "../store/db.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
@@ -26,17 +28,22 @@ export interface ApiStatusProvider {
     ok: true; quiesced: true; leaseMs: number; leaseToken: string; stopFence?: { pid: number; token: string };
   } | {
     ok: false; busy: true; activeTurns: number; runningChildRuns: number; runningCronRuns: number;
-    pendingIngress: number; activeRpcs: number; activeReloads: number; pendingWakes: number;
+    pendingIngress: number; activeRpcs: number; activeReloads: number; pendingWakes: number; pendingObjectives?: number;
   };
   unquiesce?(options?: { leaseToken?: string }): { ok: true; quiesced: false } | { ok: false; quiesced: true; error: string };
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
+  objectives?: ObjectivesOperatorApi;
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
 }
 
 const ledgerResolutionInput = Type.Object({
   runId: Type.String({ minLength: 1 }), resolution: orchestratorResolutionSchema,
   note: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+}, { additionalProperties: false });
+const objectiveCloseInput = Type.Object({
+  status: Type.Optional(Type.Union(objectiveCloseStatuses.map((status) => Type.Literal(status)))),
+  note: Type.Optional(Type.String({ minLength: 1 })),
 }, { additionalProperties: false });
 class HttpError extends Error {
   readonly status: number;
@@ -311,6 +318,29 @@ export class LocalApiServer {
       if (!this.db.getCronJob(jobId)) throw new HttpError(404, `Cron job not found: ${jobId}`);
       return cron.testJob(jobId, input);
     } },
+    "GET /v1/objectives": { access: "unix", handle: ({ url }) => this.objectives().list({
+      all: url.searchParams.get("all") === "1", limit: url.searchParams.has("limit") ? queryLimit(url) : 0,
+    }) },
+    "GET /v1/objectives/:id": { access: "unix", handle: ({ id }) => {
+      const objectiveId = decodeRouteId(id, "objective");
+      const detail = this.objectives().get(objectiveId);
+      if (!detail) throw new HttpError(404, `Objective not found: ${objectiveId}`);
+      return detail;
+    } },
+    "POST /v1/objectives/sweep": { access: "unix", handle: ({ req }) => {
+      const objectives = this.objectives();
+      req.resume();
+      return objectives.sweep();
+    } },
+    "POST /v1/objectives/:id/close": { access: "unix", handle: async ({ req, id }) => {
+      const objectives = this.objectives();
+      const { status, note } = validate(objectiveCloseInput, await this.readJsonBody(req), "Invalid objective close options");
+      try { return await objectives.close(decodeRouteId(id, "objective"), { status, note }); }
+      catch (err) {
+        if (err instanceof ObjectiveConflictError) throw new HttpError(err.code === "not_found" ? 404 : 409, err.message);
+        throw err;
+      }
+    } },
     "POST /v1/steer": { handle: async ({ req }) => {
       const { sessionId, text } = await this.readJsonBody(req);
       return { ok: await this.engine.steer(String(sessionId ?? ""), String(text ?? "")) };
@@ -331,6 +361,12 @@ export class LocalApiServer {
     const cron = this.statusProvider.cron;
     if (!cron) throw new HttpError(404, "not_found");
     return cron;
+  }
+
+  private objectives(): ObjectivesOperatorApi {
+    const objectives = this.statusProvider.objectives;
+    if (!objectives) throw new HttpError(404, "not_found");
+    return objectives;
   }
 
   private async callPluginRpc({ req, res, id, rpcMethod }: RequestContext): Promise<void> {
@@ -431,8 +467,10 @@ export class LocalApiServer {
       const cronRoute = /^\/v1\/cron\/([^/]+)\/(test|runs)$/.exec(url.pathname);
       const sessionId = /^\/v1\/sessions\/([^/]+)$/.exec(url.pathname)?.[1];
       const rpcRoute = /^\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/.exec(url.pathname);
-      const id = rpcRoute?.[1] ?? cronRoute?.[1] ?? sessionId;
+      const objectiveRoute = /^\/v1\/objectives\/([^/]+)(\/close)?$/.exec(url.pathname);
+      const id = rpcRoute?.[1] ?? cronRoute?.[1] ?? objectiveRoute?.[1] ?? sessionId;
       const pathname = rpcRoute ? "/v1/plugins/:id/rpc/:method" : cronRoute ? `/v1/cron/:id/${cronRoute[2]}`
+        : objectiveRoute ? `/v1/objectives/:id${objectiveRoute[2] ?? ""}`
         : sessionId !== undefined ? "/v1/sessions/:id" : url.pathname;
       const route = this.routes[`${req.method} ${url.pathname}`] ?? this.routes[`${req.method} ${pathname}`];
       if (!unix && route?.access !== "public" && !this.isAuthorized(req)) throw new HttpError(401, "unauthorized");
