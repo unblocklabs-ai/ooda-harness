@@ -3,7 +3,7 @@ import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
+import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION } from "@unblocklabs/ooda-sdk";
 import type {
   AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
@@ -30,9 +30,10 @@ import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
+import { isActiveObjective } from "./store/objectives.ts";
 import type { EnqueuePendingDeliveryInput, HealthIncidentRecord, PendingDeliveryRecord, TurnRecoveryRecord } from "./store/resilience.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
-import { SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
+import { OBJECTIVE_CONTROL_DENIED, SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
@@ -68,9 +69,9 @@ const DAEMON_TICK_MS = 30_000;
  * Informational pending_deliveries medium for zero-model owner alerts. Routing is by the payload's delivery
  * `kind` (OWNER_DELIVERY_KINDS), never by this name: a real plugin medium called `owner-dm` keeps its own replies.
  */
-export const OWNER_DM_DELIVERY = "owner-dm";
+const OWNER_DM_DELIVERY = "owner-dm";
 /** Delivery kinds resolved to the verified owner DM at send time (`owner_notice`: rows queued by v0.0.22). */
-export const OWNER_DELIVERY_KINDS: ReadonlySet<string> = new Set(["health_alert", "owner_notice"]);
+const OWNER_DELIVERY_KINDS: ReadonlySet<string> = new Set(["health_alert", "owner_notice"]);
 /** The `ooda-mcp` health capability (structural; the core never imports plugin code). */
 const MCP_HEALTH_CAPABILITY = "mcp.health";
 type McpNamespaceStatus = "pending" | "healthy" | "unreachable" | "registration_error";
@@ -259,7 +260,7 @@ export class OodaDaemon {
     this.subagents.assertObjectiveControl = (ctx, objective) => {
       const caller = objectiveCallerFromContext(objectiveDeps, ctx);
       if (!canControlObjective(caller, objective)) {
-        throw new Error("Objective not found or not accessible for control");
+        throw new Error(OBJECTIVE_CONTROL_DENIED);
       }
     };
     this.subagents.resolveStewardOrigin = (ctx, objectiveId): StewardOrigin | undefined => {
@@ -269,7 +270,7 @@ export class OodaDaemon {
         throw new Error("A steward turn may only spawn an orchestrator for an assigned objectiveId");
       }
       const objective = this.db.getObjective(objectiveId);
-      if (!objective || objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) {
+      if (!objective || !isActiveObjective(objective)) {
         throw new Error(`Objective ${objectiveId} is not active`);
       }
       // Someone else moved the objective on since this steward check claimed it: act on fresh state next sweep.
@@ -693,8 +694,8 @@ export class OodaDaemon {
     const rpc: RpcRegistrations = { base: new Map() };
     this.pluginRpcs.set(plugin.id, rpc);
     const host: OodaHostContext = {
-      sdkApiVersion: SDK_API_VERSION,
-      sdkMinorVersion: SDK_MINOR_VERSION,
+      sdkApiVersion: OODA_PLUGIN_API_VERSION,
+      sdkMinorVersion: OODA_PLUGIN_API_MINOR,
       agentId: cfg.agent.id, agentName: cfg.agent.name, timezone: cfg.agent.timezone,
       agent: cfg.agent.id, configPath: resolveConfigPath(this.configPath),
       workspace: cfg.agent.workspace, stateDir: cfg.agent.stateDir,
@@ -1191,15 +1192,19 @@ export class OodaDaemon {
     try { next = this.engine.nextTurnRecoveryAt(); }
     catch (err) { console.warn("[turn recovery] could not schedule:", errorMessage(err)); return; }
     if (next === null) return;
-    next = Math.max(next, notBefore);
-    if (this.recoveryTimer && this.recoveryTimer.at <= next) return;
-    this.recoveryTimer?.cancel();
-    const at = next;
+    this.armAt("recoveryTimer", Math.max(next, notBefore), () => this.runDueTurnRecoveries());
+  }
+
+  /** Arm a worker timer for `at` unless it already fires no later; a fired timer clears its own slot. */
+  private armAt(slot: "recoveryTimer" | "deliveryTimer", at: number, fire: () => void): void {
+    const armed = this[slot];
+    if (armed && armed.at <= at) return;
+    armed?.cancel();
     const cancel = startTimer(Math.max(0, at - Date.now()), () => {
-      if (this.recoveryTimer?.at === at) this.recoveryTimer = undefined;
-      this.runDueTurnRecoveries();
+      if (this[slot]?.at === at) this[slot] = undefined;
+      fire();
     });
-    this.recoveryTimer = { at, cancel };
+    this[slot] = { at, cancel };
   }
 
   /** Replay every due durable retry; a recovered answer goes to the delivery outbox, an exhausted one gets a notice. */
@@ -1263,14 +1268,7 @@ export class OodaDaemon {
       if (next === null || at < next) next = at;
     }
     if (next === null) return;
-    if (this.deliveryTimer && this.deliveryTimer.at <= next) return;
-    this.deliveryTimer?.cancel();
-    const at = next;
-    const cancel = startTimer(Math.max(0, at - Date.now()), () => {
-      if (this.deliveryTimer?.at === at) this.deliveryTimer = undefined;
-      void this.processDueDeliveries();
-    });
-    this.deliveryTimer = { at, cancel };
+    this.armAt("deliveryTimer", next, () => void this.processDueDeliveries());
   }
 
   /** Claim and send every due pending delivery. Never runs a model. */

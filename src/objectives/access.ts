@@ -3,14 +3,14 @@ import { classifyPrincipal, isAdminPrincipal, matchesPrincipalList } from "../co
 import { HEARTBEAT_CRON_ID } from "../cron/read.ts";
 import { rawPrincipal, verifiedHandle, type IdentitySnapshot } from "../identities.ts";
 import type { StateDb } from "../store/db.ts";
-import { HARNESS_AUTHOR } from "../store/objectives.ts";
+import { HARNESS_AUTHOR, isActiveObjective } from "../store/objectives.ts";
 import {
-  authoritySnapshot, childCeiling, dominatesToolAuthority, intersectTools, rawAuthority, readAuthoritySnapshot, unionTools,
-  type ControlAuthoritySnapshot,
+  authoritySnapshot, childCeiling, dominatesToolAuthority, intersectTools, rawAuthority, readAuthoritySnapshot, resolveRunCaller,
+  unionTools, type ControlAuthoritySnapshot,
 } from "../subagents/tool-authority.ts";
 import type { ToolAuthority, ToolPolicyResolver } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
-import type { ChildRunTelemetry, ObjectiveAuthorityCeiling, ObjectiveNoteRecord, ObjectiveRecord, OodaConfig } from "../types.ts";
+import type { ObjectiveAuthorityCeiling, ObjectiveNoteRecord, ObjectiveRecord, OodaConfig } from "../types.ts";
 
 // One host-side gate for every objective surface: wake injection, the objectives tool, Steward turns,
 // and operator RPC. A conversation link records relevance only; it never grants read or control.
@@ -20,6 +20,9 @@ export type Live<T> = T | (() => T);
 export function live<T>(value: Live<T>): T {
   return typeof value === "function" ? (value as () => T)() : value;
 }
+
+/** Session-key prefix of Steward briefing sessions (owner/operator-only). */
+export const STEWARD_SESSION_PREFIX = "objective-steward:";
 
 export type ControlAuthority = Pick<RunToolGrant, "allowed" | "guarded" | "isOwner">;
 export type ObjectiveAccessDb = Pick<StateDb, "getSessionById" | "getConversation" | "getChildRunBySession" | "getChildRun">;
@@ -96,7 +99,7 @@ export function resolveLivePrincipalIdentity(
   return { principal, denied, ...(personId && { personId }), ...(handle && { verifiedHandle: handle }), keys };
 }
 
-function isLocalOperator(caller: Pick<ObjectiveCaller, "principal" | "lane" | "authority" | "operator">): boolean {
+export function isLocalOperator(caller: Pick<ObjectiveCaller, "principal" | "lane" | "authority" | "operator">): boolean {
   return caller.operator === true || (caller.lane === "cli" && caller.principal.medium === "cli" && caller.authority.isOwner);
 }
 
@@ -107,7 +110,7 @@ function identityKeys(caller: ObjectiveCaller): string[] {
 }
 
 function originKeys(cfg: OodaConfig, identities: IdentitySnapshot, objective: ObjectiveRecord): string[] {
-  const origin = objective.originPrincipal ?? ({} as Principal);
+  const origin = objective.originPrincipal;
   if (origin.medium === "cli") return ["local:cli"];
   return resolveLivePrincipalIdentity(cfg, identities, origin).keys;
 }
@@ -150,7 +153,7 @@ export function resolveLiveObjectiveAuthority(
 ): LiveObjectiveAuthority | null {
   const ceiling = objective.authorityCeiling;
   if (!ceiling || typeof ceiling !== "object") return null;
-  const frozen = childCeiling(ceiling as ChildRunTelemetry);
+  const frozen = childCeiling(ceiling);
   const { toolAuthority } = frozen;
   if (!toolAuthority?.principal || typeof toolAuthority.principal.medium !== "string" || !toolAuthority.lane) return null;
   if (frozen.capToolNames !== undefined && !Array.isArray(frozen.capToolNames)) return null;
@@ -158,7 +161,7 @@ export function resolveLiveObjectiveAuthority(
   for (const authority of [toolAuthority, ...toolConstraints]) {
     if (resolveLivePrincipalIdentity(cfg, identities, authority.principal).denied) return null;
   }
-  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal ?? ({} as Principal)).denied) return null;
+  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal).denied) return null;
   let current: RunToolGrant;
   try { current = policyResolver.resolveAuthority(toolAuthority, toolConstraints); }
   catch { return null; }
@@ -209,15 +212,12 @@ type CallerContext = Pick<ToolCallContext, "runId" | "sessionId" | "sessionKey" 
 /** Mirrors SubagentManager.callerScope: the active run's grant, else the persisted child ceiling re-resolved live. */
 export function resolveCallerAuthority(deps: ObjectiveRuntimeDeps, ctx: CallerContext, allowedToolNames?: readonly string[]) {
   const policy = live(deps.policyResolver);
-  const inherited = childCeiling(deps.db.getChildRunBySession(ctx.sessionId)?.telemetry);
-  const active = deps.runAuthority?.getRunToolAuthority(ctx.runId);
-  const authority = active ?? inherited.toolAuthority ?? { principal: ctx.principal, lane: ctx.lane };
-  const constraints = active ? deps.runAuthority?.getRunToolConstraints(ctx.runId) ?? [] : inherited.toolConstraints ?? [];
+  const { live: current, inherited, authority, constraints, legacyCap } =
+    resolveRunCaller(deps.runAuthority, ctx, deps.db.getChildRunBySession(ctx.sessionId)?.telemetry);
   let grant: RunToolGrant;
-  try { grant = deps.runAuthority?.getRunToolPolicy(ctx.runId) ?? policy.resolveAuthority(authority, constraints); }
+  try { grant = current ?? policy.resolveAuthority(authority, constraints); }
   catch { grant = { allowed: new Set(), guarded: new Set(), isOwner: false }; }
   let allowed = intersectTools(grant.allowed, inherited.capToolNames);
-  const legacyCap = deps.runAuthority?.getRunLegacyToolCap?.(ctx.runId);
   if (legacyCap) allowed = intersectTools(allowed, legacyCap);
   if (allowedToolNames) allowed = intersectTools(allowed, allowedToolNames);
   const allowedSet = new Set(allowed);
@@ -404,9 +404,9 @@ function policyAllowsObjectives(caller: ObjectiveCaller): boolean {
 export function canDiscloseObjectiveToBackgroundWake(
   caller: ObjectiveCaller, objective: ObjectiveRecord, audience: BackgroundWakeAudience,
 ): boolean {
-  if (objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) return false;
+  if (!isActiveObjective(objective)) return false;
   const { cfg, identities } = caller;
-  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal ?? ({} as Principal)).denied) return false;
+  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal).denied) return false;
   if (audience.creator && resolveLivePrincipalIdentity(cfg, identities, audience.creator).denied) return false;
   const ownJob = objective.source === "cron" && objective.cronJobId === audience.jobId
     && objective.cronJobInstanceId === audience.jobInstanceId;

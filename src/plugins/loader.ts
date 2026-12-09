@@ -2,33 +2,28 @@ import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, extname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { assertCompatibleSdkVersion, OODA_PLUGIN_API_MINOR } from "@unblocklabs/ooda-sdk";
+import { assertCompatibleSdkVersion, isRecord, nonnegativeInteger, OODA_PLUGIN_API_MINOR } from "@unblocklabs/ooda-sdk";
 import type { OodaPluginApi, OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
 import { isPathInside } from "../core/paths.ts";
 import type { PluginConfig } from "../types.ts";
-
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
 
 function json(file: string): unknown {
   return JSON.parse(readFileSync(file, "utf8"));
 }
 
 function checkManifest(value: unknown, id: string): asserts value is OodaPluginManifest {
-  if (!record(value) || typeof value.id !== "string" || typeof value.name !== "string" ||
+  if (!isRecord(value) || typeof value.id !== "string" || typeof value.name !== "string" ||
       typeof value.version !== "string" || typeof value.sdkApiVersion !== "number" ||
       typeof value.entry !== "string" || !value.entry) throw new Error(`Invalid OODA plugin manifest: ${id}`);
   if (value.id !== id) throw new Error(`Plugin id mismatch: expected ${id}, got ${value.id}`);
   assertCompatibleSdkVersion({ id: value.id, version: value.version, sdkApiVersion: value.sdkApiVersion });
   const { minSdkMinor, skills } = value;
   if (minSdkMinor !== undefined) {
-    if (typeof minSdkMinor !== "number" || !Number.isSafeInteger(minSdkMinor) || minSdkMinor < 0) {
-      throw new Error(`Invalid minSdkMinor for plugin "${id}": expected a non-negative integer`);
-    }
-    if (minSdkMinor > OODA_PLUGIN_API_MINOR) throw new Error(
-      `Plugin "${id}" requires OODA SDK minor ${minSdkMinor}, but this host provides minor ${OODA_PLUGIN_API_MINOR}. ` +
+    const minor = nonnegativeInteger(minSdkMinor, undefined);
+    if (minor === undefined) throw new Error(`Invalid minSdkMinor for plugin "${id}": expected a non-negative integer`);
+    if (minor > OODA_PLUGIN_API_MINOR) throw new Error(
+      `Plugin "${id}" requires OODA SDK minor ${minor}, but this host provides minor ${OODA_PLUGIN_API_MINOR}. ` +
       "Upgrade ooda-core or pin a compatible plugin release.",
     );
   }
@@ -60,8 +55,8 @@ function declaresPlugin(dir: string, specifier: string): boolean {
   const file = join(dir, "package.json");
   if (!existsSync(file)) return false;
   const pkg = json(file);
-  return record(pkg) && [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
-    .some((deps) => record(deps) && Object.hasOwn(deps, specifier));
+  return isRecord(pkg) && [pkg.dependencies, pkg.optionalDependencies, pkg.peerDependencies]
+    .some((deps) => isRecord(deps) && Object.hasOwn(deps, specifier));
 }
 
 function* ancestorDirs(dir: string) {
@@ -120,7 +115,7 @@ export function readPluginManifest(dir: string, expectedId?: string): OodaPlugin
   const manifestPath = join(dir, "ooda.plugin.json");
   if (!existsSync(manifestPath)) throw new Error(`Missing ooda.plugin.json: ${dir}`);
   const manifest = json(manifestPath);
-  const id = expectedId ?? (record(manifest) && typeof manifest.id === "string" ? manifest.id : dir);
+  const id = expectedId ?? (isRecord(manifest) && typeof manifest.id === "string" ? manifest.id : dir);
   checkManifest(manifest, id);
   return manifest;
 }
@@ -141,8 +136,8 @@ async function resolvePlugin(config: PluginConfig, baseDir: string) {
   }
   if (![".js", ".mjs", ".cjs"].includes(extname(entry))) throw new Error(`Plugin entry must be compiled JavaScript: ${entry}`);
   const module: unknown = await import(pathToFileURL(entry).href);
-  const definition = record(module) ? module.default : undefined;
-  if (!record(definition) || typeof definition.register !== "function") throw new Error(`Missing plugin registration: ${config.id}`);
+  const definition = isRecord(module) ? module.default : undefined;
+  if (!isRecord(definition) || typeof definition.register !== "function") throw new Error(`Missing plugin registration: ${config.id}`);
   if (definition.manifest !== undefined) {
     checkManifest(definition.manifest, config.id);
     if (manifest.version !== definition.manifest.version) {

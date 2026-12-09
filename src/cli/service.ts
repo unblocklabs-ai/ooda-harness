@@ -72,6 +72,8 @@ const xmlEntities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&
 const xml = (value: string) => value.replace(/[&<>"']/g, (char) => xmlEntities[char]);
 const unxml = (value: string) => value.replace(/&(amp|lt|gt|quot|apos);/g,
   (entity) => Object.keys(xmlEntities).find((key) => xmlEntities[key] === entity) ?? entity);
+/** OODA requires Node.js >=22.19.0; prerelease or build suffixes on the patch don't matter. */
+export const nodeVersionOk = (major: number, minor: number) => major > 22 || (major === 22 && minor >= 19);
 const daemonArgs = (spec: ServiceSpec) => [spec.nodePath, spec.entryPath, "--config", spec.configPath];
 const launchdTimeout = (spec: ServiceSpec) => spec.shutdownTimeoutMs === 0 ? 0
   : Math.ceil((spec.shutdownTimeoutMs + 5_000) / 1_000);
@@ -139,6 +141,17 @@ function systemdCommand(content: string) {
   if (path.posix.isAbsolute(argv[0]) && argv[2] === "--config") return { argv, flags };
 }
 
+/** Lenient first-argv read for doctor, which also reports on hand-edited or foreign units. */
+export function unitNodePath(content: string, mac: boolean): string | undefined {
+  if (mac) {
+    const arg = content.match(/<key>\s*ProgramArguments\s*<\/key>\s*<array>\s*<string>([^<]+)/)?.[1];
+    return arg === undefined ? undefined : unxml(arg);
+  }
+  return content.match(/^\s*ExecStart\s*=\s*[:@+-]*(?:"((?:\\.|[^"])*)"|([^"\s]+))/m)?.slice(1).find(Boolean)
+    ?.replace(/^[:@+-]+/, "")
+    .replace(/\\x([\da-f]{2})|\\(["\\])|%%/gi, (_, hex, escaped) => hex ? String.fromCharCode(parseInt(hex, 16)) : escaped ?? "%");
+}
+
 export function renderSystemdUnit(spec: ServiceSpec): string {
   const args = daemonArgs(spec);
   // The ":" executable prefix disables systemd's environment expansion of argv.
@@ -197,7 +210,6 @@ interface ServiceOptions {
   platform?: NodeJS.Platform;
   exec?: ExecFn;
   env?: NodeJS.ProcessEnv;
-  homeDir?: string;
 }
 type ExecResult = Awaited<ReturnType<ExecFn>>;
 
@@ -209,6 +221,8 @@ function checked(result: ExecResult, operation: string): ExecResult {
   return result;
 }
 
+const samePath = (actual: string, expected: string) => path.isAbsolute(actual) && realpath(actual) === realpath(expected);
+
 function positivePid(raw: string | undefined): number | null {
   if (!raw || !/^\d+$/.test(raw)) return null;
   const pid = Number(raw);
@@ -216,8 +230,9 @@ function positivePid(raw: string | undefined): number | null {
 }
 
 export function createServiceManager({
-  spec, platform = process.platform, exec = defaultExec, env = process.env, homeDir = spec.homeDir,
+  spec, platform = process.platform, exec = defaultExec, env = process.env,
 }: ServiceOptions): ServiceManager {
+  const { homeDir } = spec;
   const mac = platform === "darwin";
   if (!mac && platform !== "linux") {
     throw new CliError("UNSUPPORTED_PLATFORM", `No OODA service manager for ${platform}`, EXIT.USAGE);
@@ -240,6 +255,8 @@ export function createServiceManager({
   const render = () => mac ? renderLaunchdPlist(spec) : renderSystemdUnit(spec);
   const launchctl = (...args: string[]) => exec("launchctl", args, { env });
   const systemctl = (...args: string[]) => exec("systemctl", ["--user", ...args], { env });
+  const launchctlOk = async (...args: string[]) => checked(await launchctl(...args), `launchctl ${args[0]}`);
+  const systemctlOk = async (...args: string[]) => checked(await systemctl(...args), `systemctl --user ${args[0]}`);
 
   function unitStat(): fs.Stats | undefined {
     try { return fs.lstatSync(unitPath); }
@@ -254,7 +271,6 @@ export function createServiceManager({
   }
 
   function unitOwner(content: string): "owned" | "other-config" | "foreign" {
-    const samePath = (actual: string, expected: string) => path.isAbsolute(actual) && realpath(actual) === realpath(expected);
     const owner = (argv: string[]) => !samePath(argv[1], spec.entryPath) ? "foreign"
       : samePath(argv[3], spec.configPath) ? "owned" : "other-config";
     if (!mac) {
@@ -290,7 +306,6 @@ export function createServiceManager({
     if (!loaded) return true;
     const expected = expectedUnit ? plistArgs(expectedUnit) : undefined;
     if (!expected) return false;
-    const samePath = (actual: string, want: string) => path.isAbsolute(actual) && realpath(actual) === realpath(want);
     const loadedPath = stdout.match(/^\s*path = (.+?)\s*$/m)?.[1];
     if (loadedPath !== undefined && !samePath(loadedPath, unitPath)) return false;
     const program = stdout.match(/^\s*program = (.+?)\s*$/m)?.[1];
@@ -376,6 +391,12 @@ export function createServiceManager({
     };
   }
 
+  async function requireLaunchdOwned(unit: string) {
+    const current = await launchdStatus(undefined, unit);
+    if (current.loaded && !current.effectiveOwned) throw ownershipError("foreign");
+    return current;
+  }
+
   function requireEffective(status: Awaited<ReturnType<typeof systemdStatus>>) {
     if (!status.effectiveOwned) throw new CliError("SERVICE_OWNERSHIP_CONFLICT",
       `Effective systemd unit ${unitName} does not belong to ${spec.configPath}; check FragmentPath, ExecStart and DropInPaths`, EXIT.BUSY);
@@ -384,7 +405,7 @@ export function createServiceManager({
   async function verifyNode() {
     const result = await exec(spec.nodePath, ["-v"], { env, timeout: 5_000 }).catch(() => undefined);
     const version = result?.stdout.trim().match(/^v(\d+)\.(\d+)\.(\d+)(?:\+[-.\w]+)?$/);
-    if (result?.code !== 0 || !version || Number(version[1]) < 22 || (Number(version[1]) === 22 && Number(version[2]) < 19)) {
+    if (result?.code !== 0 || !version || !nodeVersionOk(Number(version[1]), Number(version[2]))) {
       throw new CliError("INVALID_NODE", `Expected a working Node.js >=22.19.0 at ${spec.nodePath}`, EXIT.ATTENTION);
     }
   }
@@ -539,7 +560,7 @@ export function createServiceManager({
       if (!changed && !launcher && before?.loaded && before.running && before.pid !== null && before.effectiveOwned) {
         const live = start ? await verifyStarted?.(null, true) : undefined;
         if (!start || !verifyStarted || live?.restartRequired?.length === 0) {
-          if (!mac && enablement !== "enabled") checked(await systemctl("enable", unitName), "systemctl --user enable");
+          if (!mac && enablement !== "enabled") await systemctlOk("enable", unitName);
           return { installed: true, unitPath, started: start, ...(mac ? {} : { lingerWarning: await lingerWarning() }) };
         }
       }
@@ -571,7 +592,7 @@ export function createServiceManager({
         launcherPublicationAttempted = !!launcher;
         launcher?.publish();
         if (mac) {
-          checked(await launchctl("enable", target), "launchctl enable");
+          await launchctlOk("enable", target);
           if (start) {
             launchAttempted = true;
             await bootstrap();
@@ -581,13 +602,12 @@ export function createServiceManager({
         }
         const restartActive = start && before?.running;
         systemdChanged = true;
-        checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
+        await systemctlOk("daemon-reload");
         requireEffective(await systemdStatus());
-        checked(await systemctl("enable", unitName), "systemctl --user enable");
+        await systemctlOk("enable", unitName);
         if (start) {
           launchAttempted = true;
-          const verb = restartActive ? "restart" : "start";
-          checked(await systemctl(verb, unitName), `systemctl --user ${verb}`);
+          await systemctlOk(restartActive ? "restart" : "start", unitName);
           await verifyStarted?.(before?.pid ?? null);
         }
       } catch (err) {
@@ -601,7 +621,7 @@ export function createServiceManager({
           let disableError: unknown;
           if (freshSystemdUnit) {
             // systemd needs the new file to remove the enablement links it created.
-            try { checked(await systemctl("disable", unitName), "systemctl --user disable"); }
+            try { await systemctlOk("disable", unitName); }
             catch (err) { disableError = err; }
           }
           if (wroteUnit) {
@@ -624,19 +644,18 @@ export function createServiceManager({
           }
           if (!mac && (systemdChanged || wroteUnit)) {
             if (!freshSystemdUnit) {
-              const verb = enablement === "enabled" ? "enable" : "disable";
-              checked(await systemctl(verb, unitName), `systemctl --user ${verb}`);
+              await systemctlOk(enablement === "enabled" ? "enable" : "disable", unitName);
               if (enablement === "enabled-runtime") {
                 checked(await systemctl("enable", "--runtime", unitName), "systemctl --user enable --runtime");
               }
             }
-            if (!candidateStopError) checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
+            if (!candidateStopError) await systemctlOk("daemon-reload");
             if (disableError) throw disableError;
           }
           if (candidateStopError) throw candidateStopError;
           if (!mac && before?.running && (launchAttempted || oldJobStopPid !== undefined)) {
             if (!launchAttempted && !oldJobStopped) throw new CliError("SERVICE_STOP_UNVERIFIED", `Could not verify ${unitName} stopped`);
-            checked(await systemctl("start", unitName), "systemctl --user start");
+            await systemctlOk("start", unitName);
             const restored = await systemdProperties();
             if (restored.get("ActiveState") !== "active" || positivePid(restored.get("MainPID")) === null) {
               throw new CliError("SERVICE_START_UNVERIFIED", `Could not verify ${unitName} resumed running`);
@@ -658,21 +677,20 @@ export function createServiceManager({
       if (mac) await stopOwnedJob(undefined, unit);
       else {
         requireEffective(await systemdStatus());
-        checked(await systemctl("disable", "--now", unitName), "systemctl --user disable");
+        await systemctlOk("disable", "--now", unitName);
       }
       fs.unlinkSync(unitPath);
-      if (!mac) checked(await systemctl("daemon-reload"), "systemctl --user daemon-reload");
+      if (!mac) await systemctlOk("daemon-reload");
       return { uninstalled: true, unitPath };
     },
     async start() {
       const unit = requireOwned();
       if (!mac) {
         requireEffective(await systemdStatus());
-        checked(await systemctl("start", unitName), "systemctl --user start");
+        await systemctlOk("start", unitName);
       } else {
-        const current = await launchdStatus(undefined, unit);
-        if (current.loaded && !current.effectiveOwned) throw ownershipError("foreign");
-        if (current.loaded) checked(await launchctl("kickstart", target), "launchctl kickstart");
+        const current = await requireLaunchdOwned(unit);
+        if (current.loaded) await launchctlOk("kickstart", target);
         else await bootstrap();
       }
     },
@@ -680,12 +698,11 @@ export function createServiceManager({
     async reloadSignal() {
       const unit = requireOwned();
       if (mac) {
-        const current = await launchdStatus(undefined, unit);
-        if (current.loaded && !current.effectiveOwned) throw ownershipError("foreign");
-        checked(await launchctl("kill", "SIGHUP", target), "launchctl kill");
+        await requireLaunchdOwned(unit);
+        await launchctlOk("kill", "SIGHUP", target);
       } else {
         requireEffective(await systemdStatus());
-        checked(await systemctl("reload", unitName), "systemctl --user reload");
+        await systemctlOk("reload", unitName);
       }
     },
   };

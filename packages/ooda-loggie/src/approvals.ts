@@ -248,8 +248,7 @@ export class Approvals {
             (error instanceof LoggieRequestError || (error instanceof LoggieHttpError && error.retryable))) continue;
         throw error;
       }
-      if (approval.status !== "PENDING" || approval.id !== id || approval.digest !== digest
-        || !Number.isFinite(approval.expiresAt) || approval.expiresAt <= Date.now()) return approval;
+      if (approval.status !== "PENDING" || approval.id !== id || checkApprovalMetadata(approval, digest, Date.now())) return approval;
     }
   }
 }

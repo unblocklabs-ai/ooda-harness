@@ -3,7 +3,7 @@ import type { HarnessEventBus } from "../core/events.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { captureAuthorityCeiling, live, resolveLivePrincipalIdentity, type Live, type ObjectiveRuntimeDeps } from "../objectives/access.ts";
 import type { StateDb } from "../store/db.ts";
-import { HARNESS_AUTHOR } from "../store/objectives.ts";
+import { HARNESS_AUTHOR, originFromConversation } from "../store/objectives.ts";
 import type { HealthIncidentRecord } from "../store/resilience.ts";
 import type { CronJobRecord, CronRunRecord, ObjectiveRecord, OodaConfig } from "../types.ts";
 import { childTerminalSignal, cronRunSignal, healthIncidentSignal, messageReceivedSignal, SignalBus } from "./bus.ts";
@@ -128,9 +128,7 @@ export class ObserveRuntime {
     if (!conversation || !grant.allowed.size) return null;
     const now = Date.now();
     return db.createObjective({
-      source: "manual", title, objective: goal, status: "open", originConversationId: conversation.conversationId,
-      originMedium: conversation.medium, originAccountId: conversation.accountId, originChannelId: conversation.nativeChannelId,
-      originThreadId: conversation.threadId, originChatType: conversation.chatType, originPrincipal: GATE_PRINCIPAL,
+      source: "manual", title, objective: goal, status: "open", ...originFromConversation(conversation), originPrincipal: GATE_PRINCIPAL,
       authorityCeiling: captureAuthorityCeiling(toolAuthority, [], grant), nextCheckAt: now, author: HARNESS_AUTHOR, now,
     });
   }

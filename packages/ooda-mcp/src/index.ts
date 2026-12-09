@@ -176,9 +176,18 @@ function detectBoundedResponseKind(raw: string): "error" | "result" | "unknown" 
   }) ?? "unknown";
 }
 
+/** Log prefix for a server namespace. */
+function tag(namespace: string): string {
+  return `[mcp:${namespace || "unnamed"}]`;
+}
+
+function isDisabled(server: unknown): boolean {
+  return isRecord(server) && server.enabled === false;
+}
+
 function formatClientError(namespace: string, error: unknown): { message: string; meta?: Record<string, unknown> } {
   const server = namespace || "unnamed";
-  const prefix = `[mcp:${server}]`;
+  const prefix = tag(namespace);
   const errorClass = error instanceof Error ? (error.name || error.constructor.name || "Error") : typeof error;
   const rawMessage = errorMessage(error);
   const baseMeta = { server, errorClass };
@@ -640,7 +649,7 @@ class McpManager {
   }
 
   namespaceStatuses(): ReturnType<McpHealth["namespaceStatuses"]> {
-    return Object.entries(this.servers).filter(([, server]) => !isRecord(server) || server.enabled !== false)
+    return Object.entries(this.servers).filter(([, server]) => !isDisabled(server))
       .map(([namespace]) => {
         const error = this.registrationErrors.get(namespace) ?? this.degraded.get(namespace);
         return { namespace, toolPrefix: toolPrefix(namespace), error, status: this.registrationErrors.has(namespace) ? "registration_error"
@@ -678,13 +687,13 @@ class McpManager {
       if (!this.published.has(namespace)) this.registrationErrors.delete(namespace);
     }
     for (const namespace of this.degraded.keys()) {
-      if (!Object.hasOwn(servers, namespace) || (isRecord(servers[namespace]) && servers[namespace].enabled === false)) {
+      if (!Object.hasOwn(servers, namespace) || isDisabled(servers[namespace])) {
         this.degraded.delete(namespace);
       }
     }
     if (this.service.kind !== "running") return;
     for (const [namespace, server] of Object.entries(servers)) {
-      if (isRecord(server) && server.enabled === false) continue;
+      if (isDisabled(server)) continue;
       if (this.degraded.has(namespace)) void this.rediscover(namespace);
       else if (!this.published.has(namespace)) void this.rediscover(namespace, 0);
     }
@@ -763,7 +772,7 @@ class McpManager {
 
   private warn(namespace: string, error: unknown): void {
     if (!this.shutdown.signal.aborted) {
-      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] ${errorMessage(error)}`);
+      this.api.host.logger.warn(`${tag(namespace)} ${errorMessage(error)}`);
     }
   }
 
@@ -819,7 +828,7 @@ class McpManager {
         }
       }
     }).catch((error: unknown) => {
-      this.api.host.logger.warn(`[mcp:${namespace || "unnamed"}] shutdown failed`, { error: String(error) });
+      this.api.host.logger.warn(`${tag(namespace)} shutdown failed`, { error: String(error) });
     });
     this.closing.add(closing);
     const forget = () => this.closing.delete(closing);

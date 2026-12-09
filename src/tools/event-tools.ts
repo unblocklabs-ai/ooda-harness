@@ -1,7 +1,8 @@
-import type { JsonSchemaObject, OodaTool, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, OodaTool } from "@unblocklabs/ooda-sdk";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { errorMessage } from "../core/errors.ts";
 import { mapEvent, openReadOnly } from "../store/records.ts";
+import { jsonResult } from "./params.ts";
 
 const publicTables = new Set(["conversations", "sessions", "events", "events_fts"]);
 const EVENTS_QUERY_SCHEMA = [
@@ -52,10 +53,6 @@ function validateQuery(db: DatabaseSync, sql: string): { sql: string; literals: 
   return { sql: rewritten, literals };
 }
 
-function success(value: Record<string, unknown>): ToolExecutionResult {
-  return { content: [{ type: "text", text: JSON.stringify(value) }], details: value };
-}
-
 function stringParam(params: Record<string, unknown>, name: string): string {
   const value = params[name];
   if (typeof value !== "string" || !value.trim()) throw new Error(name + " must be a non-empty string");
@@ -92,13 +89,14 @@ function tool(
       if (ctx.signal?.aborted) throw ctx.signal.reason;
       const isTrusted = ctx.lane === "cli" || ctx.principal.trustTier === "trusted_operator";
       const isExternalUntrusted = ctx.principal.trustTier === "external_untrusted";
-      try { return success(execute(params, isTrusted, isExternalUntrusted)); }
-      catch (error) {
-        return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
-      }
+      try { return jsonResult(execute(params, isTrusted, isExternalUntrusted)); }
+      catch (error) { return { isError: true, content: [{ type: "text", text: errorMessage(error) }] }; }
     },
   };
 }
+
+/** Hides internal objective-steward sessions from callers that are not trusted operators. */
+const stewardFilter = (isTrusted: boolean) => isTrusted ? "" : "AND s.session_key NOT LIKE 'objective-steward:%'";
 
 function queryRows(statement: StatementSync, limit: number, literals: string[]) {
   const rows = [];
@@ -116,12 +114,11 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
       { medium: string, chatType: string, limit }, [], (params, isTrusted) => {
         const medium = optionalString(params, "medium") ?? null;
         const chatType = optionalString(params, "chatType") ?? null;
-        const stewardFilter = isTrusted ? "" : "AND s.session_key NOT LIKE 'objective-steward:%'";
         const rows = db.prepare(`SELECT s.session_id AS sessionId, s.session_key AS sessionKey, s.title, s.lane,
           c.medium, c.chat_type AS chatType, COUNT(e.event_id) AS eventCount,
           MIN(e.occurred_at) AS firstOccurredAt, MAX(e.occurred_at) AS lastOccurredAt
           FROM sessions s JOIN conversations c USING (conversation_id) LEFT JOIN events e USING (session_id)
-          WHERE (? IS NULL OR c.medium = ?) AND (? IS NULL OR c.chat_type = ?) ${stewardFilter}
+          WHERE (? IS NULL OR c.medium = ?) AND (? IS NULL OR c.chat_type = ?) ${stewardFilter(isTrusted)}
           GROUP BY s.session_id ORDER BY s.updated_at DESC, s.session_id LIMIT ?`)
           .all(medium, medium, chatType, chatType, intParam(params, "limit", 0, 50) || -1).map((row) => ({ ...row }));
         return { sessions: rows };
@@ -131,11 +128,10 @@ export function createEventTools(dbPath: string): { tools: OodaTool[]; close: ()
         const query = stringParam(params, "query");
         const sessionId = optionalString(params, "sessionId") ?? null;
         const maxRows = intParam(params, "limit", 0, 30) || -1;
-        const stewardFilter = isTrusted ? "" : "AND s.session_key NOT LIKE 'objective-steward:%'";
         const search = db.prepare(`SELECT e.session_id, e.seq, e.occurred_at, e.sender_name,
           snippet(events_fts, 0, '[', ']', ' … ', 24) AS snippet, bm25(events_fts) AS rank
           FROM events_fts JOIN events e USING (event_id) JOIN sessions s USING (session_id)
-          WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?) ${stewardFilter}
+          WHERE events_fts MATCH ? AND (? IS NULL OR e.session_id = ?) ${stewardFilter(isTrusted)}
           ORDER BY rank, e.observed_at DESC LIMIT ?`);
         let rows;
         try {

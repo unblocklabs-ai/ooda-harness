@@ -9,6 +9,7 @@ import { sleep, startDeadline } from "./deadline.ts";
 import type { FrontmostInfo } from "./desktop.ts";
 import { PeekabooError, vncDisabledError } from "./errors.ts";
 import { isLogicalBounds, type LogicalBounds } from "./geometry.ts";
+import { bool, num, str } from "./values.ts";
 import { VncClient, type VncDisplayInfo, type VncProcessedImage } from "./vnc.ts";
 
 export { PeekabooError, type LogicalBounds };
@@ -157,18 +158,6 @@ export function effectiveCaptureMode(opts: CaptureOptions, config: MacosConfig):
     : opts.mode ?? (opts.windowId !== undefined || opts.app || opts.pid !== undefined ? "window" : config.defaultCaptureMode);
 }
 
-export function str(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
-export function num(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-export function bool(value: unknown): boolean | undefined {
-  return typeof value === "boolean" ? value : undefined;
-}
-
 export function windowOnScreen(window: Record<string, unknown>): boolean | undefined {
   if (window.is_on_screen === false || window.isOnScreen === false || window.isMinimized === true || window.is_minimized === true) {
     return false;
@@ -180,6 +169,21 @@ export function windowOnScreen(window: Record<string, unknown>): boolean | undef
 function flagOpt(flag: string, value: string | number): string[] {
   const s = String(value);
   return s.startsWith("-") ? [`${flag}=${s}`] : [flag, s];
+}
+
+function pointArg(x: number, y: number): string {
+  return `${Math.round(x)},${Math.round(y)}`;
+}
+
+function rectArg(r: LogicalBounds): string {
+  return `${pointArg(r.x, r.y)},${Math.round(r.width)},${Math.round(r.height)}`;
+}
+
+/** Peekaboo target selector flags: window ID wins over pid, then app name. */
+function targetFlags(target: { windowId?: number; pid?: number; app?: string }): string[] {
+  if (target.windowId !== undefined) return flagOpt("--window-id", target.windowId);
+  if (target.pid !== undefined) return flagOpt("--pid", target.pid);
+  return target.app ? flagOpt("--app", target.app) : [];
 }
 
 /** Cancel a subprocess without letting it outlive the desktop lease. */
@@ -312,8 +316,7 @@ async function compositedCapture(
   config: MacosConfig,
   signal?: AbortSignal,
 ): Promise<void> {
-  const rect = `${Math.round(bounds.x)},${Math.round(bounds.y)},${Math.round(bounds.width)},${Math.round(bounds.height)}`;
-  await auxiliaryOutput("/usr/sbin/screencapture", ["-x", "-t", format, "-R", rect, filePath], config, signal);
+  await auxiliaryOutput("/usr/sbin/screencapture", ["-x", "-t", format, "-R", rectArg(bounds), filePath], config, signal);
 }
 
 async function downscaleFile(filePath: string, config: MacosConfig, signal?: AbortSignal): Promise<void> {
@@ -372,9 +375,7 @@ async function writeClipboardText(text: string, config: MacosConfig, signal?: Ab
 }
 
 function isAbortLike(err: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  if (err && typeof err === "object" && "name" in err && (err as { name?: unknown }).name === "AbortError") return true;
-  return false;
+  return signal?.aborted === true || (isRecord(err) && err.name === "AbortError");
 }
 
 function cloneFrame(frame: CaptureFrame): CaptureFrame {
@@ -593,7 +594,7 @@ export class PeekabooDriver implements MacDriver {
         await writeFile(filePath, shot.bytes, { mode: 0o600 });
         return shot;
       },
-      signal ?? new AbortController().signal,
+      signal,
       opts.output,
       ".png",
     );
@@ -610,17 +611,9 @@ export class PeekabooDriver implements MacDriver {
     this.resolvingRemote ??= this.execRaw(["permissions", "--no-remote", "--json"])
       .then((data) => {
         const rec = asRecord(data);
-        const perms = Array.isArray(rec?.permissions) ? rec.permissions : [];
-        if (!perms.length) return false;
-        const valid = perms.every((p) => {
-          const item = asRecord(p);
-          return Boolean(item && typeof item.isGranted === "boolean");
-        });
-        if (!valid) return false;
-        const requiredOk = perms.every((p) => {
-          const item = asRecord(p)!;
-          return item.isRequired !== true || item.isGranted === true;
-        });
+        const perms = (Array.isArray(rec?.permissions) ? rec.permissions : []).map(asRecord);
+        if (!perms.length || !perms.every((item) => typeof item?.isGranted === "boolean")) return false;
+        const requiredOk = perms.every((item) => item!.isRequired !== true || item!.isGranted === true);
         // Only cache a definitive permissions response (never poison on transient/aborted errors).
         this.resolvedNoRemote = requiredOk;
         return requiredOk;
@@ -766,16 +759,14 @@ export class PeekabooDriver implements MacDriver {
     const direct = this.routeVnc(opts.via);
     if (direct) return this.captureViaVnc(direct, opts, signal);
     const fallback = this.vncFallback(opts.via);
-    let captured: CapturedScreen | "vnc";
     try {
-      captured = await this.captureWithPeekaboo(opts, signal, Boolean(fallback));
+      const captured = await this.captureWithPeekaboo(opts, signal, Boolean(fallback));
+      if (captured !== "vnc") return captured;
     } catch (err) {
       if (!fallback || isAbortLike(err, signal)) throw err;
       if (isCapturePublicationError(err)) throw err;
       if (err instanceof PeekabooError && err.code === "INVALID_SCREEN") throw err;
-      captured = "vnc";
     }
-    if (captured !== "vnc") return captured;
     // Offscreen/unshareable target or failed Peekaboo capture: Screen Sharing sees the true composited display.
     return this.captureViaVnc(fallback!, opts, signal);
   }
@@ -811,7 +802,7 @@ export class PeekabooDriver implements MacDriver {
               await downscaleFile(filePath, this.config, signal);
               return target;
             },
-            signal ?? new AbortController().signal,
+            signal,
             opts.output,
             ext,
           );
@@ -855,13 +846,11 @@ export class PeekabooDriver implements MacDriver {
         args.push("--capture-engine", this.config.captureEngine);
       }
       if (mode === "region" && opts.region) {
-        args.push(...flagOpt("--region", `${Math.round(opts.region.x)},${Math.round(opts.region.y)},${Math.round(opts.region.width)},${Math.round(opts.region.height)}`));
+        args.push(...flagOpt("--region", rectArg(opts.region)));
       } else if (mode === "screen") {
         if (opts.screenIndex !== undefined) args.push(...flagOpt("--screen-index", opts.screenIndex));
       } else if (mode === "window") {
-        if (opts.windowId !== undefined) args.push(...flagOpt("--window-id", opts.windowId));
-        else if (opts.pid !== undefined) args.push(...flagOpt("--pid", opts.pid));
-        else if (opts.app) args.push(...flagOpt("--app", opts.app));
+        args.push(...targetFlags(opts));
       }
       return args;
     };
@@ -872,7 +861,7 @@ export class PeekabooDriver implements MacDriver {
         if (process.platform === "darwin") await downscaleFile(filePath, this.config, signal);
         return data;
       },
-      signal ?? new AbortController().signal,
+      signal,
       opts.output,
       ext,
     );
@@ -933,7 +922,7 @@ export class PeekabooDriver implements MacDriver {
     if (vnc) return vnc.click(opts.x, opts.y, { button: opts.button, count: opts.count, modifiers: opts.modifiers }, signal);
     const args = [
       "click",
-      ...flagOpt("--at", `${Math.round(opts.x)},${Math.round(opts.y)}`),
+      ...flagOpt("--at", pointArg(opts.x, opts.y)),
       "--global",
       "--foreground",
       "--input-strategy", "synthOnly",
@@ -951,8 +940,8 @@ export class PeekabooDriver implements MacDriver {
     if (vnc) return vnc.drag(opts.fromX, opts.fromY, opts.toX, opts.toY, { durationMs: opts.durationMs, modifiers: opts.modifiers }, signal);
     const args = [
       "drag",
-      ...flagOpt("--from", `${Math.round(opts.fromX)},${Math.round(opts.fromY)}`),
-      ...flagOpt("--to", `${Math.round(opts.toX)},${Math.round(opts.toY)}`),
+      ...flagOpt("--from", pointArg(opts.fromX, opts.fromY)),
+      ...flagOpt("--to", pointArg(opts.toX, opts.toY)),
       "--foreground",
       "--input-strategy", "synthOnly",
     ];
@@ -967,7 +956,7 @@ export class PeekabooDriver implements MacDriver {
     if (opts.x !== undefined && opts.y !== undefined) {
       await this.run([
         "move",
-        ...flagOpt("--at", `${Math.round(opts.x)},${Math.round(opts.y)}`),
+        ...flagOpt("--at", pointArg(opts.x, opts.y)),
         "--global",
         "--foreground",
       ], signal);
@@ -1084,11 +1073,9 @@ export class PeekabooDriver implements MacDriver {
   }
 
   listWindows(target: { app?: string; pid?: number }, signal?: AbortSignal): Promise<unknown> {
-    const args = ["window", "list"];
-    if (target.pid !== undefined) args.push(...flagOpt("--pid", target.pid));
-    else if (target.app) args.push(...flagOpt("--app", target.app));
-    else throw new Error("listWindows requires app or pid");
-    return this.run(args, signal);
+    const flags = targetFlags(target);
+    if (!flags.length) throw new Error("listWindows requires app or pid");
+    return this.run(["window", "list", ...flags], signal);
   }
 
   listDialog(signal?: AbortSignal): Promise<unknown> {
@@ -1115,12 +1102,8 @@ export class PeekabooDriver implements MacDriver {
   }
 
   async readUi(opts: { app?: string; pid?: number; windowId?: number }, signal?: AbortSignal): Promise<UiReadout> {
-    const args = ["see", "--no-screenshot", "--tree"];
-    if (opts.windowId !== undefined) args.push("--mode", "window", ...flagOpt("--window-id", opts.windowId));
-    else if (opts.pid !== undefined) args.push("--mode", "window", ...flagOpt("--pid", opts.pid));
-    else if (opts.app) args.push("--mode", "window", ...flagOpt("--app", opts.app));
-    else args.push("--mode", "frontmost");
-    const raw = await this.run(args, signal);
+    const target = targetFlags(opts);
+    const raw = await this.run(["see", "--no-screenshot", "--tree", "--mode", ...(target.length ? ["window", ...target] : ["frontmost"])], signal);
     return parseUiReadout(raw);
   }
 }

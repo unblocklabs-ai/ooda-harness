@@ -30,6 +30,17 @@ export function textOrNull(value: SQLOutputValue | undefined): string | null {
   return value == null ? null : String(value);
 }
 
+export function numberOrNull(value: SQLOutputValue | undefined): number | null {
+  return value == null ? null : Number(value);
+}
+
+/** Lenient JSON column read: a non-text value or malformed JSON reads as null. */
+export function parseJsonOrNull(value: SQLOutputValue | undefined): unknown {
+  if (typeof value !== "string") return null;
+  try { return JSON.parse(value); }
+  catch (error) { if (error instanceof SyntaxError) return null; throw error; }
+}
+
 export function openReadOnly(dbPath: string): DatabaseSync {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {

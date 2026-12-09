@@ -86,6 +86,7 @@ export class ActionLogs {
   #retryMs = 0;
   #limitReported = false;
   #damaged = false;
+  readonly #mine = ({ identity }: QueueEntry) => identity === this.#identity;
 
   constructor(client: LoggieClient, config: ActionLogsConfig, logger: OodaLogger, signal: AbortSignal) {
     this.#client = client;
@@ -112,7 +113,7 @@ export class ActionLogs {
     }
     if (contents !== undefined) {
       this.#entries = parseQueue(contents);
-      this.#size = this.#entries.filter(({ identity }) => identity === this.#identity).length;
+      this.#size = this.#entries.filter(this.#mine).length;
       if (contents && !contents.endsWith("\n")) await atomicWrite(file, queueJson(this.#entries));
     } else {
       await atomicWrite(file, "");
@@ -134,7 +135,6 @@ export class ActionLogs {
       const item = { identity: this.#identity, entry: entryFor(signal, credentialValue(this.#client.headers)) };
       this.#size++;
       void this.#mutate(async () => {
-        if (this.#damaged) throw new Error("Invalid Loggie action queue");
         await openRegularFile(this.#config.queueFile, constants.O_WRONLY | constants.O_APPEND, async (handle, stat) => {
           try {
             await handle.writeFile(queueJson([item]));
@@ -170,7 +170,10 @@ export class ActionLogs {
   }
 
   #mutate(work: () => Promise<void>): Promise<boolean> {
-    const result = this.#disk.then(work).then(() => true, () => {
+    const result = this.#disk.then(() => {
+      if (this.#damaged) throw new Error("Invalid Loggie action queue");
+      return work();
+    }).then(() => true, () => {
       this.#logger.warn("Loggie action queue write failed");
       return false;
     });
@@ -180,7 +183,7 @@ export class ActionLogs {
 
   #schedule(ms: number): void {
     if (!this.#active || this.#signal.aborted || this.#timer || this.#network ||
-        !this.#entries.some(({ identity }) => identity === this.#identity)) return;
+        !this.#entries.some(this.#mine)) return;
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       this.#network = this.#flush().then((delivered) => {
@@ -197,7 +200,7 @@ export class ActionLogs {
   async #flush(): Promise<boolean> {
     await this.#disk;
     if (this.#signal.aborted) return false;
-    const entries = this.#entries.filter(({ identity }) => identity === this.#identity);
+    const entries = this.#entries.filter(this.#mine);
     const batches: Promise<AuditEntry[] | undefined>[] = [];
     for (let i = 0; i < entries.length && batches.length < this.#config.concurrency; i += this.#config.batchSize) {
       const batch = entries.slice(i, i + this.#config.batchSize).map(({ entry }) => entry);
@@ -207,7 +210,6 @@ export class ActionLogs {
     const sent = new Set(results.flatMap((batch) => batch?.map((entry) => entry.idempotencyKey) ?? []));
     if (sent.size === 0) return batches.length === 0;
     const saved = await this.#mutate(async () => {
-      if (this.#damaged) throw new Error("Invalid Loggie action queue");
       const next = this.#entries.filter(({ identity, entry }) => identity !== this.#identity || !sent.has(entry.idempotencyKey));
       await atomicWrite(this.#config.queueFile, queueJson(next));
       this.#size -= this.#entries.length - next.length;

@@ -1,11 +1,11 @@
 import { Type, type Static } from "typebox";
 import { Clean } from "typebox/value";
-import { canManageAllCrons, canManageCron, canRunCommandCron } from "../config.ts";
+import { canManageAllCrons, canManageCron, canRunCommandCron, literals } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
-import { cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
+import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
 export const cronToolNames = ["cron", "automations"] as const;
@@ -22,10 +22,7 @@ export function redundantCronAliases(names: Iterable<string>): Set<string> {
 
 const text = Type.String({ minLength: 1 });
 const parameters = Type.Object({
-  action: Type.Union([
-    Type.Literal("list"), Type.Literal("get"), Type.Literal("add"), Type.Literal("update"),
-    Type.Literal("remove"), Type.Literal("run"), Type.Literal("test"), Type.Literal("runs"), Type.Literal("status"),
-  ]),
+  action: literals(["list", "get", "add", "update", "remove", "run", "test", "runs", "status"]),
   id: Type.Optional(text),
   jobId: Type.Optional(text),
   ...cronJobFields.properties,
@@ -59,6 +56,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       const fields = normalizeCronJobPatch(rawFields);
       const id = jobId ?? paramId;
       const job = id ? scheduler.getJob(id) : null;
+      const notFound = `Cron job not found: ${id ?? "missing ID"}`;
       const assignedPolicy = action === "add" && fields.policyName === undefined ? cfg.cron.policyName : fields.policyName;
       const { authority, constraints, grant, scoped, principal: resolved } = scheduler.toolCaller(ctx);
       const strict = scoped || cfg.toolAccess !== undefined || job?.toolCap !== undefined || job?.policyName !== undefined || assignedPolicy !== undefined;
@@ -91,7 +89,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       if (!canRunCommand && (fields.payloadKind === "command" || fields.triggerScript != null)) return denied(commandDenied);
       switch (action) {
         case "list": return result({ jobs: visibleJobs(includeDisabled).map(serializeCronJob) });
-        case "get": return job ? result({ job: serializeCronJob(job) }) : denied(`Cron job not found: ${id ?? "missing ID"}`);
+        case "get": return job ? result({ job: serializeCronJob(job) }) : denied(notFound);
         case "runs": {
           if (id && !job) return denied(`Cron job not found: ${id}`);
           // Bind the history read to the same incarnation as the permission check.
@@ -103,7 +101,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
             totalJobs: jobs.length, enabledJobs: jobs.filter((job) => job.enabled).length });
         }
       }
-      if (action !== "add" && !job) return denied(`Cron job not found: ${id ?? "missing ID"}`);
+      if (action !== "add" && !job) return denied(notFound);
       if (action === "add" && job) return denied(`Cron job already exists: ${job.id}`);
       if (action === "add" && !grant.isOwner && !caller) return denied("Cron creation requires a verified handle");
       if ((action === "add" || action === "update") && !grant.isOwner &&
@@ -118,15 +116,15 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
         if (action !== "remove") {
           const sessionTarget = fields.sessionTarget ?? job?.sessionTarget ?? "isolated";
-          if (!isScopedCronSession(sessionTarget)) return denied("Cron may only target isolated or main sessions");
+          if (!isScopedCronSession(sessionTarget)) return denied(CRON_SESSION_SCOPE_DENIED);
           const origin = job?.creatorPrincipal?.principal ?? authority.principal;
           if ((fields.deliveryMode ?? job?.deliveryMode) === "announce") {
             const editing = action === "add" || action === "update";
-            const channel = fields.deliveryChannel === undefined ? job?.deliveryChannel ?? (editing ? origin.channelId : null) : fields.deliveryChannel;
-            const medium = fields.deliveryMedium === undefined ? job?.deliveryMedium ?? (editing ? origin.medium : null) : fields.deliveryMedium;
-            const thread = fields.deliveryThreadTs === undefined ? job?.deliveryThreadTs ?? (editing ? origin.threadId : null) : fields.deliveryThreadTs;
+            const channel = keep(fields.deliveryChannel, job?.deliveryChannel ?? (editing ? origin.channelId : null));
+            const medium = keep(fields.deliveryMedium, job?.deliveryMedium ?? (editing ? origin.medium : null));
+            const thread = keep(fields.deliveryThreadTs, job?.deliveryThreadTs ?? (editing ? origin.threadId : null));
             if (!matchesCronOrigin(origin, medium, channel, thread ?? null)) {
-              return denied("Cron delivery must stay in the originating conversation");
+              return denied(CRON_DELIVERY_SCOPE_DENIED);
             }
             if (editing) {
               fields.deliveryChannel = channel;
@@ -137,7 +135,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
         }
       }
       const shell = (fields.payloadKind ?? job?.payloadKind) === "command" ||
-        (fields.triggerScript === undefined ? job?.triggerScript : fields.triggerScript) != null;
+        keep(fields.triggerScript, job?.triggerScript) != null;
       if (strict && shell && action !== "remove" && !grant.allowed.has("process")) return denied(processDenied);
       if (action === "remove" && job) return result({ removed: scheduler.removeJob(job.id) });
       try {

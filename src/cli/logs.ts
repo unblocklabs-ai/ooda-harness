@@ -10,7 +10,6 @@ export interface LogEntry { stream: string; line: string }
 export interface LogOptions {
   lines: number;
   platform?: NodeJS.Platform;
-  homeDir?: string;
   logsDir?: string;
   unit?: string;
   env?: NodeJS.ProcessEnv;
@@ -182,8 +181,10 @@ export async function followLogFiles(filePaths: string[], { lines, signal, onLin
   });
 }
 
-function logFiles({ homeDir = os.homedir(), logsDir = path.join(homeDir, ".ooda", "logs") }: LogOptions): string[] {
-  return ["ooda.stdout.log", "ooda.stderr.log", "oodad.log"].map((name) => path.join(logsDir, name));
+export const serviceLogNames = ["ooda.stdout.log", "ooda.stderr.log", "oodad.log"] as const;
+
+function logFiles({ logsDir = path.join(os.homedir(), ".ooda", "logs") }: LogOptions): string[] {
+  return serviceLogNames.map((name) => path.join(logsDir, name));
 }
 
 async function journal(options: LogOptions, follow: boolean, onLine: FollowOptions["onLine"]): Promise<void> {

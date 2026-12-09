@@ -5,17 +5,15 @@ import {
   PeekabooDriver,
   PeekabooError,
   asRecord,
-  bool,
   auxiliaryOutput,
-  num,
   parseLogicalBounds,
-  str,
   windowOnScreen,
   type DisplayInfo,
   type CaptureFrame,
   type MacDriver,
 } from "./driver.ts";
 import { WindowFrameError } from "./errors.ts";
+import { bool, num, str } from "./values.ts";
 
 const OS_ALERT_OWNERS = [
   "UserNotificationCenter",

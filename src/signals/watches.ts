@@ -2,6 +2,7 @@ import { canonicalJson, isRecord, matchSignal, type SignalMatch, type SignalReco
 import { errorMessage } from "../core/errors.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { live, type Live } from "../objectives/access.ts";
+import { iso } from "../objectives/wake.ts";
 import { SignalInputError, type StateDb, type WatchRecord } from "../store/db.ts";
 import type { ObjectiveRecord, OodaConfig } from "../types.ts";
 import { canAudienceRead, viewerForObjective } from "./access.ts";
@@ -273,7 +274,6 @@ export class WatchRuntime {
 
 /** Model/operator view of a watch. */
 export function watchView(watch: WatchRecord) {
-  const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
   return {
     watchId: watch.watchId, objectiveId: watch.objectiveId, status: watch.status, match: watch.spec,
     ...(watch.whenState && { whenState: watch.whenState }), ...(watch.sensorId && { sensorId: watch.sensorId }),

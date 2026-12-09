@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OrchestratorResolution } from "../types.ts";
-import { sqlLimit, textOrNull, type Row } from "./records.ts";
+import { numberOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
 
 export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
@@ -11,6 +11,9 @@ export const LEDGER_SCOPE_SQL = `CASE WHEN json_valid(telemetry_json) THEN
 const waitPendingPath = "$.waitReceiptPending";
 const pendingWait = `CASE WHEN json_valid(telemetry_json) THEN json_type(telemetry_json, '${waitPendingPath}') = 'true' END`;
 const unreadWait = `(${pendingWait}) AND resolution IS NULL AND wake_delivered = 0`;
+const clearPendingWait = `telemetry_json = CASE WHEN ${pendingWait} THEN json_remove(telemetry_json, '${waitPendingPath}') ELSE telemetry_json END`;
+/** An undelivered ledger completion a wait or wake may resolve. */
+const resolvableCompletion = `status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`;
 const pendingTelemetry = (source: string) => `CASE WHEN json_valid(${source})
   THEN json_set(${source}, '${waitPendingPath}', json('true')) ELSE ${source} END`;
 
@@ -71,12 +74,12 @@ export function acknowledgeChildWaitReceipts(
   db: DatabaseSync, parentSessionId: string, runIds: readonly string[], source: "implicit_wait" | "explicit_wait" | "wake",
 ): string[] {
   if (!runIds.length) return [];
-  const resolves = source === "wake" ? "0" : `status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`;
+  const resolves = source === "wake" ? "0" : resolvableCompletion;
   // Explicit waits can resolve historical completions that predate the optional unread marker.
   const eligible = source === "implicit_wait" ? unreadWait
     : source === "explicit_wait" ? `(${pendingWait}) OR (${resolves})` : pendingWait;
   return db.prepare(`UPDATE child_runs SET
-    telemetry_json = CASE WHEN ${pendingWait} THEN json_remove(telemetry_json, '${waitPendingPath}') ELSE telemetry_json END,
+    ${clearPendingWait},
     resolution = CASE WHEN ${resolves} THEN 'resolved' ELSE resolution END,
     resolved_at = CASE WHEN ${resolves} THEN ? ELSE resolved_at END
     WHERE parent_session_id = ? AND run_id IN (SELECT value FROM json_each(?))
@@ -90,12 +93,11 @@ export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | n
 }
 
 export function markChildWakeDelivered(db: DatabaseSync, runId: string): void {
-  const resolves = `status = 'completed' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`;
   db.prepare(`UPDATE child_runs SET
-    telemetry_json = CASE WHEN ${pendingWait} THEN json_remove(telemetry_json, '${waitPendingPath}') ELSE telemetry_json END,
+    ${clearPendingWait},
     wake_delivered = CASE WHEN ${LEDGER_SCOPE_SQL} THEN 1 ELSE wake_delivered END,
-    resolved_at = CASE WHEN ${resolves} THEN ? ELSE resolved_at END,
-    resolution = CASE WHEN ${resolves} THEN 'resolved' ELSE resolution END
+    resolved_at = CASE WHEN ${resolvableCompletion} THEN ? ELSE resolved_at END,
+    resolution = CASE WHEN ${resolvableCompletion} THEN 'resolved' ELSE resolution END
     WHERE run_id = ? AND (${LEDGER_SCOPE_SQL} OR ${pendingWait})`).run(Date.now(), runId);
 }
 
@@ -245,7 +247,7 @@ function mapChildRunBase(row: Row): ChildRunRecord {
     status: String(row.status) as ChildRunRecord["status"], medium: textOrNull(row.medium),
     ...(telemetry?.parentAccountId !== undefined && { accountId: telemetry.parentAccountId }),
     channelId: textOrNull(row.channel_id), threadId: textOrNull(row.thread_ts), cardMessageId: textOrNull(row.card_message_id),
-    startedAt: Number(row.started_at), endedAt: row.ended_at == null ? null : Number(row.ended_at),
+    startedAt: Number(row.started_at), endedAt: numberOrNull(row.ended_at),
     resultText: row.result_text ? String(row.result_text) : null, error: row.error ? String(row.error) : null,
     ...(telemetry && { telemetry }),
     ...(row.objective_id != null && { objectiveId: String(row.objective_id) }),
@@ -255,7 +257,7 @@ function mapChildRunBase(row: Row): ChildRunRecord {
 function mapLedgerEntry(row: Row, child = mapChildRunBase(row)): LedgerEntry {
   return {
     ...child, resolution: (row.resolution ?? null) as LedgerEntry["resolution"], resolutionNote: textOrNull(row.resolution_note),
-    resolvedAt: row.resolved_at == null ? null : Number(row.resolved_at), wakeDelivered: row.wake_delivered === 1,
-    lastRemindedAt: row.last_reminded_at == null ? null : Number(row.last_reminded_at), remindCount: Number(row.remind_count ?? 0),
+    resolvedAt: numberOrNull(row.resolved_at), wakeDelivered: row.wake_delivered === 1,
+    lastRemindedAt: numberOrNull(row.last_reminded_at), remindCount: Number(row.remind_count ?? 0),
   };
 }

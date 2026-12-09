@@ -1,8 +1,16 @@
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
-import { fallbackTargetsSchema, thinkingLevelSchema } from "../config.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
-import { cronJobObjectiveModes, type CronJobInstance } from "./read.ts";
+import { fallbackTargetsSchema, literals, thinkingLevelSchema } from "../config.ts";
+import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
+import type { CronJobInstance } from "./read.ts";
+
+/** A patch field: `undefined` keeps the previous value; anything else (including a clearing `null`) replaces it. */
+export function keep<T>(next: T | undefined, previous: T): T {
+  return next === undefined ? previous : next;
+}
+
+export const CRON_SESSION_SCOPE_DENIED = "Cron may only target isolated or main sessions";
+export const CRON_DELIVERY_SCOPE_DENIED = "Cron delivery must stay in the originating conversation";
 
 export function isScopedCronSession(target: string): boolean {
   return target === "isolated" || target === "main";
@@ -22,21 +30,21 @@ const trigger = Type.Union([Type.String({
 export const cronJobFields = Type.Partial(Type.Object({
   name: text,
   enabled: Type.Boolean(),
-  scheduleKind: Type.Union(cronScheduleKinds.map((value) => Type.Literal(value))),
+  scheduleKind: literals(cronScheduleKinds),
   scheduleExpr: text,
   timezone: text,
-  payloadKind: Type.Union(cronPayloadKinds.map((value) => Type.Literal(value))),
+  payloadKind: literals(cronPayloadKinds),
   payloadText: Type.String(),
   trigger,
   triggerScript: trigger,
   triggerState: Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()]),
-  triggerOnError: Type.Union(cronTriggerErrorModes.map((value) => Type.Literal(value)),
+  triggerOnError: literals(cronTriggerErrorModes,
     { description: "Defaults to fail_closed for commands and fail_open for agent turns." }),
   timeoutSec: Type.Union([Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 }), Type.Null()],
     { description: "Timeout in seconds; 0 = unlimited, null = default." }),
   sessionTarget: text,
-  deliveryMode: Type.Union(cronDeliveryModes.map((value) => Type.Literal(value))),
-  objectiveMode: Type.Enum(cronJobObjectiveModes, {
+  deliveryMode: literals(cronDeliveryModes),
+  objectiveMode: Type.Enum(cronObjectiveModes, {
     description: "Override failure tracking for this job (on_failure or off); omit to use the configured default.",
   }),
   deliveryMedium: nullableText,
@@ -53,7 +61,7 @@ export const cronJobFields = Type.Partial(Type.Object({
   thinking: Type.Union([thinkingLevelSchema, Type.Null()]),
 }, { additionalProperties: false }));
 
-export const cronUpsertInput = Type.Object({
+const cronUpsertInput = Type.Object({
   ...cronJobFields.properties,
   id: Type.Optional(text),
   createdBy: Type.Optional(nullableText),

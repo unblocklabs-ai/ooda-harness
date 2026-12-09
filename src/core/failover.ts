@@ -8,8 +8,6 @@ import type { OodaConfig } from "../types.ts";
  * be replayed at all (the effect fence) is the engine's call.
  */
 
-export type { FallbackTarget, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
-
 /** Transient outage kinds: the same request may succeed later or elsewhere. */
 export const transientFailureKinds: ReadonlySet<RunnerFailureKind> = new Set([
   "rate_limit", "overload", "server_error", "network", "timeout", "pool_unavailable",
@@ -20,7 +18,7 @@ export const independentRouteFailureKinds: ReadonlySet<RunnerFailureKind> = new 
 ]);
 
 /** Stable identity of a resolved candidate: `(runner, provider, model)`. */
-export function fallbackTargetKey(target: FallbackTarget): string {
+function fallbackTargetKey(target: FallbackTarget): string {
   return JSON.stringify([target.runner, target.runner === "pi" ? target.provider : null, target.model ?? null]);
 }
 

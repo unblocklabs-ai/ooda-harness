@@ -1,21 +1,23 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
-import { sqlLimit, textOrNull, type Row } from "./records.ts";
+import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import type { pendingDeliveryStates, turnRecoveryStates } from "./schema.ts";
 
 // Durable resilience state. Every writer here assumes the caller holds a write transaction (StateDb.write).
 // v0.0.22 tables this binary no longer writes (turn_attempts, turn_effects, recovery_work, daemon_health) stay
 // defined in schema.ts so older binaries and rollbacks keep opening the same database.
 
-const nullableNumber = (value: Row[string] | undefined): number | null => value == null ? null : Number(value);
-function parseJson(value: Row[string] | undefined): unknown {
-  if (typeof value !== "string") return null;
-  try { return JSON.parse(value); }
-  catch (error) { if (error instanceof SyntaxError) return null; throw error; }
-}
 function requireNonnegative(value: number, field: string): number {
   if (!(Number.isFinite(value) && value >= 0)) throw new Error(`${field} must be a non-negative number`);
   return value;
+}
+/** Optional `states` / `sessionId` list filters as a WHERE clause and its bound args. */
+function stateSessionFilter(opts: { states?: readonly string[]; sessionId?: string }): { where: string; args: SQLInputValue[] } {
+  const where: string[] = [];
+  const args: SQLInputValue[] = [];
+  if (opts.states) { where.push("state IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(opts.states)); }
+  if (opts.sessionId !== undefined) { where.push("session_id = ?"); args.push(opts.sessionId); }
+  return { where: where.length ? `WHERE ${where.join(" AND ")}` : "", args };
 }
 /** Clamp to a safe epoch-millisecond timestamp; Infinity means "never" and saturates. */
 const safeTime = (value: number): number => Math.min(Math.round(value), Number.MAX_SAFE_INTEGER);
@@ -50,8 +52,8 @@ export type RouteFailureInput = {
 function mapRouteHealth(row: Row): RouteHealthRecord {
   return {
     scopeKey: String(row.scope_key), reason: textOrNull(row.reason), failureCount: Number(row.failure_count),
-    firstFailureAt: nullableNumber(row.first_failure_at), lastFailureAt: nullableNumber(row.last_failure_at),
-    lastSuccessAt: nullableNumber(row.last_success_at), notBefore: nullableNumber(row.not_before), updatedAt: Number(row.updated_at),
+    firstFailureAt: numberOrNull(row.first_failure_at), lastFailureAt: numberOrNull(row.last_failure_at),
+    lastSuccessAt: numberOrNull(row.last_success_at), notBefore: numberOrNull(row.not_before), updatedAt: Number(row.updated_at),
   };
 }
 
@@ -136,9 +138,9 @@ export interface TurnRecoveryRecord {
 function mapTurnRecovery(row: Row): TurnRecoveryRecord {
   return {
     eventId: String(row.event_id), sessionId: String(row.session_id), state: String(row.state) as TurnRecoveryState,
-    admission: parseJson(row.admission_json), round: Number(row.round), reason: textOrNull(row.reason),
-    nextAt: nullableNumber(row.next_at), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
-    settledAt: nullableNumber(row.settled_at),
+    admission: parseJsonOrNull(row.admission_json), round: Number(row.round), reason: textOrNull(row.reason),
+    nextAt: numberOrNull(row.next_at), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+    settledAt: numberOrNull(row.settled_at),
   };
 }
 
@@ -174,11 +176,8 @@ export function getTurnRecovery(db: DatabaseSync, eventId: string): TurnRecovery
 export function listTurnRecoveries(db: DatabaseSync, opts: {
   states?: readonly TurnRecoveryState[]; sessionId?: string; limit?: number;
 } = {}): TurnRecoveryRecord[] {
-  const where: string[] = [];
-  const args: SQLInputValue[] = [];
-  if (opts.states) { where.push("state IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(opts.states)); }
-  if (opts.sessionId !== undefined) { where.push("session_id = ?"); args.push(opts.sessionId); }
-  return db.prepare(`SELECT * FROM turn_recovery ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+  const { where, args } = stateSessionFilter(opts);
+  return db.prepare(`SELECT * FROM turn_recovery ${where}
     ORDER BY created_at, event_id LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapTurnRecovery);
 }
 
@@ -191,7 +190,7 @@ const claimableRecovery = `r.state = 'pending' AND r.next_at IS NOT NULL
 /** When the next retry can actually be claimed (null when none can, so a blocked session never spins a timer). */
 export function nextClaimableTurnRecoveryAt(db: DatabaseSync): number | null {
   const row = db.prepare(`SELECT MIN(r.next_at) AS at FROM turn_recovery r WHERE ${claimableRecovery}`).get();
-  return row?.at == null ? null : Number(row.at);
+  return numberOrNull(row?.at);
 }
 
 /** Claim every due pending retry (oldest first, one per session) as `running`. */
@@ -239,8 +238,8 @@ function mapIncident(row: Row): HealthIncidentRecord {
   return {
     scopeKey: String(row.scope_key), episode: Number(row.episode), component: String(row.component),
     state: String(row.state) as HealthIncidentRecord["state"], reason: textOrNull(row.reason), failures: Number(row.failures),
-    firstFailureAt: nullableNumber(row.first_failure_at), lastFailureAt: nullableNumber(row.last_failure_at),
-    openedAt: nullableNumber(row.opened_at), closedAt: nullableNumber(row.closed_at), updatedAt: Number(row.updated_at),
+    firstFailureAt: numberOrNull(row.first_failure_at), lastFailureAt: numberOrNull(row.last_failure_at),
+    openedAt: numberOrNull(row.opened_at), closedAt: numberOrNull(row.closed_at), updatedAt: Number(row.updated_at),
   };
 }
 
@@ -331,9 +330,9 @@ export interface PendingDeliveryRecord {
 function mapPendingDelivery(row: Row): PendingDeliveryRecord {
   return {
     operationId: String(row.operation_id), sessionId: String(row.session_id), runId: textOrNull(row.run_id), eventId: textOrNull(row.event_id),
-    medium: String(row.medium), target: parseJson(row.target_json) as MediumDeliveryTarget, payload: parseJson(row.payload_json),
+    medium: String(row.medium), target: parseJsonOrNull(row.target_json) as MediumDeliveryTarget, payload: parseJsonOrNull(row.payload_json),
     state: String(row.state) as PendingDeliveryState, attempts: Number(row.attempts), lastError: textOrNull(row.last_error),
-    nextAt: nullableNumber(row.next_at), mirrorConversationId: textOrNull(row.mirror_conversation_id),
+    nextAt: numberOrNull(row.next_at), mirrorConversationId: textOrNull(row.mirror_conversation_id),
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
   };
 }
@@ -389,11 +388,8 @@ export function settlePendingDelivery(db: DatabaseSync, operationId: string, sta
 }
 
 export function listPendingDeliveries(db: DatabaseSync, opts: { states?: readonly PendingDeliveryState[]; sessionId?: string; limit?: number } = {}): PendingDeliveryRecord[] {
-  const where: string[] = [];
-  const args: SQLInputValue[] = [];
-  if (opts.states) { where.push("state IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(opts.states)); }
-  if (opts.sessionId !== undefined) { where.push("session_id = ?"); args.push(opts.sessionId); }
-  return db.prepare(`SELECT * FROM pending_deliveries ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
+  const { where, args } = stateSessionFilter(opts);
+  return db.prepare(`SELECT * FROM pending_deliveries ${where}
     ORDER BY created_at, operation_id LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapPendingDelivery);
 }
 
@@ -419,7 +415,7 @@ export interface BuiltinScheduleRecord {
 function mapSchedule(row: Row): BuiltinScheduleRecord {
   return {
     id: String(row.id), intervalMs: Number(row.interval_ms), nextFireAt: Number(row.next_fire_at),
-    lastClaimedAt: nullableNumber(row.last_claimed_at), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
+    lastClaimedAt: numberOrNull(row.last_claimed_at), createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
   };
 }
 

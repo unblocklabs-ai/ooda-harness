@@ -2,14 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { expandHome, stateDbPath } from "../../config.ts";
 import { CURRENT_SCHEMA_VERSION } from "../../store/db.ts";
-import { configFingerprint, loadCliConfig as loadConfig, readAuthored } from "../authored.ts";
-import { count, parseArgs, printJson, usage, wasNotConnected, type CommandContext } from "../context.ts";
+import { loadCliConfig as loadConfig, readAuthored } from "../authored.ts";
+import { count, parseArgs, printJson, str, usage, wasNotConnected, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
-import { assertLegacyWorkingDirectory, installedVersion, launcherFallback, prepareLauncher, runtimeEntry, runtimeIdentity, serviceFor, socketPath } from "../host.ts";
+import { assertLegacyWorkingDirectory, installedVersion, launcherFallback, prepareLauncher, requireSocket, runtimeEntry, serviceFor, socketPath } from "../host.ts";
 import { reloadDaemon } from "../ipc.ts";
 import { followLogs, readLogs, type LogEntry } from "../logs.ts";
-import { Releases, takeGuardFlags, waitForHealth } from "../releases.ts";
-import { ownsDaemonPid, systemdUnitName } from "../service.ts";
+import { Releases, takeGuardFlags } from "../releases.ts";
+import { systemdUnitName } from "../service.ts";
 import { assertRestoreSettled } from "../snapshots.ts";
 
 export async function start(args: string[], { configPath }: CommandContext): Promise<void> {
@@ -19,13 +19,10 @@ export async function start(args: string[], { configPath }: CommandContext): Pro
     const state = await manager.recover();
     manager.assertStartCompatible(state);
     const { config } = manager;
-    if (!socketPath(config)) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
+    requireSocket(config);
     const version = installedVersion(manager.home);
-    const service = manager.service;
-    await service.start();
-    printJson(await waitForHealth(config, version, null, {
-      runtimePath: runtimeIdentity(manager.home), configFingerprint: configFingerprint(readAuthored(configPath)),
-    }, undefined, ownsDaemonPid(service)));
+    await manager.service.start();
+    printJson(await manager.health(config, version, null, readAuthored(configPath)));
   });
 }
 
@@ -97,7 +94,7 @@ export async function service([sub = "status", ...args]: string[], { configPath,
   } as const });
   const { config } = loadConfig(configPath);
   const node = typeof values.node === "string" ? path.resolve(expandHome(values.node)) : undefined;
-  const xvfb = typeof values.xvfb === "string" ? values.xvfb : undefined;
+  const xvfb = str(values.xvfb);
   const manager = serviceFor(config, configPath, { node, xvfb });
   if (sub === "status") return printJson(await manager.status());
   if (sub === "print") {
@@ -115,16 +112,14 @@ export async function service([sub = "status", ...args]: string[], { configPath,
     if (start) {
       assertRestoreSettled(stateDbPath(config));
       releases.assertStartCompatible(state);
-      if (!socketPath(config)) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
+      requireSocket(config);
     }
     const replace = values.replace === true;
     if (replace) await assertLegacyWorkingDirectory(manager, configPath, authored);
     const launcher = await prepareLauncher(releases.home, configPath, replace, CURRENT_SCHEMA_VERSION);
     const result = await manager.install({ replace, start, launcher, beforeWrite: () => releases.bindHome(),
       verifyStarted: (previousPid, inspectRestartRequired) =>
-        waitForHealth(config, installedVersion(releases.home), previousPid, {
-          runtimePath: runtimeIdentity(releases.home), configFingerprint: configFingerprint(authored),
-        }, undefined, ownsDaemonPid(manager), inspectRestartRequired),
+        releases.health(config, installedVersion(releases.home), previousPid, authored, undefined, inspectRestartRequired),
     });
     const cached = !fs.existsSync(runtimeEntry(releases.home)) && launcherFallback(releases.home).includes("/_npx/");
     const runtimeWarning = cached ? "The service falls back to the npx cache until a managed runtime is installed. Run ooda update before clearing the cache." : undefined;

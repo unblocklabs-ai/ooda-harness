@@ -235,9 +235,8 @@ class ClaudeCliRunner implements OodaRunner {
       const streamingNativeTools = new Map<string | undefined, Map<number, string>>();
       let streamedMessage = false;
       const observeAssistantContent = (part: Record<string, unknown>) => {
-        if (part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") {
-          assistantStarted = true;
-        } else if ((part.type === "text" && typeof part.text === "string" && part.text) ||
+        if ((part.type === "tool_use" && typeof part.id === "string" && typeof part.name === "string") ||
+          (part.type === "text" && typeof part.text === "string" && part.text) ||
           (part.type === "thinking" && typeof part.thinking === "string" && part.thinking) ||
           (part.type === "redacted_thinking" && typeof part.data === "string" && part.data)) {
           assistantStarted = true;

@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-otel",
-  "version": "0.0.25",
+  "version": "0.0.26",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,7 +20,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "0.0.25"
+    "@unblocklabs/ooda-sdk": "0.0.26"
   },
   "license": "MIT",
   "publishConfig": {

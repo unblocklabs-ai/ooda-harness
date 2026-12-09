@@ -15,7 +15,7 @@ import { authoredObject, backupAuthored, configFingerprint, loadCliConfig as loa
 import { atomicWrite, realpath, syncDirectory, writeJsonAtomic } from "./config-file.ts";
 import { optionalIpc, usage } from "./context.ts";
 import { CliError, EXIT } from "./errors.ts";
-import { assertLegacyWorkingDirectory, daemonStartId, daemonStatus, defaultSchemaCeiling, installedVersion, launcherFallback, rotateServiceLogs, runtimeIdentity, serviceFor, socketPath, type DaemonStatus } from "./host.ts";
+import { assertLegacyWorkingDirectory, daemonStartId, daemonStatus, defaultSchemaCeiling, installedVersion, launcherFallback, requireSocket, rotateServiceLogs, runtimeIdentity, serviceFor, socketPath, type DaemonStatus } from "./host.ts";
 import { ipcJson, quiesceDaemon, unquiesceDaemon } from "./ipc.ts";
 import { ownsDaemonPid, type ServiceManager, type ServiceStatus } from "./service.ts";
 import { assertRestoreSettled, snapshotDatabase, timestamp } from "./snapshots.ts";
@@ -85,6 +85,14 @@ function publishSymlink(target: string, file: string, directory: string, type?: 
 }
 export const exactVersion = /^\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?$/;
 const legacy = (version: string) => /^0\.0\.[0-2](?:[-+]|$)/.test(version);
+/** Legacy releases cannot run doctor --preflight; optionally treat them as schema 0. */
+async function tolerateLegacy(run: () => Promise<number | void>, allowLegacy: boolean): Promise<number | void> {
+  try { return await run(); }
+  catch (err) {
+    if (allowLegacy && err instanceof CliError && err.code === "PREFLIGHT_UNSUPPORTED") return 0;
+    throw err;
+  }
+}
 export const registrySemver = (spec: string) => /^[v~^<>=*xX\d][\w.*~^<>=+| -]*$/.test(spec)
   && !/^[a-z][a-z\d._-]*$/i.test(spec.replace(/^v(?=\d)|^[xX]$/g, ""));
 const validDependencyName = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/i;
@@ -455,8 +463,8 @@ export class Releases {
         const pending = config && { fingerprint: configFingerprint(before), authored: JSON.stringify(config, null, 2) + "\n" };
         if (pending) validateAuthored(this.configPath, pending.authored);
         const schema = await this.preflight(directory, pending?.authored);
-        if (pending && opts.noRestart) writeJsonAtomic(path.join(directory, "config.pending.json"), pending);
         if (opts.noRestart) {
+          if (pending) writeJsonAtomic(this.pendingFile(id), pending);
           const staged = this.pairConfig(this.record(state, { staged: id }, id), id,
             pending?.authored ?? before, this.schemaLimit(schema));
           this.save(staged);
@@ -465,7 +473,7 @@ export class Releases {
         }
         const activated = await this.activate(state, id, opts, before, pending?.authored, schema);
         keep = true;
-        return { ...activated, ...this.prune(this.state(), activated) };
+        return this.receipt(activated);
       } finally {
         const final = this.state();
         if (!keep && !this.pinned(final).has(id)) this.remove(id);
@@ -501,8 +509,7 @@ export class Releases {
       const schema = await this.preflight(this.dir(state.previous), authored ?? undefined, true);
       const limit = previous?.supportedSchemaVersion ?? this.schemaLimit(schema);
       this.assertSchemaCompatible(validateAuthored(this.configPath, authored ?? "{}"), limit);
-      const activated = await this.activate(state, state.previous, opts, before, authored, schema, limit);
-      return { ...activated, ...this.prune(this.state(), activated) };
+      return this.receipt(await this.activate(state, state.previous, opts, before, authored, schema, limit));
     });
   }
 
@@ -526,6 +533,7 @@ export class Releases {
       const before = readAuthored(this.configPath);
       const schema = await this.preflight(this.dir(state.staged), pending?.authored);
       const activated = await this.activate(state, state.staged, opts, before, pending?.authored, schema);
+      // Inline (not receipt()) so the result stays an object literal type in restart()'s DaemonStatus union.
       return { ...activated, ...this.prune(this.state(), activated) };
     });
   }
@@ -594,7 +602,7 @@ export class Releases {
       const lockFile = path.join(this.config.agent.stateDir, "ooda.lock");
       let supervisor = allowUninstalled && !fs.lstatSync(this.service.unitPath(), { throwIfNoEntry: false })
         ? undefined : await this.supervisor(deadline);
-      if (supervisor && !socket) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
+      if (supervisor) requireSocket(this.config);
       let live: DaemonStatus | undefined;
       let actualPid: number | undefined;
       try {
@@ -725,20 +733,28 @@ export class Releases {
     return this.health(cfg, version, previous?.pid, authored);
   }
 
-  private health(config: OodaConfig, version: string, pid: number | undefined, authored: string | null,
-    runtimePath = runtimeIdentity(this.home)) {
+  health(config: OodaConfig, version: string, pid: number | null | undefined, authored: string | null,
+    runtimePath = runtimeIdentity(this.home), inspectRestartRequired = false) {
     return waitForHealth(config, version, pid ?? null, { runtimePath, configFingerprint: configFingerprint(authored) },
-      this.time, ownsDaemonPid(this.service));
+      this.time, ownsDaemonPid(this.service), inspectRestartRequired);
+  }
+
+  private receipt(activated: ReleaseState & { backup: string | null; configBackup: string | null }) {
+    return { ...activated, ...this.prune(this.state(), activated) };
+  }
+
+  private pendingFile(id: string): string {
+    return path.join(this.dir(id), "config.pending.json");
   }
 
   private assertNoStagedPlugin(state: ReleaseState): void {
-    if (state.staged && fs.existsSync(path.join(this.dir(state.staged), "config.pending.json"))) {
+    if (state.staged && fs.existsSync(this.pendingFile(state.staged))) {
       throw busy("A plugin change is staged; run ooda restart or ooda update --discard-staged");
     }
   }
 
   private pending(id: string): PendingConfig | undefined {
-    const text = readAuthored(path.join(this.dir(id), "config.pending.json"));
+    const text = readAuthored(this.pendingFile(id));
     if (text === null) return;
     const pending: PendingConfig = JSON.parse(text);
     if (typeof pending.authored !== "string" || configFingerprint(readAuthored(this.configPath)) !== pending.fingerprint) {
@@ -747,13 +763,9 @@ export class Releases {
     return pending;
   }
 
-  private async preflight(dir: string, authored?: string, allowLegacy = false) {
-    try {
-      return await withCandidateConfig(this.configPath, authored, (configPath) => (this.options.preflight ?? candidatePreflight).run(dir, configPath));
-    } catch (err) {
-      if (!allowLegacy || !(err instanceof CliError) || err.code !== "PREFLIGHT_UNSUPPORTED") throw err;
-      return 0;
-    }
+  private preflight(dir: string, authored?: string, allowLegacy = false) {
+    return tolerateLegacy(() => withCandidateConfig(this.configPath, authored,
+      (configPath) => (this.options.preflight ?? candidatePreflight).run(dir, configPath)), allowLegacy);
   }
 
   private async activate(state: ReleaseState, id: string, opts: GuardOptions, before: string | null,
@@ -825,12 +837,8 @@ export class Releases {
     if (fs.lstatSync(this.runtime, { throwIfNoEntry: false })) return this.preflight(this.runtime, authored, allowLegacy);
     const daemon = launcherFallback(this.home);
     const entry = path.join(path.dirname(daemon), daemon.endsWith(".ts") ? "cli.ts" : "cli.js");
-    try {
-      return await withCandidateConfig(this.configPath, authored, (file) => runPreflight(entry, version, file, runtimeIdentity(this.home)));
-    } catch (err) {
-      if (allowLegacy && err instanceof CliError && err.code === "PREFLIGHT_UNSUPPORTED") return 0;
-      throw err;
-    }
+    return tolerateLegacy(() => withCandidateConfig(this.configPath, authored,
+      (file) => runPreflight(entry, version, file, runtimeIdentity(this.home))), allowLegacy);
   }
 
   private assertSchemaCompatible(config: OodaConfig, supported: number): void {
@@ -958,9 +966,7 @@ export class Releases {
     }
     next = this.pairConfig(next, id, tx.targetConfigSnapshot, tx.targetMaxSchemaVersion);
     this.save(next);
-    if (id && next.staged !== id && fs.existsSync(path.join(this.dir(id), "config.pending.json"))) {
-      fs.unlinkSync(path.join(this.dir(id), "config.pending.json"));
-    }
+    if (id && next.staged !== id && fs.existsSync(this.pendingFile(id))) fs.unlinkSync(this.pendingFile(id));
     return next;
   }
 

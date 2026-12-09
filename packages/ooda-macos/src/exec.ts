@@ -5,37 +5,32 @@ import { sleep, startDeadline } from "./deadline.ts";
 import { assertWindowFrameCurrent, getFrontmostState, inspectDesktop, isProtectedOwner, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
 import { vncDisabledError, WindowFrameError } from "./errors.ts";
 import type { ExecResult, ExecWorkerData, RpcReply, ScriptError, WorkerMessage } from "./exec-worker.ts";
-import {
-  PeekabooError,
-  bool,
-  num,
-  str,
-  type CaptureFrame,
-  type CapturedScreen,
-  type ClickOptions,
-  type Transport,
-} from "./driver.ts";
+import { PeekabooError, type CaptureFrame, type CapturedScreen, type CaptureOptions, type ClickOptions, type Transport } from "./driver.ts";
 import {
   captureAndRecord,
   checkAppPolicy,
+  explicitVia,
   filterUiReadout,
-  formatFrameHeader,
+  framesToolResult,
+  keyOptsFor,
   parseTransport,
   pasteTypesOverVnc,
   pasteWithTransport,
   quitWithIdentity,
   runFileDialog,
   splitKeys,
+  typeWithTransport,
+  viaDetail,
   viaOpt,
   type MacosToolDeps,
 } from "./shared.ts";
 import { VNC_TOOL_NOTE } from "./tools.ts";
+import { bool, num, str } from "./values.ts";
 
 type ViaOpt = { via?: Transport };
 type PointerOpts = { frameId?: string } & ViaOpt;
 type ClickOpts = PointerOpts & Omit<ClickOptions, "x" | "y">;
-
-export type MacosExecDeps = MacosToolDeps;
+type CaptureOpts = Omit<CaptureOptions, "output" | "observedFrontmost"> & { savePath?: string };
 
 interface SessionState {
   state: string;
@@ -126,8 +121,9 @@ export class MacosExecRuntime {
   }
 }
 
-export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExecRuntime()): OodaTool {
+export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExecRuntime()): OodaTool {
   const vnc = vncActive(deps.config);
+  const frontmost = (signal: AbortSignal) => getFrontmostState(deps.driver, deps.config, signal);
   return {
     name: "macos_exec",
     label: "macOS Exec",
@@ -176,7 +172,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           let actionCount = 0;
           let lastVia: Transport | undefined;
           let desktopProtectedAuth = false;
-          const guardActive = () => execSignal.throwIfAborted();
 
           /** Screen Sharing frames captured by the blind-input guard in THIS invocation (not yet seen by the model). */
           const guardFrameIds = new Set<string>();
@@ -197,9 +192,9 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             hint: { app?: string; latestFrame?: boolean } = {},
             signal: AbortSignal = execSignal,
           ): Promise<{ via?: Transport; protectedAuth: boolean; observedFrontmost?: FrontmostInfo | null }> => {
-            const explicit = parseTransport(requested);
+            const explicit = explicitVia(parseTransport(requested));
             requireVncEnabled(explicit);
-            if (explicit === "vnc" || explicit === "peekaboo") return { via: explicit, protectedAuth: false };
+            if (explicit) return { via: explicit, protectedAuth: false };
             if (!vnc) return { protectedAuth: false };
             if (deps.config.vnc.mode === "always") return { via: "vnc", protectedAuth: false };
             if (hint.latestFrame && frames.latest()?.source === "vnc") return { via: "vnc", protectedAuth: false };
@@ -221,9 +216,9 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             frame: CaptureFrame | undefined,
             opts: { needProtected?: boolean } = {},
           ): Promise<{ via?: Transport; protectedAuth: boolean; explicit: boolean; front?: FrontmostInfo | null }> => {
-            const explicit = parseTransport(requested);
+            const explicit = explicitVia(parseTransport(requested));
             requireVncEnabled(explicit);
-            if (explicit === "vnc" || explicit === "peekaboo") return { via: explicit, protectedAuth: false, explicit: true };
+            if (explicit) return { via: explicit, protectedAuth: false, explicit: true };
             if (!vnc) return { protectedAuth: false, explicit: false };
             const seenVncFrame = frame?.source === "vnc" && !guardFrameIds.has(frame.frameId);
             if (deps.config.vnc.mode === "always" || seenVncFrame) {
@@ -255,24 +250,15 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             if (frame && isWindowFrame(frame)) {
               await assertWindowFrameCurrent(deps.driver, frame, front === undefined ? await probeFront(execSignal) : front, execSignal);
             }
-            guardActive();
+            execSignal.throwIfAborted();
             return via;
           };
           const noteVia = (via?: Transport) => {
             lastVia = via;
-            return via === "vnc" ? { via } : {};
+            return viaDetail(via);
           };
 
-          const captureOne = async (opts: {
-            mode?: "frontmost" | "window" | "screen" | "region";
-            app?: string;
-            pid?: number;
-            windowId?: number;
-            screenIndex?: number;
-            region?: { x: number; y: number; width: number; height: number };
-            savePath?: string;
-            via?: Transport;
-          } = {}, capSignal: AbortSignal = execSignal, knownProtected = false, observedFrontmost?: FrontmostInfo | null): Promise<CaptureFrame> => {
+          const captureOne = async (opts: CaptureOpts = {}, capSignal: AbortSignal = execSignal, knownProtected = false, observedFrontmost?: FrontmostInfo | null): Promise<CaptureFrame> => {
             capSignal.throwIfAborted();
             const { captured, protectedAuth } = await captureAndRecord(
               deps.driver,
@@ -293,7 +279,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
 
           const guardedClick = async (x: number, y: number, ...[action, input]:
             ["click", ClickOpts] | ["doubleClick" | "rightClick", string | PointerOpts | undefined]) => {
-            guardActive();
             const opts = action === "click" ? input
               : typeof input === "object" && input !== null ? input : { frameId: input };
             const { frame, globalX, globalY } = frames.resolvePoint(x, y, opts.frameId);
@@ -307,26 +292,22 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           };
 
           const actions = {
-            display: async (opts: Parameters<typeof captureOne>[0] = {}) => {
-              guardActive();
+            display: async (opts: CaptureOpts = {}) => {
               const { via, protectedAuth, observedFrontmost } = await resolveCaptureVia(opts.via, { app: opts.app });
               const { via: _requested, ...rest } = opts;
               return captureOne({ ...rest, ...viaOpt(via) }, execSignal, protectedAuth, observedFrontmost);
             },
             desktop: async () => {
-              guardActive();
               const snapshot = await inspectDesktop(deps.driver, deps.config, execSignal);
               desktopProtectedAuth = snapshot.protectedAuth;
               return snapshot;
             },
             apps: async () => {
-              guardActive();
               const raw = await deps.driver.listApps(execSignal);
               const { apps, totalInstances, frontmost } = parseRunningApps(raw, deps.config.protectedAuthApps);
               return { frontmost, totalUniqueApps: apps.length, totalAppInstances: totalInstances, apps };
             },
             windows: async (appOrPid: string | number) => {
-              guardActive();
               const target = typeof appOrPid === "number" ? { pid: appOrPid } : { app: String(appOrPid) };
               const raw = await deps.driver.listWindows(target, execSignal);
               const windows = isRecord(raw) ? raw.windows : undefined;
@@ -344,31 +325,24 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
                 };
               });
             },
-            displays: async () => {
-              guardActive();
-              return deps.driver.listScreens ? deps.driver.listScreens(execSignal) : [];
-            },
+            displays: async () => deps.driver.listScreens ? deps.driver.listScreens(execSignal) : [],
             readUi: async (opts: { app?: string; pid?: number; windowId?: number; query?: string; maxElements?: number } = {}) => {
-              guardActive();
               const readout = await deps.driver.readUi({ app: opts.app, pid: opts.pid, windowId: opts.windowId }, execSignal);
               return filterUiReadout(readout, deps.config, opts);
             },
             focus: async (app: string) => {
-              guardActive();
               checkAppPolicy(deps.config, app);
               markMutated();
               await deps.driver.appFocus(app, execSignal);
-              return getFrontmostState(deps.driver, deps.config, execSignal);
+              return frontmost(execSignal);
             },
             launch: async (app: string, opts: { openPaths?: string[]; newInstance?: boolean } = {}) => {
-              guardActive();
               checkAppPolicy(deps.config, app);
               markMutated();
               await deps.driver.appLaunch({ app, openPaths: opts.openPaths, newInstance: opts.newInstance }, execSignal);
-              return getFrontmostState(deps.driver, deps.config, execSignal);
+              return frontmost(execSignal);
             },
             quit: async (target: string | { app?: string; pid?: number; force?: boolean }) => {
-              guardActive();
               const opts = typeof target === "string" ? { app: target } : target;
               markMutated();
               return quitWithIdentity(deps.driver, deps.config, opts, execSignal);
@@ -377,7 +351,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             doubleClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "doubleClick", opts),
             rightClick: (x: number, y: number, opts?: string | PointerOpts) => guardedClick(x, y, "rightClick", opts),
             drag: async (fromX: number, fromY: number, toX: number, toY: number, opts: { frameId?: string; durationMs?: number; modifiers?: string[] } & ViaOpt = {}) => {
-              guardActive();
               const from = frames.resolvePoint(fromX, fromY, opts.frameId);
               const to = frames.resolvePoint(toX, toY, from.frame.frameId);
               const via = await preparePointer(opts.via, "drag", from.frame);
@@ -394,7 +367,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               return { frameId: from.frame.frameId, fromGlobal: [from.globalX, from.globalY], toGlobal: [to.globalX, to.globalY], ...noteVia(via) };
             },
             scroll: async (direction: "up" | "down" | "left" | "right", amount?: number, opts: { x?: number; y?: number; frameId?: string } & ViaOpt = {}) => {
-              guardActive();
               let gx: number | undefined;
               let gy: number | undefined;
               let frame: CaptureFrame | undefined;
@@ -414,25 +386,20 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               return { direction, amount: ticks, ...noteVia(via) };
             },
             key: async (chords: string | string[], opts?: { delayMs?: number; holdMs?: number } & ViaOpt) => {
-              guardActive();
               const keys = splitKeys(chords);
               const { via } = await resolveActionVia(opts?.via, "key", frames.latest());
               const { via: _requested, ...timing } = opts ?? {};
               markMutated();
-              const keyOpts = opts === undefined && !viaOpt(via).via ? undefined : { ...timing, ...viaOpt(via) };
-              await deps.driver.pressKeys(keys, keyOpts, execSignal);
+              await deps.driver.pressKeys(keys, keyOptsFor(via, opts === undefined ? undefined : timing), execSignal);
               return { keys, ...noteVia(via) };
             },
             type: async (text: string, opts?: ViaOpt) => {
-              guardActive();
               const { via } = await resolveActionVia(opts?.via, "type", frames.latest());
               markMutated();
-              if (viaOpt(via).via) await deps.driver.typeText(String(text), execSignal, viaOpt(via));
-              else await deps.driver.typeText(String(text), execSignal);
+              await typeWithTransport(deps.driver, String(text), via, execSignal);
               return { chars: String(text).length, ...noteVia(via) };
             },
             paste: async (text: string, opts?: ViaOpt) => {
-              guardActive();
               const { via, protectedAuth, explicit } = await resolveActionVia(opts?.via, "paste", frames.latest(), { needProtected: true });
               const typed = pasteTypesOverVnc(deps.config, via, explicit || protectedAuth);
               markMutated();
@@ -440,7 +407,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               return { chars: String(text).length, ...noteVia(via), ...(typed ? { typed: true } : {}) };
             },
             fileDialog: async (targetPath: string, submitOrOpts: boolean | ({ submit?: boolean } & ViaOpt) = true, maybeOpts?: ViaOpt) => {
-              guardActive();
               const p = str(targetPath);
               if (!p) throw new Error("fileDialog(path) requires a non-empty path");
               const opts = typeof submitOrOpts === "object" && submitOrOpts !== null ? submitOrOpts : { ...maybeOpts, submit: submitOrOpts };
@@ -452,7 +418,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
               return { ...detail, ...noteVia(via) };
             },
             sleep: async (ms: number) => {
-              guardActive();
               await sleep(ms, execSignal);
             },
           };
@@ -495,7 +460,6 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
           const attached = deps.config.maxExecImages > 0 && displayed.length > deps.config.maxExecImages
             ? displayed.slice(-deps.config.maxExecImages)
             : displayed;
-          const headers = attached.map((d) => formatFrameHeader(d.captured.frame, d.protectedAuth));
           const summary: Record<string, unknown> = {
             ok,
             actions: actionCount,
@@ -515,22 +479,7 @@ export function createMacosExecTool(deps: MacosExecDeps, runtime = new MacosExec
             frames: attached.map((d) => d.captured.frame),
           };
 
-          const content: ToolExecutionResult["content"] = [
-            {
-              type: "text",
-              text: (headers.length ? headers.join("\n") + "\n" : "") + JSON.stringify(summary),
-            },
-            ...attached.map((d) => ({
-              type: "image" as const,
-              data: d.captured.bytes.toString("base64"),
-              mimeType: d.captured.mimeType,
-            })),
-          ];
-
-          return {
-            ...(ok ? {} : { isError: true }),
-            content,
-          };
+          return framesToolResult(attached, summary, !ok);
         },
       );
     },

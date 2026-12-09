@@ -1,12 +1,21 @@
 import type { Principal, TurnLane } from "@unblocklabs/ooda-sdk";
-import { classifyPrincipal, matchesPrincipalList } from "./config.ts";
+import { classifyPrincipal, findSubagentProfile, matchesPrincipalList } from "./config.ts";
 import { identityIdPattern, type IdentitySnapshot } from "./identities.ts";
 import type { RunToolGrant, ToolCatalogEntry } from "./tools/registry.ts";
 import { matchesJobScope } from "./tools/scope.ts";
 import type { OodaConfig, SubagentProfileConfig, ToolPolicyConfig } from "./types.ts";
 
 export type ToolAuthority = { principal: Principal; lane: TurnLane; policyName?: string };
-export type EffectiveToolPolicy = RunToolGrant;
+
+/** `a ∩ b`, in `a`'s order. */
+export function intersectSet(a: Iterable<string>, b: ReadonlySet<string>): Set<string> {
+  return new Set([...a].filter((name) => b.has(name)));
+}
+
+/** A guard only applies to an allowed tool. */
+function clampGuarded(grant: Pick<RunToolGrant, "allowed" | "guarded">): void {
+  grant.guarded = intersectSet(grant.guarded, grant.allowed);
+}
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
 const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
@@ -15,7 +24,7 @@ const namespace = /^[A-Za-z0-9_-]+__\*$/;
 const provenance = /^(plugin|mcp):([A-Za-z0-9_.-]+)$/;
 const surface = /^(?!(?:person|group):)[a-z][a-z0-9_-]*:(?:\*|dm:\*|channel:(?:\*|[^\s:*\x00-\x1f\x7f]+))$/;
 
-export function findToolPolicy(cfg: OodaConfig, name: string): ToolPolicyConfig | undefined {
+function findToolPolicy(cfg: OodaConfig, name: string): ToolPolicyConfig | undefined {
   if (name === "full" || name === "none") return builtinPolicies[name];
   return cfg.toolPolicies && Object.hasOwn(cfg.toolPolicies, name) ? cfg.toolPolicies[name] : undefined;
 }
@@ -26,7 +35,7 @@ export function requireToolPolicy(cfg: OodaConfig, name: string, source: string)
   return policy;
 }
 
-export function matchesToolSelector(selector: string, tool: ToolCatalogEntry): boolean {
+function matchesToolSelector(selector: string, tool: ToolCatalogEntry): boolean {
   if (selector === "*") return true;
   if (selector.startsWith("plugin:")) return tool.pluginId === selector.slice(7);
   if (selector.startsWith("mcp:")) return tool.mcpServer === selector.slice(4);
@@ -55,6 +64,12 @@ function toolSelectors(cfg: OodaConfig) {
     append(`subagents.profiles.${name}.toolsGuard`, profile.toolsGuard);
   }
   return lists;
+}
+
+/** Exact tool names in enforced deny lists. */
+function exactDenySelectors(cfg: OodaConfig): Array<{ path: string; selector: string }> {
+  return toolSelectors(cfg).filter(({ deny }) => deny)
+    .flatMap(({ path, selectors }) => selectors.filter((selector) => toolName.test(selector)).map((selector) => ({ path, selector })));
 }
 
 function policySubset(candidate: ToolPolicyConfig, baseline: ToolPolicyConfig): boolean {
@@ -112,7 +127,7 @@ function applyPolicy(grant: RunToolGrant, policy: ToolPolicyConfig, catalog: rea
   }
 }
 
-export function applyToolProfile(
+function applyToolProfile(
   cfg: OodaConfig, profile: SubagentProfileConfig, grant: RunToolGrant, catalog: readonly ToolCatalogEntry[],
 ): RunToolGrant {
   const next = { ...grant, allowed: new Set(grant.allowed), guarded: new Set(grant.guarded) };
@@ -124,7 +139,7 @@ export function applyToolProfile(
     next.policyName ??= profile.toolPolicy;
   }
   applyPolicy(next, { allow: profile.toolsAllow ?? ["*"], deny: profile.toolsDeny, guard: profile.toolsGuard }, catalog);
-  next.guarded = new Set([...next.guarded].filter((tool) => next.allowed.has(tool)));
+  clampGuarded(next);
   return next;
 }
 
@@ -149,13 +164,13 @@ export class ToolPolicyResolver {
     let grant = this.resolve(authority.principal, authority.lane, { policyName: authority.policyName, jobId });
     for (const constraint of constraints) {
       const extra = this.resolve(constraint.principal, constraint.lane, { policyName: constraint.policyName, jobId });
-      grant = { ...grant, allowed: new Set([...grant.allowed].filter((name) => extra.allowed.has(name))),
+      grant = { ...grant, allowed: intersectSet(grant.allowed, extra.allowed),
         guarded: new Set([...grant.guarded, ...extra.guarded]), isOwner: grant.isOwner && extra.isOwner,
         policyName: grant.policyName ?? extra.policyName,
         allowUnenforcedRunners: extra.policyName === undefined ? grant.allowUnenforcedRunners
           : (grant.policyName === undefined || grant.allowUnenforcedRunners === true) && extra.allowUnenforcedRunners === true };
     }
-    grant.guarded = new Set([...grant.guarded].filter((name) => grant.allowed.has(name)));
+    clampGuarded(grant);
     return grant;
   }
 
@@ -164,7 +179,7 @@ export class ToolPolicyResolver {
   }
 
   resolveProfile(name: string, grant: RunToolGrant): RunToolGrant {
-    const profile = Object.hasOwn(this.cfg.subagents.profiles, name) ? this.cfg.subagents.profiles[name] : undefined;
+    const profile = findSubagentProfile(this.cfg, name);
     return profile ? applyToolProfile(this.cfg, profile, grant, this.catalog()) : grant;
   }
 
@@ -215,19 +230,16 @@ export class ToolPolicyResolver {
       grant.policyName ??= ceiling.policy;
       grant.allowUnenforcedRunners = grant.allowUnenforcedRunners === true && policy.allowUnenforcedRunners === true;
     }
-    grant.guarded = new Set([...grant.guarded].filter((tool) => grant.allowed.has(tool)));
+    clampGuarded(grant);
     return grant;
   }
 
   validateCatalog(degradedNamespaces: Iterable<string | { namespace: string; toolPrefix?: string }> = []): void {
     const names = new Set(this.catalog().map(({ name }) => name));
     const prefixes = Array.from(degradedNamespaces, ns => typeof ns === "string" ? ns + "__" : ns.toolPrefix ?? ns.namespace + "__");
-    for (const { path, selectors, deny } of toolSelectors(this.cfg)) {
-      if (!deny) continue;
-      for (const selector of selectors) {
-        if (toolName.test(selector) && !names.has(selector) && !prefixes.some(p => selector.length > p.length && selector.startsWith(p))) {
-          throw new Error(`${path}: unknown tool in deny: ${selector}`);
-        }
+    for (const { path, selector } of exactDenySelectors(this.cfg)) {
+      if (!names.has(selector) && !prefixes.some(p => selector.length > p.length && selector.startsWith(p))) {
+        throw new Error(`${path}: unknown tool in deny: ${selector}`);
       }
     }
   }
@@ -240,12 +252,9 @@ export class ToolPolicyResolver {
    */
   validateNamespaceDenies(toolPrefix: string, toolNames: Iterable<string>): void {
     const names = new Set(toolNames);
-    for (const { path, selectors, deny } of toolSelectors(this.cfg)) {
-      if (!deny) continue;
-      for (const selector of selectors) {
-        if (toolName.test(selector) && selector.length > toolPrefix.length && selector.startsWith(toolPrefix) && !names.has(selector)) {
-          throw new Error(`${path}: unknown tool in deny: ${selector} (not in the ${toolPrefix.replace(/__$/, "")} catalog; refusing to expose it)`);
-        }
+    for (const { path, selector } of exactDenySelectors(this.cfg)) {
+      if (selector.length > toolPrefix.length && selector.startsWith(toolPrefix) && !names.has(selector)) {
+        throw new Error(`${path}: unknown tool in deny: ${selector} (not in the ${toolPrefix.replace(/__$/, "")} catalog; refusing to expose it)`);
       }
     }
   }
@@ -300,5 +309,5 @@ function ownerOnly(cfg: OodaConfig, identities: IdentitySnapshot, who: string[] 
 }
 
 export function hostReachTools(allowed: ReadonlySet<string>): string[] {
-  return [...hostReach].filter((name) => allowed.has(name)).sort();
+  return [...intersectSet(hostReach, allowed)].sort();
 }

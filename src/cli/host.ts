@@ -11,7 +11,7 @@ import { optionalIpc } from "./context.ts";
 import { atomicWrite, realpath, syncDirectory } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
 import { ipcJson } from "./ipc.ts";
-import { rotateLogIfNeeded } from "./logs.ts";
+import { rotateLogIfNeeded, serviceLogNames } from "./logs.ts";
 import { createServiceManager, type ServiceManager } from "./service.ts";
 
 export interface DaemonStatus extends Record<string, unknown> {
@@ -34,6 +34,12 @@ export interface DaemonStatus extends Record<string, unknown> {
 
 export function socketPath(config: OodaConfig): string | null {
   return config.api.enabled ? config.api.socketPath : null;
+}
+
+export function requireSocket(config: OodaConfig): string {
+  const socket = socketPath(config);
+  if (!socket) throw new CliError("DAEMON_UNREACHABLE", "A Unix socket is required for supervised health checks", EXIT.UNREACHABLE);
+  return socket;
 }
 
 export function daemonStatus(config: OodaConfig, timeoutMs = 1_000, signal?: AbortSignal): Promise<DaemonStatus | undefined> {
@@ -215,7 +221,7 @@ export function serviceFor(config: OodaConfig, configPath: string, opts: { node?
   return createServiceManager({ spec: {
     label: config.service.label,
     nodePath: opts.node ?? process.execPath,
-    entryPath: path.join(home, "ooda-service.mjs"),
+    entryPath: launcherPath(home),
     configPath,
     workingDir: home,
     logsDir: path.join(home, "logs"),
@@ -228,7 +234,7 @@ export function serviceFor(config: OodaConfig, configPath: string, opts: { node?
 
 export function rotateServiceLogs(home: string, maxBytes: number): void {
   if (process.platform !== "darwin" || maxBytes <= 0) return;
-  for (const name of ["ooda.stdout.log", "ooda.stderr.log", "oodad.log"]) {
+  for (const name of serviceLogNames) {
     rotateLogIfNeeded(path.join(home, "logs", name), maxBytes);
   }
 }

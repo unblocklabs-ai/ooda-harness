@@ -1,5 +1,5 @@
 import { noul, type DecisionModelConfig } from "@unblocklabs/decisions";
-import { scopedDecisionClient } from "./client.js";
+import { REDACT_OPTIONS, scopedDecisionClient } from "./client.js";
 import { redactSecretText, withTimeoutSignal, type ToolGuard } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 
@@ -26,17 +26,13 @@ const questions = {
 };
 
 function redactText(text: string): string {
-  return redactSecretText(text, {
-    privateKeyLabel: "[redacted private key]",
-    credentialLabel: "[redacted credential]",
-    includeBasicAuth: false,
-    greedyAssignments: true,
-    quoteJsonAssignments: true,
-  });
+  return redactSecretText(text, { ...REDACT_OPTIONS, includeBasicAuth: false });
 }
 
+const normalizeKey = (key: string) => key.toLowerCase().replace(/[^a-z0-9]/gu, "");
+
 export function createToolGuard(options: ToolGuardConfig, config: DecisionModelConfig): ToolGuard {
-  const redactKeys = options.redactKeys.map(key => key.toLowerCase().replace(/[^a-z0-9]/gu, "")).filter(Boolean);
+  const redactKeys = options.redactKeys.map(normalizeKey).filter(Boolean);
   const preview = (text: string) => options.maxPreviewChars > 0 && text.length > options.maxPreviewChars
     ? `${text.slice(0, options.maxPreviewChars)}… [preview incomplete]` : text;
 
@@ -52,7 +48,7 @@ export function createToolGuard(options: ToolGuardConfig, config: DecisionModelC
         // fetch is scoped to the guard's configured deadline (including no deadline).
         const client = scopedDecisionClient(config, signal);
         const sanitized = JSON.stringify(params, (key, value: unknown) =>
-          redactKeys.some(sensitive => key.toLowerCase().replace(/[^a-z0-9]/gu, "").includes(sensitive)) ? "[redacted]"
+          redactKeys.some(sensitive => normalizeKey(key).includes(sensitive)) ? "[redacted]"
             : typeof value === "string" ? redactText(value) : value);
         const { answers } = await client.decide([{
           toolName, pluginId, policyName, argumentsPreview: preview(sanitized),

@@ -3,12 +3,15 @@ import {
   redactSecretText, startTimer,
   type MediumDeliveryTarget, type ObjectiveJudgeResult, type ObjectiveOutcomeJudge, type OodaLogger, type RunnerTurnResult,
 } from "@unblocklabs/ooda-sdk";
+import { findSubagentProfile } from "../config.ts";
 import type { DispatchTurnInput } from "../core/engine.ts";
+import type { CronJobInstance } from "../cron/read.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { ObjectiveConflictError, type StateDb } from "../store/db.ts";
-import { HARNESS_AUTHOR, type ClaimedObjective } from "../store/objectives.ts";
+import { HARNESS_AUTHOR, isActiveObjective, type ClaimedObjective } from "../store/objectives.ts";
+import { intersectTools, unionTools } from "../subagents/tool-authority.ts";
 import type { ToolPolicyResolver } from "../tool-policy.ts";
 import {
   objectiveBlockerKinds,
@@ -16,8 +19,10 @@ import {
 } from "../types.ts";
 import {
   canonicalChatType, filterNotesForAudience, filterTrustedNotes, isOutboundSendTool, live, objectiveCeilingAuthority,
-  resolveLiveObjectiveAuthority, resolveLivePrincipalIdentity, stewardTurnCeiling, type Live, type LiveObjectiveAuthority,
+  resolveLiveObjectiveAuthority, resolveLivePrincipalIdentity, STEWARD_SESSION_PREFIX, stewardTurnCeiling, type Live,
+  type LiveObjectiveAuthority,
 } from "./access.ts";
+import { iso } from "./wake.ts";
 
 export { isOutboundSendTool };
 
@@ -118,7 +123,6 @@ export interface ObjectiveSweepResult {
 
 const JUDGE_TEXT_HEAD = 2_000;
 const JUDGE_TEXT_TAIL = 2_000;
-const outreachNoteKind = "outreach_sent";
 const outcomes = new Set(["achieved", "blocked", "incomplete"]);
 const blockerKinds = new Set<string>(objectiveBlockerKinds);
 
@@ -162,13 +166,14 @@ function originTarget(objective: ObjectiveRecord): MediumDeliveryTarget | null {
 
 /** Verified identity keys, or null: two unverified senders are never grouped into one turn, whatever they claim. */
 function principalKey(objective: ObjectiveRecord, identities: IdentitySnapshot, cfg: OodaConfig): string | null {
-  const identity = resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal ?? { medium: "unknown" });
+  const identity = resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal);
   return identity.keys.length ? JSON.stringify(identity.keys) : null;
 }
 
 // --- Steward ---
 
 type Group = { objectives: ClaimedObjective[]; authority: LiveObjectiveAuthority };
+type CronLiveness = { state: "gone" | "stale" } | { state: "live"; job: CronJobInstance | null };
 /** What a Steward turn claimed, so delivery can tell its own progress from an outside change. */
 type Claim = { version: number; lastProgressAt: number };
 type TurnScope = { claims: Map<string, Claim>; acted: Set<string> };
@@ -338,7 +343,7 @@ export class ObjectiveSteward {
       declaredOutcome: input.declaredOutcome, minConfidence: judgeConfig.minConfidence, now: Date.now(),
       initialCheckDelaySec: steward.initialCheckDelaySec, maxAutoAttempts: steward.maxAutoAttempts,
     });
-    if (judged && raw?.proposedWatches && (judged.status === "open" || judged.status === "blocked") && judged.parkedAt === null) {
+    if (judged && raw?.proposedWatches && isActiveObjective(judged)) {
       this.options.armProposedWatches?.(judged, raw.proposedWatches);
     }
     return judged;
@@ -388,8 +393,7 @@ export class ObjectiveSteward {
     };
     const cfg = this.cfg;
     if (!cfg.objectives.enabled || !cfg.objectives.steward.enabled) return { ...result, skipped: "disabled" };
-    if (this.stopped || this.abort.signal.aborted) return { ...result, skipped: "stopping" };
-    if (this.options.isQuiescing()) return { ...result, skipped: "quiescing" };
+    if (this.halted(result)) return result;
 
     // Step B: zero-model claim, committed before any model call. Nothing due means no model call at all. Due checks
     // run before stale check-in/auto-park (step A), so an objective is checked on fresh state before it can be parked.
@@ -424,9 +428,7 @@ export class ObjectiveSteward {
    * The briefing, scoped ACLs, tool ceiling, and outreach policy are the Steward's own and are never replaced.
    */
   private stewardRoute(): Pick<DispatchTurnInput, "runner" | "model" | "provider" | "fallbacks"> {
-    const { profiles } = this.cfg.subagents;
-    const name = this.cfg.objectives.steward.profile;
-    const profile = Object.hasOwn(profiles, name) ? profiles[name] : undefined;
+    const profile = findSubagentProfile(this.cfg, this.cfg.objectives.steward.profile);
     return {
       ...(profile?.runner && { runner: profile.runner }),
       ...(profile?.provider && { provider: profile.provider }),
@@ -441,36 +443,34 @@ export class ObjectiveSteward {
     return result.skipped !== undefined;
   }
 
-  private liveAuthority(objective: ObjectiveRecord): LiveObjectiveAuthority | null {
-    if (this.cronLiveness(objective) !== "live") return null;
+  private liveAuthority(objective: ObjectiveRecord, liveness = this.cronLiveness(objective)): LiveObjectiveAuthority | null {
+    if (liveness.state !== "live") return null;
     const base = resolveLiveObjectiveAuthority(this.cfg, live(this.options.policyResolver), live(this.options.identities), objective);
-    if (!base) return null;
-    if (objective.source === "cron" && objective.cronJobId) {
-      const job = this.options.db.getCronJob(objective.cronJobId);
-      if (job?.toolCap !== undefined) {
-        const jobCap = new Set(job.toolCap);
-        const capToolNames = base.capToolNames.filter((name) => jobCap.has(name));
-        if (!capToolNames.length) return null;
-        const allowed = new Set(capToolNames);
-        const guardToolNames = [...new Set([...base.guardToolNames, ...(job.guardTools ?? [])])].filter((name) => allowed.has(name)).sort();
-        return {
-          ...base,
-          capToolNames,
-          guardToolNames,
-          grant: { ...base.grant, allowed, guarded: new Set(guardToolNames) },
-          key: JSON.stringify([base.key, capToolNames, guardToolNames]),
-        };
-      }
-    }
-    return base;
+    const { job } = liveness;
+    if (!base || job?.toolCap === undefined) return base;
+    // A cron objective's job cap narrows the live authority further.
+    const capToolNames = intersectTools(base.capToolNames, job.toolCap);
+    if (!capToolNames.length) return null;
+    const allowed = new Set(capToolNames);
+    const guardToolNames = intersectTools(unionTools(base.guardToolNames, job.guardTools), allowed).sort();
+    return {
+      ...base,
+      capToolNames,
+      guardToolNames,
+      grant: { ...base.grant, allowed, guarded: new Set(guardToolNames) },
+      key: JSON.stringify([base.key, capToolNames, guardToolNames]),
+    };
   }
 
-  /** A cron objective is live only while its job exists, is enabled, still tracks objectives, and is the same instance. */
-  private cronLiveness(objective: ObjectiveRecord): "live" | "gone" | "stale" {
-    if (objective.source !== "cron" || !objective.cronJobId) return "live";
+  /**
+   * A cron objective is live only while its job exists, is enabled, still tracks objectives, and is the same
+   * instance. A live cron objective carries its job (read once per check).
+   */
+  private cronLiveness(objective: ObjectiveRecord): CronLiveness {
+    if (objective.source !== "cron" || !objective.cronJobId) return { state: "live", job: null };
     const job = this.options.db.getCronJob(objective.cronJobId);
-    if (!job || !job.enabled || (job.objectiveMode ?? this.cfg.objectives.cron.mode) === "off") return "gone";
-    return objective.cronJobInstanceId && job.instanceId !== objective.cronJobInstanceId ? "stale" : "live";
+    if (!job || !job.enabled || (job.objectiveMode ?? this.cfg.objectives.cron.mode) === "off") return { state: "gone" };
+    return objective.cronJobInstanceId && job.instanceId !== objective.cronJobInstanceId ? { state: "stale" } : { state: "live", job };
   }
 
   /** Step A: idempotent pre-park check-in and grace-expired auto-park, with zero model calls. */
@@ -508,8 +508,7 @@ export class ObjectiveSteward {
     // Re-read live policy and row state: a concurrent disable, lockdown, park, cancel, or edit wins before sending.
     if (!liveObjectives.enabled || !steward.enabled || steward.outreachPolicy === "none") return;
     const fresh = db.getObjective(objective.objectiveId);
-    if (!fresh || fresh.version !== objective.version || fresh.parkedAt !== null || fresh.finalCheckinSentAt !== null
-      || (fresh.status !== "open" && fresh.status !== "blocked")) return;
+    if (!fresh || fresh.version !== objective.version || fresh.finalCheckinSentAt !== null || !isActiveObjective(fresh)) return;
     const operationId = `obj_checkin:${fresh.objectiveId}:${fresh.episode}`;
     // An earlier send with an unknown (or still in-flight) outcome: never resend, and never park as if unsent.
     const prior = db.getOutboundIntent(operationId)?.status;
@@ -547,17 +546,11 @@ export class ObjectiveSteward {
     if (stamped) result.checkinsSent++;
   }
 
-  private lastOutreachAt(objective: ObjectiveRecord): number | null {
-    // Steward replies are journaled as notes; check-ins are stamped on the row.
-    const notes = this.options.db.listObjectiveNotes(objective.objectiveId, 0).filter(({ kind }) => kind === outreachNoteKind);
-    const times = [objective.lastOutreachAt, notes.at(-1)?.createdAt ?? null].filter((time): time is number => time !== null);
-    return times.length ? Math.max(...times) : null;
-  }
-
   private inCooldown(objective: ObjectiveRecord, now: number): boolean {
     const cooldownSec = this.cfg.objectives.steward.outreachCooldownSec;
     if (!(cooldownSec > 0)) return false;
-    const last = this.lastOutreachAt(objective);
+    // Check-ins and Steward replies both stamp lastOutreachAt (the reply in the same write as its outreach note).
+    const last = objective.lastOutreachAt;
     return last !== null && now - last < cooldownSec * 1000;
   }
 
@@ -566,13 +559,14 @@ export class ObjectiveSteward {
     const identities = live(this.options.identities);
     const groups = new Map<string, Group>();
     for (const objective of claimed) {
-      if (this.cronLiveness(objective) === "gone" && objective.cronJobId) {
+      const liveness = this.cronLiveness(objective);
+      if (liveness.state === "gone" && objective.cronJobId) {
         // The job was deleted, disabled, or opted out: its objective is over, not merely paused.
         this.options.db.closeCronObjectivesForJob(objective.cronJobId, "Cron job no longer tracks objectives", Date.now());
         result.paused++;
         continue;
       }
-      const authority = this.liveAuthority(objective);
+      const authority = this.liveAuthority(objective, liveness);
       if (!authority) {
         this.pause(objective);
         result.paused++;
@@ -613,7 +607,7 @@ export class ObjectiveSteward {
     const ceiling = stewardTurnCeiling(group.authority.grant, policy);
     const capToolNames = group.authority.capToolNames.filter((name) => ceiling.allowed.has(name));
     const guardToolNames = group.authority.guardToolNames.filter((name) => ceiling.allowed.has(name));
-    const sessionKey = `objective-steward:${randomUUID()}`;
+    const sessionKey = `${STEWARD_SESSION_PREFIX}${randomUUID()}`;
     const scope: TurnScope = {
       claims: new Map(group.objectives.map(({ objectiveId, version, lastProgressAt }) => [objectiveId, { version, lastProgressAt }])),
       acted: new Set(),
@@ -719,7 +713,7 @@ export class ObjectiveSteward {
         db.recordObjectiveOutreach({
           objectiveId: objective.objectiveId,
           conversationId: route === "origin" ? objective.originConversationId : null,
-          summary: `Steward follow-up delivered to ${route}`, detail: { route, operationId: `obj_steward:${turn.runId}`, turnRunId: turn.runId }, now,
+          summary: `Steward follow-up delivered to ${route}`, detail: { route, operationId, turnRunId: turn.runId }, now,
         });
       } catch (err) {
         if (!(err instanceof ObjectiveConflictError)) throw err;
@@ -759,13 +753,12 @@ export class ObjectiveSteward {
       // Blocker text is derived from child/judge output: evidence, never trusted instructions.
       const derived = blockerSummary !== null || waitingOn !== null || unblockHint !== null
         ? [JSON.stringify({ untrustedEvidence: { kind: "derived_blocker", blockerSummary, waitingOn, unblockHint } })] : [];
-      const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
       return {
         objectiveId: objective.objectiveId, expectedVersion: objective.version, episode: objective.episode,
         title: objective.title, objective: objective.objective, status: objective.status, source: objective.source,
         cronJobId: objective.cronJobId, blockerKind: objective.blockerKind, latestRunId: objective.latestRunId,
         autoAttemptCount: objective.autoAttemptCount, maxAutoAttempts: steward.maxAutoAttempts,
-        lastProgressAt: iso(objective.lastProgressAt), lastOutreachAt: iso(this.lastOutreachAt(objective)),
+        lastProgressAt: iso(objective.lastProgressAt), lastOutreachAt: iso(objective.lastOutreachAt),
         outreachCount: objective.outreachCount, origin: { medium: objective.originMedium, chatType: objective.originChatType },
         notes: trusted.map((note) => ({ ...note, createdAt: iso(note.createdAt) })), untrustedEvidence: [...derived, ...untrusted],
       };

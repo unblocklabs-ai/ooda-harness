@@ -22,7 +22,7 @@ import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
 import * as signals from "./signals.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapConversation, mapEvent, mapSession, openReadOnly, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
@@ -137,9 +137,9 @@ function schemaIssue(db: DatabaseSync, version: number): string | undefined {
   const required = canonicalSchema();
   const tables = new Set(db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(({ name }) => name));
   const expectedTables = new Map(required.tables);
-  const columnNames = db.prepare("SELECT name FROM pragma_table_info(?)");
+  const tableColumns = db.prepare("SELECT name FROM pragma_table_info(?)");
   const hasGroupColumn = (group: AdditiveGroup) => [...group.columns].some(([table, columns]) => {
-    const actual = new Set(columnNames.all(table).map((row) => row.name));
+    const actual = new Set(tableColumns.all(table).map((row) => row.name));
     return columns.some((column) => actual.has(column));
   });
   for (const group of required.additiveGroups) {
@@ -152,10 +152,9 @@ function schemaIssue(db: DatabaseSync, version: number): string | undefined {
   }
   const missingTables = [...expectedTables.keys()].filter((name) => !tables.has(name));
   if (missingTables.length) return `Not an OODA database: missing required table(s): ${missingTables.join(", ")}`;
-  const columns = db.prepare("SELECT name FROM pragma_table_info(?)");
   const issues: string[] = [];
   for (const [name, expected] of expectedTables) {
-    const actual = new Set(columns.all(name).map((row) => row.name));
+    const actual = new Set(tableColumns.all(name).map((row) => row.name));
     const missing = expected.filter((column) => !actual.has(column));
     if (missing.length) issues.push(`OODA table ${name} is missing required columns: ${missing.join(", ")}`);
   }
@@ -587,11 +586,11 @@ export class StateDb {
   }
 
   private migrateOutboundOrder(): void {
+    // Older v1 writers omit the commit clock (committed_at stays NULL); updated_at can be a metadata write.
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('outbound_intents') WHERE name = 'committed_at'").get()) {
       this.db.exec(`ALTER TABLE outbound_intents ADD COLUMN committed_at INTEGER;
         CREATE INDEX idx_outbound_intents_committed_at ON outbound_intents(committed_at);`);
     }
-    // Older v1 writers omit the commit clock. updated_at can be a metadata write.
   }
 
   commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"] },
@@ -1108,7 +1107,7 @@ export class StateDb {
       status: String(row.status) as "in_flight" | "committed" | "unknown",
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
-      committedAt: row.committed_at == null ? null : Number(row.committed_at),
+      committedAt: numberOrNull(row.committed_at),
     };
   }
 
@@ -1358,22 +1357,17 @@ export class StateDb {
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }
   setChildCardMessageId(runId: string, cardMessageId: string) { ledger.setChildCardMessageId(this.db, runId, cardMessageId); }
 
-  resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null,
-    opts?: { parentSessionId?: string; initialCheckDelaySec?: number }) {
-    const entry = this.resolveLedgerAndObjective(runId, resolution, note, opts);
-    return entry ? ledger.resolutionReceipt(entry) : null;
-  }
-
   /** Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction. */
-  private resolveLedgerAndObjective(runId: string, resolution: OrchestratorResolution, note: string | null | undefined,
+  resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null,
     { initialCheckDelaySec, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number } = {}) {
-    return this.write(() => {
-      const entry = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
-      if (entry?.status === "interrupted") {
+    const entry = this.write(() => {
+      const resolved = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
+      if (resolved?.status === "interrupted") {
         objectives.scheduleObjectiveAfterInterruptedResolution(this.db, runId, Date.now(), initialCheckDelaySec);
       }
-      return entry;
+      return resolved;
     });
+    return entry ? ledger.resolutionReceipt(entry) : null;
   }
 
   listOrchestratorLedger(opts?: ledger.LedgerOptions) { return ledger.listOrchestratorLedger(this.db, opts); }
@@ -1421,14 +1415,6 @@ export class StateDb {
       }
       return objectives.addObjectiveNote(this.db, note);
     });
-  }
-  linkObjectiveConversation(objectiveId: string, conversationId: string, now = Date.now(), role?: string) {
-    return this.write(() => objectives.linkObjectiveConversation(this.db, objectiveId, conversationId, now, role));
-  }
-
-  recordChildOutcomeOnTerminal(runId: string, runStatus: ChildRunRecord["status"],
-    declaredOutcome: ObjectiveOutcomeDeclaration | null | undefined, opts: objectives.ObjectiveTerminalOptions) {
-    return this.write(() => objectives.recordChildOutcomeOnTerminal(this.db, runId, runStatus, declaredOutcome, opts));
   }
   applyJudgeVerdictCas(input: objectives.JudgeVerdictInput) { return this.write(() => objectives.applyJudgeVerdictCas(this.db, input)); }
   recordHumanIngressForConversation(conversationId: string, now = Date.now(), opts?: objectives.HumanIngressOptions) {
@@ -1525,7 +1511,7 @@ export class StateDb {
   createWatch(input: signals.CreateWatchInput, limits: Parameters<typeof signals.createWatch>[3], now = Date.now()) {
     return this.write(() => {
       const objective = objectives.getObjective(this.db, input.objectiveId);
-      if (!objective || objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) {
+      if (!objective || !objectives.isActiveObjective(objective)) {
         throw new signals.SignalInputError(`Objective ${input.objectiveId} is not active`);
       }
       return signals.createWatch(this.db, input, now, limits);

@@ -426,7 +426,7 @@ class CodexCliRunner implements OodaRunner {
       }
       const { name } = tool;
       // A non-object is a protocol error that names no part of the schema.
-      if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      if (!isRecord(raw)) {
         refreshIdleWatchdog();
         return toolFailure(`Invalid arguments for ${name}: arguments must be an object`);
       }
@@ -615,6 +615,11 @@ class CodexCliRunner implements OodaRunner {
     }, fail);
 
     let lockedThreadId: string | undefined;
+    const lockThread = (id: string) => {
+      if (this.activeThreads.has(id)) throw new Error("Codex thread already has an active turn");
+      this.activeThreads.add(id);
+      lockedThreadId = id;
+    };
     const isTerminal = () => turn?.phase === "terminal";
     const start = async (): Promise<boolean> => {
       await peer.request("initialize", {
@@ -625,11 +630,7 @@ class CodexCliRunner implements OodaRunner {
       const common = { cwd: workspace, model, approvalPolicy: cfg.approvalPolicy, sandbox: cfg.sandboxMode,
         // The harness owns project instructions, including private-file filtering.
         developerInstructions: req.systemPrompt, config: { ...cfg.configOverrides, project_doc_max_bytes: 0, "memories.use_memories": false } };
-      if (nativeHandleId) {
-        if (this.activeThreads.has(nativeHandleId)) throw new Error("Codex thread already has an active turn");
-        this.activeThreads.add(nativeHandleId);
-        lockedThreadId = nativeHandleId;
-      }
+      if (nativeHandleId) lockThread(nativeHandleId);
       const thread = await (nativeHandleId
         ? peer.request("thread/resume", { ...common, threadId: nativeHandleId, excludeTurns: true }).catch((error: unknown) => {
           if (error instanceof RpcError && /^(?:thread not found\s*(?::|$)|no rollout found for thread id\s+)/i.test(error.message)) {
@@ -644,11 +645,7 @@ class CodexCliRunner implements OodaRunner {
       const id = object(thread.thread).id;
       if (typeof id !== "string") throw new Error("Codex did not return a thread ID");
       if (lockedThreadId && id !== lockedThreadId) throw new Error("Codex resumed an unexpected thread");
-      if (!lockedThreadId) {
-        if (this.activeThreads.has(id)) throw new Error("Codex thread already has an active turn");
-        this.activeThreads.add(id);
-        lockedThreadId = id;
-      }
+      if (!lockedThreadId) lockThread(id);
       nativeHandleId = id;
       const level = req.thinkingLevel;
       const input = [inputText(buildRunnerPrompt(req)),

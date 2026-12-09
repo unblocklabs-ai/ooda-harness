@@ -6,15 +6,17 @@ import { record, string } from "./state.ts";
 export const TURN_LANES: readonly TurnLane[] = ["user", "cron", "heartbeat", "subagent", "api", "cli"];
 
 export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
+  const invalid = (key: string) => new Error(`Invalid Loggie configuration: ${key}`);
+  const field = (obj: Record<string, unknown>, key: string, fallback: unknown) => obj[key] === undefined ? fallback : obj[key];
   const section = (key: string) => {
     if (raw[key] === undefined) return {};
     const value = record(raw[key]);
-    if (!value) throw new Error(`Invalid Loggie configuration: ${key}`);
+    if (!value) throw invalid(key);
     return value;
   };
   const text = (obj: Record<string, unknown>, key: string) => {
     const value = string(obj[key]);
-    if (obj[key] !== undefined && !value) throw new Error(`Invalid Loggie configuration: ${key}`);
+    if (obj[key] !== undefined && !value) throw invalid(key);
     return value;
   };
   const path = (obj: Record<string, unknown>, key: string, fallback?: string) => {
@@ -22,23 +24,21 @@ export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
     return value?.startsWith("~/") ? join(home, value.slice(2)) : value;
   };
   const number = (obj: Record<string, unknown>, key: string, fallback: number, min: number, max = Number.MAX_SAFE_INTEGER) => {
-    const value = obj[key] === undefined ? fallback : obj[key];
-    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) {
-      throw new Error(`Invalid Loggie configuration: ${key}`);
-    }
+    const value = field(obj, key, fallback);
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min || value > max) throw invalid(key);
     return value;
   };
   const ms = (obj: Record<string, unknown>, key: string, fallback: number, min = 1) =>
     number(obj, key, fallback, min, MAX_TIMER_MS);
   const bool = (obj: Record<string, unknown>, key: string, fallback: boolean) => {
-    const value = obj[key] === undefined ? fallback : obj[key];
-    if (typeof value !== "boolean") throw new Error(`Invalid Loggie configuration: ${key}`);
+    const value = field(obj, key, fallback);
+    if (typeof value !== "boolean") throw invalid(key);
     return value;
   };
   const choice = <T extends string>(obj: Record<string, unknown>, key: string, fallback: T, choices: readonly T[]): T => {
-    const value = obj[key] === undefined ? fallback : obj[key];
+    const value = field(obj, key, fallback);
     const selected = choices.find((candidate) => candidate === value);
-    if (selected === undefined) throw new Error(`Invalid Loggie configuration: ${key}`);
+    if (selected === undefined) throw invalid(key);
     return selected;
   };
   const initialCursor = text(raw, "initialCursor") ?? "latest";

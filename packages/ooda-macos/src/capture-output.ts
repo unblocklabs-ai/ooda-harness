@@ -73,8 +73,8 @@ function publish(output: WorkspaceOutput, bytes: Buffer, signal?: AbortSignal) {
   });
 }
 
-async function readVerifiedFile(filePath: string, signal: AbortSignal): Promise<Buffer | undefined> {
-  signal.throwIfAborted();
+async function readVerifiedFile(filePath: string, signal?: AbortSignal): Promise<Buffer | undefined> {
+  signal?.throwIfAborted();
   // Opening a FIFO must not block before we can reject it via fstat.
   const fd = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     .catch((error: NodeJS.ErrnoException) => {
@@ -89,7 +89,7 @@ async function readVerifiedFile(filePath: string, signal: AbortSignal): Promise<
       await fd.close();
     }
   }
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   return bytes?.length ? bytes : undefined;
 }
 
@@ -97,11 +97,11 @@ class CaptureUnavailableError extends Error {}
 
 export async function captureBytes<T>(
   capture: (file: string) => Promise<T>,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   output?: WorkspaceOutput,
   extension = ".png",
 ) {
-  signal.throwIfAborted();
+  signal?.throwIfAborted();
   const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-macos-shot-"));
   try {
     const file = path.join(dir, "capture" + extension);

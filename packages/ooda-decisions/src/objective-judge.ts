@@ -1,7 +1,6 @@
 import { choice, textField, type DecisionModelConfig } from "@unblocklabs/decisions";
-import { scopedDecisionClient } from "./client.js";
+import { redactText, scopedDecisionClient } from "./client.js";
 import {
-  redactSecretText, withTimeoutSignal,
   type ObjectiveBlockerKind, type ObjectiveJudgeInput, type ObjectiveJudgeOutcome,
   type ObjectiveJudgeResult, type ObjectiveOutcomeJudge,
 } from "@unblocklabs/ooda-sdk";
@@ -12,13 +11,6 @@ export const objectiveJudgeOptions = z.object({
   maxResultChars: z.number().int().nonnegative().default(4000),
 });
 export type ObjectiveJudgeConfig = z.infer<typeof objectiveJudgeOptions>;
-
-const REDACT_OPTIONS = {
-  privateKeyLabel: "[redacted private key]",
-  credentialLabel: "[redacted credential]",
-  greedyAssignments: true,
-  quoteJsonAssignments: true,
-} as const;
 
 const outcomeQuestions = {
   outcome: choice(
@@ -60,10 +52,6 @@ const blockerExtractionFields = {
 };
 
 type ExtendedJudgeInput = ObjectiveJudgeInput & { progressNote?: string | null };
-
-export function redactText(value: string, credential?: string): string {
-  return redactSecretText(value, { ...REDACT_OPTIONS, credential });
-}
 
 function redactOptional(value: string | null | undefined): string | undefined {
   if (typeof value !== "string" || !value.trim()) return undefined;
@@ -129,45 +117,44 @@ export function createObjectiveJudge(
   return async (input, ctx) => {
     if (ctx.signal.aborted) return null;
     try {
-      return await withTimeoutSignal(0, ctx.signal, () => undefined, async (signal) => {
-        // Scope every fetch in both steps strictly to the caller's single shared abort signal.
-        const client = scopedDecisionClient(config, signal);
-        const evidence = prepareEvidence(input, resolved.maxResultChars);
-        const step1 = await client.decide([evidence], outcomeQuestions, { signal });
-        if (signal.aborted) return null;
+      const { signal } = ctx;
+      // Scope every fetch in both steps strictly to the caller's single shared abort signal.
+      const client = scopedDecisionClient(config, signal);
+      const evidence = prepareEvidence(input, resolved.maxResultChars);
+      const step1 = await client.decide([evidence], outcomeQuestions, { signal });
+      if (signal.aborted) return null;
 
-        const outcome: ObjectiveJudgeOutcome = step1.answers.outcome.choice;
-        const confidence = step1.answers.outcome.confidence;
-        if (outcome !== "blocked") {
-          return { outcome, confidence };
-        }
+      const outcome: ObjectiveJudgeOutcome = step1.answers.outcome.choice;
+      const confidence = step1.answers.outcome.confidence;
+      if (outcome !== "blocked") {
+        return { outcome, confidence };
+      }
 
-        const kindPromise = client.decide([evidence], blockerKindQuestions, { signal });
-        const extractPromise = client.config.extractionsEndpoint
-          ? client.extract(formatExtractionState(evidence), blockerExtractionFields, { signal })
-          : Promise.resolve(null);
+      const kindPromise = client.decide([evidence], blockerKindQuestions, { signal });
+      const extractPromise = client.config.extractionsEndpoint
+        ? client.extract(formatExtractionState(evidence), blockerExtractionFields, { signal })
+        : Promise.resolve(null);
 
-        const [kindSettled, extractSettled] = await Promise.allSettled([kindPromise, extractPromise]);
-        const result: ObjectiveJudgeResult = { outcome: "blocked", confidence };
-        if (kindSettled.status === "fulfilled") {
-          result.blockerKind = kindSettled.value.answers.blockerKind.choice;
+      const [kindSettled, extractSettled] = await Promise.allSettled([kindPromise, extractPromise]);
+      const result: ObjectiveJudgeResult = { outcome: "blocked", confidence };
+      if (kindSettled.status === "fulfilled") {
+        result.blockerKind = kindSettled.value.answers.blockerKind.choice;
+      }
+      if (extractSettled.status === "fulfilled" && extractSettled.value) {
+        const blockerSummary = cleanExtracted(extractSettled.value.answers.blockerSummary.value);
+        const waitingOn = cleanExtracted(extractSettled.value.answers.waitingOn.value);
+        const unblockHint = cleanExtracted(extractSettled.value.answers.unblockHint.value);
+        if (blockerSummary) result.blockerSummary = blockerSummary;
+        if (waitingOn) result.waitingOn = waitingOn;
+        if (unblockHint) result.unblockHint = unblockHint;
+        // A zero-token watch for an external service: only an exact, credential-free URL grounded in the evidence.
+        const [url] = result.blockerKind === "external_state" ? serviceUrls(waitingOn ?? "") : [];
+        if (url && !/[?#@*]/u.test(url) && redactText(url, config.apiKey) === url
+          && Object.values(evidence).some(value => typeof value === "string" && serviceUrls(value).includes(url))) {
+          result.proposedWatches = [{ kind: "world.changed", key: `http:${url}` }];
         }
-        if (extractSettled.status === "fulfilled" && extractSettled.value) {
-          const blockerSummary = cleanExtracted(extractSettled.value.answers.blockerSummary.value);
-          const waitingOn = cleanExtracted(extractSettled.value.answers.waitingOn.value);
-          const unblockHint = cleanExtracted(extractSettled.value.answers.unblockHint.value);
-          if (blockerSummary) result.blockerSummary = blockerSummary;
-          if (waitingOn) result.waitingOn = waitingOn;
-          if (unblockHint) result.unblockHint = unblockHint;
-          // A zero-token watch for an external service: only an exact, credential-free URL grounded in the evidence.
-          const [url] = result.blockerKind === "external_state" ? serviceUrls(waitingOn ?? "") : [];
-          if (url && !/[?#@*]/u.test(url) && redactText(url, config.apiKey) === url
-            && Object.values(evidence).some(value => typeof value === "string" && serviceUrls(value).includes(url))) {
-            result.proposedWatches = [{ kind: "world.changed", key: `http:${url}` }];
-          }
-        }
-        return result;
-      });
+      }
+      return result;
     } catch {
       // Fail open so ooda-core preserves its pessimistic status instead of crashing.
       return null;

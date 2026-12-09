@@ -11,7 +11,9 @@
 
 export const OODA_PLUGIN_API_VERSION = 1;
 export const OODA_PLUGIN_API_MINOR = 8;
+/** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
+/** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
 export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 
 // ---------------------------------------------------------------------------
@@ -188,8 +190,11 @@ const SECRET_ASSIGNMENT_GREEDY = new RegExp(
   "giu",
 );
 const PRIVATE_KEY_BLOCK = /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gu;
-const CREDENTIAL_TOKEN_WITH_BASIC = /\b(?:(?:bearer|basic)\s+[^\s"',;]+|(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+)/giu;
-const CREDENTIAL_TOKEN_BEARER_ONLY = /\b(?:bearer\s+[^\s"',;]+|(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+)/giu;
+/** Well-known API token prefixes (OpenAI/Anthropic, Slack, Loggie, GitHub), redacted with their token body. */
+const TOKEN_PREFIXES = String.raw`(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_pat_)[\w-]+`;
+const credentialToken = (schemes: string) => new RegExp(String.raw`\b(?:${schemes}\s+[^\s"',;]+|${TOKEN_PREFIXES})`, "giu");
+const CREDENTIAL_TOKEN_WITH_BASIC = credentialToken("(?:bearer|basic)");
+const CREDENTIAL_TOKEN_BEARER_ONLY = credentialToken("bearer");
 const URL_USERINFO = /(https?:\/\/)[^/\s@]+@/giu;
 
 export interface RedactSecretTextOptions {
@@ -313,6 +318,7 @@ export interface ToolExecutionResult {
   isError?: boolean;
 }
 
+/** @deprecated Use `ToolExecutionResult`. */
 export type ToolResult = ToolExecutionResult;
 
 export interface ToolCallContext {
@@ -442,6 +448,7 @@ export interface CanonicalEvent {
   idempotencyKey: string | null;
 }
 
+/** @deprecated Use `CanonicalEvent`. */
 export type TranscriptEventRecord = CanonicalEvent;
 
 /** Read-only projection of the durable outbound intent and its receipt. */
@@ -1332,6 +1339,7 @@ export interface OodaHostContext {
 
 }
 
+/** @deprecated Use `OodaHostContext`. */
 export type OodaHost = OodaHostContext;
 
 export interface ToolResultTransformInput {

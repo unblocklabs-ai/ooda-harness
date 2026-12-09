@@ -1,5 +1,7 @@
 import { parseArgs as nodeParseArgs, type ParseArgsConfig } from "node:util";
 import { errorMessage } from "../core/errors.ts";
+import { isDuration } from "../core/timer.ts";
+import type { StateDb } from "../store/db.ts";
 import { ipcJson } from "./ipc.ts";
 import { CliError, EXIT } from "./errors.ts";
 
@@ -36,6 +38,15 @@ export function count(raw: string | undefined, fallback: number): number {
   return n;
 }
 
+export function seconds(raw: string | undefined, message: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!raw.trim() || !isDuration(n, 1000)) throw usage(message);
+  return n;
+}
+
+export const str = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
+
 export function isUnreachable(err: unknown): boolean {
   return err instanceof CliError && err.code === "DAEMON_UNREACHABLE";
 }
@@ -43,6 +54,22 @@ export function isUnreachable(err: unknown): boolean {
 export function wasNotConnected(err: unknown): boolean {
   return err instanceof CliError && isUnreachable(err) && err.details === undefined &&
     (err.cause === undefined || ["ENOENT", "ECONNREFUSED"].includes((err.cause as NodeJS.ErrnoException).code ?? ""));
+}
+
+export function isNotFound(err: unknown): boolean {
+  return err instanceof CliError && err.code === "HTTP_404" && err.message === "HTTP 404: not_found";
+}
+
+/** Run an offline write under the daemon lock; loads SQLite only when a command needs it. */
+export async function withOfflineDb<T>(dbPath: string, run: (db: StateDb) => T | Promise<T>): Promise<T> {
+  const db = new (await import("../store/db.ts")).StateDb(dbPath, undefined, { deferMigrate: true });
+  try {
+    const release = db.acquireDaemonLock();
+    try {
+      db.migrate();
+      return await run(db);
+    } finally { release(); }
+  } finally { db.close(); }
 }
 
 export async function optionalIpc<T>(request: Promise<T>): Promise<T | undefined> {

@@ -1,8 +1,11 @@
+import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import type { DispatchTurnInput } from "../core/engine.ts";
+import { findSubagentProfile } from "../config.ts";
 import { rawPrincipal } from "../identities.ts";
+import type { RunAuthoritySource } from "../objectives/access.ts";
 import type { ToolAuthority } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
-import type { ChildRunTelemetry, OodaConfig, Principal } from "../types.ts";
+import type { ChildRunTelemetry, ObjectiveAuthorityCeiling, OodaConfig, Principal } from "../types.ts";
 
 // Authority is always re-resolved. Keep only medium-attested facts in durable data.
 export function rawAuthority(authority: ToolAuthority): ToolAuthority {
@@ -17,7 +20,11 @@ export function durableOrigin(principal: Principal, legacy: boolean): Principal 
 
 type TurnCeiling = Pick<DispatchTurnInput, "capToolNames" | "guardToolNames" | "toolAuthority" | "toolConstraints" | "maxIsOwner">;
 
-export function childCeiling(telemetry: ChildRunTelemetry | undefined, parent = false): TurnCeiling {
+/** A child's persisted spawn ceiling (or an objective's frozen one) as turn options; `parent` selects the spawner's own cap. */
+export function childCeiling(
+  telemetry: ObjectiveAuthorityCeiling & Pick<ChildRunTelemetry, "parentToolCap" | "parentGuardTools" | "parentToolConstraints"> | undefined,
+  parent = false,
+): TurnCeiling {
   if (!telemetry) return {};
   const { spawnerPrincipal, spawnerLane, assignedPolicyName } = telemetry;
   return {
@@ -36,7 +43,7 @@ export function childProfileCeiling(cfg: OodaConfig, telemetry: ChildRunTelemetr
   expand: (selectors: string[]) => ReadonlySet<string>) {
   const name = telemetry?.profile;
   if (!name || telemetry.isOrchestrator) return {};
-  const profile = Object.hasOwn(cfg.subagents.profiles, name) ? cfg.subagents.profiles[name] : undefined;
+  const profile = findSubagentProfile(cfg, name);
   if (!profile && name !== "worker") return { allow: new Set<string>() };
   return {
     allow: profile?.toolsAllow && expand(profile.toolsAllow),
@@ -45,8 +52,28 @@ export function childProfileCeiling(cfg: OodaConfig, telemetry: ChildRunTelemetr
   };
 }
 
+/**
+ * The shared ingredients of a caller's tool authority: the active run's grant and authority, else the persisted
+ * child ceiling, else the caller's own principal. Each caller applies its own final cap/ceiling policy.
+ */
+export function resolveRunCaller(runs: RunAuthoritySource | undefined,
+  ctx: { runId?: string; principal: Principal; lane: TurnLane }, telemetry?: ChildRunTelemetry) {
+  const { runId } = ctx;
+  const live = runId ? runs?.getRunToolPolicy(runId) : undefined;
+  const active = runId ? runs?.getRunToolAuthority(runId) : undefined;
+  const inherited = childCeiling(telemetry);
+  const authority: ToolAuthority = active ?? inherited.toolAuthority ?? { principal: ctx.principal, lane: ctx.lane };
+  const constraints = active && runId ? runs?.getRunToolConstraints(runId) ?? [] : inherited.toolConstraints ?? [];
+  const legacyCap = runId ? runs?.getRunLegacyToolCap?.(runId) : undefined;
+  return { live, active, inherited, authority, constraints, legacyCap };
+}
+
 type ControlAuthority = Pick<RunToolGrant, "allowed" | "guarded" | "isOwner">;
 export type ControlAuthoritySnapshot = { allowed: string[]; guarded: string[]; isOwner: boolean };
+
+export function controlAuthority(cap: Iterable<string> | undefined, guard: Iterable<string> | undefined, isOwner: boolean): ControlAuthority {
+  return { allowed: new Set(cap), guarded: new Set(guard), isOwner };
+}
 
 export function dominatesToolAuthority(caller: ControlAuthority, target: ControlAuthority): boolean {
   if (target.isOwner && !caller.isOwner) return false;

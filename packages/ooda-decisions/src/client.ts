@@ -1,4 +1,16 @@
 import { createDecisionClient, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { redactSecretText } from "@unblocklabs/ooda-sdk";
+
+export const REDACT_OPTIONS = {
+  privateKeyLabel: "[redacted private key]",
+  credentialLabel: "[redacted credential]",
+  greedyAssignments: true,
+  quoteJsonAssignments: true,
+} as const;
+
+export function redactText(value: string, credential?: string): string {
+  return redactSecretText(value, { ...REDACT_OPTIONS, credential });
+}
 
 /**
  * A decisions client whose fetch (including the response body) is bound only to the caller's signal. The library

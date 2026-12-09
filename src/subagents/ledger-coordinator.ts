@@ -4,7 +4,7 @@ import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import type { StateDb } from "../store/db.ts";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OodaConfig, Principal } from "../types.ts";
-import { childCeiling, dominatesToolAuthority, intersectTools, readAuthoritySnapshot, unionTools, uniqueAuthorities } from "./tool-authority.ts";
+import { childCeiling, controlAuthority, dominatesToolAuthority, intersectTools, readAuthoritySnapshot, unionTools, uniqueAuthorities } from "./tool-authority.ts";
 
 export type Deliver = (medium: string, target: MediumDeliveryTarget, text: string,
   source: Pick<RunnerTurnResult, "sessionId" | "runId">) => Promise<{ messageId?: string } | undefined>;
@@ -31,7 +31,7 @@ export function completionDirective(children: readonly Pick<ChildRunRecord, "lab
   const outcome = children.length === 1
     ? `A child ${terminalVerb[children[0].status] ?? `ended (${children[0].status})`}`
     : statuses.length === 1
-      ? `Children ${terminalVerb[statuses[0]] === "completed" ? "completed" : `ended (all ${statuses[0]})`}`
+      ? `Children ended (all ${statuses[0]})`
       : `Children ended with mixed statuses: ${children.map(({ label, runId, status }) => `${label || runId}: ${status}`).join("; ")}`;
   return `${outcome}. ${verify} against the objective: report what actually happened, deliver any verified partial result, and do not claim unfinished work is done. Retry or follow up only if it is still needed.`;
 }
@@ -285,10 +285,8 @@ export class LedgerCoordinator {
           inherited.capToolNames !== undefined && inherited.toolAuthority) {
         const current = engine.resolveToolAuthority(inherited.toolAuthority, inherited.toolConstraints);
         // Use the durable ceiling, not just today's narrower grant: this wake may wait in a session queue.
-        const target = {
-          allowed: new Set(inherited.capToolNames), guarded: new Set(inherited.guardToolNames),
-          isOwner: telemetry?.spawnerPrincipal?.isOwner !== false || current.isOwner,
-        };
+        const target = controlAuthority(inherited.capToolNames, inherited.guardToolNames,
+          telemetry?.spawnerPrincipal?.isOwner !== false || current.isOwner);
         for (const [index, text] of texts.entries()) {
           const author = readAuthoritySnapshot(authors[index]);
           if (typeof text === "string" && author && dominatesToolAuthority(author, target)) unconsumedParentMessages.push(text);

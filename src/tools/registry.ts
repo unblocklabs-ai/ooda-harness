@@ -1,10 +1,10 @@
-import type { ObservationSignal, OodaTool, Principal, ToolCallContext, ToolExecutionResult, ToolGuard, ToolResultTransform } from "@unblocklabs/ooda-sdk";
+import { isRecord, type ObservationSignal, type OodaTool, type Principal, type ToolCallContext, type ToolExecutionResult, type ToolGuard, type ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { Check, Errors } from "typebox/value";
 import { matchesPrincipalList } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import type { OodaConfig } from "../types.ts";
-import { toolFailure as failure } from "./params.ts";
+import { PROCESS_ACTIONS, toolFailure as failure } from "./params.ts";
 import { matchesJobScope } from "./scope.ts";
 
 type RegisteredTool = OodaTool & { scopedJobId?: string };
@@ -25,20 +25,26 @@ export type ToolEffectFence = (name: string, ctx: ToolCallContext) => string | u
 export type ActionObservation = Extract<ObservationSignal, { kind: "action" }>;
 type ActionBlock = { blockSource: "policy" } | { blockSource: "guard"; guardReason: string };
 type GuardDenial = { message: string; reason: "action not approved" | "no tool guard registered" };
-const processActions = new Set(["run", "start", "list", "log", "write", "kill"]);
+const processActions = new Set<string>(PROCESS_ACTIONS);
 
 type SchemaNode = Record<string, unknown>;
 
-function isSchemaNode(value: unknown): value is SchemaNode {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
+const isSchemaNode: (value: unknown) => value is SchemaNode = isRecord;
 
 const unescapePointer = (segment: string) => segment.replaceAll("~1", "/").replaceAll("~0", "~");
 
+/** The unescaped segments of a JSON-pointer schema path (`#/a/b` or `/a/b`). */
+const pointerSegments = (path: string) => path.replace(/^#\/?/, "").split("/").filter(Boolean).map(unescapePointer);
+
+/** `instance[key]` when it is an own property of an object (or array), else undefined. */
+function ownChild(instance: unknown, key: string): unknown {
+  return instance && typeof instance === "object" && Object.hasOwn(instance, key) ? (instance as Record<string, unknown>)[key] : undefined;
+}
+
 function schemaAt(root: unknown, schemaPath: string): SchemaNode | undefined {
   let node = root;
-  for (const segment of schemaPath.replace(/^#\/?/, "").split("/").filter(Boolean)) {
-    node = node && typeof node === "object" ? (node as Record<string, unknown>)[unescapePointer(segment)] : undefined;
+  for (const segment of pointerSegments(schemaPath)) {
+    node = node && typeof node === "object" ? (node as Record<string, unknown>)[segment] : undefined;
   }
   return isSchemaNode(node) ? node : undefined;
 }
@@ -49,7 +55,7 @@ const SCHEMA_LISTS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 
 /** Whether `schemaPath` points inside a `propertyNames` subschema, whose failures concern input keys. */
 function withinPropertyNames(root: unknown, schemaPath: string): boolean {
-  const segments = schemaPath.replace(/^#\/?/, "").split("/").filter(Boolean).map(unescapePointer);
+  const segments = pointerSegments(schemaPath);
   let node: unknown = root;
   for (let i = 0; i < segments.length; i++) {
     const keyword = segments[i];
@@ -148,7 +154,7 @@ function redactedPath(root: unknown, refs: Map<string, SchemaNode>, value: unkno
     }
     out.push(declared ? segment : "*");
     nodes = applicable(root, refs, next);
-    instance = instance && typeof instance === "object" && Object.hasOwn(instance, key) ? (instance as Record<string, unknown>)[key] : undefined;
+    instance = ownChild(instance, key);
   }
   return "/" + out.join("/");
 }
@@ -156,8 +162,7 @@ function redactedPath(root: unknown, refs: Map<string, SchemaNode>, value: unkno
 function instanceAt(value: unknown, pointer: string): unknown {
   let instance = value;
   for (const segment of pointer.split("/").slice(1)) {
-    const key = unescapePointer(segment);
-    instance = instance && typeof instance === "object" && Object.hasOwn(instance, key) ? (instance as Record<string, unknown>)[key] : undefined;
+    instance = ownChild(instance, unescapePointer(segment));
   }
   return instance;
 }

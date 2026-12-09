@@ -2,12 +2,12 @@ import fs from "node:fs";
 import { stateDbPath } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { createObjectivesOperatorApi, objectiveCloseStatuses, type ObjectiveDetail } from "../../objectives/tools.ts";
-import { StateDb } from "../../store/db.ts";
 import * as store from "../../store/objectives.ts";
 import { openReadOnly } from "../../store/records.ts";
 import type { ObjectiveRecord } from "../../types.ts";
-import { cliChoice, count, parseArgs, printJson, unixRequest, usage, type CommandContext } from "../context.ts";
+import { cliChoice, count, isNotFound, parseArgs, printJson, str, unixRequest, usage, withOfflineDb, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
+import { socketPath } from "../host.ts";
 
 const subcommands = ["list", "show", "sweep", "close"] as const;
 const usages: Record<typeof subcommands[number], string> = {
@@ -16,10 +16,6 @@ const usages: Record<typeof subcommands[number], string> = {
   sweep: "ooda objectives sweep [--json]",
   close: `ooda objectives close <id> [--status ${objectiveCloseStatuses.join("|")}] [--note <text>]`,
 };
-
-function isNotFound(err: unknown): boolean {
-  return err instanceof CliError && err.code === "HTTP_404" && err.message === "HTTP 404: not_found";
-}
 
 /** Read without migrating; a database from before objectives simply has none. */
 function readOffline<T>(dbPath: string, read: (db: ReturnType<typeof openReadOnly>) => T, empty: T): T {
@@ -75,30 +71,28 @@ export async function objectives([sub = "list", ...args]: string[], { configPath
   if (positionals.length !== Number(needsId) || (needsId && !positionals[0]?.trim())) throw usage(`Usage: ${usages[name]}`);
   const [objectiveId] = positionals;
   const all = values.all === true;
-  const limit = count(typeof values.limit === "string" ? values.limit : undefined, 0);
-  const status = cliChoice("status", typeof values.status === "string" ? values.status : undefined, objectiveCloseStatuses);
+  const limit = count(str(values.limit), 0);
+  const status = cliChoice("status", str(values.status), objectiveCloseStatuses);
   const note = typeof values.note === "string" && values.note.trim() ? values.note : undefined;
   const { config } = loadConfig(configPathArg);
   const dbPath = stateDbPath(config);
   const output = <T>(value: T, human?: (value: T) => void) => json || !human ? printJson(value) : human(value);
 
   const routeId = objectiveId && encodeURIComponent(objectiveId);
-  if (config.api.enabled) {
-    const query = new URLSearchParams({ ...(all && { all: "1" }), ...(limit > 0 && { limit: String(limit) }) }).toString();
-    const endpoint = name === "list" ? `/v1/objectives${query ? `?${query}` : ""}` : name === "show" ? `/v1/objectives/${routeId}`
-      : name === "sweep" ? "/v1/objectives/sweep" : `/v1/objectives/${routeId}/close`;
-    try {
-      const remote = await unixRequest<unknown>(config.api.socketPath, endpoint,
-        name === "sweep" ? {} : name === "close" ? { ...(status && { status }), ...(note && { note }) } : undefined);
-      if (remote !== undefined) {
-        if (name === "list") return output(remote as { objectives: ObjectiveRecord[] }, ({ objectives }) => printList(objectives));
-        if (name === "show") return output(remote as ObjectiveDetail, printDetail);
-        return printJson(remote);
-      }
-    } catch (err) {
-      // An older or objectives-less daemon: fall back to reading the database directly.
-      if (!isNotFound(err) || name === "sweep" || name === "close") throw err;
+  const query = new URLSearchParams({ ...(all && { all: "1" }), ...(limit > 0 && { limit: String(limit) }) }).toString();
+  const endpoint = name === "list" ? `/v1/objectives${query ? `?${query}` : ""}` : name === "show" ? `/v1/objectives/${routeId}`
+    : name === "sweep" ? "/v1/objectives/sweep" : `/v1/objectives/${routeId}/close`;
+  try {
+    const remote = await unixRequest<unknown>(socketPath(config), endpoint,
+      name === "sweep" ? {} : name === "close" ? { ...(status && { status }), ...(note && { note }) } : undefined);
+    if (remote !== undefined) {
+      if (name === "list") return output(remote as { objectives: ObjectiveRecord[] }, ({ objectives }) => printList(objectives));
+      if (name === "show") return output(remote as ObjectiveDetail, printDetail);
+      return printJson(remote);
     }
+  } catch (err) {
+    // An older or objectives-less daemon: fall back to reading the database directly.
+    if (!isNotFound(err) || name === "sweep" || name === "close") throw err;
   }
 
   if (name === "sweep") {
@@ -120,13 +114,8 @@ export async function objectives([sub = "list", ...args]: string[], { configPath
   }
   // close, with no daemon running: no attempt can be live, so there is nothing to stop.
   if (!fs.existsSync(dbPath)) throw new Error(`Objective not found: ${objectiveId}`);
-  const db = new StateDb(dbPath, undefined, { deferMigrate: true });
-  try {
-    const release = db.acquireDaemonLock();
-    try {
-      db.migrate();
-      const api = createObjectivesOperatorApi({ db, sweep: () => Promise.reject(new Error("Sweep requires a running daemon")) });
-      printJson(await api.close(objectiveId, { status, note }));
-    } finally { release(); }
-  } finally { db.close(); }
+  await withOfflineDb(dbPath, async (db) => {
+    const api = createObjectivesOperatorApi({ db, sweep: () => Promise.reject(new Error("Sweep requires a running daemon")) });
+    printJson(await api.close(objectiveId, { status, note }));
+  });
 }

@@ -12,10 +12,10 @@ import { projectToolCall } from "../store/turn-events.ts";
 import { orchestratorLifecycleTools, orchestratorTools } from "../subagents/tool-names.ts";
 import { childCeiling, childProfileCeiling, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
-import { ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
+import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
-import { isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
+import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
@@ -28,10 +28,6 @@ import { markEffectBarrierTripped } from "./outage.ts";
 import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
 import { isDuration, startTimer } from "./timer.ts";
-
-function intersectTools(a: Iterable<string>, b: ReadonlySet<string>): Set<string> {
-  return new Set([...a].filter((name) => b.has(name)));
-}
 
 type AssembledPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
 
@@ -201,6 +197,8 @@ type ActiveRun = {
  * control checks compare like with like, but they are never presented or executable there.
  */
 const laneGatedTools = new Set(["objectives", "report_outcome"]);
+const turnDenied = "Turn denied by permissions.deny";
+const branchChanged = "Session branch changed before dispatch";
 function laneAllowsGatedTool(name: string, lane: TurnLane): boolean {
   return name === "objectives" ? lane !== "subagent" : lane === "subagent";
 }
@@ -388,19 +386,15 @@ export class OodaEngine {
         : raw.trustTier === "internal" ? "internal" : "external_untrusted" };
   }
 
-  private get scopedAccess(): boolean {
-    return this.cfg.toolAccess !== undefined || this.cfg.identities !== undefined || this.cfg.surfaceCeilings !== undefined;
-  }
-
   updateToolPolicy(policy: ToolPolicyResolver): void {
     this.policy = policy;
     const aborts: Array<{ abort: AbortController; reason: unknown }> = [];
     for (const active of this.activeByRunId.values()) {
       const { authority, constraints, jobId, rawPrincipal, context, userPrompt } = active;
       const current = this.resolveToolAuthority(authority, constraints, jobId);
-      if (!this.scopedAccess && !current.policyName && !active.grant) continue;
-      const allowed = intersectTools(current.allowed, active.grant?.allowed ?? new Set(active.allowedToolNames));
-      const guarded = intersectTools([...current.guarded, ...active.grant?.guarded ?? []], allowed);
+      if (!identityGrantsEnabled(this.cfg) && !current.policyName && !active.grant) continue;
+      const allowed = intersectSet(current.allowed, active.grant?.allowed ?? new Set(active.allowedToolNames));
+      const guarded = intersectSet([...current.guarded, ...active.grant?.guarded ?? []], allowed);
       const grant = { ...current, allowed, guarded, isOwner: current.isOwner && (active.grant?.isOwner ?? true) };
       active.grant = grant;
       active.authorityOnly = active.authorityOnly.filter((name) => current.allowed.has(name));
@@ -423,19 +417,23 @@ export class OodaEngine {
     return this.active.get(sessionId)?.systemPrompt;
   }
 
-  getActiveInternalWake(sessionId: string, runId: string): ActiveRun["internalWake"] {
+  /** The run, only while it is still the live turn of this session. */
+  private activeRun(sessionId: string, runId: string): ActiveRun | undefined {
     const active = this.activeByRunId.get(runId);
-    if (active?.context.sessionId === sessionId) return active.internalWake;
+    return active?.context.sessionId === sessionId ? active : undefined;
+  }
+
+  getActiveInternalWake(sessionId: string, runId: string): ActiveRun["internalWake"] {
+    return this.activeRun(sessionId, runId)?.internalWake;
   }
 
   getActiveUserText(sessionId: string, runId: string): string | undefined {
-    const active = this.activeByRunId.get(runId);
-    if (active?.context.sessionId === sessionId) return active.cleanUserText;
+    return this.activeRun(sessionId, runId)?.cleanUserText;
   }
 
   latestAuthorizedUserPrompt(sessionId: string, principal: Principal, runId?: string): string | undefined {
-    const active = runId ? this.activeByRunId.get(runId) : undefined;
-    if (active?.context.sessionId === sessionId && !active.context.principal.isBot &&
+    const active = runId ? this.activeRun(sessionId, runId) : undefined;
+    if (active && !active.context.principal.isBot &&
       (active.context.lane === "user" || active.context.lane === "cli") && active.cleanUserText.trim()) return active.cleanUserText;
     return this.transcripts.readActiveBranch(sessionId, { forContext: true })?.events.findLast((event) => {
       const author = event.payload.principal as Principal | undefined;
@@ -453,7 +451,7 @@ export class OodaEngine {
 
   private assertIngressAllowed(principal: Principal): void {
     if (matchesPrincipalList(this.cfg.permissions.deny, this.resolvePrincipalIdentity(principal))) {
-      throw new Error("Turn denied by permissions.deny");
+      throw new Error(turnDenied);
     }
   }
 
@@ -525,7 +523,7 @@ export class OodaEngine {
     if (!snapshot || snapshot.session.status === "archived" || snapshot.session.sessionKey !== input.sessionKey) {
       throw new Error("Committed session not found");
     }
-    if (generation !== undefined && generation !== snapshot.rewriteGeneration) throw new Error("Session branch changed before dispatch");
+    if (generation !== undefined && generation !== snapshot.rewriteGeneration) throw new Error(branchChanged);
     const { session, conversation } = snapshot;
     const { sessionId, sessionKey, conversationId } = session;
     const cfg = this.cfg;
@@ -550,7 +548,7 @@ export class OodaEngine {
     const resolved = this.resolveToolAuthority(authority, constraints, jobId);
     // A capped run (e.g. a Steward turn for a non-owner objective) never gains owner privileges.
     const current = input.maxIsOwner === false ? { ...resolved, isOwner: false } : resolved;
-    const scoped = input.maxIsOwner === false || this.scopedAccess || current.policyName !== undefined || input.capToolNames !== undefined ||
+    const scoped = input.maxIsOwner === false || identityGrantsEnabled(this.cfg) || current.policyName !== undefined || input.capToolNames !== undefined ||
       input.guardToolNames !== undefined || persisted.capToolNames !== undefined || profile.guard !== undefined || constraints.length > 0;
     const principal = this.runPrincipal(raw, authority, scoped ? current : undefined);
     const committedText = ingress.payload.prompt ?? ingress.payload.text;
@@ -569,7 +567,7 @@ export class OodaEngine {
     if (matchesPrincipalList(cfg.permissions.deny, principal) ||
       matchesPrincipalList(cfg.permissions.deny, this.resolvePrincipalIdentity(authority.principal))) {
       if (!this.db.settleDeniedIngress(ingress.eventId)) return duplicate();
-      throw new Error("Turn denied by permissions.deny");
+      throw new Error(turnDenied);
     }
     // Ordered route candidates `[primary, ...fallbacks]`. Capability is checked here, authority after admission;
     // neither check ever widens what the turn may do.
@@ -650,6 +648,8 @@ export class OodaEngine {
     // Effect fence: any potentially mutating host tool (not `readOnly`) or an opaque CLI submission makes the turn
     // non-replayable (no failover, no durable retry). Once a route attempt ends, its stragglers never run.
     let replayBlocked = false;
+    // Never replay after a potentially mutating effect, and never show a second answer to a live stream.
+    const canReplay = () => !signal.aborted && !replayBlocked && !(visibleOutput && input.onEvent);
     let attemptSignal: AbortSignal | undefined;
     let attemptsStarted = 0;
     const fence: ToolEffectFence = (name) => {
@@ -681,7 +681,7 @@ export class OodaEngine {
       const authorityOnly = scoped
         ? availableToolNames.filter((name) => laneGatedTools.has(name) && !laneAllowsTool(name) && eligible(name)) : [];
       const allowed = new Set(allowedToolNames);
-      const effective: RunToolGrant = { ...current, allowed, guarded: intersectTools([
+      const effective: RunToolGrant = { ...current, allowed, guarded: intersectSet([
         ...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? [],
       ], allowed) };
       // Per-candidate authority: a restricted run never falls back to a runner that cannot enforce its tool list.
@@ -699,10 +699,12 @@ export class OodaEngine {
       const grant = scoped ? effective : undefined;
       if (!this.db.claimIngressDispatch(ingress.eventId, runId)) return duplicate();
       claimed = true;
+      // Authored by a human: no internal wake, synthetic event, or bot, and not suppressed by the dispatcher.
+      const humanAuthored = !internalWake && !ingress.visibility.isSynthetic && !principal.isBot && !ingress.payload.isBot
+        && !input.suppressHumanIngress;
       // A real human turn whose answer can still be delivered later: a clean outage queues a durable retry.
       const retryEligible = input.durableRetry === true && !input.images?.length && this.turnRetryEnabled() && lane === "user"
-        && !internalWake && !ingress.visibility.isSynthetic && !principal.isBot && !ingress.payload.isBot
-        && !session.parentSessionId && jobId === undefined && !input.suppressHumanIngress && !input.parentMailbox;
+        && humanAuthored && !session.parentSessionId && jobId === undefined && !input.parentMailbox;
       const failoverAware = remaining.length > 1 || retryEligible;
       // A legacy profile can narrow dispatch without opting into scoped ownership rules.
       const legacyToolCap = !scoped && allowedToolNames.length < laneToolNames.length ? allowedToolNames : undefined;
@@ -734,8 +736,7 @@ export class OodaEngine {
       unScope = jobId ? this.tools.scopeRun(runId, jobId) : undefined;
       unFence = this.tools.scopeRunEffects(runId, fence);
       signal.throwIfAborted();
-      const humanIngress = mainTurn && !principal.isBot && !internalWake && !ingress.visibility.isSynthetic
-        && !input.suppressHumanIngress && !ingress.payload.isBot;
+      const humanIngress = mainTurn && humanAuthored;
       // Once per ingress event: an automatic replay never refreshes progress again or clears a newer check-in.
       if (cfg.objectives.enabled && humanIngress && !input.recovery) this.recordHumanIngress(context, started);
       // A newer human message answers for any older turn still waiting on a durable retry in this session.
@@ -837,7 +838,7 @@ export class OodaEngine {
           active.systemPrompt = systemPrompt;
           const attemptPublish = (event: TurnEvent) => { if (attemptSignal === thisAttempt) publish(event); };
           const branch = attemptsStarted === 1 ? session : this.transcripts.getSession(sessionId);
-          if (!branch || branch.rewriteGeneration !== snapshot.rewriteGeneration) throw new Error("Session branch changed before dispatch");
+          if (!branch || branch.rewriteGeneration !== snapshot.rewriteGeneration) throw new Error(branchChanged);
           const stored = contextStrategy === "append" && runner.capabilities.supportsNativeResume
             ? this.db.getBackendHandle(sessionId, runner.id) : null;
           const handle = stored?.nativeHandleId && stored.rewriteGeneration === snapshot.rewriteGeneration
@@ -927,9 +928,7 @@ export class OodaEngine {
             failedScopes.add(scopeKey);
             deferredCommit = (err as { deferredCommit?: () => void } | null)?.deferredCommit;
             console.warn("[turn attempt failed]", { sessionId, runId, attempt: attemptsStarted, runner: runner.id, failure: failure.message });
-            // Never replay after a potentially mutating effect, and never show a second answer to a live stream.
-            const failover = !signal.aborted && !replayBlocked && !(visibleOutput && input.onEvent)
-              && (transientFailureKinds.has(failure.kind) || independentRouteFailureKinds.has(failure.kind));
+            const failover = canReplay() && (transientFailureKinds.has(failure.kind) || independentRouteFailureKinds.has(failure.kind));
             next = failover ? "failover" : "stop";
           }
         } finally {
@@ -966,7 +965,7 @@ export class OodaEngine {
       }
       if (result === undefined) {
         // Every eligible route failed (or none could run): one durable retry, or the last failure stands.
-        const recovery = retryEligible && lastFailure && !replayBlocked && !signal.aborted && !(visibleOutput && input.onEvent)
+        const recovery = retryEligible && lastFailure && canReplay()
           ? this.enqueueTurnRecovery({ eventId: ingress.eventId, sessionId, failure: lastFailure,
             admission: input.recovery ? undefined : this.recoveryAdmission(input, { sessionId, sessionKey, conversationId, lane,
               principal: storedPrincipal, chain, allowedToolNames }) })

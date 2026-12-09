@@ -13,17 +13,22 @@ import net from "node:net";
 import os from "node:os";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import { errorMessage } from "@unblocklabs/ooda-sdk";
+import { errorMessage, MAX_TIMER_MS } from "@unblocklabs/ooda-sdk";
 import type { MacosVncConfig, VncKeyMapping } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
 import type { CapturedScreen } from "./driver.ts";
 import { PeekabooError } from "./errors.ts";
 import { isLogicalBounds, type LogicalBounds } from "./geometry.ts";
+import { str } from "./values.ts";
 
 type ErrorInfo = { retrySafe?: boolean; mutationDispatched?: boolean };
 
 function vncError(message: string, code: string, info: ErrorInfo = {}): PeekabooError {
   return new PeekabooError(message, { code, retrySafe: true, mutationDispatched: false, ...info });
+}
+
+function closedError(): PeekabooError {
+  return vncError("Screen Sharing connection closed", "VNC_CONNECTION_CLOSED");
 }
 
 function protocolError(message: string): PeekabooError {
@@ -46,9 +51,6 @@ export function maxZlibBytes(w: number, h: number): number {
 const SPLIT_UPDATE_GRACE_MS = 200;
 /** Max explicit re-requests for still-uncovered pixels before a refresh is declared broken. */
 const MAX_REFRESH_REREQUESTS = 16;
-/** Native setTimeout limit; longer idle timers re-arm in chunks. */
-const MAX_TIMER_MS = 2_147_483_647;
-
 /** Unref'd (chunked) timer so an idle Screen Sharing session never keeps the process alive on its own. */
 function startUnrefTimer(ms: number, onExpire: () => void): () => void {
   const deadline = Date.now() + ms;
@@ -129,19 +131,15 @@ export interface VncCredentials {
   password?: string;
 }
 
-function nonEmpty(value: string | undefined): string | undefined {
-  return value !== undefined && value.length > 0 ? value : undefined;
-}
-
 /** Resolve credentials. Username: explicit > env[usernameEnv] > os.userInfo(). Password: literal > passwordFile > env[passwordEnv]. */
 export function resolveVncCredentials(config: MacosVncConfig, env: NodeJS.ProcessEnv = process.env): VncCredentials {
-  let username = nonEmpty(config.username) ?? nonEmpty(env[config.usernameEnv]?.trim());
+  let username = str(config.username) ?? str(env[config.usernameEnv]?.trim());
   if (!username) {
-    try { username = nonEmpty(os.userInfo().username); } catch { /* No passwd entry (containers). */ }
+    try { username = str(os.userInfo().username); } catch { /* No passwd entry (containers). */ }
   }
-  const password = nonEmpty(config.password)
-    ?? (config.passwordFile ? nonEmpty(readPasswordFile(config.passwordFile)) : undefined)
-    ?? nonEmpty(env[config.passwordEnv]);
+  const password = str(config.password)
+    ?? (config.passwordFile ? str(readPasswordFile(config.passwordFile)) : undefined)
+    ?? str(env[config.passwordEnv]);
   return { ...(username ? { username } : {}), ...(password ? { password } : {}) };
 }
 
@@ -750,11 +748,11 @@ class RfbConnection {
     socket.on("error", (err: NodeJS.ErrnoException) => {
       this.close(vncError(`Screen Sharing connection failed (${err.code ?? "socket error"})`, "VNC_CONNECTION_FAILED"));
     });
-    socket.on("close", () => this.close(vncError("Screen Sharing connection closed", "VNC_CONNECTION_CLOSED")));
+    socket.on("close", () => this.close(closedError()));
   }
 
   close(reason: unknown): void {
-    const err = reason instanceof Error ? reason : vncError("Screen Sharing connection closed", "VNC_CONNECTION_CLOSED");
+    const err = reason instanceof Error ? reason : closedError();
     if (!this.closed) {
       this.closed = true;
       this.socket.destroy();
@@ -765,7 +763,7 @@ class RfbConnection {
   }
 
   send(buf: Buffer): Promise<void> {
-    if (this.closed) return Promise.reject(this.reader.failure ?? vncError("Screen Sharing connection closed", "VNC_CONNECTION_CLOSED"));
+    if (this.closed) return Promise.reject(this.reader.failure ?? closedError());
     return new Promise((resolve, reject) => {
       this.socket.write(buf, (err) => {
         if (err) reject(this.reader.failure ?? vncError("Screen Sharing write failed", "VNC_CONNECTION_CLOSED"));
@@ -854,7 +852,7 @@ class RfbConnection {
 
   /** Inflate one Zlib rectangle using the connection-wide persistent zlib stream (RFC 6143 §7.7.2). */
   inflate(data: Buffer, expected: number): Promise<Buffer> {
-    if (this.closed) return Promise.reject(this.reader.failure ?? vncError("Screen Sharing connection closed", "VNC_CONNECTION_CLOSED"));
+    if (this.closed) return Promise.reject(this.reader.failure ?? closedError());
     const inflater = this.ensureInflater();
     return new Promise((resolve, reject) => {
       const chunks: Buffer[] = [];
@@ -958,14 +956,20 @@ export class VncClient {
     this.options = options;
   }
 
+  /** The current session unless it already closed. */
+  private get liveConn(): RfbConnection | undefined {
+    return this.conn && !this.conn.closed ? this.conn : undefined;
+  }
+
   /** True while an authenticated RFB session is open. */
   get connected(): boolean {
-    return Boolean(this.conn && !this.conn.closed);
+    return Boolean(this.liveConn);
   }
 
   /** Framebuffer size of the current session (0x0 when disconnected). */
   get framebufferSize(): { width: number; height: number } {
-    return this.conn && !this.conn.closed ? { width: this.conn.width, height: this.conn.height } : { width: 0, height: 0 };
+    const conn = this.liveConn;
+    return conn ? { width: conn.width, height: conn.height } : { width: 0, height: 0 };
   }
 
   /** True once dispose() was called; every later (or still-queued) operation rejects with VNC_DISPOSED. */
@@ -1145,8 +1149,7 @@ export class VncClient {
           msgs.unshift(keyEventMsg(true, KEYSYM.Shift_L));
           msgs.push(keyEventMsg(false, KEYSYM.Shift_L));
         }
-        conn.inputEvents += 1;
-        await conn.send(Buffer.concat(msgs));
+        await conn.sendInput(Buffer.concat(msgs));
       }
       return { ok: true as const, via: "vnc" as const, chars: chars.length };
     });
@@ -1218,7 +1221,7 @@ export class VncClient {
     if (this.disposed) throw this.disposedError();
     this.busy += 1;
     this.cancelIdle();
-    if (this.conn && !this.conn.closed) this.conn.socket.ref();
+    this.liveConn?.socket.ref();
     const ms = this.config.timeoutMs;
     const timeout = new AbortController();
     const cancelTimer = startDeadline(ms, () => {
@@ -1238,7 +1241,7 @@ export class VncClient {
     try {
       opSignal.throwIfAborted();
       for (let attempt = 0; ; attempt += 1) {
-        let conn = this.conn && !this.conn.closed ? this.conn : undefined;
+        let conn = this.liveConn;
         const reused = conn !== undefined;
         const sentBefore = conn?.inputEvents ?? 0;
         try {
@@ -1306,8 +1309,8 @@ export class VncClient {
   private scheduleIdle(): void {
     this.cancelIdle();
     this.cancelIdle = () => {};
-    const conn = this.conn;
-    if (!conn || conn.closed || this.busy > 0) return;
+    const conn = this.liveConn;
+    if (!conn || this.busy > 0) return;
     // An idle session must never keep the process alive on its own (direct VncClient callers, tests, CLIs).
     conn.socket.unref();
     if (this.config.idleDisconnectMs === 0) return;

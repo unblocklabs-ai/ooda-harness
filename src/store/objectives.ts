@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
-import type { ObjectiveBlockerKind, ObjectiveJudgeResult, Principal } from "@unblocklabs/ooda-sdk";
+import type { ConversationRecord, ObjectiveBlockerKind, ObjectiveJudgeResult, Principal } from "@unblocklabs/ooda-sdk";
 import { rawPrincipal } from "../identities.ts";
 import {
   objectiveBlockerKinds, objectiveStatuses,
@@ -8,7 +8,7 @@ import {
   type ObjectiveOutcomeDeclaration, type ObjectiveRecord, type ObjectiveSource, type ObjectiveStatus,
 } from "../types.ts";
 import { LEDGER_SCOPE_SQL } from "./ledger.ts";
-import { sqlLimit, textOrNull, type Row } from "./records.ts";
+import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
 
 // Every function here assumes the caller already holds a write transaction (StateDb.write).
@@ -43,6 +43,15 @@ type Origin = {
   originPrincipal: Principal;
   authorityCeiling: ObjectiveAuthorityCeiling;
 };
+
+/** The route of an objective born in `conversation`; its principal and authority are set separately. */
+export function originFromConversation(conversation: ConversationRecord) {
+  return {
+    originConversationId: conversation.conversationId, originMedium: conversation.medium,
+    originAccountId: conversation.accountId, originChannelId: conversation.nativeChannelId,
+    originThreadId: conversation.threadId, originChatType: conversation.chatType,
+  } satisfies Partial<Origin>;
+}
 
 type Blocker = Partial<Pick<ObjectiveRecord, "blockerKind" | "blockerSummary" | "unblockHint" | "waitingOn">>;
 
@@ -180,15 +189,15 @@ export type ObjectiveUpdateInput = Blocker & {
 
 const statusSet = new Set<string>(objectiveStatuses);
 const blockerSet = new Set<string>(objectiveBlockerKinds);
-const runningChild = (alias: string) =>
-  `EXISTS (SELECT 1 FROM child_runs c WHERE c.objective_id = ${alias}.objective_id AND c.status = 'running')`;
+/** Every caller aliases `objectives` as `o`. */
+const runningChild = "EXISTS (SELECT 1 FROM child_runs c WHERE c.objective_id = o.objective_id AND c.status = 'running')";
 /**
  * The ledger owns an objective while its latest run is an unresolved, undelivered orchestrator run that it can
  * still remind about: running, or with the ledger enabled, reminder budget left, a live parent and wakes allowed.
  * Otherwise the Steward does (the Ledger→Steward handoff). Binds :ledgerEnabled, :budget and :once (see
  * ledgerParams). A v0.0.22 release row in `recovery_work` is honoured read-only.
  */
-const ledgerOwned = (alias: string) => `EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = ${alias}.latest_run_id
+const ledgerOwned = `EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = o.latest_run_id
   AND c.wake_delivered = 0 AND c.resolution IS NULL AND ${LEDGER_SCOPE_SQL}
   AND (c.status = 'running' OR (:ledgerEnabled = 1 AND NOT (:budget > 0 AND c.remind_count >= :budget)
     AND NOT (:once = 1 AND c.last_reminded_at IS NOT NULL)
@@ -206,16 +215,6 @@ function json(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);
 }
 
-function parseJson(value: Row[string] | undefined): unknown {
-  if (typeof value !== "string") return null;
-  try { return JSON.parse(value); }
-  catch (error) { if (error instanceof SyntaxError) return null; throw error; }
-}
-
-function nullableNumber(value: Row[string] | undefined): number | null {
-  return value == null ? null : Number(value);
-}
-
 function requireText(value: string, field: string, objectiveId: string | null = null): string {
   const text = value.trim();
   if (!text) throw new ObjectiveConflictError("invalid_input", objectiveId, `Objective ${field} must not be empty`);
@@ -226,32 +225,32 @@ function blockerKind(value: unknown): ObjectiveBlockerKind | null {
   return typeof value === "string" && blockerSet.has(value) ? value as ObjectiveBlockerKind : null;
 }
 
-export function mapObjective(row: Row): ObjectiveRecord {
+function mapObjective(row: Row): ObjectiveRecord {
   return {
     objectiveId: String(row.objective_id), source: String(row.source) as ObjectiveSource,
     cronJobId: textOrNull(row.cron_job_id), cronJobInstanceId: textOrNull(row.cron_job_instance_id),
     version: Number(row.version), episode: Number(row.episode), title: String(row.title), objective: String(row.objective),
-    status: String(row.status) as ObjectiveStatus, parkedAt: nullableNumber(row.parked_at),
+    status: String(row.status) as ObjectiveStatus, parkedAt: numberOrNull(row.parked_at),
     blockerKind: blockerKind(row.blocker_kind), blockerSummary: textOrNull(row.blocker_summary),
     unblockHint: textOrNull(row.unblock_hint), waitingOn: textOrNull(row.waiting_on),
     originConversationId: String(row.origin_conversation_id), originMedium: textOrNull(row.origin_medium),
     originAccountId: textOrNull(row.origin_account_id), originChannelId: textOrNull(row.origin_channel_id),
     originThreadId: textOrNull(row.origin_thread_id), originChatType: String(row.origin_chat_type),
-    originPrincipal: (parseJson(row.origin_principal_json) ?? {}) as Principal,
-    authorityCeiling: (parseJson(row.authority_ceiling_json) ?? {}) as ObjectiveAuthorityCeiling,
+    originPrincipal: (parseJsonOrNull(row.origin_principal_json) ?? {}) as Principal,
+    authorityCeiling: (parseJsonOrNull(row.authority_ceiling_json) ?? {}) as ObjectiveAuthorityCeiling,
     latestRunId: textOrNull(row.latest_run_id), autoAttemptCount: Number(row.auto_attempt_count),
-    lastProgressAt: Number(row.last_progress_at), nextCheckAt: nullableNumber(row.next_check_at),
-    lastCheckedAt: nullableNumber(row.last_checked_at), lastOutreachAt: nullableNumber(row.last_outreach_at),
-    outreachCount: Number(row.outreach_count), finalCheckinSentAt: nullableNumber(row.final_checkin_sent_at),
-    createdAt: Number(row.created_at), updatedAt: Number(row.updated_at), closedAt: nullableNumber(row.closed_at),
+    lastProgressAt: Number(row.last_progress_at), nextCheckAt: numberOrNull(row.next_check_at),
+    lastCheckedAt: numberOrNull(row.last_checked_at), lastOutreachAt: numberOrNull(row.last_outreach_at),
+    outreachCount: Number(row.outreach_count), finalCheckinSentAt: numberOrNull(row.final_checkin_sent_at),
+    createdAt: Number(row.created_at), updatedAt: Number(row.updated_at), closedAt: numberOrNull(row.closed_at),
   };
 }
 
 function mapNote(row: Row): ObjectiveNoteRecord {
   return {
     noteId: Number(row.note_id), objectiveId: String(row.objective_id), kind: String(row.kind), author: String(row.author),
-    authorAuthority: parseJson(row.author_authority_json), conversationId: textOrNull(row.conversation_id),
-    runId: textOrNull(row.run_id), summary: String(row.summary), detail: parseJson(row.detail_json), createdAt: Number(row.created_at),
+    authorAuthority: parseJsonOrNull(row.author_authority_json), conversationId: textOrNull(row.conversation_id),
+    runId: textOrNull(row.run_id), summary: String(row.summary), detail: parseJsonOrNull(row.detail_json), createdAt: Number(row.created_at),
   };
 }
 
@@ -263,6 +262,11 @@ function mapLink(row: Row): ObjectiveConversationLink {
 }
 
 // --- Reads ---
+
+/** Open or blocked and not parked: still live work the Steward and watches may act on. */
+export function isActiveObjective(objective: Pick<ObjectiveRecord, "status" | "parkedAt">): boolean {
+  return objective.parkedAt === null && (objective.status === "open" || objective.status === "blocked");
+}
 
 export function getObjective(db: DatabaseSync, objectiveId: string): ObjectiveRecord | null {
   const row = db.prepare("SELECT * FROM objectives WHERE objective_id = ?").get(objectiveId);
@@ -322,6 +326,20 @@ function requireObjective(db: DatabaseSync, objectiveId: string): ObjectiveRecor
   return objective;
 }
 
+function assertVersion(current: ObjectiveRecord, expectedVersion: number | undefined): void {
+  if (expectedVersion !== undefined && expectedVersion !== current.version) {
+    throw new ObjectiveConflictError("version_mismatch", current.objectiveId,
+      `Objective ${current.objectiveId} is at version ${current.version}, expected ${expectedVersion}`);
+  }
+}
+
+/** A cancelled objective is final: nothing resumes or edits it. */
+function assertNotCancelled(current: ObjectiveRecord): void {
+  if (current.status === "cancelled") {
+    throw new ObjectiveConflictError("cancelled", current.objectiveId, `Objective ${current.objectiveId} is cancelled`);
+  }
+}
+
 // --- Primitive writes ---
 
 export function addObjectiveNote(db: DatabaseSync, note: ObjectiveNoteInput): ObjectiveNoteRecord {
@@ -335,7 +353,7 @@ export function addObjectiveNote(db: DatabaseSync, note: ObjectiveNoteInput): Ob
 }
 
 /** A link records relevance only; it never grants read or control authority. */
-export function linkObjectiveConversation(
+function linkObjectiveConversation(
   db: DatabaseSync, objectiveId: string, conversationId: string, now: number, role = "linked",
 ): boolean {
   return db.prepare(`INSERT INTO objective_conversations (objective_id, conversation_id, role, linked_at)
@@ -369,6 +387,10 @@ function mustPatch(db: DatabaseSync, current: ObjectiveRecord, patch: Patch, now
 }
 
 const clearedBlocker = { blocker_kind: null, blocker_summary: null, unblock_hint: null, waiting_on: null } satisfies Patch;
+
+function achievedPatch(now: number): Patch {
+  return { status: "achieved", ...clearedBlocker, closed_at: now, next_check_at: null, last_progress_at: now };
+}
 
 function blockerPatch(blocker: Blocker | null | undefined, fallbackKind: ObjectiveBlockerKind | null = null): Patch {
   return {
@@ -432,16 +454,11 @@ export function bindChildRunObjective(
   } else {
     if (!input.objectiveId) throw new ObjectiveConflictError("invalid_input", null, "Resuming an objective requires objectiveId");
     const current = requireObjective(db, input.objectiveId);
-    if (current.status === "cancelled") {
-      throw new ObjectiveConflictError("cancelled", current.objectiveId, `Objective ${current.objectiveId} is cancelled`);
-    }
+    assertNotCancelled(current);
     if (input.isAutoAttempt && current.parkedAt !== null) {
       throw new ObjectiveConflictError("invalid_transition", current.objectiveId, `Objective ${current.objectiveId} is parked`);
     }
-    if (input.expectedVersion !== undefined && input.expectedVersion !== current.version) {
-      throw new ObjectiveConflictError("version_mismatch", current.objectiveId,
-        `Objective ${current.objectiveId} is at version ${current.version}, expected ${input.expectedVersion}`);
-    }
+    assertVersion(current, input.expectedVersion);
     if (hasRunningAttempt(db, current.objectiveId)) {
       throw new ObjectiveConflictError("attempt_running", current.objectiveId,
         `Objective ${current.objectiveId} already has a running attempt`);
@@ -482,18 +499,15 @@ export function recordChildOutcomeOnTerminal(
   const recheckAt = current.parkedAt === null ? afterSec(now, opts.initialCheckDelaySec) : null;
   const declared = declaredOutcome?.outcome ?? null;
   let patch: Patch;
-  let summary: string;
+  let summary = terminalSummary(runStatus);
   if (current.status === "achieved") {
     // Closed by an authorized human while the attempt ran; keep it closed.
     patch = {};
-    summary = terminalSummary(runStatus);
   } else if (runStatus === "killed") {
     patch = { parked_at: current.parkedAt ?? now, next_check_at: null };
-    summary = "Attempt killed";
   } else if (runStatus === "interrupted") {
     // LedgerCoordinator owns restart recovery for the interrupted run.
     patch = { next_check_at: null };
-    summary = "Attempt interrupted";
   } else if (declared === "blocked") {
     patch = {
       status: "blocked", ...blockerPatch(declaredOutcome), next_check_at: recheckAt, last_progress_at: now,
@@ -501,14 +515,11 @@ export function recordChildOutcomeOnTerminal(
     };
     // Child-authored blocker text stays in `detail` (untrusted); the trusted summary is static.
     summary = "Attempt declared blocked";
-  } else if (declared === "achieved" && runStatus === "completed" && !opts.judgeEnabled) {
-    patch = { status: "achieved", ...clearedBlocker, closed_at: now, next_check_at: null, last_progress_at: now };
-    summary = "Attempt completed";
   } else if (declared === "achieved" && runStatus === "completed") {
-    patch = { next_check_at: recheckAt };
-    summary = "Attempt completed";
+    // With a judge enabled, the judge (not the child's own claim) closes the goal.
+    patch = opts.judgeEnabled ? { next_check_at: recheckAt } : achievedPatch(now);
   } else {
-    ({ patch, summary } = incompletePatch(current, opts, recheckAt, now, terminalSummary(runStatus)));
+    ({ patch, summary } = incompletePatch(current, opts, recheckAt, now, summary));
   }
   const next = mustPatch(db, current, patch, now);
   addObjectiveNote(db, {
@@ -566,7 +577,7 @@ export function applyJudgeVerdictCas(db: DatabaseSync, input: JudgeVerdictInput)
     && confidence >= input.minConfidence;
   let patch: Patch;
   if (verified) {
-    patch = { status: "achieved", ...clearedBlocker, closed_at: now, next_check_at: null, last_progress_at: now };
+    patch = achievedPatch(now);
   } else if (verdict.outcome === "blocked") {
     patch = {
       status: "blocked", ...blockerPatch({ ...input.declaredOutcome, ...definedBlocker(verdict) }, "failed_attempt"),
@@ -671,7 +682,7 @@ export function reconcileObjectivesOnStartup(db: DatabaseSync, now: number, init
     AND n.run_id = o.latest_run_id AND n.kind IN ${terminalNoteKinds})`;
   const killed = db.prepare(`UPDATE objectives AS o SET parked_at = ?, next_check_at = NULL, version = version + 1, updated_at = ?
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.latest_run_id IS NOT NULL
-      AND NOT ${runningChild("o")}
+      AND NOT ${runningChild}
       AND EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = o.latest_run_id AND c.status = 'killed')
       AND ${noTerminalNote}
     RETURNING *`).all(now, now).map(mapObjective);
@@ -683,7 +694,7 @@ export function reconcileObjectivesOnStartup(db: DatabaseSync, now: number, init
   }
   const rows = db.prepare(`UPDATE objectives AS o SET next_check_at = ?, version = version + 1, updated_at = ?
     WHERE o.status = 'open' AND o.parked_at IS NULL AND o.next_check_at IS NULL AND o.latest_run_id IS NOT NULL
-      AND NOT ${runningChild("o")}
+      AND NOT ${runningChild}
       AND EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = o.latest_run_id
         AND (c.status IN ('completed', 'failed') OR (c.status = 'interrupted' AND c.resolution IS NOT NULL)))
       AND ${noTerminalNote}
@@ -708,7 +719,7 @@ export function scheduleObjectiveAfterInterruptedResolution(
     WHERE o.objective_id = (SELECT c.objective_id FROM child_runs c
         WHERE c.run_id = ? AND c.status = 'interrupted' AND c.resolution IS NOT NULL)
       AND o.latest_run_id = ? AND o.status IN ${objectiveActiveStatusSql}
-      AND o.parked_at IS NULL AND o.next_check_at IS NULL AND NOT ${runningChild("o")}
+      AND o.parked_at IS NULL AND o.next_check_at IS NULL AND NOT ${runningChild}
     RETURNING *`).get(afterSec(now, initialCheckDelaySec), now, runId, runId);
   if (!row) return null;
   const objective = mapObjective(row);
@@ -759,16 +770,20 @@ export function adoptLegacyOrchestrator(
 
 // --- Cron ---
 
+function activeCronObjective(db: DatabaseSync, cronJobId: string, cronJobInstanceId: string): ObjectiveRecord | null {
+  const row = db.prepare(`SELECT * FROM objectives WHERE cron_job_id = ? AND cron_job_instance_id = ?
+    AND status IN ${objectiveActiveStatusSql}`).get(cronJobId, cronJobInstanceId);
+  return row ? mapObjective(row) : null;
+}
+
 export function upsertCronFailureObjective(
   db: DatabaseSync, input: CronFailureObjectiveInput,
 ): { objective: ObjectiveRecord; created: boolean } {
   const { now } = input;
-  const row = db.prepare(`SELECT * FROM objectives WHERE cron_job_id = ? AND cron_job_instance_id = ?
-    AND status IN ${objectiveActiveStatusSql}`).get(input.cronJobId, input.cronJobInstanceId);
+  const current = activeCronObjective(db, input.cronJobId, input.cronJobInstanceId);
   let objective: ObjectiveRecord;
   let created = false;
-  if (row) {
-    const current = mapObjective(row);
+  if (current) {
     // Repeated failures dedupe into notes and keep the Steward's backoff; a parked objective stays parked.
     // Route and authority follow the latest job snapshot so a narrowed job never acts with its old ceiling.
     objective = mustPatch(db, current, {
@@ -813,12 +828,9 @@ export function closeCronObjectivesForJob(db: DatabaseSync, cronJobId: string, r
 export function resolveCronObjectiveOnSuccess(
   db: DatabaseSync, cronJobId: string, cronJobInstanceId: string, runId: string, now: number,
 ): ObjectiveRecord | null {
-  const row = db.prepare(`SELECT * FROM objectives WHERE cron_job_id = ? AND cron_job_instance_id = ?
-    AND status IN ${objectiveActiveStatusSql}`).get(cronJobId, cronJobInstanceId);
-  if (!row) return null;
-  const objective = mustPatch(db, mapObjective(row), {
-    status: "achieved", ...clearedBlocker, closed_at: now, next_check_at: null, last_progress_at: now,
-  }, now);
+  const current = activeCronObjective(db, cronJobId, cronJobInstanceId);
+  if (!current) return null;
+  const objective = mustPatch(db, current, achievedPatch(now), now);
   addObjectiveNote(db, {
     objectiveId: objective.objectiveId, kind: "cron_recovered", author: HARNESS_AUTHOR,
     summary: "Next scheduled cron run succeeded; objective closed", detail: { cronJobId, cronJobInstanceId, cronRunId: runId }, now,
@@ -845,11 +857,11 @@ export function claimDueObjectives(db: DatabaseSync, opts: ClaimDueObjectivesOpt
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.next_check_at IS NULL
       AND EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = o.latest_run_id AND c.objective_id = o.objective_id
         AND c.status <> 'running' AND c.wake_delivered = 0 AND c.resolution IS NULL AND ${LEDGER_SCOPE_SQL})
-      AND NOT ${runningChild("o")} AND NOT ${ledgerOwned("o")}`).run({ now, ...ledger });
+      AND NOT ${runningChild} AND NOT ${ledgerOwned}`).run({ now, ...ledger });
   const due = db.prepare(`SELECT o.* FROM objectives o
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL
       AND o.next_check_at IS NOT NULL AND o.next_check_at <= :now
-      AND NOT ${runningChild("o")} AND NOT ${ledgerOwned("o")}
+      AND NOT ${runningChild} AND NOT ${ledgerOwned}
       AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(:active))
     ORDER BY o.next_check_at, o.objective_id LIMIT :limit`)
     .all({ now, active: JSON.stringify(activeConversationIds), limit: sqlLimit(maxItems), ...ledger }).map(mapObjective);
@@ -893,7 +905,7 @@ export function listStaleObjectivesForCheckinOrPark(
   if (!(autoParkAfterDays > 0)) return { checkin: [], park: [] };
   const rows = db.prepare(`SELECT o.* FROM objectives o
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.last_progress_at <= ?
-      AND NOT ${runningChild("o")} AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(?))
+      AND NOT ${runningChild} AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(?))
     ORDER BY o.last_progress_at, o.objective_id`)
     .all(now - Math.round(autoParkAfterDays * 86_400_000), JSON.stringify(activeConversationIds)).map(mapObjective);
   const checkin: ObjectiveRecord[] = [];
@@ -916,8 +928,7 @@ export function markFinalCheckinSentCas(db: DatabaseSync, input: {
 }): ObjectiveRecord | null {
   const current = getObjective(db, input.objectiveId);
   if (!current || current.episode !== input.episode || current.lastProgressAt !== input.expectedLastProgressAt
-    || current.finalCheckinSentAt !== null || current.parkedAt !== null
-    || (current.status !== "open" && current.status !== "blocked")) return null;
+    || current.finalCheckinSentAt !== null || !isActiveObjective(current)) return null;
   const { now } = input;
   const next = patchObjective(db, current, {
     final_checkin_sent_at: now, last_outreach_at: now, outreach_count: current.outreachCount + 1,
@@ -964,7 +975,7 @@ export function autoParkObjectiveCas(db: DatabaseSync, input: {
 }): ObjectiveRecord | null {
   const current = getObjective(db, input.objectiveId);
   const { now, requireCheckin = true } = input;
-  if (!current || current.parkedAt !== null || (current.status !== "open" && current.status !== "blocked")
+  if (!current || !isActiveObjective(current)
     || (input.expectedVersion !== undefined && current.version !== input.expectedVersion)
     || (requireCheckin && !graceElapsed(current, now, input.parkGraceHours))
     || hasRunningAttempt(db, current.objectiveId)) return null;
@@ -985,13 +996,8 @@ export function updateObjective(
 ): { objective: ObjectiveRecord; changed: boolean; note: ObjectiveNoteRecord | null } {
   const current = requireObjective(db, input.objectiveId);
   const { now } = input;
-  if (input.expectedVersion !== undefined && input.expectedVersion !== current.version) {
-    throw new ObjectiveConflictError("version_mismatch", current.objectiveId,
-      `Objective ${current.objectiveId} is at version ${current.version}, expected ${input.expectedVersion}`);
-  }
-  if (current.status === "cancelled") {
-    throw new ObjectiveConflictError("cancelled", current.objectiveId, `Objective ${current.objectiveId} is cancelled`);
-  }
+  assertVersion(current, input.expectedVersion);
+  assertNotCancelled(current);
   if (input.status !== undefined && !statusSet.has(input.status)) {
     throw new ObjectiveConflictError("invalid_input", current.objectiveId, `Unknown objective status ${String(input.status)}`);
   }

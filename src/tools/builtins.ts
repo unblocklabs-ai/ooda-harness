@@ -3,12 +3,13 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { nonnegativeInteger } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
 import { isPathInside } from "../core/paths.ts";
 import { trackPending } from "../core/queue.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
-import { jsonResult, toolFailure as failure } from "./params.ts";
+import { jsonResult, PROCESS_ACTIONS, toolFailure as failure } from "./params.ts";
 import { appendProcessOutput, deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
@@ -112,7 +113,7 @@ export class ProcessManager {
         "Run a shell command and wait for its result (run), or start, inspect, write to, list, or kill background processes.",
       parameters: {
         type: "object", required: ["action"], properties: {
-          action: { type: "string", enum: ["run", "start", "list", "log", "write", "kill"] },
+          action: { type: "string", enum: [...PROCESS_ACTIONS] },
           id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string" }, tailChars: { type: "number" },
           timeoutSec: { type: "number", minimum: 0, description: "Run timeout in seconds (0 = unlimited)." },
@@ -216,8 +217,7 @@ export class ProcessManager {
           return failure(`Process not found: ${id}`);
         }
         if (action === "log") {
-          const tail = typeof params.tailChars === "number" && Number.isSafeInteger(params.tailChars) && params.tailChars >= 0
-            ? params.tailChars : cfg.tools.processLogTailChars;
+          const tail = nonnegativeInteger(params.tailChars, cfg.tools.processLogTailChars);
           const tailDropped = tail > 0 && rec.output.length > tail ? rec.output.length - tail : 0;
           const snippet = tail ? rec.output.slice(-tail) : rec.output;
           const droppedChars = rec.droppedChars + tailDropped;
@@ -322,6 +322,11 @@ function unwrapDuckDuckGoUrl(rawHref: string): string {
     if (target) return target;
   }
   return decodedHref;
+}
+
+/** An HTML fragment as one line of decoded, tag-free text. */
+function plainText(html: string): string {
+  return decodeHtmlEntities(html.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
 
 function isDuckDuckGoChallenge(html: string): boolean {
@@ -489,8 +494,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
       const query = String(params.query ?? "").trim();
       if (!query) return failure("query is required");
       const { webSearchDefaultCount, webSearchMaxCount } = cfg.tools;
-      const requested = typeof params.count === "number" && Number.isSafeInteger(params.count) && params.count >= 0
-        ? params.count : webSearchDefaultCount;
+      const requested = nonnegativeInteger(params.count, webSearchDefaultCount);
       const count = webSearchMaxCount ? Math.min(requested || webSearchMaxCount, webSearchMaxCount) : requested;
       const braveKey = process.env.BRAVE_API_KEY;
       const timeoutSec = cfg.tools.webSearchTimeoutSec ?? 15;
@@ -538,15 +542,13 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           const m = anchorMatches[i];
           const hrefMatch = /\bhref="([^"]+)"/i.exec(m[1]);
           if (!hrefMatch) continue;
-          const title = decodeHtmlEntities(m[2].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+          const title = plainText(m[2]);
           const url = unwrapDuckDuckGoUrl(hrefMatch[1]);
           const blockStart = (m.index ?? 0) + m[0].length;
           const blockEnd = anchorMatches[i + 1]?.index ?? html.length;
           const block = html.slice(blockStart, blockEnd);
           const snippetMatch = /<(?:a|div|span)\b[^>]*\bclass="[^"]*\bresult__snippet\b[^"]*"[^>]*>([\s\S]*?)<\/(?:a|div|span)>/i.exec(block);
-          const snippet = snippetMatch
-            ? decodeHtmlEntities(snippetMatch[1].replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim()
-            : "";
+          const snippet = snippetMatch ? plainText(snippetMatch[1]) : "";
           parsedResults.push({ title, url, snippet });
         }
         if (parsedResults.length === 0 && isDuckDuckGoChallenge(html)) {

@@ -4,12 +4,11 @@ import { stateDbPath, thinkingLevels } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { readCronJobs, readCronRuns } from "../../cron/read.ts";
 import { cronJobFields, parseCronJobPatch, serializeCronJob, type CronJobPatch } from "../../cron/schema.ts";
-import { isDuration } from "../../core/timer.ts";
 import { OodaDaemon } from "../../daemon.ts";
 import type { CronJob, CronRunRecord } from "../../types.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes } from "../../types.ts";
-import { cliChoice, count, parseArgs, printJson, unixRequest, usage, type CommandContext } from "../context.ts";
-import { CliError } from "../errors.ts";
+import { cliChoice, count, isNotFound, parseArgs, printJson, seconds, unixRequest, usage, type CommandContext } from "../context.ts";
+import { socketPath } from "../host.ts";
 
 function parseFallbacks(raw: string | undefined): CronJobPatch["fallbacks"] {
   if (raw === undefined) return undefined;
@@ -46,12 +45,12 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     const routeId = jobId && jobId !== "." && jobId !== ".." ? encodeURIComponent(jobId) : undefined;
     if (jobId && !routeId) query.set("jobId", jobId);
     const endpoint = `/v1/cron${routeId ? "/" + routeId : ""}/runs?${query}`;
-    if (!values.offline && config.api.enabled) {
+    if (!values.offline) {
       try {
-        const remote = await unixRequest<CronRunRecord[]>(config.api.socketPath, endpoint);
+        const remote = await unixRequest<CronRunRecord[]>(socketPath(config), endpoint);
         if (remote !== undefined) return printJson(remote);
       } catch (err) {
-        if (!(err instanceof CliError && err.code === "HTTP_404" && err.message === "HTTP 404: not_found")) throw err;
+        if (!isNotFound(err)) throw err;
       }
     }
     return printJson(readCronRuns(stateDbPath(config), jobId, limit));
@@ -69,10 +68,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
   if (values?.enabled && values.disabled) throw usage("Use only one of --enabled and --disabled");
   if (values?.timeout !== undefined && values["timeout-sec"] !== undefined) throw usage("Use either --timeout or --timeout-sec");
   const timeout = values?.["timeout-sec"] ?? values?.timeout;
-  const timeoutSec = timeout === "null" ? null : timeout === undefined ? undefined : Number(timeout);
-  if (timeout?.trim() === "" || (typeof timeoutSec === "number" && !isDuration(timeoutSec, 1000))) {
-    throw usage("--timeout must be non-negative seconds, or null (0 = unlimited)");
-  }
+  const timeoutSec = timeout === "null" ? null : seconds(timeout, "--timeout must be non-negative seconds, or null (0 = unlimited)");
   const nullable = (value: string | undefined) => value === "null" ? null : value;
   const job: CronJobPatch | undefined = values ? parseCronJobPatch({
     id: jobId, name: values.name, scheduleKind: cliChoice("kind", values.kind, cronScheduleKinds), scheduleExpr: values.expr,
@@ -91,18 +87,16 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
   }) : undefined;
   const { config, configPath } = loadConfig(configPathArg);
   if (sub === "list") {
-    const remote = config.api.enabled ? await unixRequest<CronJob[]>(config.api.socketPath, "/v1/cron") : undefined;
+    const remote = await unixRequest<CronJob[]>(socketPath(config), "/v1/cron");
     const jobs = remote ?? readCronJobs(stateDbPath(config)).map(serializeCronJob);
     return printJson(jobs.map(job => job.scheduleKind === "at" && job.spent === undefined
       ? { ...job, spent: job.enabled && job.nextRunAt == null && job.lastRunAt != null }
       : job));
   }
-  if (config.api.enabled) {
-    const path = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run" : `/v1/cron/${encodeURIComponent(jobId)}/test`;
-    const remote = await unixRequest(config.api.socketPath, path,
-      job ?? (sub === "run" ? { jobId } : sub === "test" ? testOptions : undefined));
-    if (remote !== undefined) return printJson(remote);
-  }
+  const endpoint = job ? "/v1/cron/upsert" : sub === "run" ? "/v1/cron/run" : `/v1/cron/${encodeURIComponent(jobId)}/test`;
+  const remote = await unixRequest(socketPath(config), endpoint,
+    job ?? (sub === "run" ? { jobId } : sub === "test" ? testOptions : undefined));
+  if (remote !== undefined) return printJson(remote);
   if (sub === "test" && !fs.existsSync(stateDbPath(config))) throw new Error(`Cron job not found: ${jobId}`);
   const daemon = new OodaDaemon(config, { configPath, localOnly: true });
   try {

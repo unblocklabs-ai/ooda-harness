@@ -1,4 +1,5 @@
 import { isRecord } from "@unblocklabs/ooda-sdk";
+import { nonNegInt as nonNegIntOf, posInt as posIntOf, str } from "./values.ts";
 
 type RemoteMode = "auto" | "local" | "bridge";
 type CaptureEngine = "cg" | "sckit" | "auto";
@@ -135,14 +136,12 @@ const DEFAULT_PROTECTED_AUTH_APPS = [
 
 /** Parse a non-negative integer clamped to MAX_SAFE_INTEGER. Positive fractions < 1 are rejected instead of truncating to 0 (unlimited). */
 function nonNegInt(value: unknown, fallback: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) return fallback;
-  if (value > 0 && value < 1) return fallback;
-  return Math.min(Math.trunc(value), Number.MAX_SAFE_INTEGER);
+  const n = nonNegIntOf(value);
+  return n === undefined ? fallback : Math.min(n, Number.MAX_SAFE_INTEGER);
 }
 
 function posInt(value: unknown, fallback: number): number {
-  const n = nonNegInt(value, fallback);
-  return n > 0 ? n : fallback;
+  return Math.min(posIntOf(value) ?? fallback, Number.MAX_SAFE_INTEGER);
 }
 
 function strList(value: unknown, fallback: string[] = []): string[] {
@@ -150,24 +149,24 @@ function strList(value: unknown, fallback: string[] = []): string[] {
   return value.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((s) => s.trim());
 }
 
-function optStr(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
+function oneOf<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
+  return allowed.includes(value as T) ? value as T : fallback;
+}
+
+function trimmedOr(value: unknown, fallback: string): string {
+  return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
 
 export function resolveVncConfig(raw: unknown): MacosVncConfig {
   const cfg = isRecord(raw) ? raw : {};
   const enabled = cfg.enabled === true;
-  const mode: VncMode = !enabled
-    ? "off"
-    : cfg.mode === "always" || cfg.mode === "off" || cfg.mode === "fallback"
-      ? cfg.mode
-      : "fallback";
-  const host = typeof cfg.host === "string" && cfg.host.trim() ? cfg.host.trim() : "127.0.0.1";
+  const mode: VncMode = enabled ? oneOf(cfg.mode, ["always", "off", "fallback"], "fallback") : "off";
+  const host = trimmedOr(cfg.host, "127.0.0.1");
   const rawPort = nonNegInt(cfg.port, 5900);
   const port = rawPort >= 1 && rawPort <= 65_535 ? rawPort : 5900;
-  const username = optStr(typeof cfg.username === "string" ? cfg.username.trim() : undefined);
-  const password = optStr(cfg.password);
-  const passwordFile = optStr(typeof cfg.passwordFile === "string" ? cfg.passwordFile.trim() : undefined);
+  const username = trimmedOr(cfg.username, "") || undefined;
+  const password = str(cfg.password);
+  const passwordFile = trimmedOr(cfg.passwordFile, "") || undefined;
   return {
     enabled,
     mode,
@@ -175,15 +174,15 @@ export function resolveVncConfig(raw: unknown): MacosVncConfig {
     allowRemoteHost: cfg.allowRemoteHost === true,
     port,
     ...(username ? { username } : {}),
-    usernameEnv: typeof cfg.usernameEnv === "string" && cfg.usernameEnv.trim() ? cfg.usernameEnv.trim() : "MACOS_VNC_USERNAME",
+    usernameEnv: trimmedOr(cfg.usernameEnv, "MACOS_VNC_USERNAME"),
     ...(password ? { password } : {}),
-    passwordEnv: typeof cfg.passwordEnv === "string" && cfg.passwordEnv.trim() ? cfg.passwordEnv.trim() : "MACOS_VNC_PASSWORD",
+    passwordEnv: trimmedOr(cfg.passwordEnv, "MACOS_VNC_PASSWORD"),
     ...(passwordFile ? { passwordFile } : {}),
-    auth: cfg.auth === "ard" || cfg.auth === "vnc" || cfg.auth === "auto" ? cfg.auth : "auto",
+    auth: oneOf(cfg.auth, ["ard", "vnc", "auto"], "auto"),
     timeoutMs: nonNegInt(cfg.timeoutMs, 15_000),
     idleDisconnectMs: nonNegInt(cfg.idleDisconnectMs, 30_000),
     pasteViaType: cfg.pasteViaType !== false,
-    keyMapping: cfg.keyMapping === "x11" ? "x11" : "apple",
+    keyMapping: oneOf(cfg.keyMapping, ["apple", "x11"], "apple"),
   };
 }
 
@@ -194,20 +193,12 @@ export function vncActive(config: Pick<MacosConfig, "vnc">): boolean {
 
 export function resolveMacosConfig(raw: unknown): MacosConfig {
   const cfg = isRecord(raw) ? raw : {};
-  const peekabooPath = typeof cfg.peekabooPath === "string" && cfg.peekabooPath.trim() ? cfg.peekabooPath.trim() : "peekaboo";
-  const remoteMode: RemoteMode = cfg.remoteMode === "local" || cfg.remoteMode === "bridge" || cfg.remoteMode === "auto"
-    ? cfg.remoteMode
-    : "auto";
-  const captureEngine: CaptureEngine = cfg.captureEngine === "cg" || cfg.captureEngine === "sckit" || cfg.captureEngine === "auto"
-    ? cfg.captureEngine
-    : "cg";
-  const screenshotFormat: ScreenshotFormat = cfg.screenshotFormat === "png" || cfg.screenshotFormat === "jpg"
-    ? cfg.screenshotFormat
-    : "jpg";
-  const toolMode: ToolMode = cfg.toolMode === "exec" || cfg.toolMode === "tools" || cfg.toolMode === "both"
-    ? cfg.toolMode
-    : "exec";
-  const defaultCaptureMode = cfg.defaultCaptureMode === "screen" ? "screen" : "frontmost";
+  const peekabooPath = trimmedOr(cfg.peekabooPath, "peekaboo");
+  const remoteMode = oneOf<RemoteMode>(cfg.remoteMode, ["local", "bridge", "auto"], "auto");
+  const captureEngine = oneOf<CaptureEngine>(cfg.captureEngine, ["cg", "sckit", "auto"], "cg");
+  const screenshotFormat = oneOf<ScreenshotFormat>(cfg.screenshotFormat, ["png", "jpg"], "jpg");
+  const toolMode = oneOf<ToolMode>(cfg.toolMode, ["exec", "tools", "both"], "exec");
+  const defaultCaptureMode = oneOf(cfg.defaultCaptureMode, ["screen", "frontmost"], "frontmost");
   const maxOutputBytes = nonNegInt(cfg.maxOutputBytes, 16 * 1024 * 1024);
 
   const rawDialogDelays = isRecord(cfg.fileDialogDelaysMs) ? cfg.fileDialogDelaysMs : undefined;

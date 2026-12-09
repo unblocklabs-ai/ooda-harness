@@ -2,8 +2,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { JSHandle, Page } from "playwright-core";
-import { abortReason, errorMessage, raceAbort, textResult, type JsonSchemaObject, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
-import type { BrowserManager, ScreenshotFormat } from "./manager.ts";
+import { abortReason, errorMessage, isRecord, raceAbort, textResult, type JsonSchemaObject, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import type { BrowserManager, BrowserTab, ScreenshotFormat } from "./manager.ts";
 import { dialogPending } from "./manager.ts";
 
 const actions = ["status", "start", "stop", "profiles", "tabs", "open", "focus", "close", "navigate",
@@ -30,8 +30,8 @@ function number(value: unknown): number | undefined {
 }
 
 function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("request is required");
-  return value as Record<string, unknown>;
+  if (!isRecord(value)) throw new Error("request is required");
+  return value;
 }
 
 const actRequestSchema: JsonSchemaObject = {
@@ -71,10 +71,8 @@ function screenshotQuality(value: unknown, fallback: number): number {
 function requestArray(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value) || value.length === 0) throw new Error("requests must be a non-empty array");
   return value.map((entry, index) => {
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-      throw new Error(`requests[${index}] must be an object`);
-    }
-    return entry as Record<string, unknown>;
+    if (!isRecord(entry)) throw new Error(`requests[${index}] must be an object`);
+    return entry;
   });
 }
 
@@ -191,125 +189,8 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
                 refs.push(rawRef);
               }
             }
-            return manager.withTabBatch(owner, profile, id, refs, signal, async (tab, stepSignal, validateRef, holdLane) => {
-              const initialRevision = tab.revision;
-              const initialUrl = safePageUrl(tab.page);
-              const batchDocumentChanged = () => tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
-              const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url: string }> = [];
-              let stoppedReason: string | undefined;
-              let inFlightEffectUnknown = false;
-              for (let i = 0; i < requests.length; i++) {
-                const stepReq = requests[i];
-                const stepKind = String(stepReq.kind ?? "unknown");
-                if (signal?.aborted) {
-                  stoppedReason = `Cancelled before step ${i + 1} (${stepKind})`;
-                  break;
-                }
-                if (tab.lifetime.signal.aborted) {
-                  stoppedReason = errorMessage(tab.lifetime.signal.reason ?? `Browser tab ${tab.id} closed`);
-                  break;
-                }
-                if (tab.dialog) {
-                  stoppedReason = dialogPending(tab.id).message;
-                  break;
-                }
-                if (i > 0 && batchDocumentChanged()) {
-                  stoppedReason = `Navigation or document change detected before step ${i + 1} (${stepKind})`;
-                  break;
-                }
-                let pwRef: string | undefined;
-                const reqRef = string(stepReq.ref);
-                if (reqRef !== undefined) {
-                  try {
-                    pwRef = validateRef(reqRef);
-                  } catch (error) {
-                    stoppedReason = `Step ${i + 1} (${stepKind}) failed: ${errorMessage(error)}`;
-                    break;
-                  }
-                }
-                const stepRevision = tab.revision;
-                const stepUrl = safePageUrl(tab.page);
-                const navAbort = new AbortController();
-                const navError = new Error(`Navigation or document change detected during step ${i + 1} (${stepKind})`);
-                const hasDocumentChanged = () => tab.revision !== stepRevision || safePageUrl(tab.page) !== stepUrl;
-                const onRevisionChange = () => {
-                  if (tab.revision !== stepRevision && !navAbort.signal.aborted) {
-                    navAbort.abort(navError);
-                  }
-                };
-                tab.revisionListeners.add(onRevisionChange);
-                if (hasDocumentChanged()) {
-                  navAbort.abort(navError);
-                }
-                const docBoundSignal = AbortSignal.any([stepSignal, navAbort.signal]);
-                const assertSameDocument = () => {
-                  if (hasDocumentChanged()) {
-                    if (!navAbort.signal.aborted) navAbort.abort(navError);
-                    throw navError;
-                  }
-                  docBoundSignal.throwIfAborted();
-                };
-                try {
-                  const outcome = await executeActStep(
-                    tab.page,
-                    stepReq,
-                    stepSignal,
-                    manager.actionTimeoutMs,
-                    pwRef,
-                    {
-                      docSignal: docBoundSignal,
-                      assertSameDocument,
-                      holdLane,
-                      markInFlightUnknown: () => { inFlightEffectUnknown = true; },
-                    },
-                  );
-                  const stepResult = {
-                    step: i,
-                    kind: stepKind,
-                    ok: true as const,
-                    ...(outcome.hasValue ? { value: outcome.value } : {}),
-                    url: safePageUrl(tab.page),
-                  };
-                  try {
-                    JSON.stringify(stepResult);
-                  } catch (serializeError) {
-                    stoppedReason = `Step ${i + 1} (${stepKind}) returned a non-JSON-serializable value: ${errorMessage(serializeError)}`;
-                    break;
-                  }
-                  results.push(stepResult);
-                } catch (error) {
-                  if (signal?.aborted) stoppedReason = `Step ${i + 1} (${stepKind}) cancelled`;
-                  else if (tab.dialog) stoppedReason = dialogPending(tab.id).message;
-                  else if (tab.lifetime.signal.aborted) stoppedReason = errorMessage(tab.lifetime.signal.reason ?? `Browser tab ${tab.id} closed`);
-                  else if (navAbort.signal.aborted) stoppedReason = navError.message;
-                  else stoppedReason = `Step ${i + 1} (${stepKind}) failed: ${errorMessage(error)}`;
-                  break;
-                } finally {
-                  tab.revisionListeners.delete(onRevisionChange);
-                }
-                if (i + 1 < requests.length && batchDocumentChanged()) {
-                  const nextKind = String(requests[i + 1].kind ?? "unknown");
-                  stoppedReason = `Navigation or document change detected before step ${i + 2} (${nextKind})`;
-                  break;
-                }
-              }
-              const navigated = batchDocumentChanged();
-              const receipt = {
-                ok: stoppedReason === undefined,
-                completedSteps: results.length,
-                totalSteps: requests.length,
-                results,
-                ...(stoppedReason !== undefined ? { stoppedReason } : {}),
-                ...(inFlightEffectUnknown ? { inFlightEffectUnknown: true } : {}),
-                ...(navigated ? { navigated: true } : {}),
-                url: safePageUrl(tab.page),
-              };
-              return {
-                content: result(receipt).content,
-                details: receipt,
-                ...(receipt.ok ? {} : { isError: true }),
-              };
-            });
+            return manager.withTabBatch(owner, profile, id, refs, signal, (tab, stepSignal, validateRef, holdLane) =>
+              runActBatch(tab, requests, manager.actionTimeoutMs, { signal, stepSignal, validateRef, holdLane }));
           }
           const request = object(params.request);
           const ref = string(request.ref);
@@ -420,6 +301,8 @@ async function executeActStep(
     ? undefined
     : (timeout === 0 ? 0 : Math.max(1, deadlineAt - Date.now()));
   const docOptions = { timeout, signal: docSignal };
+  // Batch steps pin each action to the document it started on.
+  const pinned = docSignal !== signal || stepCtx.assertSameDocument !== undefined;
   const element = () => {
     if (pwRef) return page.getByRef(pwRef);
     if (selector) return page.locator(selector);
@@ -427,7 +310,7 @@ async function executeActStep(
   };
   switch (request.kind) {
     case "click":
-      if (docSignal !== signal || stepCtx.assertSameDocument) {
+      if (pinned) {
         const locator = element();
         if (typeof locator.elementHandle === "function") {
           const handle = await locator.elementHandle({ timeout: remainingTimeout(), signal: docSignal });
@@ -461,7 +344,7 @@ async function executeActStep(
     case "press": {
       const key = required(request.key, "key");
       if (pwRef || selector) {
-        if (docSignal !== signal || stepCtx.assertSameDocument) {
+        if (pinned) {
           const locator = element();
           await locator.waitFor({ state: "visible", timeout: remainingTimeout(), signal: docSignal });
           if (typeof locator.focus === "function") {
@@ -539,7 +422,7 @@ async function executeActStep(
       // from reacquiring a replacement document's execution context on navigation, while a 50ms
       // revision-abort grace lets an in-flight synchronous history.pushState() return value settle and
       // still cancels never-settling evaluations/readbacks promptly on unrelated SPA navigations.
-      if (docSignal !== signal || stepCtx.assertSameDocument) {
+      if (pinned) {
         const docRemaining = evalRemainingMs();
         const docHandle = await raceSignalAndDeadline(
           page.waitForFunction(() => document, undefined, { signal: docSignal, timeout: docRemaining }),
@@ -616,6 +499,132 @@ async function executeActStep(
     default: throw new Error(`Unknown browser act kind: ${request.kind}`);
   }
   return { hasValue: false };
+}
+
+interface ActBatchContext {
+  signal: AbortSignal | undefined;
+  stepSignal: AbortSignal;
+  validateRef: (ref: string) => string;
+  holdLane: (pending: Promise<unknown>) => void;
+}
+
+/** Why a batch must stop before running its next step, if the tab closed or opened a dialog. */
+function stopFor(tab: BrowserTab): string | undefined {
+  if (tab.lifetime.signal.aborted) return errorMessage(tab.lifetime.signal.reason ?? `Browser tab ${tab.id} closed`);
+  if (tab.dialog) return dialogPending(tab.id).message;
+  return undefined;
+}
+
+async function runActBatch(
+  tab: BrowserTab,
+  requests: Record<string, unknown>[],
+  actionTimeoutMs: number,
+  { signal, stepSignal, validateRef, holdLane }: ActBatchContext,
+): Promise<ToolExecutionResult> {
+  const initialRevision = tab.revision;
+  const initialUrl = safePageUrl(tab.page);
+  const batchDocumentChanged = () => tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
+  const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url: string }> = [];
+  let stoppedReason: string | undefined;
+  let inFlightEffectUnknown = false;
+  for (let i = 0; i < requests.length; i++) {
+    const stepReq = requests[i];
+    const stepKind = String(stepReq.kind ?? "unknown");
+    if (signal?.aborted) {
+      stoppedReason = `Cancelled before step ${i + 1} (${stepKind})`;
+      break;
+    }
+    stoppedReason = stopFor(tab);
+    if (stoppedReason !== undefined) break;
+    if (i > 0 && batchDocumentChanged()) {
+      stoppedReason = `Navigation or document change detected before step ${i + 1} (${stepKind})`;
+      break;
+    }
+    let pwRef: string | undefined;
+    const reqRef = string(stepReq.ref);
+    if (reqRef !== undefined) {
+      try {
+        pwRef = validateRef(reqRef);
+      } catch (error) {
+        stoppedReason = `Step ${i + 1} (${stepKind}) failed: ${errorMessage(error)}`;
+        break;
+      }
+    }
+    const stepRevision = tab.revision;
+    const stepUrl = safePageUrl(tab.page);
+    const navAbort = new AbortController();
+    const navError = new Error(`Navigation or document change detected during step ${i + 1} (${stepKind})`);
+    const hasDocumentChanged = () => tab.revision !== stepRevision || safePageUrl(tab.page) !== stepUrl;
+    const onRevisionChange = () => {
+      if (tab.revision !== stepRevision && !navAbort.signal.aborted) {
+        navAbort.abort(navError);
+      }
+    };
+    tab.revisionListeners.add(onRevisionChange);
+    if (hasDocumentChanged()) {
+      navAbort.abort(navError);
+    }
+    const docBoundSignal = AbortSignal.any([stepSignal, navAbort.signal]);
+    const assertSameDocument = () => {
+      if (hasDocumentChanged()) {
+        if (!navAbort.signal.aborted) navAbort.abort(navError);
+        throw navError;
+      }
+      docBoundSignal.throwIfAborted();
+    };
+    try {
+      const outcome = await executeActStep(tab.page, stepReq, stepSignal, actionTimeoutMs, pwRef, {
+        docSignal: docBoundSignal,
+        assertSameDocument,
+        holdLane,
+        markInFlightUnknown: () => { inFlightEffectUnknown = true; },
+      });
+      const stepResult = {
+        step: i,
+        kind: stepKind,
+        ok: true as const,
+        ...(outcome.hasValue ? { value: outcome.value } : {}),
+        url: safePageUrl(tab.page),
+      };
+      try {
+        JSON.stringify(stepResult);
+      } catch (serializeError) {
+        stoppedReason = `Step ${i + 1} (${stepKind}) returned a non-JSON-serializable value: ${errorMessage(serializeError)}`;
+        break;
+      }
+      results.push(stepResult);
+    } catch (error) {
+      if (signal?.aborted) stoppedReason = `Step ${i + 1} (${stepKind}) cancelled`;
+      else if (tab.dialog) stoppedReason = dialogPending(tab.id).message;
+      else if (tab.lifetime.signal.aborted) stoppedReason = errorMessage(tab.lifetime.signal.reason ?? `Browser tab ${tab.id} closed`);
+      else if (navAbort.signal.aborted) stoppedReason = navError.message;
+      else stoppedReason = `Step ${i + 1} (${stepKind}) failed: ${errorMessage(error)}`;
+      break;
+    } finally {
+      tab.revisionListeners.delete(onRevisionChange);
+    }
+    if (i + 1 < requests.length && batchDocumentChanged()) {
+      const nextKind = String(requests[i + 1].kind ?? "unknown");
+      stoppedReason = `Navigation or document change detected before step ${i + 2} (${nextKind})`;
+      break;
+    }
+  }
+  const navigated = batchDocumentChanged();
+  const receipt = {
+    ok: stoppedReason === undefined,
+    completedSteps: results.length,
+    totalSteps: requests.length,
+    results,
+    ...(stoppedReason !== undefined ? { stoppedReason } : {}),
+    ...(inFlightEffectUnknown ? { inFlightEffectUnknown: true } : {}),
+    ...(navigated ? { navigated: true } : {}),
+    url: safePageUrl(tab.page),
+  };
+  return {
+    content: result(receipt).content,
+    details: receipt,
+    ...(receipt.ok ? {} : { isError: true }),
+  };
 }
 
 async function act(

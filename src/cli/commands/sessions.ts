@@ -3,7 +3,7 @@ import type { ActiveBranchSnapshot } from "@unblocklabs/ooda-sdk";
 import { stateDbPath } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { OodaTranscriptReader } from "../../store/transcript-reader.ts";
-import { count, optionalIpc, parseArgs, printJson, usage, type CommandContext } from "../context.ts";
+import { count, optionalIpc, parseArgs, printJson, str, usage, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { socketPath } from "../host.ts";
 import { ipcJson } from "../ipc.ts";
@@ -15,7 +15,7 @@ export async function sessions([sub = "list", ...args]: string[], { configPath, 
   } as const });
   if (Boolean(id) !== (sub !== "list") || extra.length) throw usage(`Usage: ooda sessions ${sub}${sub === "list" ? "" : " <id|key>"}`);
   const { config } = loadConfig(configPath);
-  const limit = count(typeof values.limit === "string" ? values.limit : undefined, sub === "tail" ? 20 : 50);
+  const limit = count(str(values.limit), sub === "tail" ? 20 : 50);
   const socket = socketPath(config);
   const query = new URLSearchParams({ limit: String(sub === "abort" ? 1 : limit) });
   const endpoint = id ? `/v1/sessions/${encodeURIComponent(id)}?${query}` : `/v1/sessions?${query}`;

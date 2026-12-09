@@ -10,8 +10,17 @@ import { omitImageBlocks, type CanonicalEventInput } from "../store/db.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
 import { savePiSpill } from "./pi-spills.ts";
 
+function isTextPart<T extends { type: string }>(part: T | undefined): part is T & { text: string } {
+  return part?.type === "text" && "text" in part && typeof part.text === "string";
+}
+
 export function contentText(parts: readonly { type: string }[]): string {
-  return parts.flatMap((part) => part.type === "text" && "text" in part && typeof part.text === "string" ? [part.text] : []).join("");
+  return parts.flatMap((part) => isTextPart(part) ? [part.text] : []).join("");
+}
+
+/** A user message's text, whether stored as a string or as content parts. */
+export function messageText(content: string | readonly { type: string }[]): string {
+  return typeof content === "string" ? content : contentText(content);
 }
 
 function isCommentary(signature?: string): boolean {
@@ -97,7 +106,7 @@ function collapseInto(text: string, allotted: number): string {
  * and callers apply this only to error results. Returns undefined when nothing changed.
  */
 export function collapseToolErrorContent<T extends { type: string }>(content: readonly T[], maxChars: number): T[] | undefined {
-  const isText = (part: T): part is T & { text: string } => part.type === "text" && "text" in part && typeof part.text === "string";
+  const isText = (part: T): part is T & { text: string } => isTextPart(part);
   let stripped = false;
   const clean = content.map((part) => {
     if (!isText(part)) return part;
@@ -195,7 +204,7 @@ export function mergeRecentImages(previous: readonly ImageContent[], incoming: r
 
 /** Pi's codemode labels each script image with its saved path, in a text item just before it. */
 function isImageLabel(part: { type: string } | undefined): boolean {
-  return part?.type === "text" && "text" in part && typeof part.text === "string" && /^\[Image (?:saved to |\()/.test(part.text);
+  return isTextPart(part) && /^\[Image (?:saved to |\()/.test(part.text);
 }
 
 /**
@@ -551,7 +560,7 @@ export function mapPiEntryToCanonicalEvents(
   const { message } = entry;
   if (message.role === "user") {
     if (entry.id === promptEntryId) return []; // Durable ingress already owns this message.
-    const text = typeof message.content === "string" ? message.content : contentText(message.content);
+    const text = messageText(message.content);
     return [{ ...changed, kind: "user", role: "user", trustTier: req.principal.trustTier ?? "external_untrusted",
       senderId: req.principal.userId, senderName: req.principal.userName, visibility: { isSynthetic: true },
       payload: { text, message: omitImageBlocks(message) } }];

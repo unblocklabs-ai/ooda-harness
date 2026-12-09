@@ -1,3 +1,4 @@
+import type { ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import { isCapturePublicationError, workspaceOutput } from "./capture-output.ts";
 import type { MacosConfig } from "./config.ts";
 import { sleep } from "./deadline.ts";
@@ -21,6 +22,31 @@ export function checkAppPolicy(config: MacosConfig, app?: string): void {
   if (config.allowedApps.length > 0 && !config.allowedApps.some((a) => a.toLowerCase() === lower)) {
     throw new Error(`Application "${app}" is not in allowedApps policy`);
   }
+}
+
+/** Tool result carrying one header line + image per captured frame, then the JSON payload. */
+export function framesToolResult(
+  shots: ReadonlyArray<{ captured: CapturedScreen; protectedAuth: boolean }>,
+  payload: Record<string, unknown>,
+  isError = false,
+): ToolExecutionResult {
+  const headers = shots.map((shot) => `${formatFrameHeader(shot.captured.frame, shot.protectedAuth)}\n`).join("");
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [
+      { type: "text", text: headers + JSON.stringify(payload) },
+      ...shots.map(({ captured }) => ({ type: "image" as const, data: captured.bytes.toString("base64"), mimeType: captured.mimeType })),
+    ],
+  };
+}
+
+export function screenToolResult(
+  captured: CapturedScreen,
+  protectedAuth: boolean,
+  payload: Record<string, unknown>,
+  isError = false,
+): ToolExecutionResult {
+  return framesToolResult([{ captured, protectedAuth }], payload, isError);
 }
 
 export function formatFrameHeader(frame: CaptureFrame, protectedAuth: boolean): string {
@@ -57,9 +83,31 @@ export function parseTransport(value: unknown, field = "via"): Transport | undef
   throw new Error(`${field} must be "auto", "peekaboo", or "vnc"`);
 }
 
+/** An explicitly selected transport; "auto" and unset both mean "let the driver route". */
+export function explicitVia(via?: Transport): Transport | undefined {
+  return via && via !== "auto" ? via : undefined;
+}
+
 /** Driver option fragment for an explicit transport (omitted entirely for auto so call shapes stay unchanged). */
 export function viaOpt(via?: Transport): { via?: Transport } {
-  return via && via !== "auto" ? { via } : {};
+  const explicit = explicitVia(via);
+  return explicit ? { via: explicit } : {};
+}
+
+/** pressKeys options: undefined (not `{}`) when there is neither timing nor an explicit transport to forward. */
+export function keyOptsFor<T extends object>(via: Transport | undefined, timing?: T): (T & { via?: Transport }) | undefined {
+  return timing === undefined && !explicitVia(via) ? undefined : { ...timing, ...viaOpt(via) } as T & { via?: Transport };
+}
+
+/** Result detail fragment recording that input went over Screen Sharing. */
+export function viaDetail(via?: Transport): { via?: "vnc" } {
+  return via === "vnc" ? { via } : {};
+}
+
+/** Type text over the resolved transport (the options argument is omitted entirely under auto). */
+export function typeWithTransport(driver: MacDriver, text: string, via: Transport | undefined, signal: AbortSignal | undefined): Promise<unknown> {
+  const explicit = explicitVia(via);
+  return explicit ? driver.typeText(text, signal, { via: explicit }) : driver.typeText(text, signal);
 }
 
 /**
@@ -81,7 +129,8 @@ export function pasteWithTransport(
 ): Promise<unknown> {
   if (via === "vnc" && typeOverVnc) return driver.typeText(text, signal, { via });
   if (via === "vnc") return driver.pasteText(text, signal, { via, typeOverVnc: false });
-  return via && via !== "auto" ? driver.pasteText(text, signal, { via }) : driver.pasteText(text, signal);
+  const explicit = explicitVia(via);
+  return explicit ? driver.pasteText(text, signal, { via: explicit }) : driver.pasteText(text, signal);
 }
 
 export async function runFileDialog(
@@ -94,7 +143,7 @@ export async function runFileDialog(
   typeOverVnc: boolean,
 ): Promise<{ path: string; submit: boolean }> {
   const d = config.fileDialogDelaysMs;
-  const keyOpts = via && via !== "auto" ? { via } : undefined;
+  const keyOpts = keyOptsFor(via);
   await driver.pressKeys(["cmd+shift+g"], keyOpts, signal);
   if (d.open > 0) await sleep(d.open, signal);
   await pasteWithTransport(driver, targetPath, via, signal, typeOverVnc);

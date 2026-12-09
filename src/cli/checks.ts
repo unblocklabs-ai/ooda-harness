@@ -10,6 +10,7 @@ import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import type { OodaConfig } from "../types.ts";
 import { ToolPolicyResolver } from "../tool-policy.ts";
 import { checkBin, daemonStatus, serviceFor } from "./host.ts";
+import { nodeVersionOk, unitNodePath } from "./service.ts";
 import { inspectToolCatalog } from "./tool-catalog.ts";
 
 type Check = { id: string; status: "pass" | "warn" | "fail"; detail: string; fix?: string };
@@ -30,13 +31,7 @@ function checkService(config: OodaConfig, configPath: string): Check {
   const unit = serviceFor(config, configPath).unitPath();
   if (!fs.existsSync(unit)) return { id, status: "warn", detail: `Service not installed: ${unit}`, fix: "ooda service install" };
   try {
-    const text = fs.readFileSync(unit, "utf8");
-    const node = process.platform === "darwin"
-      ? text.match(/<key>\s*ProgramArguments\s*<\/key>\s*<array>\s*<string>([^<]+)/)?.[1]
-        ?.replace(/&(amp|lt|gt|quot|apos);/g, (_, entity: string) => ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" })[entity]!)
-      : text.match(/^\s*ExecStart\s*=\s*[:@+-]*(?:"((?:\\.|[^"])*)"|([^"\s]+))/m)?.slice(1).find(Boolean)
-        ?.replace(/^[:@+-]+/, "")
-        .replace(/\\x([\da-f]{2})|\\(["\\])|%%/gi, (_, hex, escaped) => hex ? String.fromCharCode(parseInt(hex, 16)) : escaped ?? "%");
+    const node = unitNodePath(fs.readFileSync(unit, "utf8"), process.platform === "darwin");
     if (!node || !path.isAbsolute(node) || !fs.statSync(node).isFile()) throw new Error(`Invalid node path: ${node ?? "(missing)"}`);
     fs.accessSync(node, fs.constants.X_OK);
     return { id, status: "pass", detail: unit };
@@ -46,8 +41,8 @@ function checkService(config: OodaConfig, configPath: string): Check {
 }
 
 export async function doctorReport(configPath: string, preflight: boolean) {
-  const [major, minor, patch] = process.versions.node.split(".").map(Number);
-  const nodeOk = major > 22 || (major === 22 && (minor > 19 || (minor === 19 && patch >= 0)));
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  const nodeOk = nodeVersionOk(major, minor);
   const configExists = fs.existsSync(configPath);
   const checks: Check[] = [{ id: "node-engine", status: nodeOk ? "pass" : "fail", detail: `${process.version} (requires >=22.19.0)` }];
   let config: OodaConfig | undefined;

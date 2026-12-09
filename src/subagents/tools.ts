@@ -1,5 +1,5 @@
 import { Type, type Static, type TObject } from "typebox";
-import { isSharedAudience, thinkingLevelSchema } from "../config.ts";
+import { isSharedAudience, literals, thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
@@ -68,9 +68,9 @@ const summaryFields = {
 const childSummary = Type.Object(summaryFields);
 const delivery = {
   accepted: Type.Literal(true),
-  delivery: Type.Union([Type.Literal("immediate"), Type.Literal("queued")]),
+  delivery: literals(["immediate", "queued"]),
   delivered: Type.Boolean(),
-  mode: Type.Union([Type.Literal("woke_wait"), Type.Literal("steered"), Type.Literal("queued")]),
+  mode: literals(["woke_wait", "steered", "queued"]),
 };
 const terminalDelivery = {
   ok: Type.Literal(true), alreadyTerminal: Type.Literal(true), delivered: Type.Literal(false),
@@ -84,8 +84,8 @@ const runningSummary = Type.Object({
   phase: Type.Optional(Type.String()), progressNote: Type.Optional(Type.String()), lastTool: Type.Optional(Type.String()),
   elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
 });
-const wakeOn = Type.Union([Type.Literal("all"), Type.Literal("any"), Type.Literal("first_error")]);
-const wakeReason = Type.Union(["completed", "any", "first_error", "parent_message", "check_in", "aborted"].map((value) => Type.Literal(value)));
+const wakeOn = literals(["all", "any", "first_error"]);
+const wakeReason = literals(["completed", "any", "first_error", "parent_message", "check_in", "aborted"]);
 
 export function createSubagentAndSessionTools(
   subagents: SubagentManager, engine: OodaEngine, db: OodaTranscriptReader, cfg: OodaConfig,
@@ -171,7 +171,7 @@ export function createSubagentAndSessionTools(
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
     tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer queues a correction or returns the outcome if the child already finished.", Type.Object({
-      action: Type.Union([Type.Literal("list"), Type.Literal("status"), Type.Literal("wait"), Type.Literal("steer"), Type.Literal("kill")]),
+      action: literals(["list", "status", "wait", "steer", "kill"]),
       runId: Type.Optional(text), text: Type.Optional(text),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
       limit: Type.Optional(Type.Integer({ minimum: 0, description: "List only: maximum terminal history rows (uses configured limit; 0 = unlimited)." })),
@@ -244,7 +244,7 @@ export function createSubagentAndSessionTools(
     }),
     tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
-      mode: Type.Optional(Type.Union([Type.Literal("prompt"), Type.Literal("steer")])),
+      mode: Type.Optional(literals(["prompt", "steer"])),
     }), async (params, ctx) => {
       if (!params.sessionId && !params.sessionKey) return fail("sessionId or sessionKey is required");
       const session = target(params, ctx);

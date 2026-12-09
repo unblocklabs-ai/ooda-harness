@@ -631,9 +631,8 @@ export class BrowserManager {
     try {
       const { url, ownership } = await this.endpointFor(profile, slot, attempt, signal);
       if (ownership.kind === "provenChild") {
-        const downloadsDir = path.join(path.dirname(this.dbPath), "browser-downloads");
-        await mkdir(downloadsDir, { recursive: true, mode: 0o700 });
-        artifactsDir = await mkdtemp(path.join(downloadsDir, ".staging-"));
+        await mkdir(this.downloadsRoot, { recursive: true, mode: 0o700 });
+        artifactsDir = await mkdtemp(path.join(this.downloadsRoot, ".staging-"));
       }
       attachment = await attachCDP(url, artifactsDir, signal);
       signal.throwIfAborted();
@@ -938,7 +937,7 @@ export class BrowserManager {
     const filename = safeFilename(download.suggestedFilename());
     const entry = { filename, url: diagnosticUrl(download.url()), timestamp: Date.now() };
     const owner = tab.owner === "." || tab.owner === ".." ? tab.owner.replaceAll(".", "%2E") : encodeURIComponent(tab.owner);
-    const dir = path.join(path.dirname(this.dbPath), "browser-downloads", owner);
+    const dir = path.join(this.downloadsRoot, owner);
     let destination: string | undefined;
     try {
       await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -1107,6 +1106,29 @@ export class BrowserManager {
       : this.profilesQueue.enqueue(profile.name, () => this.connect(profile, signal), signal);
   }
 
+  private get downloadsRoot(): string {
+    return path.join(path.dirname(this.dbPath), "browser-downloads");
+  }
+
+  /** Manager lifetime, tab lifetime, then any extra signals, in that order. */
+  private tabSignal(tab: BrowserTab, ...extra: (AbortSignal | undefined)[]): AbortSignal {
+    return AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, ...extra.filter((s): s is AbortSignal => s !== undefined)]);
+  }
+
+  /** Resolves a scoped ref to its live, open tab; refKey includes the connection epoch and is never reused. */
+  private liveTabForRef(connection: Connection, owner: string, ref: string, expectedTabId?: string) {
+    const scoped = parseScopedRef(ref);
+    const tab = scoped && [...connection.tabs.values()].find(
+      (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === scoped.refKey,
+    );
+    if (tab?.kind !== "live" || !scoped) throw staleRef(ref);
+    if (tab.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
+    if (expectedTabId !== undefined && tab.id !== expectedTabId) {
+      throw new Error(`Browser ref ${ref} belongs to a different tab than ${expectedTabId}`);
+    }
+    return { tab, scoped };
+  }
+
   private async runTab<T>(
     tab: BrowserTab,
     signal: AbortSignal | undefined,
@@ -1116,8 +1138,8 @@ export class BrowserManager {
     const interrupt = new AbortController();
     const waiter = new AbortController();
     tab.queuedWaiters.add(waiter);
-    const queueSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, waiter.signal, ...(signal ? [signal] : [])]);
-    const actionSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, ...(signal ? [signal] : [])]);
+    const queueSignal = this.tabSignal(tab, interrupt.signal, waiter.signal, signal);
+    const actionSignal = this.tabSignal(tab, interrupt.signal, signal);
     // Keep the lane occupied until the actual command settles, even if the caller is already cancelled.
     try {
       return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async (hold) => {
@@ -1142,12 +1164,8 @@ export class BrowserManager {
   async withRef<T>(owner: string, name: string | undefined, id: string | undefined, ref: string,
     signal: AbortSignal | undefined, run: (tab: BrowserTab, signal: AbortSignal, pwRef: string, holdLane: (pending: Promise<unknown>) => void) => Promise<T>): Promise<T> {
     const connection = await this.connectionFor(this.profile(name), signal);
-    const scoped = parseScopedRef(ref);
     this.requireOpenOwner(owner);
-    const tab = scoped && [...connection.tabs.values()].find((candidate) => candidate.kind === "live" && candidate.refKey === scoped.refKey);
-    if (tab?.kind !== "live" || !scoped) throw staleRef(ref); // refKey includes the connection epoch and is never reused.
-    if (tab.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
-    if (id !== undefined && tab.id !== id) throw new Error(`Browser ref ${ref} belongs to a different tab than ${id}`);
+    const { tab, scoped } = this.liveTabForRef(connection, owner, ref, id);
     return this.runTab(tab, signal, (actionSignal, holdLane) =>
       run(tab, actionSignal, currentSnapshotRef(tab, ref, scoped), holdLane));
   }
@@ -1169,17 +1187,8 @@ export class BrowserManager {
     this.requireOpenOwner(owner);
     let resolvedTab: BrowserTab | undefined = id !== undefined ? this.select(connection, owner, id) : undefined;
     for (const ref of refs) {
-      const scoped = parseScopedRef(ref);
-      const matched = scoped && [...connection.tabs.values()].find(
-        (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === scoped.refKey,
-      );
-      if (matched?.kind !== "live") throw staleRef(ref);
-      if (matched.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
-      if (resolvedTab === undefined) {
-        resolvedTab = matched;
-      } else if (matched.id !== resolvedTab.id) {
-        throw new Error(`Browser ref ${ref} belongs to a different tab than ${resolvedTab.id}`);
-      }
+      const { tab: matched } = this.liveTabForRef(connection, owner, ref, resolvedTab?.id);
+      resolvedTab ??= matched;
     }
     const tab = resolvedTab ?? this.select(connection, owner, undefined);
     if (tab.dialog) throw dialogPending(tab.id);
@@ -1187,19 +1196,14 @@ export class BrowserManager {
       const scoped = parseScopedRef(ref);
       if (!scoped) throw staleRef(ref);
       if (tab.refKey !== scoped.refKey) {
-        const other = [...connection.tabs.values()].find(
-          (candidate) => candidate.kind === "live" && !candidate.page.isClosed() && candidate.refKey === scoped.refKey,
-        );
-        if (other?.kind === "live") {
-          if (other.owner !== owner) throw new Error(`Browser ref ${ref} belongs to another session`);
-          throw new Error(`Browser ref ${ref} belongs to a different tab than ${tab.id}`);
-        }
-        throw staleRef(ref);
+        // Throws stale/another-session/different-tab for any ref outside this tab.
+        this.liveTabForRef(connection, owner, ref, tab.id);
+        throw new Error(`Browser ref ${ref} belongs to a different tab than ${tab.id}`);
       }
       return currentSnapshotRef(tab, ref, scoped);
     };
     const interrupt = new AbortController();
-    const stepSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, interrupt.signal, ...(signal ? [signal] : [])]);
+    const stepSignal = this.tabSignal(tab, interrupt.signal, signal);
     // Pre-start caller cancellation aborts queue admission; once inside the lane,
     // the batch loop observes stepSignal and returns exact completed-prefix receipts.
     let started = false;
@@ -1210,7 +1214,7 @@ export class BrowserManager {
       if (signal.aborted) queueCancel.abort(signal.reason);
       else signal.addEventListener("abort", onCallerAbort, { once: true });
     }
-    const queueSignal = AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, queueCancel.signal]);
+    const queueSignal = this.tabSignal(tab, queueCancel.signal);
     try {
       return await this.tabsQueue.enqueue(`tab:${tab.refKey}`, async (hold) => {
         started = true;
@@ -1265,7 +1269,7 @@ export class BrowserManager {
         if (tab.dialog === pending) tab.dialog = undefined;
       }
       return { targetId: tab.id, dialog };
-    }, AbortSignal.any([this.lifetime.signal, tab.lifetime.signal, ...(signal ? [signal] : [])]));
+    }, this.tabSignal(tab, signal));
   }
 
   close(owner: string, id?: string, name?: string, signal?: AbortSignal) {

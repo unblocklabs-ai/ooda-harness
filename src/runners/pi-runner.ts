@@ -19,7 +19,7 @@ import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
-import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext,
+import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext, messageText,
   mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
@@ -386,7 +386,7 @@ export class PiRunner implements OodaRunner {
       let mailboxRevision = req.parentMailbox?.revision();
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
       const beforeTool = (wait = false) => {
-        if (persistence.state.kind === "failed") throw persistence.state.cause;
+        throwIfPersistenceFailed();
         signal.throwIfAborted();
         if (this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) throw new Error("Session branch changed during the turn");
         // A direct wait can drain the inbox while other calls are still running. A
@@ -555,7 +555,7 @@ export class PiRunner implements OodaRunner {
           // (and with it every cached token after the prompt).
           const anchor = promptAnchor;
           let prompt = anchor ? projected.findIndex((message) => message.role === "user" && message.timestamp === anchor.timestamp &&
-            (typeof message.content === "string" ? message.content : contentText(message.content)) === anchor.text) : -1;
+            messageText(message.content) === anchor.text) : -1;
           if (prompt < 0) prompt = projected.findLastIndex(({ role }) => role === "user");
           const afterPrompt = prompt + 1;
           const next = projected[afterPrompt];
@@ -704,7 +704,7 @@ export class PiRunner implements OodaRunner {
         if (message.role === "user" && promptEntryId === undefined) {
           promptEntryId = id;
           promptAnchor = { timestamp: message.timestamp,
-            text: typeof message.content === "string" ? message.content : contentText(message.content) };
+            text: messageText(message.content) };
           // Persisted right after the prompt, the context keeps its position in later turns' cached prefix.
           if (persistWakeContext) sessionManager.appendCustomMessageEntry(WAKE_CONTEXT, context, false, { principalKey });
         }
@@ -726,7 +726,7 @@ export class PiRunner implements OodaRunner {
         const prepareRequest = modelSession.agent.prepareRequest;
         modelSession.agent.prepareRequest = (request, runSignal) => {
           flushJournal(false); // A subsequent request means a previously held reply was intermediate.
-          if (persistence.state.kind === "failed") throw persistence.state.cause;
+          throwIfPersistenceFailed();
           runSignal?.throwIfAborted();
           mailboxRevision = req.parentMailbox?.revision();
           return prepareRequest?.(request, runSignal);
@@ -736,17 +736,13 @@ export class PiRunner implements OodaRunner {
         // Whitespace runs per content block of the current assistant message. A new map per attempt
         // (epoch), so a replaced session's partial output never counts toward the next one.
         const whitespaceRuns = new Map<number, WhitespaceRunTracker>();
-        const latchDegenerate = (): void => {
+        const latchStall = (cause: StreamIdleError | StreamDegeneracyError): void => {
           if (turn.terminalCause || signal.aborted) return;
-          turn.terminalCause = { kind: "stall", cause: new StreamDegeneracyError(degeneracyLimit) };
-          idle?.stop();
+          turn.terminalCause = { kind: "stall", cause };
+          idle?.stop(); // Idempotent once the watchdog itself fired.
           stopSession(modelSession);
         };
-        idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, (err) => {
-          if (turn.terminalCause || signal.aborted) return;
-          turn.terminalCause = { kind: "stall", cause: err };
-          stopSession(modelSession);
-        });
+        idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, latchStall);
         unsubscribe = modelSession.subscribe((event) => {
           // Compaction can start before the next turn_start. These model phases
           // cannot overlap top-level tools, even if Pi missed an end notification.
@@ -795,7 +791,7 @@ export class PiRunner implements OodaRunner {
                 if (!runs) whitespaceRuns.set(update.contentIndex, runs = new WhitespaceRunTracker(degeneracyLimit));
                 const fed = runs.push(update.delta);
                 if (fed.degenerate) {
-                  latchDegenerate();
+                  latchStall(new StreamDegeneracyError(degeneracyLimit));
                   break;
                 }
                 progress = fed.meaningful; // Whitespace alone never proves the stream is alive.
@@ -1001,14 +997,14 @@ export class PiRunner implements OodaRunner {
           activeLeafId: sessionManager.getLeafId(),
           events: turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys)),
         };
-        const commit = () => this.db.finishTurn({ ...req, signal, commitContext }, providerError ? { ...final, aborted: true } : final, delta);
+        const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);
+        const commit = () => finishTurn(providerError ? { ...final, aborted: true } : final);
         if (req.deferTerminalCommit && providerError && !signal.aborted) {
           // A failed attempt the engine may fail over: leave the last good handle and leaf untouched. Its
           // journaled entries stay detached (quarantined); the engine commits it only if the turn ends here.
           // Even then it records the failure only: `nativeHandleId: undefined` keeps the last good handle and its
           // coverage watermark (null would delete them), and an aborted result never moves the active leaf.
-          deferredCommit = () => this.db.finishTurn({ ...req, signal, commitContext },
-            { ...final, aborted: true, nativeHandleId: undefined }, delta);
+          deferredCommit = () => finishTurn({ ...final, aborted: true, nativeHandleId: undefined });
         } else {
           try {
             commit();
@@ -1027,7 +1023,7 @@ export class PiRunner implements OodaRunner {
       }
       return final;
     } catch (err) {
-      if (persistence.state.kind === "failed") throw persistence.state.cause;
+      throwIfPersistenceFailed();
       if (signal.aborted && turn.terminalCause?.kind !== "stall") return result("");
       throw err;
     } finally {

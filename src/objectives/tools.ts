@@ -4,19 +4,22 @@ import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import { ObjectiveConflictError, SignalInputError } from "../store/db.ts";
+import { originFromConversation } from "../store/objectives.ts";
 import { watchView, type WatchRuntime } from "../signals/watches.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure, toolParameters } from "../tools/params.ts";
 import {
   objectiveBlockerKinds, objectiveStatuses,
   type HarnessTool, type ObjectiveNoteRecord, type ObjectiveOutcomeDeclaration, type ObjectiveRecord, type ObjectiveStatus,
+  type OodaConfig,
 } from "../types.ts";
 import {
   callerAuthoritySnapshot, canControlObjective, canDiscloseObjectiveToConversation, canReadConversation, canReadObjective,
   captureAuthorityCeiling, filterNotesForAudience, filterTrustedNotes, live, objectiveCallerFromContext, objectiveCeilingAuthority,
   OPERATOR_CLI_AUTHOR, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
+import { iso } from "./wake.ts";
 
-export const objectiveToolNames = ["objectives", "report_outcome"] as const;
+const objectiveToolNames = ["objectives", "report_outcome"] as const;
 
 export type CancelObjectiveHandler = (objectiveId: string, reason: string, ctx: ToolCallContext | null) => void | Promise<void>;
 /** `turnRunId` is the reporting turn; the host accepts it only from the child's currently executing turn. */
@@ -65,16 +68,21 @@ const objectivesParameters = Type.Object({
   ttlSec: Type.Optional(Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 })),
   watchId: Type.Optional(text),
 });
+type ObjectivesInput = Static<typeof objectivesParameters>;
+/** One `objectives` tool call, after validation and caller resolution. */
+type ActionCall = {
+  input: ObjectivesInput; ctx: ToolCallContext; cfg: OodaConfig; caller: ReturnType<typeof objectiveCallerFromContext>;
+  childRunId: string | undefined; now: number;
+};
 const reportOutcomeParameters = Type.Object({
   outcome: literals(["achieved", "blocked", "incomplete"] as const),
   ...blockerFields,
   summary: Type.Optional(text),
 });
 
-const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
 
 /** Model-facing view: never exposes the frozen principal or authority ceiling. */
-export function objectiveView(objective: ObjectiveRecord) {
+function objectiveView(objective: ObjectiveRecord) {
   return {
     objectiveId: objective.objectiveId, title: objective.title, objective: objective.objective, status: objective.status,
     parked: objective.parkedAt !== null, source: objective.source, version: objective.version, episode: objective.episode,
@@ -134,6 +142,103 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked ? here : undefined);
   }
 
+  function list({ input, ctx, caller }: ActionCall) {
+    const statuses: readonly ObjectiveStatus[] = input.statuses ?? ["open", "blocked"];
+    const all = db.listObjectives({
+      statuses, includeParked: input.includeParked ?? true, ...(input.scope !== "all" && { conversationId: ctx.conversationId }),
+    });
+    // Authorize before limiting so hidden rows never consume the caller's page.
+    const visible = all.filter((objective) => readable(caller, objective));
+    const limit = input.limit ?? 0;
+    const page = limit > 0 ? visible.slice(0, limit) : visible;
+    return result({ objectives: page.map(objectiveView), total: visible.length });
+  }
+
+  function create({ input, ctx, cfg, caller, childRunId, now }: ActionCall) {
+    if (caller.stewardObjectiveIds) return toolFailure("A steward turn cannot create objectives; update the objectives it was given");
+    if (!input.title || !input.objective) return toolFailure("create requires title and objective");
+    const conversation = db.getConversation(ctx.conversationId);
+    if (!conversation) return toolFailure("This conversation is not tracked");
+    const status = input.status ?? "open";
+    if (status !== "open" && status !== "blocked") return toolFailure("A new objective must be open or blocked");
+    const { minRecheckSec, initialCheckDelaySec } = cfg.objectives.steward;
+    const requested = parseTime(input.nextCheckAt);
+    const nextCheckAt = requested === null ? null
+      : Math.max(requested ?? now + initialCheckDelaySec * 1000, now + minRecheckSec * 1000);
+    const created = db.createObjective({
+      source: "manual", title: input.title, objective: input.objective, status,
+      blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
+      ...originFromConversation(conversation), originPrincipal: ctx.principal,
+      authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
+      nextCheckAt, author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller), now,
+    });
+    return result({ objective: objectiveView(created) });
+  }
+
+  function get({ input, cfg, caller }: ActionCall, current: ObjectiveRecord) {
+    const limit = input.noteLimit ?? cfg.objectives.steward.maxNotesPerObjective;
+    const notes = visibleNotes(caller, current, db.listObjectiveNotes(current.objectiveId, limit));
+    const { trusted, untrusted } = filterTrustedNotes(notes, objectiveCeilingAuthority(current));
+    const links = db.listObjectiveConversations(current.objectiveId);
+    const shown = links.filter(({ conversationId }) => canReadConversation(caller, conversationId));
+    return result({
+      objective: objectiveView(current),
+      notes: trusted.map((note) => ({ ...note, createdAt: iso(note.createdAt) })), untrustedEvidence: untrusted,
+      conversations: shown.map(({ conversationId, role, linkedAt }) => {
+        const conversation = db.getConversation(conversationId);
+        return { conversationId, role, linkedAt: iso(linkedAt), medium: conversation?.medium ?? null, chatType: conversation?.chatType ?? null };
+      }),
+      hiddenConversations: links.length - shown.length,
+    });
+  }
+
+  function watch({ input, caller, childRunId }: ActionCall, current: ObjectiveRecord) {
+    if (!deps.watches) return toolFailure("Watches are unavailable");
+    if (input.action === "unwatch") {
+      return result({ cancelled: deps.watches.unwatch(current.objectiveId, input.watchId).map(watchView) });
+    }
+    if (input.sensor !== undefined && !caller.authority.isOwner) {
+      return toolFailure("Only the owner can attach sensors to watches");
+    }
+    const armed = deps.watches.arm({
+      objective: current, match: input.match, whenState: input.whenState, sensor: input.sensor, ttlSec: input.ttlSec,
+      createdBy: authorLabel(caller, childRunId), allowCodeSensors: caller.authority.isOwner,
+    });
+    return result({ watch: watchView(armed.watch), firedImmediately: armed.firedImmediately });
+  }
+
+  async function update({ input, ctx, cfg, caller, childRunId, now }: ActionCall, current: ObjectiveRecord) {
+    if (input.park && input.unpark) return toolFailure("Use only one of park and unpark");
+    if (caller.stewardObjectiveIds !== undefined) {
+      if (input.unpark) return toolFailure("A steward turn cannot unpark a parked objective");
+      if (current.parkedAt !== null || current.status === "achieved" || current.status === "cancelled") {
+        return toolFailure(`Objective ${current.objectiveId} is no longer active for this steward turn`);
+      }
+      if (input.expectedVersion === undefined) {
+        return toolFailure("Steward updates must pass expectedVersion");
+      }
+    }
+    const link = input.linkConversationId;
+    if (link !== undefined && (!db.getConversation(link) || !canReadConversation(caller, link))) {
+      return toolFailure(`Conversation not found: ${link}`);
+    }
+    const updated = db.updateObjective({
+      objectiveId: current.objectiveId, expectedVersion: input.expectedVersion, now,
+      author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller),
+      conversationId: ctx.conversationId, runId: childRunId ?? null,
+      status: input.status, park: input.park ? true : input.unpark ? false : undefined,
+      title: input.title, objective: input.objective,
+      blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
+      nextCheckAt: parseTime(input.nextCheckAt), minRecheckSec: cfg.objectives.steward.minRecheckSec,
+      initialCheckDelaySec: cfg.objectives.steward.initialCheckDelaySec,
+      linkConversationId: link, note: input.note,
+    });
+    if (input.status === "cancelled" && current.status !== "cancelled") {
+      await deps.onCancelObjective?.(current.objectiveId, input.note ?? "Cancelled", ctx);
+    }
+    return result({ objective: objectiveView(updated.objective), changed: updated.changed });
+  }
+
   const objectives: HarnessTool = {
     name: objectiveToolNames[0],
     label: "Objectives",
@@ -151,111 +256,22 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       if (ctx.lane === "subagent") return toolFailure("objectives tool is not available inside a subagent run; use report_outcome instead");
       const params = Clean(objectivesParameters, omitBlankOptionalStrings(raw, ["action"]));
       if (!Check(objectivesParameters, params)) return toolFailure("Invalid objectives parameters");
-      const input = params as Static<typeof objectivesParameters>;
+      const input = params as ObjectivesInput;
       const cfg = live(deps.cfg);
       if (!cfg.objectives.enabled) return toolFailure("Objectives are disabled");
       const caller = objectiveCallerFromContext(deps, ctx);
-      const childRunId = db.getChildRunBySession(ctx.sessionId)?.runId;
-      const now = Date.now();
+      const call: ActionCall = { input, ctx, cfg, caller, childRunId: db.getChildRunBySession(ctx.sessionId)?.runId, now: Date.now() };
       try {
-        if (input.action === "list") {
-          const statuses: readonly ObjectiveStatus[] = input.statuses ?? ["open", "blocked"];
-          const all = input.scope === "all"
-            ? db.listObjectives({ statuses, includeParked: input.includeParked ?? true })
-            : db.listObjectives({ statuses, includeParked: input.includeParked ?? true, conversationId: ctx.conversationId });
-          // Authorize before limiting so hidden rows never consume the caller's page.
-          const visible = all.filter((objective) => readable(caller, objective));
-          const limit = input.limit ?? 0;
-          const page = limit > 0 ? visible.slice(0, limit) : visible;
-          return result({ objectives: page.map(objectiveView), total: visible.length });
-        }
-        if (input.action === "create") {
-          if (caller.stewardObjectiveIds) return toolFailure("A steward turn cannot create objectives; update the objectives it was given");
-          if (!input.title || !input.objective) return toolFailure("create requires title and objective");
-          const conversation = db.getConversation(ctx.conversationId);
-          if (!conversation) return toolFailure("This conversation is not tracked");
-          const status = input.status ?? "open";
-          if (status !== "open" && status !== "blocked") return toolFailure("A new objective must be open or blocked");
-          const { minRecheckSec, initialCheckDelaySec } = cfg.objectives.steward;
-          const requested = parseTime(input.nextCheckAt);
-          const nextCheckAt = requested === null ? null
-            : Math.max(requested ?? now + initialCheckDelaySec * 1000, now + minRecheckSec * 1000);
-          const created = db.createObjective({
-            source: "manual", title: input.title, objective: input.objective, status,
-            blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
-            originConversationId: conversation.conversationId, originMedium: conversation.medium,
-            originAccountId: conversation.accountId, originChannelId: conversation.nativeChannelId,
-            originThreadId: conversation.threadId, originChatType: conversation.chatType, originPrincipal: ctx.principal,
-            authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
-            nextCheckAt, author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller), now,
-          });
-          return result({ objective: objectiveView(created) });
-        }
+        if (input.action === "list") return list(call);
+        if (input.action === "create") return create(call);
         if (!input.objectiveId) return toolFailure(`${input.action} requires objectiveId`);
         const current = db.getObjective(input.objectiveId);
         // Unreadable and nonexistent look the same.
         if (!readable(caller, current)) return toolFailure(`Objective not found: ${input.objectiveId}`);
-        if (input.action === "get") {
-          const limit = input.noteLimit ?? cfg.objectives.steward.maxNotesPerObjective;
-          const notes = visibleNotes(caller, current, db.listObjectiveNotes(current.objectiveId, limit));
-          const { trusted, untrusted } = filterTrustedNotes(notes, objectiveCeilingAuthority(current));
-          const links = db.listObjectiveConversations(current.objectiveId);
-          const shown = links.filter(({ conversationId }) => canReadConversation(caller, conversationId));
-          return result({
-            objective: objectiveView(current),
-            notes: trusted.map((note) => ({ ...note, createdAt: iso(note.createdAt) })), untrustedEvidence: untrusted,
-            conversations: shown.map(({ conversationId, role, linkedAt }) => {
-              const conversation = db.getConversation(conversationId);
-              return { conversationId, role, linkedAt: iso(linkedAt), medium: conversation?.medium ?? null, chatType: conversation?.chatType ?? null };
-            }),
-            hiddenConversations: links.length - shown.length,
-          });
-        }
+        if (input.action === "get") return get(call, current);
         if (!canControlObjective(caller, current)) return toolFailure("Insufficient authority to control this objective");
-        if (input.action === "watch" || input.action === "unwatch") {
-          if (!deps.watches) return toolFailure("Watches are unavailable");
-          if (input.action === "unwatch") {
-            return result({ cancelled: deps.watches.unwatch(current.objectiveId, input.watchId).map(watchView) });
-          }
-          if (input.sensor !== undefined && !caller.authority.isOwner) {
-            return toolFailure("Only the owner can attach sensors to watches");
-          }
-          const armed = deps.watches.arm({
-            objective: current, match: input.match, whenState: input.whenState, sensor: input.sensor, ttlSec: input.ttlSec,
-            createdBy: authorLabel(caller, childRunId), allowCodeSensors: caller.authority.isOwner,
-          });
-          return result({ watch: watchView(armed.watch), firedImmediately: armed.firedImmediately });
-        }
-        // update
-        if (input.park && input.unpark) return toolFailure("Use only one of park and unpark");
-        if (caller.stewardObjectiveIds !== undefined) {
-          if (input.unpark) return toolFailure("A steward turn cannot unpark a parked objective");
-          if (current.parkedAt !== null || current.status === "achieved" || current.status === "cancelled") {
-            return toolFailure(`Objective ${current.objectiveId} is no longer active for this steward turn`);
-          }
-          if (input.expectedVersion === undefined) {
-            return toolFailure("Steward updates must pass expectedVersion");
-          }
-        }
-        const link = input.linkConversationId;
-        if (link !== undefined && (!db.getConversation(link) || !canReadConversation(caller, link))) {
-          return toolFailure(`Conversation not found: ${link}`);
-        }
-        const updated = db.updateObjective({
-          objectiveId: current.objectiveId, expectedVersion: input.expectedVersion, now,
-          author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller),
-          conversationId: ctx.conversationId, runId: childRunId ?? null,
-          status: input.status, park: input.park ? true : input.unpark ? false : undefined,
-          title: input.title, objective: input.objective,
-          blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
-          nextCheckAt: parseTime(input.nextCheckAt), minRecheckSec: cfg.objectives.steward.minRecheckSec,
-          initialCheckDelaySec: cfg.objectives.steward.initialCheckDelaySec,
-          linkConversationId: link, note: input.note,
-        });
-        if (input.status === "cancelled" && current.status !== "cancelled") {
-          await deps.onCancelObjective?.(current.objectiveId, input.note ?? "Cancelled", ctx);
-        }
-        return result({ objective: objectiveView(updated.objective), changed: updated.changed });
+        if (input.action === "watch" || input.action === "unwatch") return watch(call, current);
+        return await update(call, current);
       } catch (err) {
         if (err instanceof ObjectiveConflictError) return toolFailure(`${err.code}: ${err.message}`);
         if (err instanceof SignalInputError) return toolFailure(err.message);

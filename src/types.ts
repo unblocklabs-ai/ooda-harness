@@ -113,7 +113,7 @@ export type LedgerEntry = ChildRunRecord & ChildRunLedgerFields;
 // --- Objectives (goal lifecycle, separate from child_runs process lifecycle) ---
 export const objectiveStatuses = ["open", "blocked", "achieved", "cancelled"] as const;
 export type ObjectiveStatus = typeof objectiveStatuses[number];
-export const objectiveSources = ["orchestrator", "manual", "cron"] as const;
+const objectiveSources = ["orchestrator", "manual", "cron"] as const;
 export type ObjectiveSource = typeof objectiveSources[number];
 export const objectiveBlockerKinds = [
   "needs_user", "needs_third_party", "external_state", "missing_tool", "failed_attempt",
@@ -122,6 +122,7 @@ export const objectiveCrossThreadScopes = ["off", "thread_only", "private_same_p
 export type ObjectiveCrossThreadScope = typeof objectiveCrossThreadScopes[number];
 export const objectiveOutreachPolicies = ["agentic", "origin_and_owner_only", "owner_only", "none"] as const;
 export type ObjectiveOutreachPolicy = typeof objectiveOutreachPolicies[number];
+/** Objective modes (config default and per-job). The legacy "always" value never had distinct behavior and is not accepted. */
 export const cronObjectiveModes = ["on_failure", "off"] as const;
 export type CronObjectiveMode = typeof cronObjectiveModes[number];
 

@@ -4,7 +4,7 @@ import {
   canonicalJson, isRecord,
   type SignalAudience, type SignalDisposition, type SignalInput, type SignalMatch, type SignalRecord, type WorldStateRecord,
 } from "@unblocklabs/ooda-sdk";
-import { sqlLimit, textOrNull } from "./records.ts";
+import { numberOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 
 // Durable Observe state: the cursored signal log, consumer cursors, Typed Watches, the delta(Env) world model, and
 // sensor schedules. Plain functions over one connection; StateDb wraps writes in IMMEDIATE transactions.
@@ -27,7 +27,7 @@ function pick<K extends string>(value: unknown, fields: readonly K[]): Partial<R
   return out;
 }
 
-export function normalizeAudience(value: unknown): SignalAudience {
+function normalizeAudience(value: unknown): SignalAudience {
   if (value === undefined || value === null) return OWNER;
   if (!isRecord(value) || typeof value.scope !== "string" || !AUDIENCE_SCOPES.has(value.scope)) {
     throw new SignalInputError("audience.scope must be owner, principal, conversation, channel, or public");
@@ -39,17 +39,17 @@ function readAudience(value: unknown): SignalAudience {
   try { return normalizeAudience(parse(value)); } catch { return OWNER; } // unreadable = owner-only (fail closed)
 }
 
-function mapSignal(row: Record<string, unknown>): SignalRecord {
+function mapSignal(row: Row): SignalRecord {
   const pointer = parse(row.pointer_json);
   return {
     seq: Number(row.seq), signalId: String(row.signal_id), source: String(row.source), kind: String(row.kind),
-    key: textOrNull(row.key as string), dedupeKey: textOrNull(row.dedupe_key as string), actor: textOrNull(row.actor as string),
+    key: textOrNull(row.key), dedupeKey: textOrNull(row.dedupe_key), actor: textOrNull(row.actor),
     ts: Number(row.ts), createdAt: Number(row.created_at), audience: readAudience(row.audience_json),
     payload: (parse(row.payload_json) ?? {}) as Record<string, unknown>,
-    pointer: isRecord(pointer) ? pick(pointer, POINTER_FIELDS) : null, summary: textOrNull(row.summary as string),
+    pointer: isRecord(pointer) ? pick(pointer, POINTER_FIELDS) : null, summary: textOrNull(row.summary),
     gate: row.gate as SignalRecord["gate"], selfCaused: Number(row.self_caused) === 1,
-    runId: textOrNull(row.run_id as string), sessionId: textOrNull(row.session_id as string),
-    expiresAt: row.expires_at == null ? null : Number(row.expires_at),
+    runId: textOrNull(row.run_id), sessionId: textOrNull(row.session_id),
+    expiresAt: numberOrNull(row.expires_at),
     disposition: row.disposition as SignalDisposition,
     dispositionMeta: parse(row.disposition_meta_json) as Record<string, unknown> | null,
   };
@@ -172,13 +172,12 @@ export interface WatchRecord {
   firedSeq: number | null;
 }
 
-function mapWatch(row: Record<string, unknown>): WatchRecord {
-  const num = (value: unknown) => value == null ? null : Number(value);
+function mapWatch(row: Row): WatchRecord {
   return {
     watchId: String(row.watch_id), objectiveId: String(row.objective_id), status: row.status as WatchRecord["status"],
     spec: parse(row.spec_json) as SignalMatch, whenState: parse(row.when_state_json) as Record<string, unknown> | null,
-    sensorId: textOrNull(row.sensor_id as string), createdBy: String(row.created_by), createdAt: Number(row.created_at),
-    expiresAt: num(row.expires_at), firedAt: num(row.fired_at), firedSeq: num(row.fired_seq),
+    sensorId: textOrNull(row.sensor_id), createdBy: String(row.created_by), createdAt: Number(row.created_at),
+    expiresAt: numberOrNull(row.expires_at), firedAt: numberOrNull(row.fired_at), firedSeq: numberOrNull(row.fired_seq),
   };
 }
 
@@ -247,12 +246,12 @@ export function markWatchFired(db: DatabaseSync, watchId: string, seq: number | 
 
 // --- World state ---
 
-function mapWorldState(row: Record<string, unknown>): WorldStateRecord {
+function mapWorldState(row: Row): WorldStateRecord {
   return {
     key: String(row.key), value: parse(row.value_json), stateHash: String(row.state_hash), status: row.status as WorldStateRecord["status"],
     unchangedCount: Number(row.unchanged_count), changedAt: Number(row.changed_at),
-    lastSignalSeq: row.last_signal_seq == null ? null : Number(row.last_signal_seq), audience: readAudience(row.audience_json),
-    summary: textOrNull(row.summary as string), updatedAt: Number(row.updated_at),
+    lastSignalSeq: numberOrNull(row.last_signal_seq), audience: readAudience(row.audience_json),
+    summary: textOrNull(row.summary), updatedAt: Number(row.updated_at),
   };
 }
 
@@ -318,13 +317,13 @@ export interface SensorStateRecord {
   lastError: string | null;
 }
 
-function mapSensor(row: Record<string, unknown>): SensorStateRecord {
+function mapSensor(row: Row): SensorStateRecord {
   return {
     sensorId: String(row.sensor_id), key: String(row.key), origin: row.origin as SensorStateRecord["origin"],
     demand: row.demand as SensorStateRecord["demand"], spec: parse(row.spec_json) as Record<string, unknown> | null,
     audience: readAudience(row.audience_json), intervalSec: Number(row.interval_sec), maxBackoffSec: Number(row.max_backoff_sec),
     timeoutMs: Number(row.timeout_ms), unchangedTicks: Number(row.unchanged_ticks), nextProbeAt: Number(row.next_probe_at),
-    lastProbeAt: row.last_probe_at == null ? null : Number(row.last_probe_at), lastError: textOrNull(row.last_error as string),
+    lastProbeAt: numberOrNull(row.last_probe_at), lastError: textOrNull(row.last_error),
   };
 }
 

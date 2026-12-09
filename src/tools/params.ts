@@ -1,6 +1,9 @@
 import type { JsonSchemaObject, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { TObject } from "typebox";
 
+/** The `process` tool's fixed operation names (its schema enum and the action-summary allowlist). */
+export const PROCESS_ACTIONS = ["run", "start", "list", "log", "write", "kill"] as const;
+
 export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
   structuredContent?: Record<string, unknown>;
   isError?: boolean;

@@ -1,8 +1,9 @@
-import { createHash } from "node:crypto";
 import type { WakeContributor } from "@unblocklabs/ooda-sdk";
 import {
-  canDiscloseObjectiveToConversation, canReadObjective, isPrivateChat, live, objectiveCallerFromContext, type ObjectiveRuntimeDeps,
+  canDiscloseObjectiveToConversation, canReadObjective, isPrivateChat, live, objectiveCallerFromContext, type ObjectiveCaller,
+  type ObjectiveRuntimeDeps,
 } from "../objectives/access.ts";
+import { compact, createWakeBlockDedupe, iso } from "../objectives/wake.ts";
 import { canAudienceRead, viewerForCaller } from "./access.ts";
 
 // The Situation Board: an ACL-filtered `<situation>` wake block on every lane with only what this viewer may see:
@@ -12,23 +13,18 @@ import { canAudienceRead, viewerForCaller } from "./access.ts";
 
 export const SITUATION_WAKE_ID = "ooda-situation";
 export const SITUATION_TOMBSTONE = '<situation cleared="true" />';
-const TOMBSTONE = "cleared";
 
 export interface SituationWakeContributor extends WakeContributor {
   confirm(sessionId: string, runId?: string): void;
   forget(sessionId: string): void;
 }
 
-const compact = (value: Record<string, unknown>) =>
-  Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== null && entry !== undefined && entry !== ""));
-const iso = (ms: number) => new Date(ms).toISOString();
 
 export function createSituationContributor(deps: ObjectiveRuntimeDeps): SituationWakeContributor {
   const { db } = deps;
 
-  function render(ctx: Parameters<WakeContributor["contribute"]>[0]): string | null {
+  function render(caller: ObjectiveCaller): string | null {
     const cfg = live(deps.cfg);
-    const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
     const viewer = viewerForCaller(caller);
     if (viewer.denied) return null;
     const items: Array<[section: string, item: Record<string, unknown>]> = [];
@@ -68,38 +64,24 @@ export function createSituationContributor(deps: ObjectiveRuntimeDeps): Situatio
     return block;
   }
 
-  // `committed`: what a committed turn persisted; `pending`: what the in-flight turn was handed (confirmed on commit).
-  const committed = new Map<string, string>();
-  const pending = new Map<string, { runId: string; hash: string }>();
+  const dedupe = createWakeBlockDedupe(SITUATION_TOMBSTONE);
 
   return {
     id: SITUATION_WAKE_ID,
-    confirm(sessionId, runId) {
-      const entry = pending.get(sessionId);
-      if (!entry || (runId !== undefined && entry.runId !== runId)) return;
-      pending.delete(sessionId);
-      committed.set(sessionId, entry.hash);
-    },
-    forget(sessionId) {
-      pending.delete(sessionId);
-      committed.delete(sessionId);
-    },
+    confirm: dedupe.confirm,
+    forget: dedupe.forget,
     async contribute(ctx) {
       const cfg = live(deps.cfg);
       if (!cfg.situation.enabled || !cfg.signals.enabled || ctx.signal?.aborted) return null;
       // A Steward turn is briefed with its own scoped objectives and world context; never a second, wider view.
       if (deps.stewardScope?.(ctx.sessionKey) !== undefined) return null;
-      const block = render(ctx);
-      const conversation = db.getConversation(ctx.conversationId);
-      const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext
-        && isPrivateChat(conversation?.chatType ?? ctx.principal.chatType);
+      const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
+      const block = render(caller);
+      const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext && isPrivateChat(caller.chatType);
       if (!replayed) return block === null ? null : { contextBlocks: [block] };
-      const previous = committed.get(ctx.sessionId);
-      const hash = block === null ? TOMBSTONE : createHash("sha256").update(block).digest("hex");
       // Unchanged, or empty with nothing (known) to clear: contribute nothing.
-      if (hash === previous || (block === null && previous === undefined)) { pending.delete(ctx.sessionId); return null; }
-      pending.set(ctx.sessionId, { runId: ctx.runId, hash });
-      return { contextBlocks: [block ?? SITUATION_TOMBSTONE] };
+      const next = dedupe.next(ctx, block);
+      return next === null ? null : { contextBlocks: [next] };
     },
   };
 }

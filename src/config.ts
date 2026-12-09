@@ -3,13 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
-import { Type, type TSchema } from "typebox";
+import { Type, type TLiteral, type TSchema, type TUnion } from "typebox";
 import { Check } from "typebox/value";
 import type { KnownProvider } from "@earendil-works/pi-ai";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import {
   cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
-  type FallbackTarget, type OodaConfig, type Principal, type ThinkingLevel,
+  type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
 } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
 import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
@@ -18,9 +18,15 @@ import { validateToolPolicyConfig } from "./tool-policy.ts";
 export const configPresets = ["autonomous-ops", "solo-ea", "team-channel"] as const;
 type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
-export const thinkingLevelSchema = Type.Union(thinkingLevels.map((level) => Type.Literal(level)));
+export const thinkingLevelSchema = literals(thinkingLevels);
 
-export const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"] as const;
+/** A string-enum schema: one `Type.Literal` per value (typed as a tuple, so `Static` stays the literal union). */
+export function literals<const T extends readonly string[]>(values: T, options?: { description?: string }):
+  TUnion<{ -readonly [K in keyof T]: TLiteral<T[K]> }> {
+  return Type.Union(values.map((value) => Type.Literal(value)), options) as never;
+}
+
+const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 0;
 
@@ -364,13 +370,12 @@ export function redactConfig(cfg: unknown): unknown {
 
 const strings = Type.Array(Type.String());
 const nullableString = Type.Union([Type.String(), Type.Null()]);
-const contextStrategy = Type.Union([Type.Literal("append"), Type.Literal("situated")]);
+const contextStrategy = literals(["append", "situated"]);
 export const defaultBootstrapLanes: readonly TurnLane[] = ["user", "heartbeat", "cron", "api", "cli"];
-const turnLane = Type.Union([...defaultBootstrapLanes, "subagent"].map((lane) => Type.Literal(lane)));
+const turnLane = literals([...defaultBootstrapLanes, "subagent"]);
 const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const seconds = Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
-const literals = (values: readonly string[]) => Type.Union(values.map((value) => Type.Literal(value)));
 const positiveSeconds = Type.Number({ exclusiveMinimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
 /** Shared by `sensors.builtin` and watch-attached sensors (`src/signals/sensors.ts`). */
 export const sensorSpecFields = {
@@ -381,21 +386,21 @@ export const sensorSpecFields = {
   timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
 };
 const optionalText = Type.Optional(nonempty);
-export const signalAudienceSchema = Type.Object({ scope: literals(["owner", "principal", "conversation", "channel", "public"]),
+const signalAudienceSchema = Type.Object({ scope: literals(["owner", "principal", "conversation", "channel", "public"]),
   principalId: optionalText, conversationId: optionalText, medium: optionalText, accountId: optionalText,
   channelId: optionalText, threadId: optionalText }, { additionalProperties: false });
 const codemodeSchema = Type.Object({
-  mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
+  mode: literals(["off", "on", "only"]),
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
   defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
   maxResultChars: Type.Optional(nonnegativeInt),
   models: Type.Boolean(), directTools: Type.Optional(strings),
 }, { additionalProperties: false });
 /** Pi requires provider + model; CLI runners forbid provider and may pin a model. */
-export const fallbackTargetSchema = Type.Union([
+const fallbackTargetSchema = Type.Union([
   Type.Object({ runner: Type.Literal("pi"), provider: nonempty, model: nonempty }, { additionalProperties: false }),
   Type.Object({
-    runner: Type.Union([Type.Literal("claude-cli"), Type.Literal("codex-cli")]), model: Type.Optional(nonempty),
+    runner: literals(["claude-cli", "codex-cli"]), model: Type.Optional(nonempty),
   }, { additionalProperties: false }),
 ]);
 export const fallbackTargetsSchema = Type.Array(fallbackTargetSchema);
@@ -459,13 +464,13 @@ const reloadableSchemas = {
     codemode: Type.Object({ ...codemodeSchema.properties, spillRetentionSec: Type.Optional(seconds) }, { additionalProperties: false }),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
-      api: Type.Union(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"].map((api) => Type.Literal(api))),
+      api: literals(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"]),
       apiKey: Type.Optional(Type.String()), authHeader: Type.Optional(Type.Boolean()),
       sessionHeader: Type.Optional(Type.Union([Type.String({ pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" }), Type.Literal(false)])),
       headers: Type.Optional(Type.Record(Type.String(), Type.String())),
       models: Type.Array(Type.Object({
         id: Type.String(), name: Type.Optional(Type.String()), reasoning: Type.Optional(Type.Boolean()),
-        input: Type.Optional(Type.Array(Type.Union([Type.Literal("text"), Type.Literal("image")]))),
+        input: Type.Optional(Type.Array(literals(["text", "image"]))),
         contextWindow: Type.Optional(Type.Number()), maxTokens: Type.Optional(Type.Number()),
         cost: Type.Optional(Type.Object({ input: Type.Number(), output: Type.Number(), cacheRead: Type.Number(), cacheWrite: Type.Number() })),
       })),
@@ -776,7 +781,7 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
 }
 
 /** Pi providers bundled with pi-ai; a fallback may name one even when it is not configured in runtime.providers. */
-export const builtinPiProviders: ReadonlySet<string> = new Set([
+const builtinPiProviders: ReadonlySet<string> = new Set([
   "amazon-bedrock", "ant-ling", "anthropic", "google", "google-vertex", "openai", "azure", "openai-codex", "radius", "typesafe",
   "nvidia", "deepseek", "github-copilot", "xai", "groq", "cerebras", "openrouter", "vercel-ai-gateway", "zai", "zai-coding-cn",
   "mistral", "minimax", "minimax-cn", "moonshotai", "moonshotai-cn", "huggingface", "fireworks", "together", "baseten",
@@ -808,7 +813,7 @@ export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, target
 }
 
 /** Cross-field validation that the per-section schemas cannot express. */
-export function validateConfig(cfg: OodaConfig): void {
+function validateConfig(cfg: OodaConfig): void {
   validateFallbackTargets(cfg, cfg.runtime.fallbacks, "runtime.fallbacks");
   for (const [name, profile] of Object.entries(cfg.subagents.profiles)) {
     validateFallbackTargets(cfg, profile.fallbacks, `subagents.profiles.${name}.fallbacks`);
@@ -898,7 +903,12 @@ export function isAdminPrincipal(cfg: OodaConfig, principal: Principal): boolean
   return classifyPrincipal(cfg, principal) === "admin";
 }
 
-function identityGrantsEnabled(cfg: OodaConfig): boolean {
+export function findSubagentProfile(cfg: Pick<OodaConfig, "subagents">, name: string): SubagentProfileConfig | undefined {
+  return Object.hasOwn(cfg.subagents.profiles, name) ? cfg.subagents.profiles[name] : undefined;
+}
+
+/** Identity-scoped tool access is on once any identity, tool-access, or surface-ceiling config exists. */
+export function identityGrantsEnabled(cfg: OodaConfig): boolean {
   return cfg.identities !== undefined || cfg.toolAccess !== undefined || cfg.surfaceCeilings !== undefined;
 }
 

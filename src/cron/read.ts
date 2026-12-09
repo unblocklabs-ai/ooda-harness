@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { inspectReadOnly, openReadOnly, sqlLimit, textOrNull, type Row } from "../store/records.ts";
-import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
+import { intersectSet, requireToolPolicy, type ToolAuthority } from "../tool-policy.ts";
+import type { RunToolGrant } from "../tools/registry.ts";
 import { cronObjectiveModes, type CronJob, type CronJobRecord, type CronObjectiveMode, type CronRunRecord, type OodaConfig } from "../types.ts";
 
 export const HEARTBEAT_CRON_ID = "builtin:heartbeat";
@@ -14,9 +15,6 @@ export function heartbeatInstructions(text: string): string {
     return value && !/^(?:#{1,6}(?:\s+.*)?|[-*+](?:\s+\[[ xX]\])?)$/.test(value);
   }) ? instructions : "";
 }
-/** Per-job objective modes. The legacy "always" value never had distinct behavior and is not accepted. */
-export const cronJobObjectiveModes: readonly CronObjectiveMode[] = cronObjectiveModes;
-export type CronJobObjectiveMode = CronObjectiveMode;
 export type CronJobInstance = CronJobRecord & { readonly instanceId: string };
 export type CronRunScope = string | readonly (string | Pick<CronJobInstance, "id" | "instanceId">)[];
 
@@ -47,14 +45,14 @@ export function validateCronPolicyReferences(cfg: OodaConfig, jobs: CronJob[]): 
   }
 }
 
-export function capCronPolicy(job: CronJob, grant: EffectiveToolPolicy, strict: boolean): EffectiveToolPolicy {
+export function capCronPolicy(job: CronJob, grant: RunToolGrant, strict: boolean): RunToolGrant {
   // Legacy jobs carry no trustworthy authorization once a policy is enabled.
   const toolCap = job.toolCap ?? (strict && job.policyName === undefined ? [] : undefined);
-  const allowed = toolCap === undefined ? grant.allowed : new Set(toolCap.filter((name) => grant.allowed.has(name)));
-  return { ...grant, allowed, guarded: new Set([...grant.guarded, ...job.guardTools ?? []].filter((name) => allowed.has(name))) };
+  const allowed = toolCap === undefined ? grant.allowed : intersectSet(toolCap, grant.allowed);
+  return { ...grant, allowed, guarded: intersectSet([...grant.guarded, ...job.guardTools ?? []], allowed) };
 }
 
-export function readCronAuthority(row: Row): Pick<CronJob, "policyName" | "toolCap" | "guardTools" | "creatorPrincipal"> {
+function readCronAuthority(row: Row): Pick<CronJob, "policyName" | "toolCap" | "guardTools" | "creatorPrincipal"> {
   return {
     ...(typeof row.policy_name === "string" && { policyName: row.policy_name }),
     ...(typeof row.tool_cap_json === "string" && { toolCap: JSON.parse(row.tool_cap_json) }),
@@ -132,7 +130,7 @@ export function readCronJob(row: Row, mode?: "live"): CronJob | CronJobInstance 
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at),
     lastRunAt: numberOrNull("last_run_at"), nextRunAt: numberOrNull("next_run_at"),
     lastStatus: optionalText("last_status"), lastError: optionalText("last_error"),
-    ...(cronJobObjectiveModes.includes(row.objective_mode as CronJobObjectiveMode) && { objectiveMode: row.objective_mode as CronJobObjectiveMode }),
+    ...(cronObjectiveModes.includes(row.objective_mode as CronObjectiveMode) && { objectiveMode: row.objective_mode as CronObjectiveMode }),
     ...readCronRouting(row),
     // A one-shot keeps operator intent (enabled) separate from slot consumption (next_run_at = NULL).
     ...(row.schedule_kind === "at" && {

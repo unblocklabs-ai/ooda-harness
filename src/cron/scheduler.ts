@@ -15,13 +15,14 @@ import { isDuration, startTimer } from "../core/timer.ts";
 import { internalIdentityMedia, rawPrincipal, verifiedHandle } from "../identities.ts";
 import { bindCronWakeClaim } from "../objectives/wake.ts";
 import type { StateDb } from "../store/db.ts";
-import { rawAuthority, uniqueAuthorities } from "../subagents/tool-authority.ts";
-import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
+import { rawAuthority, resolveRunCaller, uniqueAuthorities } from "../subagents/tool-authority.ts";
+import { intersectSet, requireToolPolicy, type ToolAuthority } from "../tool-policy.ts";
+import type { RunToolGrant } from "../tools/registry.ts";
 import { deadline, runShell } from "../tools/shell.ts";
-import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
+import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
-import { capCronPolicy, cronJobObjectiveModes, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
-import { cronDelivery, cronSessionKey, isScopedCronSession, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
+import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
+import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronDelivery, cronSessionKey, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
@@ -91,6 +92,10 @@ export class DaemonDrainingError extends Error {
 
 class CronAuthorizationError extends Error {}
 
+function isMissingFile(err: unknown): boolean {
+  return !!err && typeof err === "object" && "code" in err && err.code === "ENOENT";
+}
+
 function newRun(jobId: string, startedAt = Date.now()): RunResult {
   return { id: randomUUID(), jobId, startedAt, endedAt: null, status: "running", summary: null, error: null, sessionId: null };
 }
@@ -131,8 +136,8 @@ function nextRun(job: CronJob, now: number): number | null {
 /** Provider/fallback overrides: undefined keeps the previous value, null removes the override. */
 function routing(input: { provider?: string | null; fallbacks?: CronJob["fallbacks"] | null },
   previous: CronJob | undefined | null): Pick<CronJob, "provider" | "fallbacks"> {
-  const provider = input.provider === undefined ? previous?.provider ?? null : input.provider;
-  const fallbacks = input.fallbacks === undefined ? previous?.fallbacks : input.fallbacks ?? undefined;
+  const provider = keep(input.provider, previous?.provider ?? null);
+  const fallbacks = keep(input.fallbacks, previous?.fallbacks) ?? undefined;
   return { ...(provider !== null && { provider }), ...(fallbacks !== undefined && { fallbacks }) };
 }
 
@@ -221,17 +226,18 @@ export class CronScheduler {
   }
 
   toolCaller(ctx: ToolCallContext) {
-    const current = this.engine.getRunToolPolicy(ctx.runId);
+    // Cron never applies a persisted child ceiling: only the active run's own authority and constraints.
+    const run = resolveRunCaller(this.engine, { ...ctx, principal: rawPrincipal(ctx.principal) });
+    const current = run.live;
     // An unscoped (legacy) subagent acts for its attested human origin; an unverified or internal origin never stands in.
     const origin = current === undefined && ctx.principal.medium === "subagent" && ctx.originPrincipal?.senderVerified === true
       && !internalIdentityMedia.has(ctx.originPrincipal.medium) && ctx.originPrincipal.userId === ctx.principal.userId
       ? ctx.originPrincipal : undefined;
-    const authority = origin ? { principal: rawPrincipal(origin), lane: ctx.lane }
-      : this.engine.getRunToolAuthority(ctx.runId) ?? { principal: rawPrincipal(ctx.principal), lane: ctx.lane };
-    const constraints = this.engine.getRunToolConstraints(ctx.runId);
-    const legacyCap = current === undefined ? this.engine.getRunLegacyToolCap(ctx.runId) : undefined;
+    const authority = origin ? { principal: rawPrincipal(origin), lane: ctx.lane } : run.authority;
+    const { constraints } = run;
+    const legacyCap = current === undefined ? run.legacyCap : undefined;
     const grant = current ?? this.engine.resolveToolAuthority(authority, constraints);
-    if (legacyCap) grant.allowed = new Set(legacyCap.filter((name) => grant.allowed.has(name)));
+    if (legacyCap) grant.allowed = intersectSet(legacyCap, grant.allowed);
     return { authority, constraints, principal: this.engine.resolvePrincipalIdentity(authority.principal),
       scoped: current !== undefined, restricted: current !== undefined || legacyCap !== undefined, grant };
   }
@@ -248,17 +254,17 @@ export class CronScheduler {
   }
 
   /** Explicit assignment is owner-only at ingress; even trusted edits can't expand an existing cap. */
-  captureAuthority(job: CronJobInstance | null, authority: ToolAuthority, grant: EffectiveToolPolicy,
+  captureAuthority(job: CronJobInstance | null, authority: ToolAuthority, grant: RunToolGrant,
     policyName?: string | null, constraints: ToolAuthority[] = []) {
     // An edit is not an adoption. Leave the cap unset so a later explicit assignment can adopt the job.
     if (job && !job.creatorPrincipal && policyName == null) return;
-    const assigned = policyName === undefined ? job?.policyName : policyName ?? undefined;
+    const assigned = keep(policyName, job?.policyName) ?? undefined;
     const creator = job?.creatorPrincipal ?? { ...authority, principal: rawPrincipal(authority.principal),
       ...(constraints.length > 0 && { constraints: constraints.map((item) => ({ ...item, principal: rawPrincipal(item.principal) })) }) };
     if (assigned !== undefined) requireToolPolicy(this.cfg, assigned, "cron job");
     const input = cronPolicyInput({ creatorPrincipal: creator, policyName: assigned, payloadKind: job?.payloadKind ?? "agentTurn" });
     const current = this.engine.resolveToolAuthority(input.authority, input.constraints, job?.id);
-    const allowed = new Set([...grant.allowed].filter((name) => current.allowed.has(name)));
+    const allowed = intersectSet(grant.allowed, current.allowed);
     // Scope an update to both the previous incarnation cap and the editing turn.
     const toolCap = [...allowed].filter((name) => job?.toolCap === undefined || job.toolCap.includes(name)).sort();
     const guardTools = [...new Set([...job?.guardTools ?? [], ...grant.guarded, ...current.guarded])].sort();
@@ -274,8 +280,8 @@ export class CronScheduler {
     const grant = capCronPolicy(job, resolved, strict);
     if (caller) {
       // The caller's run can have a narrower cap or additional guards than its identity policy.
-      grant.allowed = new Set([...grant.allowed].filter((name) => caller.grant.allowed.has(name)));
-      grant.guarded = new Set([...grant.guarded, ...caller.grant.guarded].filter((name) => grant.allowed.has(name)));
+      grant.allowed = intersectSet(grant.allowed, caller.grant.allowed);
+      grant.guarded = intersectSet([...grant.guarded, ...caller.grant.guarded], grant.allowed);
       grant.isOwner &&= caller.grant.isOwner;
       if (caller.grant.policyName !== undefined) grant.allowUnenforcedRunners &&= caller.grant.allowUnenforcedRunners === true;
     }
@@ -310,12 +316,12 @@ export class CronScheduler {
     const creator = job.creatorPrincipal;
     if (!policy || policy.grant.isOwner || job.id === HEARTBEAT_CRON_ID || (creator?.lane === "cli" && !policy.constraints.length)) return;
     if (!isScopedCronSession(job.sessionTarget)) {
-      throw new CronAuthorizationError("Cron may only target isolated or main sessions");
+      throw new CronAuthorizationError(CRON_SESSION_SCOPE_DENIED);
     }
     if (job.deliveryMode === "announce" && !matchesCronOrigin(
       creator?.principal, job.deliveryMedium, job.deliveryChannel, job.deliveryThreadTs,
     )) {
-      throw new CronAuthorizationError("Cron delivery must stay in the originating conversation");
+      throw new CronAuthorizationError(CRON_DELIVERY_SCOPE_DENIED);
     }
   }
 
@@ -361,12 +367,12 @@ export class CronScheduler {
     if (!cronScheduleKinds.includes(scheduleKind) || !cronPayloadKinds.includes(payloadKind)) {
       throw new Error("Invalid cron scheduleKind or payloadKind");
     }
-    const deliveryChannel = input.deliveryChannel === undefined ? previous?.deliveryChannel ?? null : input.deliveryChannel;
-    const deliveryMedium = input.deliveryMedium === undefined ? previous?.deliveryMedium ?? null : input.deliveryMedium;
+    const deliveryChannel = keep(input.deliveryChannel, previous?.deliveryChannel ?? null);
+    const deliveryMedium = keep(input.deliveryMedium, previous?.deliveryMedium ?? null);
     const sameTarget = deliveryChannel === previous?.deliveryChannel && deliveryMedium === previous?.deliveryMedium;
     const triggerOnError = input.triggerOnError ?? previous?.triggerOnError;
     const objectiveMode = input.objectiveMode ?? previous?.objectiveMode;
-    const policyName = input.policyName === undefined ? previous?.policyName : input.policyName ?? undefined;
+    const policyName = keep(input.policyName, previous?.policyName) ?? undefined;
     if (policyName !== undefined) requireToolPolicy(this.cfg, policyName, "cron job");
     const toolCap = input.toolCap === undefined ? previous?.toolCap : input.toolCap.filter((name) => !previous?.toolCap || previous.toolCap.includes(name));
     const guardTools = input.guardTools === undefined ? previous?.guardTools : [...new Set([...previous?.guardTools ?? [], ...input.guardTools])].sort();
@@ -378,20 +384,20 @@ export class CronScheduler {
       enabled: input.enabled ?? previous?.enabled ?? true,
       timezone: input.timezone ?? previous?.timezone ?? this.cfg.agent.timezone,
       payloadText: input.payloadText ?? previous?.payloadText ?? "",
-      triggerScript: input.triggerScript === undefined ? previous?.triggerScript ?? null : input.triggerScript,
+      triggerScript: keep(input.triggerScript, previous?.triggerScript ?? null),
       ...(triggerOnError !== undefined && { triggerOnError }),
       ...(objectiveMode !== undefined && { objectiveMode }),
-      triggerState: input.triggerState === undefined ? previous?.triggerState ?? null : input.triggerState,
-      timeoutSec: input.timeoutSec === undefined ? previous?.timeoutSec ?? null : input.timeoutSec,
+      triggerState: keep(input.triggerState, previous?.triggerState ?? null),
+      timeoutSec: keep(input.timeoutSec, previous?.timeoutSec ?? null),
       sessionTarget: input.sessionTarget ?? previous?.sessionTarget ?? "isolated",
       deliveryMode: input.deliveryMode ?? previous?.deliveryMode ?? "none",
       deliveryChannel, deliveryMedium,
-      deliveryThreadTs: input.deliveryThreadTs === undefined ? sameTarget ? previous?.deliveryThreadTs ?? null : null : input.deliveryThreadTs,
-      runner: input.runner === undefined ? previous?.runner ?? null : input.runner,
+      deliveryThreadTs: keep(input.deliveryThreadTs, sameTarget ? previous?.deliveryThreadTs ?? null : null),
+      runner: keep(input.runner, previous?.runner ?? null),
       ownerPluginId: previous?.ownerPluginId ?? input.ownerPluginId ?? null,
-      model: input.model === undefined ? previous?.model ?? null : input.model,
+      model: keep(input.model, previous?.model ?? null),
       ...routing(input, previous),
-      thinking: input.thinking === undefined ? previous?.thinking ?? null : input.thinking,
+      thinking: keep(input.thinking, previous?.thinking ?? null),
       createdBy: previous ? previous.createdBy : input.createdBy ?? null,
       ...(policyName !== undefined && { policyName }),
       ...(toolCap !== undefined && { toolCap }),
@@ -401,7 +407,7 @@ export class CronScheduler {
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
     if (!cronDeliveryModes.includes(job.deliveryMode)) throw new Error("Invalid cron deliveryMode");
-    if (objectiveMode !== undefined && !(cronJobObjectiveModes as readonly string[]).includes(objectiveMode)) {
+    if (objectiveMode !== undefined && !(cronObjectiveModes as readonly string[]).includes(objectiveMode)) {
       throw new Error("Invalid cron objectiveMode");
     }
     if (job.triggerOnError !== undefined && !cronTriggerErrorModes.includes(job.triggerOnError)) {
@@ -456,17 +462,20 @@ export class CronScheduler {
     return removed;
   }
 
-  async runNow(jobId: string, caller?: ToolCallContext): Promise<RunResult> {
+  /** An operator-triggered run (run now or test) needs a live scheduler and an existing job. */
+  private manualJob(jobId: string): CronJobInstance {
     if (this.shutdown.signal.aborted || this.isQuiescing()) throw new DaemonDrainingError();
     const job = this.getJob(jobId);
     if (!job) throw new Error(`Cron job not found: ${jobId}`);
-    return this.track(job, undefined, caller);
+    return job;
+  }
+
+  async runNow(jobId: string, caller?: ToolCallContext): Promise<RunResult> {
+    return this.track(this.manualJob(jobId), undefined, caller);
   }
 
   async testJob(jobId: string, { persistState = false, sampleText = "Sample output" }: CronTestOptions = {}, caller?: ToolCallContext) {
-    if (this.shutdown.signal.aborted || this.isQuiescing()) throw new DaemonDrainingError();
-    const job = this.getJob(jobId);
-    if (!job) throw new Error(`Cron job not found: ${jobId}`);
+    const job = this.manualJob(jobId);
     return trackPending(this.operations, (async () => ({
       jobId,
       gate: await this.evaluateCronTrigger(job, persistState, randomUUID(), caller),
@@ -570,14 +579,14 @@ export class CronScheduler {
 
   /** Persisted heartbeat schedule and instruction health for status and doctor. */
   heartbeatStatus(): HeartbeatStatus {
-    const { cron, agent } = this.cfg;
-    const { enabled, everySec, file } = cron.heartbeat;
+    const { cron } = this.cfg;
+    const { enabled, everySec } = cron.heartbeat;
     const active = cron.enabled && enabled && everySec > 0;
-    const path = resolve(agent.workspace, file);
+    const path = this.heartbeatPath();
     let reason: HeartbeatStatus["reason"];
     if (active) {
       try { reason = heartbeatInstructions(readFileSync(path, "utf8")) ? undefined : "empty"; }
-      catch (err) { reason = err && typeof err === "object" && "code" in err && err.code === "ENOENT" ? "missing" : "unreadable"; }
+      catch (err) { reason = isMissingFile(err) ? "missing" : "unreadable"; }
     }
     const schedule = this.db.getBuiltinSchedule(HEARTBEAT_CRON_ID);
     const last = this.db.listCronRuns(HEARTBEAT_CRON_ID, 1)[0];
@@ -824,12 +833,16 @@ export class CronScheduler {
     return gate;
   }
 
+  private heartbeatPath(): string {
+    return resolve(this.cfg.agent.workspace, this.cfg.cron.heartbeat.file);
+  }
+
   private async readHeartbeat(): Promise<string> {
     let text: string;
     try {
-      text = await readFile(resolve(this.cfg.agent.workspace, this.cfg.cron.heartbeat.file), "utf8");
+      text = await readFile(this.heartbeatPath(), "utf8");
     } catch (err) {
-      if (err && typeof err === "object" && "code" in err && err.code === "ENOENT") return "";
+      if (isMissingFile(err)) return "";
       throw err;
     }
     return heartbeatInstructions(text);

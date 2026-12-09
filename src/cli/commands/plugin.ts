@@ -6,7 +6,7 @@ import { inspectPlugin, readPluginManifest } from "../../plugins/loader.ts";
 import type { PluginConfig } from "../../types.ts";
 import { authoredObject, loadCliConfig as loadConfig, readAuthored, validateAuthored } from "../authored.ts";
 import { parseCliValue, setAtPath } from "../config-file.ts";
-import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
+import { parseArgs, printJson, str, usage, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
 import { daemonStatus } from "../host.ts";
 import { lockstep, npmSpec, npmVersion, Releases, takeGuardFlags } from "../releases.ts";
@@ -71,7 +71,7 @@ export async function plugin([sub = "list", ...raw]: string[], { configPath }: C
   }
   if (sub === "add") {
     const [spec] = ids;
-    const id = typeof values.id === "string" ? values.id : undefined;
+    const id = str(values.id);
     const enabled = values.enable === true;
     const settings: NonNullable<PluginConfig["config"]> = {};
     for (const pair of Array.isArray(values.set) ? values.set : []) {
@@ -123,7 +123,7 @@ export async function plugin([sub = "list", ...raw]: string[], { configPath }: C
       return { dependencies, configure: async () => authored };
     }, opts));
   }
-  const version = npmVersion(typeof values.to === "string" ? values.to : "latest");
+  const version = npmVersion(str(values.to) ?? "latest");
   for (const name of ids) {
     if (lockstep.includes(name)) throw usage(`Use ooda update to change the bundled package ${name}`);
   }

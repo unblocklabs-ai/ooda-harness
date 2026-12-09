@@ -1,8 +1,9 @@
 import type { ConversationRecord, Principal, SignalAudience } from "@unblocklabs/ooda-sdk";
 import type { IdentitySnapshot } from "../identities.ts";
 import {
-  isOwnerPrincipal, isPrivateChat, resolveLivePrincipalIdentity, type ObjectiveCaller,
+  isLocalOperator, isOwnerPrincipal, isPrivateChat, resolveLivePrincipalIdentity, type ObjectiveCaller,
 } from "../objectives/access.ts";
+import { isActiveObjective } from "../store/objectives.ts";
 import type { ObjectiveRecord, OodaConfig } from "../types.ts";
 
 // Signal ACLs, aligned with src/objectives/access.ts. A signal and everything derived from it (world state, watch
@@ -60,7 +61,7 @@ const conversationRoute = (conversation: ConversationRecord | null): Route | nul
 
 /** The viewer for a turn or tool caller. */
 export function viewerForCaller(caller: ObjectiveCaller): SignalViewer {
-  const local = caller.operator === true || (caller.lane === "cli" && caller.principal.medium === "cli" && caller.authority.isOwner);
+  const local = isLocalOperator(caller);
   const { keys, denied } = local ? { keys: ["local:cli"], denied: false } : principalKeys(caller.cfg, caller.identities, caller.principal);
   const privateAudience = local || PRIVATE(caller.chatType);
   return {
@@ -88,7 +89,7 @@ export function viewerForObjective(cfg: OodaConfig, identities: IdentitySnapshot
  * signal owner objectives and shared-audience objectives. Another person's private objectives never reach the gate.
  */
 export function isGateCandidate(cfg: OodaConfig, identities: IdentitySnapshot, objective: ObjectiveRecord, audience: SignalAudience): boolean {
-  if (objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) return false;
+  if (!isActiveObjective(objective)) return false;
   const viewer = viewerForObjective(cfg, identities, objective);
   if (viewer.denied) return false;
   const ownerObjective = isOwnerPrincipal(cfg, identities, objective.originPrincipal);

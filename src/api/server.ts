@@ -41,8 +41,6 @@ export interface ApiStatusProvider {
   cron?: Pick<CronScheduler, "runNow" | "testJob" | "listJobs" | "saveCliJob">;
   subagents?: Pick<SubagentManager, "sweepLedger">;
   objectives?: ObjectivesOperatorApi;
-  adoptLedger?(input: LedgerAdoptionRequest): ReturnType<StateDb["adoptLegacyOrchestrator"]> | Promise<ReturnType<StateDb["adoptLegacyOrchestrator"]>>;
-  listHealthIncidents?: StateDb["listHealthIncidents"];
   /** Observe Signal Bus; reads come straight from the store. */
   signals?: Pick<SignalBus, "emitSync">;
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
@@ -110,6 +108,15 @@ function queryLimit(url: URL): number {
 function decodeRouteId(id: string | undefined, label: string): string {
   try { return decodeURIComponent(id ?? ""); }
   catch { throw new HttpError(400, `Malformed ${label} ID`); }
+}
+
+function leaseTokenParam(value: unknown): string | undefined {
+  if (value !== undefined && (typeof value !== "string" || !value.trim())) throw new HttpError(400, "leaseToken must be a non-empty string");
+  return value;
+}
+
+function objectiveConflict(err: unknown): unknown {
+  return err instanceof ObjectiveConflictError ? new HttpError(err.code === "not_found" ? 404 : 409, err.message) : err;
 }
 
 function bind(server: http.Server, options: ListenOptions): Promise<void> {
@@ -273,7 +280,7 @@ export class LocalApiServer {
     }) },
     "GET /v1/health/incidents": { handle: ({ url }) => {
       const options = { openOnly: url.searchParams.get("openOnly") === "1" };
-      return { incidents: this.statusProvider.listHealthIncidents?.(options) ?? this.db.listHealthIncidents(options) };
+      return { incidents: this.db.listHealthIncidents(options) };
     } },
     "POST /v1/signals": { handle: async ({ req }) => {
       const bus = this.statusProvider.signals;
@@ -301,12 +308,8 @@ export class LocalApiServer {
       }
       if (input.guardTools && !input.toolCeiling) throw new HttpError(400, "guardTools requires an explicit toolCeiling");
       if (this.statusProvider.getStatus().quiescing === true) throw new DaemonDrainingError();
-      try {
-        return await (this.statusProvider.adoptLedger ? this.statusProvider.adoptLedger(input) : this.adoptLedger(input));
-      } catch (err) {
-        if (err instanceof ObjectiveConflictError) throw new HttpError(err.code === "not_found" ? 404 : 409, err.message);
-        throw err;
-      }
+      try { return this.adoptLedger(input); }
+      catch (err) { throw objectiveConflict(err); }
     } },
     "POST /v1/ledger/resolve": { handle: async ({ req }) => {
       const { runId, resolution, note } = validate(ledgerResolutionInput, await this.readJsonBody(req), "invalid ledger resolution");
@@ -338,13 +341,11 @@ export class LocalApiServer {
     } },
     "POST /v1/quiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.quiesce) throw new HttpError(503, "quiesce_unavailable");
-      const { leaseMs, leaseToken, stopPid } = await this.readJsonBody(req);
+      const { leaseMs, leaseToken: rawLeaseToken, stopPid } = await this.readJsonBody(req);
       if (leaseMs !== undefined && !isDuration(leaseMs)) {
         throw new HttpError(400, "leaseMs must be a non-negative timer duration (0 = no expiry)");
       }
-      if (leaseToken !== undefined && (typeof leaseToken !== "string" || !leaseToken.trim())) {
-        throw new HttpError(400, "leaseToken must be a non-empty string");
-      }
+      const leaseToken = leaseTokenParam(rawLeaseToken);
       if (leaseMs === 0 && leaseToken === undefined) {
         throw new HttpError(400, "leaseToken is required when leaseMs is 0");
       }
@@ -357,10 +358,7 @@ export class LocalApiServer {
     "POST /v1/unquiesce": { handle: async ({ req, res }) => {
       if (!this.statusProvider.unquiesce) throw new HttpError(503, "quiesce_unavailable");
       const { leaseToken } = await this.readJsonBody(req);
-      if (leaseToken !== undefined && (typeof leaseToken !== "string" || !leaseToken.trim())) {
-        throw new HttpError(400, "leaseToken must be a non-empty string");
-      }
-      const result = this.statusProvider.unquiesce({ leaseToken });
+      const result = this.statusProvider.unquiesce({ leaseToken: leaseTokenParam(leaseToken) });
       this.sendJson(res, result.ok ? 200 : 409, result);
     } },
     "POST /v1/turns": { handle: (context) => this.runTurn(context) },
@@ -405,10 +403,7 @@ export class LocalApiServer {
       const objectives = this.objectives();
       const { status, note } = validate(objectiveCloseInput, await this.readJsonBody(req), "Invalid objective close options");
       try { return await objectives.close(decodeRouteId(id, "objective"), { status, note }); }
-      catch (err) {
-        if (err instanceof ObjectiveConflictError) throw new HttpError(err.code === "not_found" ? 404 : 409, err.message);
-        throw err;
-      }
+      catch (err) { throw objectiveConflict(err); }
     } },
     "POST /v1/steer": { handle: async ({ req }) => {
       const { sessionId, text } = await this.readJsonBody(req);
@@ -561,19 +556,20 @@ export class LocalApiServer {
       throw new HttpError(400, "timeoutSec must be non-negative and finite (0 = unlimited)");
     }
     const sessionKey = String(body.sessionKey ?? body.conversationKey ?? `api:${crypto.randomUUID()}`);
+    const str = (value: unknown) => value ? String(value) : undefined;
     const principal: Principal = cli ? {
-      medium: "cli", userId: body.userId ? String(body.userId) : "cli", chatType: "direct",
+      medium: "cli", userId: str(body.userId) ?? "cli", chatType: "direct",
     } : {
       medium: "api",
       senderVerified: false,
-      userId: body.userId ? String(body.userId) : undefined,
-      userName: body.userName ? String(body.userName) : undefined,
-      channelId: body.channelId ? String(body.channelId) : undefined,
-      threadId: body.threadId ? String(body.threadId) : undefined,
+      userId: str(body.userId),
+      userName: str(body.userName),
+      channelId: str(body.channelId),
+      threadId: str(body.threadId),
       chatType: "internal",
     };
-    const runner = body.runner ? String(body.runner) : body.backend ? String(body.backend) : undefined;
-    const model = body.model ? String(body.model) : undefined;
+    const runner = str(body.runner) ?? str(body.backend);
+    const model = str(body.model);
     // The private socket attests operator access; a request body's userId and lane do not.
     if (runner || model) {
       const operator: Principal = cli ? principal : { medium: "cli", userId: "cli", chatType: "direct" };

@@ -213,42 +213,43 @@ export class OodaTranscriptReader implements TranscriptContract {
         if (opts.cursor && (cursor?.[1] !== rewriteGeneration || !Number.isSafeInteger(seq) || seq > this.leafSeq(activeLeafEventId))) {
           return { status: "reset", rewriteGeneration, cursor: `${rewriteGeneration}:0`, hasMore: activeLeafEventId !== null, events: [] };
         }
+        if (!activeLeafEventId) return { status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${seq}`, hasMore: false, events: [] };
         const maxMessages = opts.maxMessages ?? 100;
         const maxBytes = opts.maxBytes ?? 256 * 1024;
         const events: CanonicalEvent[] = [];
         let bytes = 0;
         let hasMore = false;
-        if (activeLeafEventId) {
-          const readEvent = this.branchEventReader();
-          const rows = this.db.prepare(`${ACTIVE_BRANCH_CTE}
-            SELECT b.event_id, b.seq, (e.kind IN ('user', 'assistant')${VISIBLE}) AS visible
-            FROM branch b JOIN events e USING (event_id) WHERE b.seq > ? ORDER BY b.depth DESC`)
-            .iterate(opts.sessionId, activeLeafEventId, seq + 1, seq);
-          for (const { event_id, seq: eventSeq, visible } of rows) {
-            if (visible) {
-              if (maxMessages > 0 && events.length >= maxMessages) {
-                hasMore = true;
-                break;
-              }
-              const event = readEvent(String(event_id));
-              const size = Buffer.byteLength(JSON.stringify(event));
-              if (maxBytes > 0 && bytes + size > maxBytes) {
-                if (events.length === 0) {
-                  if (opts.skipOversized !== true) return unavailable;
-                  return {
-                    status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${event.seq}`,
-                    hasMore: event.seq < this.leafSeq(activeLeafEventId), events, truncated: true,
-                    truncatedSeq: event.seq, truncatedEventId: event.eventId,
-                  };
-                }
-                hasMore = true;
-                break;
-              }
-              bytes += size;
-              events.push(event);
-            }
+        const readEvent = this.branchEventReader();
+        const rows = this.db.prepare(`${ACTIVE_BRANCH_CTE}
+          SELECT b.event_id, b.seq, (e.kind IN ('user', 'assistant')${VISIBLE}) AS visible
+          FROM branch b JOIN events e USING (event_id) WHERE b.seq > ? ORDER BY b.depth DESC`)
+          .iterate(opts.sessionId, activeLeafEventId, seq + 1, seq);
+        for (const { event_id, seq: eventSeq, visible } of rows) {
+          if (!visible) {
             seq = Number(eventSeq);
+            continue;
           }
+          if (maxMessages > 0 && events.length >= maxMessages) {
+            hasMore = true;
+            break;
+          }
+          const event = readEvent(String(event_id));
+          const size = Buffer.byteLength(JSON.stringify(event));
+          if (maxBytes > 0 && bytes + size > maxBytes) {
+            if (events.length > 0) {
+              hasMore = true;
+              break;
+            }
+            if (opts.skipOversized !== true) return unavailable;
+            return {
+              status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${event.seq}`,
+              hasMore: event.seq < this.leafSeq(activeLeafEventId), events, truncated: true,
+              truncatedSeq: event.seq, truncatedEventId: event.eventId,
+            };
+          }
+          bytes += size;
+          events.push(event);
+          seq = Number(eventSeq);
         }
         return { status: "ok", rewriteGeneration, cursor: `${rewriteGeneration}:${seq}`, hasMore, events };
       });
