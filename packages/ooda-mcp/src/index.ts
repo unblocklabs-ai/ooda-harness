@@ -6,12 +6,15 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
-import { ErrorCode, CallToolResultSchema, ListToolsResultSchema, McpError, ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+  ErrorCode, CallToolResultSchema, ListToolsResultSchema, LoggingMessageNotificationSchema, McpError, ResourceUpdatedNotificationSchema,
+  ToolListChangedNotificationSchema,
+} from "@modelcontextprotocol/sdk/types.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
-import { defineOodaPlugin, errorMessage, isRecord, MAX_TIMER_MS, raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
-import type { JsonSchemaObject, OodaPluginApi, OodaService, OodaTool, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import { defineOodaPlugin, errorMessage, isRecord, MAX_TIMER_MS, raceAbort, redactSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, OodaPluginApi, OodaService, OodaTool, SignalInput, ToolContentItem, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_CALL_TIMEOUT_MS = 300_000;
@@ -764,6 +767,29 @@ class McpManager {
     }
   }
 
+  /** Resource updates and server logs become owner-scoped signals (no-op on hosts without `host.signals`). */
+  private observeNotifications(namespace: string, client: Client, current: () => boolean): void {
+    const signals = this.api.host.signals;
+    if (!signals) return;
+    const emit = async (input: Omit<SignalInput, "source" | "audience">) => {
+      if (this.shutdown.signal.aborted || !current()) return;
+      try { await signals.emit({ ...input, source: "ooda-mcp", audience: { scope: "owner" } }); }
+      catch { this.api.host.logger.warn(`[mcp:${namespace}] signal emit failed`); }
+    };
+    client.setNotificationHandler(ResourceUpdatedNotificationSchema, ({ params }) => {
+      const uri = redactSecretText(params.uri);
+      return emit({ kind: "mcp.resource_updated", key: `${namespace}:${uri}`, pointer: { ref: uri }, payload: { namespace, uri } });
+    });
+    client.setNotificationHandler(LoggingMessageNotificationSchema, ({ params: { level, logger, data } }) => {
+      const text = typeof data === "string" ? data : isRecord(data) && typeof data.message === "string" ? data.message : JSON.stringify(data) ?? "";
+      return emit({
+        kind: "mcp.log", key: namespace, gate: ["debug", "info", "notice"].includes(level) ? "skip" : "auto",
+        summary: `${namespace} ${level}`, payload: { namespace, level, ...(logger && { logger: redactSecretText(logger) }),
+          message: redactSecretText(text) },
+      });
+    });
+  }
+
   private warnClientError(namespace: string, error: unknown): void {
     if (!this.shutdown.signal.aborted) {
       const formatted = formatClientError(namespace, error);
@@ -858,6 +884,7 @@ class McpManager {
         revision: 0,
       } satisfies Connection;
       client.setNotificationHandler(ToolListChangedNotificationSchema, () => { created.revision++; });
+      this.observeNotifications(namespace, client, () => this.connections.get(namespace) === created);
       client.onerror = (error) => {
         this.warnClientError(namespace, error);
         if (created.initialized && transport instanceof StreamableHTTPClientTransport && transport.sessionId &&

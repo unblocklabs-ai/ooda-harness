@@ -12,7 +12,9 @@ import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/sche
 import { DaemonDrainingError, type CronScheduler } from "../cron/scheduler.ts";
 import { rawPrincipal } from "../identities.ts";
 import { objectiveCloseStatuses, type ObjectivesOperatorApi } from "../objectives/tools.ts";
-import { ObjectiveConflictError } from "../store/db.ts";
+import { ObjectiveConflictError, SignalInputError } from "../store/db.ts";
+import type { SignalBus } from "../signals/bus.ts";
+import { watchView } from "../signals/watches.ts";
 import type { StateDb } from "../store/db.ts";
 import { isLedgerOrchestrator } from "../store/ledger.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
@@ -41,6 +43,8 @@ export interface ApiStatusProvider {
   objectives?: ObjectivesOperatorApi;
   adoptLedger?(input: LedgerAdoptionRequest): ReturnType<StateDb["adoptLegacyOrchestrator"]> | Promise<ReturnType<StateDb["adoptLegacyOrchestrator"]>>;
   listHealthIncidents?: StateDb["listHealthIncidents"];
+  /** Observe Signal Bus; reads come straight from the store. */
+  signals?: Pick<SignalBus, "emitSync">;
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
 }
 
@@ -270,6 +274,25 @@ export class LocalApiServer {
     "GET /v1/health/incidents": { handle: ({ url }) => {
       const options = { openOnly: url.searchParams.get("openOnly") === "1" };
       return { incidents: this.statusProvider.listHealthIncidents?.(options) ?? this.db.listHealthIncidents(options) };
+    } },
+    "POST /v1/signals": { handle: async ({ req }) => {
+      const bus = this.statusProvider.signals;
+      if (!bus) throw new HttpError(404, "signals are unavailable");
+      try { return bus.emitSync(await this.readJsonBody(req) as never); }
+      catch (err) { throw err instanceof SignalInputError ? new HttpError(400, err.message) : err; }
+    } },
+    "GET /v1/signals": { handle: ({ url }) => {
+      const after = Number(url.searchParams.get("after") ?? 0);
+      if (!Number.isSafeInteger(after) || after < 0) throw new HttpError(400, "invalid after");
+      const kinds = url.searchParams.getAll("kind");
+      return { signals: this.db.listSignalsSince(after, { limit: queryLimit(url), kinds }) };
+    } },
+    "GET /v1/world-state": { handle: ({ url }) => ({ worldState: this.db.listWorldState({ prefix: url.searchParams.get("prefix") ?? undefined }) }) },
+    "GET /v1/watches": { handle: ({ url }) => {
+      const status = url.searchParams.get("status") ?? undefined;
+      if (status !== undefined && !["active", "fired", "cancelled", "expired"].includes(status)) throw new HttpError(400, "invalid status");
+      return { watches: this.db.listWatches({ objectiveId: url.searchParams.get("objectiveId") ?? undefined,
+        status: status as "active" | undefined, limit: queryLimit(url) }).map(watchView) };
     } },
     "POST /v1/ledger/adopt": { access: "unix", handle: async ({ req }) => {
       const input = validate(ledgerAdoptionInput, await this.readJsonBody(req), "Invalid ledger adoption options");

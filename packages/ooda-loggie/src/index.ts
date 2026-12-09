@@ -10,6 +10,7 @@ import { parseConfig } from "./config.ts";
 import type { LoggieConfig } from "./config.ts";
 import { ControlBundle, ControlBundleRollbackError } from "./control-bundle.ts";
 import { ingestMeeting } from "./meetings.ts";
+import { emitLoggieSignal } from "./signals.ts";
 import { LoggieSocket } from "./socket.ts";
 import { record } from "./state.ts";
 import { ToolCatalog } from "./tool-catalog.ts";
@@ -87,7 +88,8 @@ class LoggieRuntime {
     }
     if (config.meetings.enabled || this.#bundleSync || this.approvals) {
       this.#socket = new LoggieSocket(config, client, host.logger,
-        (event, signal) => ingestMeeting(event, config, client, host, signal),
+        (event, signal) => event.type === "meeting.transcript.ready" ? ingestMeeting(event, config, client, host, signal)
+          : emitLoggieSignal(host, client, event),
         (payload, aggregateId) => this.approvals?.resolved(payload, aggregateId),
         () => this.refreshBundle());
     }

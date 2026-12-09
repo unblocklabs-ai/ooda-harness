@@ -157,6 +157,8 @@ export class CronScheduler {
   private readonly isQuiescing: () => boolean;
   /** Notified for each objective closed because its cron job was deleted, disabled, opted out, or recovered. */
   onCronObjectiveClosed?: (objectiveId: string, reason: string) => void;
+  /** After a terminal run is durably settled (e.g. the `cron.run` signal). */
+  onRunSettled?: (job: CronJobInstance, run: Readonly<CronRunRecord>) => void;
 
   constructor(
     cfg: OodaConfig,
@@ -773,6 +775,7 @@ export class CronScheduler {
         console.error(`[cron objective] ${job.id}:`, errorMessage(err));
         this.db.settleCronRun(run, job, { skip });
       }
+      this.onRunSettled?.(job, run);
       if (isolatedKey && run.sessionId) {
         this.bus?.emit("session.ephemeralEnded", { sessionId: run.sessionId, sessionKey: isolatedKey, lane: "cron" });
       }

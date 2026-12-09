@@ -1,7 +1,7 @@
 {
   "id": "ooda-runner-claude",
   "name": "OODA Claude runner",
-  "version": "0.0.23",
+  "version": "0.0.24",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }

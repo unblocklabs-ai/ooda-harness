@@ -3,10 +3,11 @@ import { LoggieHttpError, LoggieOriginError, LoggieResponseSizeError, readRespon
 import { TURN_LANES, type LoggieConfig } from "./config.ts";
 import { cursorScope } from "./cursor-store.ts";
 import { credentialValue, redactText } from "./redact.ts";
+import { emitLoggieSignal } from "./signals.ts";
 import type { LoggieEvent } from "./socket.ts";
 import { record, sha256, string } from "./state.ts";
 
-type MeetingHost = Pick<OodaHost, "commitIngress" | "dispatchTurn" | "listPendingIngress" | "logger"> & {
+type MeetingHost = Pick<OodaHost, "commitIngress" | "dispatchTurn" | "listPendingIngress" | "logger" | "signals"> & {
   dispatchAcceptedTurn?: OodaHost["dispatchTurn"];
 };
 
@@ -95,7 +96,12 @@ async function dispatch(host: MeetingHost, input: DispatchAcceptedTurnInput & { 
 export async function ingestMeeting(
   event: LoggieEvent, config: LoggieConfig, client: LoggieClient, host: MeetingHost, signal: AbortSignal,
 ): Promise<void> {
-  if (event.type !== "meeting.transcript.ready" || !config.meetings.enabled) return;
+  if (event.type !== "meeting.transcript.ready") return;
+  if (event.meetingId ?? event.meetingScheduleId) {
+    // Signal first (pointer-only, idempotent): watchers wake in seconds even when meeting turns are disabled.
+    await emitLoggieSignal(host, client, event);
+  }
+  if (!config.meetings.enabled) return;
   try {
     await admitMeeting(event, config, client, host, signal);
   } catch (error) {

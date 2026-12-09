@@ -3,9 +3,9 @@ import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { OBJECTIVE_JUDGE_CAPABILITY, SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
+import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, SDK_API_VERSION, SDK_MINOR_VERSION } from "@unblocklabs/ooda-sdk";
 import type {
-  MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
+  AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
@@ -26,6 +26,7 @@ import {
   type ObjectivesWakeContributor,
 } from "./objectives/index.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
+import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
@@ -112,6 +113,7 @@ export class OodaDaemon {
   readonly subagents: SubagentManager;
   readonly steward: ObjectiveSteward;
   private readonly objectivesWake: ObjectivesWakeContributor;
+  readonly observe: ObserveRuntime;
   readonly cron: CronScheduler;
   readonly api: LocalApiServer;
 
@@ -198,7 +200,8 @@ export class OodaDaemon {
       getActiveConversationIds: () => this.engine.activeConversationIds(),
       getJudgeCapability: () => this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl as ObjectiveOutcomeJudge | undefined,
       deliverToTarget: (req) => this.deliverObjective(req),
-      onSessionArchived: (sessionId) => this.objectivesWake.forget(sessionId),
+      onSessionArchived: (sessionId) => { this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); },
+      armProposedWatches: (objective, proposals) => this.observe.watches.armProposed(objective, proposals),
     });
     const objectiveDeps: ObjectiveRuntimeDeps = {
       cfg: () => this.cfg,
@@ -210,14 +213,28 @@ export class OodaDaemon {
     };
     this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
     this.engine.registerWakeContributor(this.objectivesWake);
+    this.observe = new ObserveRuntime({
+      db: this.db, bus: this.bus, cfg: () => this.cfg, identities: () => this.identities, objectiveDeps,
+      wakeObjectives: () => this.steward.poke(),
+      getGate: () => this.capabilities.get(ATTENTION_GATE_CAPABILITY)?.impl as AttentionGateCapability | undefined,
+      escalate: (operationId, text) => this.enqueueOwnerAlert(operationId, text, Date.now()),
+    });
+    this.engine.registerWakeContributor(this.observe.situation);
     // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.
-    this.engine.onTurnCommitted = (sessionId, runId) => this.objectivesWake.confirm(sessionId, runId);
-    this.bus.on("session.ephemeralEnded", ({ sessionId }) => this.objectivesWake.forget(sessionId));
+    this.engine.onTurnCommitted = (sessionId, runId) => {
+      this.objectivesWake.confirm(sessionId, runId);
+      this.observe.situation.confirm(sessionId, runId);
+    };
+    this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
+      this.objectivesWake.forget(sessionId);
+      this.observe.situation.forget(sessionId);
+    });
     // A human message is a check-in reply only for objectives in that conversation the speaker may control.
     this.engine.canControlObjectiveForIngress = (ctx, objective) =>
       canControlObjective(objectiveCallerFromContext(objectiveDeps, ctx), objective);
     this.tools.registerMany(createObjectiveTools({
       ...objectiveDeps,
+      watches: this.observe.watches,
       onCancelObjective: async (objectiveId, reason, ctx) => {
         this.subagents.cancelActiveRunsForObjective(objectiveId, reason, ctx ?? undefined);
       },
@@ -289,11 +306,13 @@ export class OodaDaemon {
     this.cron.onCronObjectiveClosed = (objectiveId, reason) => {
       this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
     };
+    this.cron.onRunSettled = (job, run) => { this.observe.emitCronRun(job, run); };
     if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       quiesce: (options) => this.quiesce(options),
       unquiesce: (options) => this.unquiesce(options),
+      signals: this.observe.signals,
       cron: this.cron,
       subagents: { sweepLedger: () => {
         this.assertAdmission();
@@ -354,6 +373,7 @@ export class OodaDaemon {
       schemaVersion: this.db.getSchemaVersion(),
       // Operational health: authenticated /status only (public /health and anonymous /status never include it).
       ...this.resilienceStatus(),
+      observe: this.observe.status(),
     };
   }
 
@@ -702,7 +722,11 @@ export class OodaDaemon {
         onEvent: (listener) => this.bus.on("child.lifecycle", (event) => listener(structuredClone(event))),
         setCardMessageId: (id, messageId) => this.db.setChildCardMessageId(id, messageId),
       },
-      commitIngress: (input) => engine.commitIngress(input),
+      commitIngress: (input) => {
+        const receipt = engine.commitIngress(input);
+        this.observe.emitMessageReceived(receipt, input.principal, input.displayText ?? input.prompt);
+        return receipt;
+      },
       listPendingIngress: (mediumId, opts) => this.db.listPendingIngress(mediumId, opts),
       onEphemeralSessionEnded: (listener) => this.bus.on("session.ephemeralEnded", (event) => listener({ ...event })),
       dispatchTurn: (input) => this.dispatchAcceptedTurn(input),
@@ -731,6 +755,7 @@ export class OodaDaemon {
         catch (err) { return { ok: false, error: errorMessage(err) }; }
       },
       recordOutboundIntent: (intent) => this.db.recordOutboundIntent(intent),
+      ...(cfg.signals.enabled && { signals: this.observe.signals }),
     };
     return {
       host,
@@ -747,6 +772,7 @@ export class OodaDaemon {
       },
       registerRunner: (runner) => engine.registerRunner(runner),
       registerWakeContributor: (contributor) => engine.registerWakeContributor(contributor),
+      registerSensor: (sensor) => this.observe.sensors.register(sensor),
       registerObservationSink: (sink) => engine.registerObservationSink(sink),
       registerService: (service) => {
         let stopped: Promise<void> | undefined;
@@ -964,6 +990,7 @@ export class OodaDaemon {
       .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
     this.steward.start();
+    this.observe.start();
     this.startResilienceWorkers();
     this.started = true;
     this.watchConfig();
@@ -978,6 +1005,7 @@ export class OodaDaemon {
     this.admission = { kind: "stopping" };
     this.stopResilienceWorkers();
     this.steward.stop();
+    const observeStopped = this.observe.stop();
     this.cancelLeaseExpiry?.();
     for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
     const rpcsDrained = Promise.allSettled(this.activeRpcs.values());
@@ -995,7 +1023,7 @@ export class OodaDaemon {
       try { await medium.stop(); } catch (err) { console.warn(`[medium stop:${medium.id}]`, err); }
     })));
     await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.steward.drain(), this.engine.dispose(),
-      cronDrained, this.processes.stop(), ...this.workerTasks]);
+      cronDrained, this.processes.stop(), observeStopped, ...this.workerTasks]);
     await this.piSpillCleanup?.stop();
     for (const stop of this.cleanups.reverse()) {
       try { await stop(); } catch (err) { console.warn("[plugin stop]", err); }
@@ -1045,6 +1073,7 @@ export class OodaDaemon {
   /** MCP health observation and re-arming the durable workers. */
   tick(now = Date.now()): void {
     this.observeMcpHealth(now);
+    this.observe.prune(now);
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
   }
@@ -1111,6 +1140,8 @@ export class OodaDaemon {
       const { opened, closed } = this.db.recordHealthObservation({
         ...observation, reason: observation.reason ?? null, failureThreshold: alerts?.enabled ? alerts.failureThreshold : 0, now,
       });
+      if (opened) this.observe.emitHealthIncident(opened, "open");
+      if (closed) this.observe.emitHealthIncident(closed, "recovered");
       if (!alerts?.enabled || quiet) return;
       if (opened) this.enqueueOwnerAlert(`health:${opened.scopeKey}:${opened.episode}:open`, incidentAlertText(opened, "open"), now);
       if (closed && alerts.notifyRecovery) {

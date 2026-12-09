@@ -3,7 +3,8 @@ import { Check, Clean } from "typebox/value";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
-import { ObjectiveConflictError } from "../store/db.ts";
+import { ObjectiveConflictError, SignalInputError } from "../store/db.ts";
+import { watchView, type WatchRuntime } from "../signals/watches.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure, toolParameters } from "../tools/params.ts";
 import {
   objectiveBlockerKinds, objectiveStatuses,
@@ -28,6 +29,8 @@ export interface ObjectiveToolDeps extends ObjectiveRuntimeDeps {
   onCancelObjective?: CancelObjectiveHandler;
   /** Persist a child's declaration so the terminal commit can apply it. */
   onRecordChildOutcome?: RecordChildOutcomeHandler;
+  /** Tier-1 Typed Watches (`watch` / `unwatch` actions). */
+  watches?: Pick<WatchRuntime, "arm" | "unwatch">;
 }
 
 const literals = <T extends string>(values: readonly T[]) => Type.Union(values.map((value) => Type.Literal(value)));
@@ -39,7 +42,7 @@ const blockerFields = {
   unblockHint: Type.Optional(text),
 };
 const objectivesParameters = Type.Object({
-  action: literals(["list", "get", "create", "update"] as const),
+  action: literals(["list", "get", "create", "update", "watch", "unwatch"] as const),
   objectiveId: Type.Optional(text),
   scope: Type.Optional(literals(["conversation", "all"] as const)),
   statuses: Type.Optional(Type.Array(literals(objectiveStatuses))),
@@ -56,6 +59,11 @@ const objectivesParameters = Type.Object({
   linkConversationId: Type.Optional(text),
   note: Type.Optional(text),
   expectedVersion: Type.Optional(Type.Integer({ minimum: 1 })),
+  match: Type.Optional(Type.Object({}, { additionalProperties: true })),
+  whenState: Type.Optional(Type.Object({}, { additionalProperties: true })),
+  sensor: Type.Optional(Type.Object({}, { additionalProperties: true })),
+  ttlSec: Type.Optional(Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 })),
+  watchId: Type.Optional(text),
 });
 const reportOutcomeParameters = Type.Object({
   outcome: literals(["achieved", "blocked", "incomplete"] as const),
@@ -129,7 +137,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   const objectives: HarnessTool = {
     name: objectiveToolNames[0],
     label: "Objectives",
-    description: "Track goals across turns and threads. list/get read objectives visible here; create opens a goal for this conversation; update changes status, blocker, parking, schedule, links, or adds a note.",
+    description: "Track goals across turns and threads. list/get read objectives visible here; create opens a goal for this conversation; update changes status, blocker, parking, schedule, links, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.",
     parameters: toolParameters(objectivesParameters),
     outputSchema: {
       type: "object", properties: {
@@ -203,8 +211,22 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
             hiddenConversations: links.length - shown.length,
           });
         }
-        // update
         if (!canControlObjective(caller, current)) return toolFailure("Insufficient authority to control this objective");
+        if (input.action === "watch" || input.action === "unwatch") {
+          if (!deps.watches) return toolFailure("Watches are unavailable");
+          if (input.action === "unwatch") {
+            return result({ cancelled: deps.watches.unwatch(current.objectiveId, input.watchId).map(watchView) });
+          }
+          if (input.sensor !== undefined && !caller.authority.isOwner) {
+            return toolFailure("Only the owner can attach sensors to watches");
+          }
+          const armed = deps.watches.arm({
+            objective: current, match: input.match, whenState: input.whenState, sensor: input.sensor, ttlSec: input.ttlSec,
+            createdBy: authorLabel(caller, childRunId), allowCodeSensors: caller.authority.isOwner,
+          });
+          return result({ watch: watchView(armed.watch), firedImmediately: armed.firedImmediately });
+        }
+        // update
         if (input.park && input.unpark) return toolFailure("Use only one of park and unpark");
         if (caller.stewardObjectiveIds !== undefined) {
           if (input.unpark) return toolFailure("A steward turn cannot unpark a parked objective");
@@ -236,6 +258,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
         return result({ objective: objectiveView(updated.objective), changed: updated.changed });
       } catch (err) {
         if (err instanceof ObjectiveConflictError) return toolFailure(`${err.code}: ${err.message}`);
+        if (err instanceof SignalInputError) return toolFailure(err.message);
         return toolFailure(errorMessage(err));
       }
     },

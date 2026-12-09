@@ -260,6 +260,105 @@ export const resilienceAdditiveColumns = {
   cron_runs: [["claim_context_json", "TEXT"]],
 } as const satisfies Record<string, readonly (readonly [string, string])[]>;
 
+// Observe / delta(Env) (v0.0.24). Additive only: older binaries ignore these tables. The triggers keep watches and
+// the objective status signal consistent with every objective write path, atomically and without code hooks.
+export const signalDispositionSql = "('pending', 'watched', 'ignored', 'noted', 'woken', 'escalated', 'expired')";
+export const observeAdditiveSchema = `
+  CREATE TABLE IF NOT EXISTS signals (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    signal_id TEXT NOT NULL UNIQUE,
+    source TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    key TEXT,
+    dedupe_key TEXT,
+    actor TEXT,
+    ts INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    audience_json TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    pointer_json TEXT,
+    summary TEXT,
+    gate TEXT NOT NULL CHECK (gate IN ('auto', 'skip', 'force')),
+    self_caused INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT,
+    session_id TEXT,
+    expires_at INTEGER,
+    disposition TEXT NOT NULL DEFAULT 'pending' CHECK (disposition IN ${signalDispositionSql}),
+    disposition_meta_json TEXT,
+    UNIQUE (source, dedupe_key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_signals_kind ON signals(kind, key, seq);
+  CREATE INDEX IF NOT EXISTS idx_signals_created ON signals(created_at);
+  CREATE TABLE IF NOT EXISTS signal_cursors (
+    consumer TEXT PRIMARY KEY NOT NULL,
+    seq INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS watches (
+    watch_id TEXT PRIMARY KEY NOT NULL,
+    objective_id TEXT NOT NULL REFERENCES objectives(objective_id),
+    status TEXT NOT NULL CHECK (status IN ('active', 'fired', 'cancelled', 'expired')),
+    match_kind TEXT,
+    match_key TEXT,
+    state_key TEXT,
+    spec_json TEXT NOT NULL,
+    when_state_json TEXT,
+    sensor_id TEXT,
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    fired_at INTEGER,
+    fired_seq INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS idx_watches_match ON watches(status, match_kind, match_key);
+  CREATE INDEX IF NOT EXISTS idx_watches_objective ON watches(objective_id, status);
+  CREATE TABLE IF NOT EXISTS world_state (
+    key TEXT PRIMARY KEY NOT NULL,
+    value_json TEXT NOT NULL,
+    state_hash TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok', 'degraded', 'unknown')),
+    summary TEXT,
+    audience_json TEXT NOT NULL,
+    unchanged_count INTEGER NOT NULL DEFAULT 0,
+    last_signal_seq INTEGER,
+    changed_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS sensors (
+    sensor_id TEXT PRIMARY KEY NOT NULL,
+    key TEXT NOT NULL,
+    origin TEXT NOT NULL CHECK (origin IN ('builtin', 'plugin', 'watch')),
+    demand TEXT NOT NULL CHECK (demand IN ('always', 'on_watch')),
+    spec_json TEXT,
+    audience_json TEXT NOT NULL,
+    interval_sec REAL NOT NULL,
+    max_backoff_sec REAL NOT NULL,
+    timeout_ms INTEGER NOT NULL,
+    unchanged_ticks INTEGER NOT NULL DEFAULT 0,
+    next_probe_at INTEGER NOT NULL,
+    last_probe_at INTEGER,
+    last_error TEXT,
+    updated_at INTEGER NOT NULL
+  );
+  CREATE TRIGGER IF NOT EXISTS trg_objectives_cancel_watches AFTER UPDATE OF status, parked_at ON objectives
+    WHEN NEW.status NOT IN ${objectiveActiveStatusSql} OR NEW.parked_at IS NOT NULL
+  BEGIN
+    UPDATE watches SET status = 'cancelled' WHERE objective_id = NEW.objective_id AND status = 'active';
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_objectives_status_signal AFTER UPDATE OF status ON objectives
+    WHEN NEW.status <> OLD.status
+  BEGIN
+    INSERT OR IGNORE INTO signals (signal_id, source, kind, key, dedupe_key, ts, created_at, audience_json, payload_json,
+      summary, gate, self_caused)
+    VALUES (lower(hex(randomblob(16))), 'harness', 'objective.status_changed', NEW.objective_id,
+      'objective-status:' || NEW.objective_id || ':' || NEW.version, NEW.updated_at, NEW.updated_at,
+      json_object('scope', 'conversation', 'conversationId', NEW.origin_conversation_id, 'medium', NEW.origin_medium,
+        'accountId', NEW.origin_account_id, 'channelId', NEW.origin_channel_id, 'threadId', NEW.origin_thread_id),
+      json_object('objectiveId', NEW.objective_id, 'from', OLD.status, 'to', NEW.status, 'version', NEW.version),
+      'Objective ' || NEW.objective_id || ' ' || OLD.status || ' -> ' || NEW.status, 'skip', 0);
+  END;
+`;
+
 export const schema = `
   CREATE TABLE IF NOT EXISTS conversations (
     conversation_id TEXT PRIMARY KEY NOT NULL,

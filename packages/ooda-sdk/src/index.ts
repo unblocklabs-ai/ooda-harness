@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 7;
+export const OODA_PLUGIN_API_MINOR = 8;
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 
@@ -647,6 +647,9 @@ export interface OodaRunner {
 // ---------------------------------------------------------------------------
 // Hook Primitive 1: WakeContributor (fires once at turn/task start on any configured lane)
 // ---------------------------------------------------------------------------
+/** Open in SDK 1.x; tolerate unknown values. `"signal"` (SDK 1.8) is a Typed Watch / Attention Gate wake. */
+export type InternalWakeKind = "child_completion" | "orchestrator_reminder" | "signal";
+
 export interface WakeContext {
   agentId: string;
   sessionId: string;
@@ -660,7 +663,7 @@ export interface WakeContext {
   ingressEventId?: string;
   cleanUserText?: string;
   /** A harness wake, not fresh human ingress. */
-  internalWake?: "child_completion" | "orchestrator_reminder";
+  internalWake?: InternalWakeKind;
   allowedToolNames?: string[];
   /** Root ancestor for attribution, not permission checks. */
   originPrincipal?: Principal;
@@ -954,6 +957,8 @@ export interface ObjectiveJudgeResult {
   blockerSummary?: string;
   waitingOn?: string;
   unblockHint?: string;
+  /** SDK 1.8: zero-token Typed Watches that would detect the unblock; the host arms only safe, valid ones. */
+  proposedWatches?: SignalMatch[];
 }
 
 /**
@@ -961,6 +966,258 @@ export interface ObjectiveJudgeResult {
  * host's single timeout budget and daemon shutdown.
  */
 export type ObjectiveOutcomeJudge = (input: ObjectiveJudgeInput, ctx: { signal: AbortSignal }) => Promise<ObjectiveJudgeResult | null>;
+
+// ---------------------------------------------------------------------------
+// Observe / delta(Env): Signal Bus, Typed Watch predicates, world state, sensors (SDK 1.8)
+// ---------------------------------------------------------------------------
+/**
+ * Who may see a signal and anything derived from it, mirroring objective ACLs: `owner` = the operator only;
+ * `principal` = one verified person (private audiences only); `conversation` / `channel` = that exact place
+ * (a channel audience with `threadId` covers only that thread); `public` = every lane. Omitted means `owner`.
+ */
+export interface SignalAudience {
+  scope: "owner" | "principal" | "conversation" | "channel" | "public";
+  principalId?: string;
+  conversationId?: string;
+  medium?: string;
+  accountId?: string;
+  channelId?: string;
+  threadId?: string;
+}
+
+/** Pointer-first reference to source material: consumers fetch content on demand instead of storing it. */
+export interface SignalPointer {
+  medium?: string;
+  channelId?: string;
+  threadId?: string;
+  messageId?: string;
+  url?: string;
+  ref?: string;
+}
+
+/** Open in SDK 1.x; tolerate unknown values. */
+export type SignalDisposition = "pending" | "watched" | "ignored" | "noted" | "woken" | "escalated" | "expired";
+
+export interface SignalInput {
+  /** Emitter id, e.g. `ooda-loggie`, `sensor:wda`, `harness`. */
+  source: string;
+  /** Dotted kind, e.g. `world.changed`, `meeting.transcript_ready`, `expectation.resolved`. */
+  kind: string;
+  /** Subject key (world-state key, resource URI, ...); indexed with `kind`. */
+  key?: string;
+  /** Idempotency key, unique per `source`: a re-emit returns the original row with `deduplicated: true`. */
+  dedupeKey?: string;
+  actor?: string;
+  /** Observation time (ms epoch); defaults to commit time. */
+  ts?: number;
+  audience?: SignalAudience;
+  payload?: Record<string, unknown>;
+  pointer?: SignalPointer;
+  summary?: string;
+  /** `auto` = Attention Gate when no watch claimed it; `skip` = never gate; `force` = gate even if self-caused. */
+  gate?: "auto" | "skip" | "force";
+  /** Caused by this agent's own action; ignored by watches unless they set `excludeSelfCaused: false`. */
+  selfCaused?: boolean;
+  runId?: string;
+  sessionId?: string;
+  /** Relevance window in seconds; 0/absent = no expiry. */
+  ttlSec?: number;
+}
+
+export interface SignalRecord extends Required<Pick<SignalInput, "source" | "kind" | "audience" | "payload" | "gate" | "selfCaused">> {
+  /** Monotonic commit order: the cursor for `since`/`ack`. */
+  seq: number;
+  signalId: string;
+  key: string | null;
+  dedupeKey: string | null;
+  actor: string | null;
+  ts: number;
+  createdAt: number;
+  pointer: SignalPointer | null;
+  summary: string | null;
+  runId: string | null;
+  sessionId: string | null;
+  expiresAt: number | null;
+  disposition: SignalDisposition;
+  dispositionMeta: Record<string, unknown> | null;
+}
+
+/**
+ * Zero-token predicate over a signal. Every present field must hold (AND); arrays are any-of. String matchers are
+ * exact, or a literal prefix when they end in `*` (`"message.*"`). `keywords` are case-insensitive substrings of
+ * `summary`, `key`, and payload string leaves (any keyword). `where` maps payload dot paths (`"items.0.id"`) to
+ * required values (canonical JSON equality). No regular expressions are ever compiled from a match.
+ */
+export interface SignalMatch {
+  kind?: string | string[];
+  key?: string | string[];
+  source?: string | string[];
+  actor?: string | string[];
+  /** `pointer.*`, falling back to `audience.*`. */
+  medium?: string | string[];
+  channelId?: string | string[];
+  threadId?: string | string[];
+  conversationId?: string | string[];
+  keywords?: string[];
+  where?: Record<string, unknown>;
+  /** Default `true`: self-caused signals never match unless this is `false`. */
+  excludeSelfCaused?: boolean;
+}
+
+/** The fields `matchSignal` reads: a `SignalRecord` or a not-yet-committed `SignalInput`. */
+export type MatchableSignal = Pick<SignalInput, "source" | "kind"> & {
+  [K in "key" | "actor" | "audience" | "payload" | "pointer" | "summary" | "selfCaused"]?: SignalInput[K] | null;
+};
+
+function matchesText(expected: unknown, actual: unknown): boolean {
+  if (expected === undefined) return true;
+  const patterns = Array.isArray(expected) ? expected : [expected];
+  if (typeof actual !== "string" || !actual) return false;
+  return patterns.some((pattern) => typeof pattern === "string" && pattern !== ""
+    && (pattern.endsWith("*") ? actual.startsWith(pattern.slice(0, -1)) : actual === pattern));
+}
+
+function readPayloadPath(root: unknown, path: string): { found: boolean; value?: unknown } {
+  let current = root;
+  for (const segment of path.split(".")) {
+    if (current === null || typeof current !== "object" || !Object.hasOwn(current, segment)) return { found: false };
+    current = (current as Record<string, unknown>)[segment];
+  }
+  return { found: true, value: current };
+}
+
+function sameCanonical(a: unknown, b: unknown): boolean {
+  try { return canonicalJson(a) === canonicalJson(b); }
+  catch { return false; }
+}
+
+function stringLeaves(value: unknown, out: string[], depth = 0): string[] {
+  if (typeof value === "string") out.push(value.toLowerCase());
+  else if (value !== null && typeof value === "object" && depth < 64) {
+    for (const item of Object.values(value)) stringLeaves(item, out, depth + 1);
+  }
+  return out;
+}
+
+/** Pure, deterministic, regex-free signal predicate shared by core Typed Watches and plugins. */
+export function matchSignal(match: SignalMatch, signal: MatchableSignal): boolean {
+  if (!isRecord(match) || !isRecord(signal)) return false;
+  if (signal.selfCaused === true && match.excludeSelfCaused !== false) return false;
+  const pointer = signal.pointer ?? undefined;
+  const audience = signal.audience ?? undefined;
+  if (!matchesText(match.kind, signal.kind) || !matchesText(match.key, signal.key) || !matchesText(match.source, signal.source)
+    || !matchesText(match.actor, signal.actor) || !matchesText(match.medium, pointer?.medium ?? audience?.medium)
+    || !matchesText(match.channelId, pointer?.channelId ?? audience?.channelId)
+    || !matchesText(match.threadId, pointer?.threadId ?? audience?.threadId)
+    || !matchesText(match.conversationId, audience?.conversationId)) return false;
+  if (match.keywords !== undefined) {
+    if (!Array.isArray(match.keywords)) return false;
+    const keywords = match.keywords.filter((word) => typeof word === "string" && word.trim()).map((word) => word.toLowerCase());
+    const texts = stringLeaves([signal.summary, signal.key, signal.payload], []);
+    if (keywords.length && !keywords.some((word) => texts.some((text) => text.includes(word)))) return false;
+  }
+  if (match.where !== undefined) {
+    if (!isRecord(match.where)) return false;
+    for (const [path, expected] of Object.entries(match.where)) {
+      const actual = readPayloadPath(signal.payload, path);
+      if (!actual.found || !sameCanonical(actual.value, expected)) return false;
+    }
+  }
+  return true;
+}
+
+/** Persisted `delta(Env)` world model entry; `stateHash` covers the canonical value and status. */
+export interface WorldStateRecord {
+  key: string;
+  value: unknown;
+  stateHash: string;
+  status: "ok" | "degraded" | "unknown";
+  /** Consecutive observations with an identical hash ("unchanged since `changedAt`"). */
+  unchangedCount: number;
+  changedAt: number;
+  lastSignalSeq: number | null;
+  audience: SignalAudience;
+  summary: string | null;
+  updatedAt: number;
+}
+
+/** Host Signal Bus (`host.signals`). Plugins are owner-installed code: reads are the full durable log. */
+export interface OodaSignals {
+  /** Durably commit a signal; idempotent on `(source, dedupeKey)`. */
+  emit(input: SignalInput): Promise<{ record: SignalRecord; deduplicated: boolean }>;
+  /** Signals after a cursor: a number is an exclusive `seq`; a string is a consumer name whose acked cursor is used. */
+  since(cursor: string | number, opts?: { limit?: number; kinds?: string[] }): Promise<{ signals: SignalRecord[]; nextSeq: number }>;
+  /** Advance a named consumer's cursor; never moves backward. */
+  ack(consumer: string, seq: number): Promise<void>;
+  /** Fires after each signal commits (never for a deduplicated re-emit). Returns an unsubscribe function. */
+  onCommitted(listener: (signal: SignalRecord) => void | Promise<void>): () => void;
+  state(key: string): Promise<WorldStateRecord | null>;
+  listState(prefix?: string): Promise<WorldStateRecord[]>;
+}
+
+export interface OodaSensorProbeResult {
+  value: unknown;
+  status?: WorldStateRecord["status"];
+  summary?: string;
+  /** Extra payload on the `world.changed` signal emitted when the hash flips. */
+  payload?: Record<string, unknown>;
+}
+
+export interface OodaSensor {
+  id: string;
+  /** World-state key the probe writes. */
+  key: string;
+  /** `always` probes continuously; `on_watch` only while an active watch references `key`. */
+  demand: "always" | "on_watch";
+  /** Base interval; unchanged probes back off x2 up to `maxBackoffSec` (0 = uncapped; absent = host default). */
+  intervalSec?: number;
+  maxBackoffSec?: number;
+  /** 0 = unlimited; absent = host default. */
+  timeoutMs?: number;
+  /** Default `owner`. */
+  audience?: SignalAudience;
+  /** Resolve `null` to skip a tick without touching world state. Must honor `ctx.signal`. */
+  probe(ctx: { signal: AbortSignal; prev: WorldStateRecord | null }): Promise<OodaSensorProbeResult | null>;
+}
+
+// ---------------------------------------------------------------------------
+// Attention Gate capability (Tier 2 triage for signals no Typed Watch claimed)
+// ---------------------------------------------------------------------------
+export const ATTENTION_GATE_CAPABILITY = "ooda.attentionGate.v1" as const;
+
+/** Open in SDK 1.x; tolerate unknown values. */
+export type AttentionGateAction = "ignore" | "note" | "wake" | "open" | "escalate";
+
+export interface AttentionGateRequest {
+  /** ACL-filtered by the host; carries text only when `signals.storeText` stored it. */
+  signal: SignalRecord;
+  /** Only objectives the signal's own principal (or audience) may touch. */
+  candidates: Array<{
+    objectiveId: string;
+    title: string;
+    objective: string;
+    status: "open" | "blocked";
+    blockerSummary: string | null;
+    waitingOn: string | null;
+  }>;
+  /** Whether `open` is permitted (`gate.allowOpen`). */
+  allowOpen: boolean;
+}
+
+export interface AttentionGateDecision {
+  action: AttentionGateAction;
+  /** Required for `wake`: one of the request's candidates. */
+  objectiveId?: string;
+  /** In [0, 1]; acting decisions below `gate.minConfidence` become `note`. */
+  confidence?: number;
+  reason?: string;
+  /** Proposed title / goal for `open`. */
+  title?: string;
+  objective?: string;
+}
+
+/** Resolve `null` to abstain (the host fails open to `note`). Must honor `ctx.signal`. */
+export type AttentionGateCapability = (request: AttentionGateRequest, ctx: { signal: AbortSignal }) => Promise<AttentionGateDecision | null>;
 
 export interface OodaLogger {
   debug(msg: string, meta?: Record<string, unknown>): void;
@@ -1070,6 +1327,9 @@ export interface OodaHostContext {
   /** Register a pre-execution guard. Older hosts may not support this hook. */
   registerToolGuard?(guard: ToolGuard): () => void;
 
+  /** Signal Bus and world state (SDK 1.8, hosts >= v0.0.24). Absent when the host disables signals. */
+  readonly signals?: OodaSignals;
+
 }
 
 export type OodaHost = OodaHostContext;
@@ -1094,6 +1354,8 @@ export interface OodaPluginApi {
   registerWakeContributor(contributor: WakeContributor): void;
   registerObservationSink(sink: ObservationSink): void;
   registerService(service: OodaService): void;
+  /** Register a `delta(Env)` sensor (SDK 1.8, hosts >= v0.0.24). */
+  registerSensor?(sensor: OodaSensor): void;
 }
 
 export interface OodaPluginDefinition {

@@ -233,6 +233,11 @@ export function defaultConfig(): OodaConfig {
         outreachPolicy: "agentic", outreachCooldownSec: 0, autoParkAfterDays: 5, parkGraceHours: 24,
       },
     },
+    signals: { enabled: true, storeText: false, retentionDays: 30, maxPayloadBytes: 65_536 },
+    watches: { enabled: true, maxPerObjective: 0, defaultTtlSec: 0 },
+    sensors: { enabled: true, defaultIntervalSec: 60, defaultMaxBackoffSec: 3600, defaultTimeoutMs: 10_000, builtin: [] },
+    gate: { enabled: true, allowOpen: false, minConfidence: 0.7, timeoutMs: 10_000, maxCandidates: 12, cooldownSec: 60 },
+    situation: { enabled: true, maxItems: 0, maxChars: 4000, surpriseWindowSec: 86_400 },
   };
 }
 
@@ -366,6 +371,19 @@ const nonempty = Type.String({ minLength: 1 });
 const nonnegativeInt = Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER });
 const seconds = Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
 const literals = (values: readonly string[]) => Type.Union(values.map((value) => Type.Literal(value)));
+const positiveSeconds = Type.Number({ exclusiveMinimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 });
+/** Shared by `sensors.builtin` and watch-attached sensors (`src/signals/sensors.ts`). */
+export const sensorSpecFields = {
+  type: literals(["http", "tcp", "command", "script"]), key: Type.Optional(nonempty), url: Type.Optional(nonempty),
+  okStatus: Type.Optional(Type.Array(Type.Integer({ minimum: 100, maximum: 599 }))), host: Type.Optional(nonempty),
+  port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535 })), command: Type.Optional(nonempty), script: Type.Optional(nonempty),
+  cwd: Type.Optional(nonempty), intervalSec: Type.Optional(positiveSeconds), maxBackoffSec: Type.Optional(seconds),
+  timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
+};
+const optionalText = Type.Optional(nonempty);
+export const signalAudienceSchema = Type.Object({ scope: literals(["owner", "principal", "conversation", "channel", "public"]),
+  principalId: optionalText, conversationId: optionalText, medium: optionalText, accountId: optionalText,
+  channelId: optionalText, threadId: optionalText }, { additionalProperties: false });
 const codemodeSchema = Type.Object({
   mode: Type.Union([Type.Literal("off"), Type.Literal("on"), Type.Literal("only")]),
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
@@ -522,6 +540,16 @@ const reloadableSchemas = {
       parkGraceHours: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 3_600_000 }),
     }),
   }),
+  signals: Type.Object({ enabled: Type.Boolean(), storeText: Type.Boolean(),
+    retentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }), maxPayloadBytes: nonnegativeInt }),
+  watches: Type.Object({ enabled: Type.Boolean(), maxPerObjective: nonnegativeInt, defaultTtlSec: seconds }),
+  sensors: Type.Object({ enabled: Type.Boolean(), defaultIntervalSec: positiveSeconds, defaultMaxBackoffSec: seconds,
+    defaultTimeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
+    builtin: Type.Array(Type.Object({ id: nonempty, demand: Type.Optional(literals(["always", "on_watch"])),
+      audience: Type.Optional(signalAudienceSchema), ...sensorSpecFields }, { additionalProperties: false })) }),
+  gate: Type.Object({ enabled: Type.Boolean(), allowOpen: Type.Boolean(), minConfidence: Type.Number({ minimum: 0, maximum: 1 }),
+    timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }), maxCandidates: nonnegativeInt, cooldownSec: seconds }),
+  situation: Type.Object({ enabled: Type.Boolean(), maxItems: nonnegativeInt, maxChars: nonnegativeInt, surpriseWindowSec: seconds }),
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);

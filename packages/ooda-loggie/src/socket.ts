@@ -18,6 +18,7 @@ export interface LoggieEvent {
   aggregateId?: string;
   occurredAt?: string;
   workspaceId?: string;
+  tenantId?: string;
   profileId?: string;
   meetingId?: string;
   meetingScheduleId?: string;
@@ -35,6 +36,7 @@ function parseEvent(message: Record<string, unknown>): LoggieEvent | undefined {
     aggregateId: string(value.aggregateId) ?? string(payload.aggregateId),
     occurredAt: string(value.occurredAt) ?? string(value.createdAt) ?? string(payload.occurredAt),
     workspaceId: string(value.workspaceId) ?? string(payload.workspaceId),
+    tenantId: string(value.tenantId) ?? string(payload.tenantId),
     profileId: string(value.profileId) ?? string(value.agentProfileId) ?? string(payload.profileId) ?? string(payload.agentProfileId),
     meetingId: string(value.meetingId) ?? string(payload.meetingId),
     meetingScheduleId: string(value.meetingScheduleId) ?? string(payload.meetingScheduleId),

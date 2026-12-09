@@ -1,4 +1,4 @@
-import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
@@ -224,6 +224,62 @@ export interface ObjectivesConfig {
   };
 }
 
+/** Observe / delta(Env) (v0.0.24). Every limit uses 0 = unlimited/off. */
+export interface SignalsConfig {
+  enabled: boolean;
+  /** Store human message text on `message.received` signals; otherwise they are pointer-only. */
+  storeText: boolean;
+  retentionDays: number; // 0 = keep forever
+  maxPayloadBytes: number; // 0 = unlimited
+}
+
+export type BuiltinSensorType = "http" | "tcp" | "command" | "script";
+/** A sensor probe spec: owner-configured (`sensors.builtin`) or attached to a watch. */
+export interface SensorSpec {
+  type: BuiltinSensorType;
+  /** World-state key; defaults to a stable key derived from the target. */
+  key?: string;
+  url?: string;
+  /** HTTP statuses that count as `ok` (default 2xx/3xx). */
+  okStatus?: number[];
+  host?: string;
+  port?: number;
+  command?: string;
+  script?: string;
+  cwd?: string;
+  intervalSec?: number;
+  maxBackoffSec?: number; // 0 = uncapped
+  timeoutMs?: number; // 0 = unlimited
+}
+
+export interface BuiltinSensorConfig extends SensorSpec {
+  id: string;
+  demand?: "always" | "on_watch";
+  audience?: SignalAudience;
+}
+
+export interface ObserveConfig {
+  signals: SignalsConfig;
+  watches: { enabled: boolean; maxPerObjective: number; defaultTtlSec: number }; // 0 = unlimited / no expiry
+  sensors: {
+    enabled: boolean;
+    defaultIntervalSec: number;
+    defaultMaxBackoffSec: number; // 0 = uncapped
+    defaultTimeoutMs: number; // 0 = unlimited
+    builtin: BuiltinSensorConfig[];
+  };
+  gate: {
+    enabled: boolean;
+    /** Default false: an `open` decision is clamped to `note`. */
+    allowOpen: boolean;
+    minConfidence: number;
+    timeoutMs: number; // 0 = unlimited
+    maxCandidates: number; // 0 = unlimited
+    cooldownSec: number; // 0 = off
+  };
+  situation: { enabled: boolean; maxItems: number; maxChars: number; surpriseWindowSec: number }; // 0 = unlimited
+}
+
 export interface CustomModelConfig {
   id: string;
   name?: string;
@@ -431,6 +487,11 @@ export interface OodaConfig {
     keepReleases: number; // 0 = keep all
   };
   objectives: ObjectivesConfig;
+  signals: ObserveConfig["signals"];
+  watches: ObserveConfig["watches"];
+  sensors: ObserveConfig["sensors"];
+  gate: ObserveConfig["gate"];
+  situation: ObserveConfig["situation"];
 }
 
 export const cronScheduleKinds = ["cron", "every", "at"] as const;

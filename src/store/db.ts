@@ -5,7 +5,8 @@ import { DatabaseSync } from "node:sqlite";
 import { isSilentReply, type SessionRecord } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
-  MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, TranscriptCommitEvent, TurnLane, WakeContext,
+  MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, SignalDisposition, SignalInput, TranscriptCommitEvent, TurnLane,
+  WakeContext, WorldStateRecord,
 } from "@unblocklabs/ooda-sdk";
 import { isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
@@ -20,16 +21,19 @@ import type {
 import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
+import * as signals from "./signals.ts";
 import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, mapConversation, mapEvent, mapSession, openReadOnly, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
-  objectivesAdditiveSchema, outboundIntentIndexes, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
+  objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, resilienceAdditiveColumns, resilienceAdditiveSchema, schema,
+  sessionColumns,
 } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
 export { ObjectiveConflictError, type ChildRunObjectiveInput } from "./objectives.ts";
 export type * from "./resilience.ts";
+export { SignalInputError, type SensorStateRecord, type WatchRecord, type WorldStateInput } from "./signals.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
 
 /** SQL predicate (on `sessions`): a root a human converses in, not a background (cron/heartbeat/Steward/system) root. */
@@ -122,7 +126,8 @@ function canonicalSchema() {
       return { tables: groupTables, columns: new Map(Object.entries(columns).map(([table, cols]) => [table, cols.map(([column]) => column)])) };
     };
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
-    const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns)];
+    const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
+      group(observeAdditiveSchema, {})];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -235,6 +240,8 @@ export class StateDb {
   private readonly bus?: HarnessEventBus;
   private readonly file: fs.Stats;
   private readonly knownPiMeta = new Set<string>();
+  /** Highest signal seq already published as `signal.committed` (null until the schema is migrated). */
+  private publishedSignalSeq: number | null = null;
 
   constructor(dbPath: string, bus?: HarnessEventBus, { deferMigrate = false, allowUnresolvedRestore = false } = {}) {
     this.bus = bus;
@@ -317,6 +324,11 @@ export class StateDb {
   }
 
   migrate(): void {
+    this.migrateSchema();
+    this.publishedSignalSeq = signals.latestSignalSeq(this.db);
+  }
+
+  private migrateSchema(): void {
     const needsMigration = () => {
       const version = this.getSchemaVersion();
       assertSupportedSchema(version, this.dbPath);
@@ -382,6 +394,8 @@ export class StateDb {
     // Resilience (v0.0.22): installed in the same transaction so the group is never partial.
     this.db.exec(resilienceAdditiveSchema);
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
+    // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
+    this.db.exec(observeAdditiveSchema);
   }
 
   private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
@@ -429,7 +443,17 @@ export class StateDb {
     }
     for (const fn of afterCommit) fn();
     for (const event of committed) this.bus?.emit("transcript.committed", event);
+    this.publishSignals();
     return result;
+  }
+
+  /** Publish every signal committed since the last publication (emitted directly or by an objective trigger). */
+  private publishSignals(): void {
+    if (this.publishedSignalSeq === null || !this.bus) return;
+    if (signals.latestSignalSeq(this.db) <= this.publishedSignalSeq) return;
+    const fresh = signals.listSignalsSince(this.db, this.publishedSignalSeq);
+    this.publishedSignalSeq = fresh.at(-1)?.seq ?? this.publishedSignalSeq;
+    for (const signal of fresh) this.bus.emit("signal.committed", signal);
   }
 
   getSessionByKey(sessionKey: string) { return getSessionByKey(this.db, sessionKey); }
@@ -1479,5 +1503,80 @@ export class StateDb {
   }
   updateBuiltinScheduleInterval(id: string, intervalMs: number, now = Date.now()) {
     return this.write(() => resilience.updateBuiltinScheduleInterval(this.db, id, intervalMs, now));
+  }
+
+  // --- Observe (see ./signals.ts) ---
+  emitSignal(input: SignalInput, maxPayloadBytes: number, now = Date.now()) {
+    return this.write(() => signals.emitSignal(this.db, input, now, maxPayloadBytes));
+  }
+  listSignalsSince(after: number, opts?: Parameters<typeof signals.listSignalsSince>[2]) { return signals.listSignalsSince(this.db, after, opts); }
+  getSignal(seq: number) { return signals.getSignal(this.db, seq); }
+  latestSignalSeq() { return signals.latestSignalSeq(this.db); }
+  listSurpriseSignals(since: number) { return signals.listSurpriseSignals(this.db, since); }
+  updateSignalDisposition(seq: number, disposition: SignalDisposition, meta?: Record<string, unknown>) {
+    return this.write(() => signals.updateSignalDisposition(this.db, seq, disposition, meta));
+  }
+  pruneExpiredSignals(retentionDays: number, now = Date.now()) { return this.write(() => signals.pruneExpiredSignals(this.db, now, retentionDays)); }
+  getSignalCursor(consumer: string) { return signals.getSignalCursor(this.db, consumer); }
+  ackSignalCursor(consumer: string, seq: number, now = Date.now()) { this.write(() => signals.ackSignalCursor(this.db, consumer, seq, now)); }
+  listSignalCursors() { return signals.listSignalCursors(this.db); }
+  countSignalsByDisposition() { return signals.countSignalsByDisposition(this.db); }
+
+  createWatch(input: signals.CreateWatchInput, limits: Parameters<typeof signals.createWatch>[3], now = Date.now()) {
+    return this.write(() => {
+      const objective = objectives.getObjective(this.db, input.objectiveId);
+      if (!objective || objective.parkedAt !== null || (objective.status !== "open" && objective.status !== "blocked")) {
+        throw new signals.SignalInputError(`Objective ${input.objectiveId} is not active`);
+      }
+      return signals.createWatch(this.db, input, now, limits);
+    });
+  }
+  listActiveWatchesForSignal(kind: string, key: string | null, now = Date.now()) {
+    return signals.listActiveWatchesForSignal(this.db, kind, key, now);
+  }
+  listWatches(filter?: Parameters<typeof signals.listWatches>[1]) { return signals.listWatches(this.db, filter); }
+  getWatch(watchId: string) { return signals.getWatch(this.db, watchId); }
+  cancelWatches(objectiveId: string, watchId?: string) { return this.write(() => signals.cancelWatches(this.db, objectiveId, watchId)); }
+  expireWatches(now = Date.now()) { return this.write(() => signals.expireWatches(this.db, now)); }
+  /**
+   * Tier-1 fire, atomically: the one-shot watch transition, a harness note that makes the objective due now, and
+   * the signal's `watched` disposition. Returns false when another caller already fired the watch.
+   */
+  fireWatch(input: { watchId: string; objectiveId: string; seq: number | null; note: string; noteDetail: Record<string, unknown>; now: number }) {
+    return this.write(() => {
+      if (!signals.markWatchFired(this.db, input.watchId, input.seq, input.now)) return false;
+      objectives.updateObjective(this.db, {
+        objectiveId: input.objectiveId, now: input.now, author: objectives.HARNESS_AUTHOR, note: input.note, noteKind: "watch_fired",
+        noteDetail: input.noteDetail, nextCheckAt: input.now, minRecheckSec: 0,
+      });
+      if (input.seq !== null) signals.updateSignalDisposition(this.db, input.seq, "watched", { tier: 1, watchId: input.watchId });
+      return true;
+    });
+  }
+
+  /** Hash-diff world-state write; on a change, `signal` builds the `world.changed` signal committed with it. */
+  recordWorldState(input: signals.WorldStateInput, signal: ((record: WorldStateRecord, previous: WorldStateRecord | null) => SignalInput) | null,
+    maxPayloadBytes: number, now = Date.now()) {
+    return this.write(() => {
+      const result = signals.upsertWorldState(this.db, input, now);
+      if (!result.changed || !signal) return { ...result, signal: null };
+      const { record } = signals.emitSignal(this.db, signal(result.record, result.previous), now, maxPayloadBytes);
+      signals.linkWorldStateSignal(this.db, input.key, record.seq);
+      return { ...result, record: { ...result.record, lastSignalSeq: record.seq }, signal: record };
+    });
+  }
+  getWorldState(key: string) { return signals.getWorldState(this.db, key); }
+  listWorldState(opts?: Parameters<typeof signals.listWorldState>[1]) { return signals.listWorldState(this.db, opts); }
+  deleteWorldState(key: string) { return this.write(() => signals.deleteWorldState(this.db, key)); }
+
+  upsertSensorState(input: signals.SensorStateInput, now = Date.now()) { return this.write(() => signals.upsertSensorState(this.db, input, now)); }
+  listSensors(opts?: { activeOnly?: boolean }) { return signals.listSensors(this.db, opts); }
+  listDueSensors(now = Date.now()) { return signals.listDueSensors(this.db, now); }
+  touchSensors(keys: readonly string[], sensorIds: readonly string[], now = Date.now()) {
+    this.write(() => signals.touchSensors(this.db, keys, sensorIds, now));
+  }
+  deleteStaleSensors(registered: readonly string[]) { return this.write(() => signals.deleteStaleSensors(this.db, registered)); }
+  recordSensorProbe(sensorId: string, outcome: Parameters<typeof signals.recordSensorProbe>[2], now = Date.now()) {
+    return this.write(() => signals.recordSensorProbe(this.db, sensorId, outcome, now));
   }
 }

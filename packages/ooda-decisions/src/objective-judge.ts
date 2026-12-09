@@ -1,4 +1,5 @@
-import { choice, createDecisionClient, textField, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { choice, textField, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { scopedDecisionClient } from "./client.js";
 import {
   redactSecretText, withTimeoutSignal,
   type ObjectiveBlockerKind, type ObjectiveJudgeInput, type ObjectiveJudgeOutcome,
@@ -60,8 +61,8 @@ const blockerExtractionFields = {
 
 type ExtendedJudgeInput = ObjectiveJudgeInput & { progressNote?: string | null };
 
-function redactText(value: string): string {
-  return redactSecretText(value, REDACT_OPTIONS);
+export function redactText(value: string, credential?: string): string {
+  return redactSecretText(value, { ...REDACT_OPTIONS, credential });
 }
 
 function redactOptional(value: string | null | undefined): string | undefined {
@@ -118,6 +119,8 @@ function cleanExtracted(value: string | null | undefined): string | undefined {
   return trimmed ? trimmed : undefined;
 }
 
+const serviceUrls = (text: string) => (text.match(/\bhttps?:\/\/[^\s<>"']+/giu) ?? []).map(url => url.replace(/[.,;)]+$/u, ""));
+
 export function createObjectiveJudge(
   config: DecisionModelConfig,
   options: Partial<ObjectiveJudgeConfig> = {},
@@ -128,7 +131,7 @@ export function createObjectiveJudge(
     try {
       return await withTimeoutSignal(0, ctx.signal, () => undefined, async (signal) => {
         // Scope every fetch in both steps strictly to the caller's single shared abort signal.
-        const client = createDecisionClient(config, { fetch: (url, init) => fetch(url, { ...init, signal }) });
+        const client = scopedDecisionClient(config, signal);
         const evidence = prepareEvidence(input, resolved.maxResultChars);
         const step1 = await client.decide([evidence], outcomeQuestions, { signal });
         if (signal.aborted) return null;
@@ -156,6 +159,12 @@ export function createObjectiveJudge(
           if (blockerSummary) result.blockerSummary = blockerSummary;
           if (waitingOn) result.waitingOn = waitingOn;
           if (unblockHint) result.unblockHint = unblockHint;
+          // A zero-token watch for an external service: only an exact, credential-free URL grounded in the evidence.
+          const [url] = result.blockerKind === "external_state" ? serviceUrls(waitingOn ?? "") : [];
+          if (url && !/[?#@*]/u.test(url) && redactText(url, config.apiKey) === url
+            && Object.values(evidence).some(value => typeof value === "string" && serviceUrls(value).includes(url))) {
+            result.proposedWatches = [{ kind: "world.changed", key: `http:${url}` }];
+          }
         }
         return result;
       });

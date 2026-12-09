@@ -1,4 +1,5 @@
-import { createDecisionClient, noul, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { noul, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { scopedDecisionClient } from "./client.js";
 import { redactSecretText, withTimeoutSignal, type ToolGuard } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
 
@@ -49,7 +50,7 @@ export function createToolGuard(options: ToolGuardConfig, config: DecisionModelC
       return await withTimeoutSignal(options.timeoutMs, ctx.signal, () => undefined, async (signal) => {
         // The decisions client always supplies a transport timeout. This request's
         // fetch is scoped to the guard's configured deadline (including no deadline).
-        const client = createDecisionClient(config, { fetch: (url, init) => fetch(url, { ...init, signal }) });
+        const client = scopedDecisionClient(config, signal);
         const sanitized = JSON.stringify(params, (key, value: unknown) =>
           redactKeys.some(sensitive => key.toLowerCase().replace(/[^a-z0-9]/gu, "").includes(sensitive)) ? "[redacted]"
             : typeof value === "string" ? redactText(value) : value);

@@ -13,7 +13,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { OodaPluginApi, OodaService, OodaTool, ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { OodaPluginApi, OodaService, OodaSignals, OodaTool, SignalInput, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import plugin, { type McpHealth } from "../dist/index.js";
 
 const ctx: ToolCallContext = {
@@ -560,4 +560,42 @@ test("MCP fails a recovered namespace closed when its catalog no longer names an
   assert.ok(warnings.some(warning => warning.includes("unknown tool in deny: gh__delete_repo")));
   await delay(60);
   assert.equal(checked.length, 1, "a policy failure is not retried as an outage");
+});
+
+test("resource-updated and log notifications become owner signals (bounded, redacted, debug/info skip the gate)", { timeout: 10_000 }, async t => {
+  const source = `
+    import { Server } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/index.js"))};
+    import { StdioServerTransport } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/server/stdio.js"))};
+    import { ListToolsRequestSchema, CallToolRequestSchema } from ${JSON.stringify(import.meta.resolve("@modelcontextprotocol/sdk/types.js"))};
+    const server = new Server({ name: "events", version: "1" }, { capabilities: { tools: {}, resources: {}, logging: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [{ name: "notify", inputSchema: { type: "object" } }] }));
+    server.setRequestHandler(CallToolRequestSchema, async () => {
+      await server.notification({ method: "notifications/resources/updated", params: { uri: "docs://service/status" } });
+      for (const level of ["warning", "debug", "info", "error"]) {
+        await server.notification({ method: "notifications/message", params: { level, logger: "worker",
+          data: { message: "state token=private-value " + "x".repeat(1000) } } });
+      }
+      return { content: [{ type: "text", text: "done" }] };
+    });
+    await server.connect(new StdioServerTransport());
+  `;
+  const config = { fixture: { command: process.execPath, args: ["--input-type=module", "-e", source] } };
+  const inputs: SignalInput[] = [];
+  // A failing bus (and an absent one) never interrupts the tool call.
+  const signals = { async emit(input: SignalInput) { inputs.push(input); throw new Error("bus offline"); } } as unknown as OodaSignals;
+  for (const bus of [signals, undefined]) {
+    const { tools, service } = await setupMcp(config, undefined, {}, undefined, { signals: bus });
+    t.after(() => service.stop());
+    await service.start();
+    assert.deepEqual((await tools.get("fixture__notify")!.execute({}, ctx)).content, [{ type: "text", text: "done" }]);
+  }
+  assert.deepEqual(inputs[0], { source: "ooda-mcp", kind: "mcp.resource_updated", key: "fixture:docs://service/status",
+    audience: { scope: "owner" }, pointer: { ref: "docs://service/status" }, payload: { namespace: "fixture", uri: "docs://service/status" } });
+  assert.deepEqual(inputs.slice(1).map(s => [s.kind, s.payload?.level, s.gate]),
+    [["mcp.log", "warning", "auto"], ["mcp.log", "debug", "skip"], ["mcp.log", "info", "skip"], ["mcp.log", "error", "auto"]]);
+  for (const s of inputs.slice(1)) {
+    const message = s.payload?.message;
+    assert.ok(typeof message === "string" && message.startsWith("state"));
+    assert.doesNotMatch(JSON.stringify(s), /private-value/);
+  }
 });

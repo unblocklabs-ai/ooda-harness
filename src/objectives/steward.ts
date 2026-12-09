@@ -79,6 +79,8 @@ export interface ObjectiveStewardOptions {
   deliverToTarget: (request: ObjectiveDeliveryRequest) => Promise<ObjectiveDeliveryStatus | ObjectiveDeliveryReceipt>;
   /** Called after an ephemeral Steward session is archived (e.g. to drop wake dedupe state). */
   onSessionArchived?: (sessionId: string, sessionKey: string) => void;
+  /** Arm the judge's optional `proposedWatches` on an objective its verdict left active (v0.0.24). */
+  armProposedWatches?: (objective: ObjectiveRecord, proposals: unknown) => void;
   logger?: Pick<OodaLogger, "info" | "warn" | "error">;
   /** Defaults to the SDK's redactSecretText. */
   redact?: (text: string) => string;
@@ -183,6 +185,7 @@ export class ObjectiveSteward {
   private readonly scopes = new Map<string, TurnScope>();
   private stopTimer?: () => void;
   private sweeping?: Promise<ObjectiveSweepResult>;
+  private pokeAgain = false;
   private stopped = false;
 
   constructor(options: ObjectiveStewardOptions) { this.options = options; }
@@ -330,11 +333,15 @@ export class ObjectiveSteward {
     const verdict = sanitizeVerdict(raw);
     // Graceful degradation: an abstaining, failing, or timed-out judge never strands a declared achievement.
     if (!verdict) return this.applyDeclaredAchievement(input);
-    return db.applyJudgeVerdictCas({
+    const judged = db.applyJudgeVerdictCas({
       objectiveId: input.objectiveId, expectedVersion: input.expectedVersion, runId: input.runId, verdict,
       declaredOutcome: input.declaredOutcome, minConfidence: judgeConfig.minConfidence, now: Date.now(),
       initialCheckDelaySec: steward.initialCheckDelaySec, maxAutoAttempts: steward.maxAutoAttempts,
     });
+    if (judged && raw?.proposedWatches && (judged.status === "open" || judged.status === "blocked") && judged.parkedAt === null) {
+      this.options.armProposedWatches?.(judged, raw.proposedWatches);
+    }
+    return judged;
   }
 
   /** Applies a cleanly completed child's own `achieved` declaration when no judge verdict is available. */
@@ -354,10 +361,23 @@ export class ObjectiveSteward {
 
   // --- Sweep ---
 
+  /**
+   * Run a sweep now for objectives a watch or the gate just made due. A sweep already in flight may have claimed
+   * before they became due, so one more sweep follows it.
+   */
+  poke(): void {
+    if (this.stopped) return;
+    if (this.sweeping) { this.pokeAgain = true; return; }
+    void this.sweep().catch((err: unknown) => this.log.error("[objective steward] sweep failed", { error: errorMessage(err) }));
+  }
+
   /** Single-flight: a concurrent caller joins the sweep already running. */
   sweep(): Promise<ObjectiveSweepResult> {
     if (this.sweeping) return this.sweeping;
-    const run = this.runSweep().finally(() => { this.sweeping = undefined; });
+    const run = this.runSweep().finally(() => {
+      this.sweeping = undefined;
+      if (this.pokeAgain) { this.pokeAgain = false; this.poke(); }
+    });
     this.sweeping = run;
     return run;
   }

@@ -1,10 +1,12 @@
 import { EventEmitter } from "node:events";
-import type { ChildLifecycleEvent, EphemeralSessionEndedEvent, TranscriptCommitEvent } from "@unblocklabs/ooda-sdk";
+import type { ChildLifecycleEvent, EphemeralSessionEndedEvent, SignalRecord, TranscriptCommitEvent } from "@unblocklabs/ooda-sdk";
 
 export interface HarnessEventMap {
   "transcript.committed": TranscriptCommitEvent;
   "child.lifecycle": ChildLifecycleEvent;
   "session.ephemeralEnded": EphemeralSessionEndedEvent;
+  /** Published strictly after the signal's transaction commits. */
+  "signal.committed": SignalRecord;
 }
 
 export class HarnessEventBus {
