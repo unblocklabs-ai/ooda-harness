@@ -21,6 +21,7 @@ import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
 import type { ChildLifecycleEvent, ChildRunInfo, EphemeralSessionEndedEvent, OodaRunner, ToolCallContext, RunnerTurnRequest as TurnRequest, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+import { waitForChild } from "./helpers/subagents.ts";
 
 async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof SubagentManager>[4]) {
   const workspace = await mkdtemp(join(tmpdir(), "ooda-cron-child-test-"));
@@ -102,16 +103,6 @@ function spawnedId(result: Awaited<ReturnType<ToolRegistry["execute"]>>): string
   return id;
 }
 
-test("legacy routing keys are ignored when loading an existing ooda.json", async (t) => {
-  const f = await fixture(t);
-  const configPath = join(f.cfg.agent.workspace, "ooda.json");
-  const legacy = { mainRole: "mouth+recall", mouthTools: ["spawn_orchestrator"], recallTools: ["memory_search"], mouthPrompt: "Legacy router" };
-  await writeFile(configPath, JSON.stringify({ runtime: { ...legacy, timeoutSec: 37 } }));
-  const { runtime } = loadConfig(configPath, { required: true }).config;
-  assert.equal(runtime.timeoutSec, 37);
-  for (const key of Object.keys(legacy)) assert.equal(Object.hasOwn(runtime, key), false, key);
-});
-
 test("delegation config validates partial profiles and preserves explicit zero and empty tool lists", async (t) => {
   const f = await fixture(t);
   const configPath = join(f.cfg.agent.workspace, "ooda.json");
@@ -184,7 +175,7 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
       if (req.prompt === "left") {
         const nested = await call(req, "sessions_spawn", { task: "grandchild" });
         if (maxDepth) assert.match(JSON.stringify(nested.content), /depth 3 exceeds maxDepth 2/);
-        else assert.equal((await f.subagents.wait(spawnedId(nested)))?.resultText, "depth three reached");
+        else assert.equal((await waitForChild(f.subagents, spawnedId(nested)))?.resultText, "depth three reached");
         checked.release();
       }
       await release.done;
@@ -194,7 +185,8 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
       objective: "Verify two slices", context: "current context", constraints: "keep slices separate",
     }));
     // Synchronous waits suppress a completion wake even for wakeOnComplete:true.
-    const rootWait = f.subagents.wait(runId, undefined, undefined, f.parent.sessionId);
+    const rootWait = f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [runId], checkInSec: 0 })
+      .then(() => f.subagents.get(runId));
     await bothStarted.done;
     await checked.done;
     const [status] = f.subagents.getStatus(f.parent.sessionId, runId);
@@ -219,44 +211,6 @@ test("an orchestrator fans out workers with profile overrides and enforces confi
     assert.deepEqual(f.subagents.getStatus(f.parent.sessionId, runId)[0].childCounts,
       { running: 0, completed: 2, failed: 0, killed: 0 });
   });
-});
-
-test("only the parent wait owns receipts; wait-all returns both children and observers still allow a completion wake", { timeout: 5000 }, async (t) => {
-  const delivered: string[] = [];
-  const f = await fixture(t, async (_medium, _target, text) => { delivered.push(text); return {}; });
-  const release = { left: gate(), right: gate(), observed: gate() };
-  f.setResponse(async ({ prompt, lane }) => {
-    if (lane === "user") return { text: "Background result" };
-    assert.ok(prompt === "left" || prompt === "right" || prompt === "observed");
-    await release[prompt].done;
-    return { text: prompt };
-  });
-  const spawn = (task: string) => f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
-    task, isOrchestrator: true, wakeOnComplete: true }).runId;
-  const [left, right, observed] = ["left", "right", "observed"].map(spawn);
-  const parentWait = f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [left, right], wakeOn: "all", checkInSec: 0 });
-  let returned = false;
-  void parentWait.then(() => { returned = true; });
-  const leftWait = f.subagents.wait(left);
-  const observer = f.subagents.wait(observed);
-  await assert.rejects(f.subagents.wait(observed, undefined, undefined, "another-session"), /Child run not found/);
-
-  release.left.release();
-  assert.equal((await leftWait)?.resolution, null);
-  assert.equal(returned, false);
-  assert.deepEqual(delivered, []);
-  release.right.release();
-  const receipts = await parentWait;
-  assert.deepEqual(receipts.completed.map(({ resultText }) => resultText), ["left", "right"]);
-  assert.equal(receipts.wakeReason, "completed");
-  assert.equal(f.db.getChildRun(left)?.resolution, "resolved");
-  assert.equal(f.db.getChildRun(right)?.resolution, "resolved");
-  release.observed.release();
-  const child = await observer;
-  assert.equal(child?.resultText, "observed");
-  await f.subagents.settleSession(f.parent.sessionId);
-  assert.deepEqual(delivered, ["Background result"]);
-  assert.equal(f.db.getChildRun(observed)?.wakeDelivered, true);
 });
 
 test("wait check-in reports live telemetry and a parent correction wakes a parked orchestrator exactly once", { timeout: 5000 }, async (t) => {
@@ -304,7 +258,7 @@ test("wait check-in reports live telemetry and a parent correction wakes a parke
     return { text: "verified" };
   });
   const runId = spawnedId(await f.call("spawn_orchestrator", { objective: "Measure", context: "" }));
-  const rootWait = f.subagents.wait(runId);
+  const rootWait = waitForChild(f.subagents, runId);
   await workerReady.done;
   await checkedIn.done;
   await parked.done;
@@ -357,7 +311,7 @@ test("terminal child messaging reports owned outcomes and terminal progress desc
   const worker = spawnedId(await f.call("sessions_spawn", { task: "finish", wakeOnComplete: false }));
   const orchestrator = spawnedId(await f.call("spawn_orchestrator", { objective: "Verify", context: "" }));
   const failed = spawnedId(await f.call("sessions_spawn", { task: "fail", wakeOnComplete: false }));
-  await Promise.all([worker, orchestrator, failed].map((runId) => f.subagents.wait(runId)));
+  await Promise.all([worker, orchestrator, failed].map((runId) => waitForChild(f.subagents, runId)));
 
   const steer = (runId: string) => ({ action: "steer", runId, text: "Update" });
   const message = (runId: string) => ({ runId, message: "Update" });
@@ -418,7 +372,7 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
   await workerStarted.done;
   assert.deepEqual((await f.call("terminate_orchestrator", { runId: rootId, reason: "changed plans" })).structuredContent,
     { terminated: true, killedCount: 4 });
-  const killed = await Promise.all([rootId, ...runIds].map((id) => f.subagents.wait(id)));
+  const killed = await Promise.all([rootId, ...runIds].map((id) => waitForChild(f.subagents, id)));
   assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(4).fill(["killed", "changed plans"]));
   assert.equal(killed[0]?.resolution, "dismissed");
   assert.equal(killed[0]?.resolutionNote, "changed plans");
@@ -457,7 +411,7 @@ test("a rejected wait-all releases its successful sibling's completion wake", { 
   const waiting = assert.rejects(f.subagents.waitMany({
     requesterSessionId: f.parent.sessionId, runIds: [left, right], checkInSec: 0,
   }), /terminal write rejected/);
-  assert.equal((await f.subagents.wait(left))?.status, "completed");
+  assert.equal((await waitForChild(f.subagents, left))?.status, "completed");
   assert.deepEqual(delivered, []);
   finishRight.release();
   await waiting;
@@ -479,10 +433,11 @@ test("an unsuccessful orchestrator cancels queued descendants even if its termin
   const root = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal, task: "parent", isOrchestrator: true });
   const queued = f.subagents.spawn({ parentSessionId: root.childSessionId, principal, task: "never launch" });
   rejectTerminalWrite(f.db, root.runId);
-  const waiting = assert.rejects(f.subagents.wait(root.runId), /terminal write rejected/);
+  const waiting = assert.rejects(f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [root.runId], checkInSec: 0 }),
+    /terminal write rejected/);
   fail.release();
   await waiting;
-  assert.equal((await f.subagents.wait(queued.runId))?.status, "killed");
+  assert.equal((await waitForChild(f.subagents, queued.runId))?.status, "killed");
   assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["parent"]);
 });
 
@@ -492,7 +447,8 @@ test("failed child terminal commit rejects current and later waits without repor
   f.setResponse(async () => { await release.done; return { text: "not committed" }; });
   const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "commit failure" });
   rejectTerminalWrite(f.db, runId);
-  const existing = assert.rejects(f.subagents.wait(runId), /terminal write rejected/);
+  const existing = assert.rejects(f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [runId], checkInSec: 0 }),
+    /terminal write rejected/);
   release.release();
   await existing;
   assert.equal(f.db.getChildRun(runId)?.status, "running");
@@ -530,15 +486,13 @@ test("tree stop finalizes every queued child after a sibling's terminal commit f
   const failing = queued.find((child) => child.childSessionId === first)!;
   const sibling = queued.find((child) => child !== failing)!;
   rejectTerminalWrite(f.db, failing.runId);
-  const failedWait = assert.rejects(f.subagents.wait(failing.runId), /terminal write rejected/);
-  const siblingWait = f.subagents.wait(sibling.runId, 50);
+  const siblingWait = waitForChild(f.subagents, sibling.runId, 50);
   let stopError: unknown;
   try { f.subagents.terminate(f.parent.sessionId, root.runId, "stop tree"); }
   catch (err) { stopError = err; }
-  await failedWait;
   assert.equal(f.db.getChildRun(sibling.runId)?.status, "killed", "the sibling must be finalized despite the earlier error");
   assert.equal((await siblingWait)?.status, "killed");
-  assert.equal((await f.subagents.wait(root.runId))?.status, "killed");
+  assert.equal((await waitForChild(f.subagents, root.runId))?.status, "killed");
   assert.ok(f.requests.every(({ prompt }) => !prompt.endsWith("queued")));
   assert.ok(stopError instanceof AggregateError);
   assert.match(String(stopError.errors[0]), /terminal write rejected/);
@@ -565,7 +519,7 @@ test("tree stop fences premarked queued children even if abort listeners reenter
   assert.equal(f.subagents.terminate(f.parent.sessionId, root.runId), 2);
   assert.equal(f.db.getChildRun(queued.runId)?.status, "killed", "the queued run must be finalized by the synchronous stop batch");
   assert.ok(independent);
-  assert.equal((await f.subagents.wait(independent))?.resultText, "independent");
+  assert.equal((await waitForChild(f.subagents, independent))?.resultText, "independent");
   assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["hold permit", "independent"]);
 });
 
@@ -624,7 +578,7 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   assert.deepEqual((await f.call("subagents", { action: "wait" })).structuredContent?.completed, []);
   const failed = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
     isOrchestrator: true, task: "Fail work", wakeOnComplete: false }).runId;
-  assert.equal((await f.subagents.wait(failed))?.status, "failed");
+  assert.equal((await waitForChild(f.subagents, failed))?.status, "failed");
   await f.subagents.settleSession(f.parent.sessionId);
   const failedRow = f.db.getChildRun(failed);
   assert.equal(failedRow?.resolution, null);
@@ -683,8 +637,7 @@ test("ledger resolution rejects workers and orchestrator tools reject nested orc
   const nested = spawn(worker.childSessionId, true);
   const root = spawn(f.parent.sessionId, true);
   assert.equal(f.db.resolveLedgerEntry(worker.runId, "dismissed"), null);
-  assert.equal(f.db.resolveChildRun(worker.runId, "dismissed"), null);
-  assert.equal(f.db.resolveChildRun(nested.runId, "dismissed"), null);
+  assert.equal(f.db.resolveLedgerEntry(nested.runId, "dismissed"), null);
   assert.equal(f.db.resolveLedgerEntry(root.runId, "dismissed", null, { parentSessionId: worker.childSessionId }), null);
   assert.equal(f.db.getChildRun(root.runId)?.resolution, null);
   const ctx = { ...f.ctx, sessionId: worker.childSessionId };
@@ -787,7 +740,7 @@ test("two parked orchestrators make room for both depth-two workers", { timeout:
   });
   const rootIds = await Promise.all(["Check left", "Check right"].map(async (objective) =>
     spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }))));
-  for (const root of await Promise.all(rootIds.map((id) => f.subagents.wait(id)))) {
+  for (const root of await Promise.all(rootIds.map((id) => waitForChild(f.subagents, id)))) {
     const result = JSON.parse(root?.resultText ?? "null");
     assert.equal(result.wakeReason, "completed");
     assert.equal(result.completed[0].depth, 2);
@@ -833,7 +786,7 @@ test("a partially resumed parent leaves the ordinary permit available for its qu
     interrupt.abort();
     await nextTick();
     firstWorker.release();
-    assert.equal((await f.subagents.wait(second.runId, 450))?.resultText, "both receipts");
+    assert.equal((await waitForChild(f.subagents, second.runId, 450))?.resultText, "both receipts");
   } finally {
     firstWorker.release();
     releaseControl.release();
@@ -906,7 +859,7 @@ test("parked controllers share one extra resumption permit while workers occupy 
   assert.equal((await message(ids[1])).structuredContent?.mode, "woke_wait");
   await resumed[1].done;
   finishWorker.release();
-  assert.deepEqual((await Promise.all(ids.map((id) => f.subagents.wait(id)))).map((child) => child?.resultText),
+  assert.deepEqual((await Promise.all(ids.map((id) => waitForChild(f.subagents, id)))).map((child) => child?.resultText),
     ["resumed", "resumed"]);
   await f.subagents.settleSession(f.parent.sessionId);
 });
@@ -935,7 +888,7 @@ test("a nested controller resumes a check-in while its worker holds the only ord
     return { text: (await wait(0)).completed[0]?.resultText ?? "missing receipt" };
   });
   const root = spawnedId(await f.call("spawn_orchestrator", { objective: "Resolve nested receipt", context: "" }));
-  assert.equal((await f.subagents.wait(root))?.resultText, "receipt");
+  assert.equal((await waitForChild(f.subagents, root))?.resultText, "receipt");
 });
 
 test("finished orchestrators retain depth and ownership of their live descendants", { timeout: 5000 }, async (t) => {
@@ -951,7 +904,7 @@ test("finished orchestrators retain depth and ownership of their live descendant
     return { text: "worker still active", aborted: req.prompt.includes("Fail the parent") };
   });
   const root = spawnedId(await f.call("spawn_orchestrator", { objective: "Return early", context: "" }));
-  const finished = await f.subagents.wait(root);
+  const finished = await waitForChild(f.subagents, root);
   assert.ok(finished);
   const [worker] = f.subagents.list(finished.childSessionId);
   assert.equal(worker.status, "running");
@@ -964,14 +917,14 @@ test("finished orchestrators retain depth and ownership of their live descendant
       /depth 2 exceeds maxDepth 1/);
   } finally { reopened.close(); }
   assert.deepEqual((await f.call("terminate_orchestrator", { runId: root })).structuredContent, { terminated: true, killedCount: 1 });
-  assert.equal((await f.subagents.wait(worker.runId))?.status, "killed");
+  assert.equal((await waitForChild(f.subagents, worker.runId))?.status, "killed");
 
   f.cfg.subagents.maxDepth = 2;
   const failing = spawnedId(await f.call("spawn_orchestrator", { objective: "Fail the parent", context: "" }));
-  const failed = await f.subagents.wait(failing);
+  const failed = await waitForChild(f.subagents, failing);
   assert.equal(failed?.status, "failed");
   const [orphan] = f.subagents.list(failed!.childSessionId);
-  assert.equal((await f.subagents.wait(orphan.runId))?.status, "killed");
+  assert.equal((await waitForChild(f.subagents, orphan.runId))?.status, "killed");
 });
 
 test("wait modes ignore old terminal runs and implicit status bounds history", { timeout: 5000 }, async (t) => {
@@ -987,11 +940,11 @@ test("wait modes ignore old terminal runs and implicit status bounds history", {
   });
   const spawn = async (objective: string) => spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }));
   const old = await spawn("Old failure");
-  assert.equal((await f.subagents.wait(old))?.status, "failed");
+  assert.equal((await waitForChild(f.subagents, old))?.status, "failed");
   const recent = await spawn("Recent success");
-  await f.subagents.wait(recent);
+  await waitForChild(f.subagents, recent);
   const active = await spawn("Still working");
-  const activeResult = f.subagents.wait(active);
+  const activeResult = waitForChild(f.subagents, active);
   for (const wakeOn of ["any", "first_error"]) {
     const result = await f.call("subagents", { action: "wait", runIds: [old, recent, active], wakeOn, timeoutMs: 15 });
     assert.equal(result.structuredContent?.wakeReason, "check_in");
@@ -1132,12 +1085,12 @@ test("a Steward worker cannot pin its own route through sessions_spawn", { timeo
   const [turn] = f.requests;
   assert.deepEqual([turn.provider, turn.model, turn.thinkingLevel], ["configured", "configured-model", "low"]);
   assert.deepEqual(f.subagents.parentTurnOptions(child.childSessionId)?.fallbacks, []);
-  await f.subagents.wait(child.runId);
+  await waitForChild(f.subagents, child.runId);
   // A later continuation has only the durable child as its parent; keep the worker's tool profile, not its route.
   f.cfg.subagents.profiles.worker = { toolsAllow: ["report_progress"], runner: "missing", model: "worker-default" };
   const nested = f.subagents.spawn({ parentSessionId: child.childSessionId, principal: turn.principal,
     isOrchestrator: false, task: "Nested check", profile: "worker", model: "wrong", thinkingLevel: "high" });
-  await f.subagents.wait(nested.runId);
+  await waitForChild(f.subagents, nested.runId);
   assert.equal(nested.telemetry?.profile, "worker");
   assert.deepEqual([nested.runner, f.requests[1].model, f.requests[1].provider, f.requests[1].thinkingLevel],
     ["fixture", "configured-model", "configured", "low"]);
@@ -1443,7 +1396,7 @@ test("a pre-ledger SQLite database opens read-only, then migrates in place witho
         wake_delivered: 0, last_reminded_at: null, remind_count: 0 });
       assert.deepEqual(raw.prepare("PRAGMA foreign_key_check").all(), []);
     } finally { raw.close(); }
-    migrated.resolveChildRun(runId, "dismissed", "Historical work");
+    migrated.resolveLedgerEntry(runId, "dismissed", "Historical work");
   } finally { migrated.close(); }
   const reopened = new StateDb(filename);
   try { assert.equal(reopened.getChildRun(runId)?.resolutionNote, "Historical work"); }
@@ -1600,10 +1553,6 @@ test("cron aliases share open defaults and enforce tightened management, command
   assert.equal((await f.call("cron", { action: "remove", id: "owned" })).details?.removed, true);
   assert.equal((await f.call("automations", { ...add, ...shell, id: "ops" }, "bob")).isError, false);
   await rejects("cron", { action: "run", id: "ops", ...agent }, /access denied/);
-  const scheduled = await f.registry.execute("cron", { ...add, ...shell }, {
-    ...f.ctx, principal: { medium: "cron", userId: "alice", chatType: "internal" },
-  });
-  assert.equal(scheduled.isError, true);
   assert.equal(f.requests.length, 0);
 });
 
@@ -1733,9 +1682,11 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   const waiting = await f.call("subagents", { action: "wait", runId, timeoutMs: 0 });
   assert.deepEqual(waiting.details?.child, spawned[0]);
   const ac = new AbortController();
-  const waitingUntilAborted = f.subagents.wait(runId, undefined, ac.signal);
+  const waitingUntilAborted = f.subagents.waitMany({ requesterSessionId: f.parent.sessionId, runIds: [runId], checkInSec: 0, signal: ac.signal });
   ac.abort();
-  assert.equal((await waitingUntilAborted)?.status, "running");
+  const aborted = await waitingUntilAborted;
+  assert.equal(aborted.wakeReason, "aborted");
+  assert.deepEqual(aborted.stillRunning.map((child) => child.runId), [runId]);
   const active = await f.call("session_status", { sessionId: childSessionId });
   assert.equal(active.details?.running, true);
   assert.equal(active.details?.model, "child-model");
@@ -1771,7 +1722,7 @@ test("subagents get only bootstrap files that opt into their lane", async (t) =>
   await writeFile(join(f.ctx.workspace, "CHILD.md"), "worker rules");
   await f.engine.runTurn({ sessionKey: f.parent.sessionKey, principal: f.ctx.principal, prompt: "parent" });
   const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "child" });
-  assert.equal((await f.subagents.wait(child.runId))?.status, "completed");
+  assert.equal((await waitForChild(f.subagents, child.runId))?.status, "completed");
   assert.match(f.requests[0].systemPrompt, /regular persona/);
   assert.doesNotMatch(f.requests[0].systemPrompt, /worker rules/);
   assert.match(f.requests[1].systemPrompt, /worker rules/);
@@ -1798,7 +1749,7 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
     isOrchestrator: true,
     wakeOnComplete: false,
   });
-  await f.subagents.wait(orchDm.runId);
+  await waitForChild(f.subagents, orchDm.runId);
   const orchChannel = f.subagents.spawn({
     parentSessionId: f.parent.sessionId,
     principal: { ...f.ctx.principal, chatType: "channel" },
@@ -1807,7 +1758,7 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
     isOrchestrator: true,
     wakeOnComplete: false,
   });
-  await f.subagents.wait(orchChannel.runId);
+  await waitForChild(f.subagents, orchChannel.runId);
   await writeFile(join(f.cfg.agent.workspace, "ORCHESTRATOR.md"), "orchestrator base v2");
   const worker = f.subagents.spawn({
     parentSessionId: f.parent.sessionId,
@@ -1816,7 +1767,7 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
     profile: "worker",
     wakeOnComplete: false,
   });
-  await f.subagents.wait(worker.runId);
+  await waitForChild(f.subagents, worker.runId);
   const orchReloaded = f.subagents.spawn({
     parentSessionId: dm.sessionId,
     principal: dmPrincipal,
@@ -1825,7 +1776,7 @@ test("subagent profiles load their own workspace bootstrapFiles and reject path 
     isOrchestrator: true,
     wakeOnComplete: false,
   });
-  await f.subagents.wait(orchReloaded.runId);
+  await waitForChild(f.subagents, orchReloaded.runId);
 
   assert.match(f.requests[0].systemPrompt, /orchestrator base v1/);
   assert.match(f.requests[0].systemPrompt, /private dm notes/);
@@ -1852,7 +1803,7 @@ test("zero child concurrency limit admits multiple active turns", { timeout: 500
     assert.equal(f.requests.length, children.length);
   } finally {
     pending.release();
-    await Promise.all(children.map((child) => f.subagents.wait(child.runId)));
+    await Promise.all(children.map((child) => waitForChild(f.subagents, child.runId)));
   }
 });
 

@@ -16,9 +16,7 @@ import {
   PeekabooDriver,
   PeekabooError,
   SessionFrameRegistry,
-  flagOpt,
   imageDimensions,
-  parseUiReadout,
   type AppQuitOptions,
   type CaptureOptions,
   type CapturedScreen,
@@ -285,11 +283,6 @@ describe("config & image utilities", () => {
     assert.equal(imageDimensions(Buffer.from("not-an-image")), undefined);
   });
 
-  it("formats dash-prefixed CLI values with --flag=value", () => {
-    assert.deepEqual(flagOpt("--text", "-1000"), ["--text=-1000"]);
-    assert.deepEqual(flagOpt("--at", "-200,300"), ["--at=-200,300"]);
-    assert.deepEqual(flagOpt("--app", "Finder"), ["--app", "Finder"]);
-  });
 });
 
 describe("FrameStore coordinate mapping", () => {
@@ -1131,9 +1124,6 @@ console.error("e".repeat(80));
   });
 
   it("registers the selected tool mode and desktop service on macOS", { skip: process.platform !== "darwin" }, async () => {
-    const readout = parseUiReadout({ application_name: "Finder", window_title: "Desktop", ui_elements: [] });
-    assert.equal(readout.app, "Finder");
-
     const structured = ["macos_desktop", "macos_app", "macos_screen", "macos_act", "macos_read_ui"];
     for (const [toolMode, expected] of [
       [undefined, ["macos_desktop", "macos_exec"]],

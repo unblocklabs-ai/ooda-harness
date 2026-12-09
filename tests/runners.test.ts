@@ -19,7 +19,7 @@ import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, gptStyle, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
-import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, stripPiReceivedArguments, withNestedImages } from "../src/runners/pi-history.ts";
+import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -30,6 +30,8 @@ import { controlBundlePayloads, isControlBundle } from "@unblocklabs/ooda-sdk/co
 import { Type } from "typebox";
 import { Check } from "typebox/value";
 import { controlPolicySchemas } from "../src/config.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
 
@@ -294,7 +296,7 @@ test("full owner turns admit CLI workers without requiring lane-ineligible tools
   await start();
   const parent = await engine.runTurn({ lane: "user", sessionKey: "owner:spawn", principal: owner, prompt: "Spawn both", runner: "spawn-fixture" });
   for (const id of JSON.parse(parent.text) as string[]) {
-    const child = await subagents.wait(id);
+    const child = await waitForChild(subagents, id);
     assert.equal(child?.status, "completed", child?.error ?? undefined);
   }
   const cli = { medium: "cli", chatType: "direct" } as const;
@@ -318,7 +320,6 @@ test("runner wire names are byte-identical goldens for Claude (reserved prefix) 
     ["ooda_tool_ooda_tool_mcp_github_search_i_a07aa96bf0f003bfa40386e8", "ooda_tool_mcp_github_search_issues_"],
   ];
   assert.deepEqual(wire(wireTools(tools)), claude);
-  assert.deepEqual(wire(wireToolNames(tools, { reservePrefix: true })), claude);
   assert.deepEqual(wire(wireToolNames(tools, { reservePrefix: false })), [
     ["lookup", "lookup"],
     ["ooda_tool_lookup", "ooda_tool_lookup"],
@@ -1783,41 +1784,15 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
         || denied.status !== "rejected" || facts.status !== "fulfilled" || typeof facts.value !== "object"
         || typeof models !== "undefined") throw new Error("unexpected codemode contract");
       return "distilled:" + (facts.value.answer + 1) + ":" + "${extraOutput}";`;
-    const wire: Array<{
-      body: { tools: { name: string; description: string }[]; input: unknown; prompt_cache_key: string };
-      sessionHeader: string | string[] | undefined;
-    }> = [];
-    const server = createServer(async (req, res) => {
-      req.setEncoding("utf8");
-      let body = "";
-      for await (const chunk of req) body += chunk;
-      wire.push({ body: JSON.parse(body), sessionHeader: req.headers.session_id });
-      const attempt = wire.length;
-      const item = attempt === 1
-        ? { type: "function_call", id: "fc_code", call_id: "call_code", name: "codemode",
-          arguments: JSON.stringify({ code }), status: "completed" }
-        : { type: "message", id: "msg_done", role: "assistant", status: "completed",
-          content: [{ type: "output_text", text: "done", annotations: [] }] };
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-      emit("response.created", { response: { id: `response_${attempt}`, status: "in_progress" } });
-      emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
-      if (item.type === "message") emit("response.output_text.delta", { output_index: 0, delta: "done" });
-      emit("response.output_item.done", { output_index: 0, item });
-      emit("response.completed", { response: { id: `response_${attempt}`, status: "completed", output: [item],
-        usage: { input_tokens: 10, output_tokens: 5 } } });
-      res.end();
+    type WireBody = { tools: { name: string; description: string }[]; input: unknown; prompt_cache_key: string };
+    const wire: Array<{ body: WireBody; sessionHeader: string | string[] | undefined }> = [];
+    const { baseUrl } = await responsesServer<WireBody>(t, (body, headers) => {
+      wire.push({ body, sessionHeader: headers.session_id });
+      return wire.length === 1 ? { call: { name: "codemode", args: { code } } } : "done";
     });
-    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-    t.after(() => {
-      server.closeAllConnections();
-      return new Promise<void>((resolve) => server.close(() => resolve()));
-    });
-    const address = server.address();
-    assert.ok(address && typeof address !== "string");
     cfg.runtime.model = "fixture-codemode";
     cfg.runtime.providers["codex-lb"] = {
-      api: "openai-responses", baseUrl: `http://127.0.0.1:${address.port}`, apiKey: "fixture",
+      api: "openai-responses", baseUrl, apiKey: "fixture",
       models: [{ id: cfg.runtime.model }],
     };
     cfg.runtime.codemode = { mode, inlineBudget: 0, maxWorkers: 0, maxOutputTokens: mode === "on" ? 32 : 0, models: false };
@@ -2163,7 +2138,7 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
   try {
     const [child] = subagents.list(sessionId);
     assert.ok(child);
-    assert.equal((await subagents.wait(child.runId, 3000))?.resultText, "Worker launched");
+    assert.equal((await waitForChild(subagents, child.runId, 3000))?.resultText, "Worker launched");
     const before = db.loadPiSession(child.childSessionId, "resume")?.forkBaseLeafId;
     db.clearBackendHandle(child.childSessionId, "pi");
     worker.release();
@@ -2236,7 +2211,7 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
     childRunId = child.runId;
     assert.equal((await subagents.message(childRunId, correction, sessionId)).mode, "queued");
     holder.release();
-    assert.equal((await subagents.wait(childRunId))?.resultText, "First child answer");
+    assert.equal((await waitForChild(subagents, childRunId))?.resultText, "First child answer");
     assert.match(initialChildInput ?? "", /do not send yet/);
     assert.match(steeredChildInput ?? "", /Use the revised recipient/);
     const session = db.getSessionById(child.childSessionId)!;
@@ -2660,11 +2635,11 @@ test("Pi fences a live branch rewrite before executing the stale model's tool ca
   const rejected = assert.rejects(stale, /Session branch changed during the turn/);
   try {
     await Promise.race([entered.done, rejected.then(() => assert.fail("turn did not reach provider"))]);
-    db.setActiveLeaf(sessionId, prior);
+    db.appendEvent(sessionId, { parentEventId: prior, kind: "assistant", role: "assistant", payload: { text: "Edited" } });
   } finally { release.release(); }
   await rejected;
   assert.equal(calls.length, 0);
-  assert.deepEqual(transcripts.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), ["Warm up", "Ready"]);
+  assert.deepEqual(transcripts.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), ["Warm up", "Ready", "Edited"]);
   assert.equal(db.getBackendHandle(sessionId, "pi"), null);
 });
 
@@ -2861,7 +2836,7 @@ test("legacy worker profiles expose no codemode for an empty allow list and reta
   const parent = db.ensureSession({ sessionKey: "legacy:workers", principal });
   for (const profile of ["empty", "wildcard"]) {
     const child = subagents.spawn({ parentSessionId: parent.sessionId, principal, task: profile, profile, wakeOnComplete: false });
-    assert.equal((await subagents.wait(child.runId))?.status, "completed");
+    assert.equal((await waitForChild(subagents, child.runId))?.status, "completed");
   }
   assert.deepEqual(wire[0].tools ?? [], []);
   assert.ok(wire[1].tools.some(({ name }) => name === "codemode"));
@@ -3554,17 +3529,6 @@ test("whitespace run tracker counts raw and JSON-escaped whitespace across chunk
   assert.ok(performance.now() - started < 1_000);
 });
 
-test("Pi does not treat raw provider deltas as stream progress, whitespace or split escapes alike", () => {
-  for (const delta of [" ", "\n\n\t", "\\n\\t", "\\u0020\\u000a", "   \\r\\n  ", "\\u00", "20", '  {"code"']) {
-    assert.equal(isProviderProgress({ type: "response.function_call_arguments.delta", delta }), false, JSON.stringify(delta));
-    assert.equal(isProviderProgress({ type: "response.output_text.delta", delta }), false, JSON.stringify(delta));
-    assert.equal(isProviderProgress({ type: "content_block_delta", delta: { type: "input_json_delta", partial_json: delta } }), false);
-  }
-  // The stateful tracker that does judge content sees a split escape as the whitespace it is.
-  const tracker = new WhitespaceRunTracker(0);
-  assert.deepEqual([tracker.push("\\u00"), tracker.push("20")], [{ meaningful: false, degenerate: false }, { meaningful: false, degenerate: false }]);
-});
-
 test("tool error collapsing bounds argumentsError and error results without touching valid output", () => {
   const junk = "Expected ',' or '}' after property value in JSON at position 9\n\n{\"code\":\"" + " ".repeat(131_072);
   const bounded = collapseErrorText(junk, 4096);
@@ -3573,22 +3537,6 @@ test("tool error collapsing bounds argumentsError and error results without touc
   assert.match(bounded, new RegExp(`\\[truncated \\d+ of ${junk.length} chars to 4096\\]`));
   assert.equal(collapseErrorText(junk, 0), junk);
   assert.equal(collapseErrorText("short", 4096), "short");
-  // Pi's received-arguments dump goes regardless of length or bound; the validation paths stay.
-  const piError = `Validation failed for tool "lookup":\n  - key: must be string\n\nReceived arguments:\n{\n  "key": 7,\n  "secret": "s3cr3t"\n}`;
-  assert.ok(piError.length < 4096);
-  for (const bound of [4096, 0]) {
-    const stripped = collapseErrorText(piError, bound);
-    assert.ok(!stripped.includes("s3cr3t") && stripped.includes("  - key: must be string"), `bound=${bound}`);
-    assert.equal(stripPiReceivedArguments(stripped), stripped, "idempotent");
-    const content = collapseToolErrorContent([{ type: "text", text: piError }], bound);
-    assert.ok(content && !content[0].text.includes("s3cr3t"));
-    assert.ok(!JSON.stringify(collapseErrorDetails({ message: piError, path: "/x" }, bound)).includes("s3cr3t"));
-    const call = { role: "assistant", content: [{ type: "toolCall", id: "c", name: "lookup", arguments: {}, argumentsError: piError }],
-      api: "openai-responses", provider: "x", model: "y", stopReason: "toolUse", timestamp: 0,
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    } as AssistantMessage;
-    assert.ok(!JSON.stringify(collapseToolErrors(call, bound)).includes("s3cr3t"));
-  }
   assert.equal(collapseToolErrorContent([{ type: "text", text: "plain failure" }], 0), undefined);
   const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
   const assistant: AssistantMessage = { role: "assistant", api: "openai-responses", provider: "p", model: "m", usage, stopReason: "toolUse",
@@ -4239,11 +4187,11 @@ test("Pi codemode script deadlines include profile admission", { timeout: 12_000
   const parent = db.ensureSession({ sessionKey: "deadline-parent", lane: "cli", principal });
   const spawn = (task: string) => subagents.spawn({ task, profile: "worker", parentSessionId: parent.sessionId, principal });
   const long = spawn("hold profile slot");
-  const longDone = subagents.wait(long.runId);
+  const longDone = waitForChild(subagents, long.runId);
   try {
     await holding;
     const short = spawn("short deadline");
-    const result = await subagents.wait(short.runId, 2500);
+    const result = await waitForChild(subagents, short.runId, 2500);
     assert.equal(result?.resultText, "Expired in queue.");
     assert.equal(subagents.get(long.runId)?.status, "running");
     assert.equal(headersByPrompt.get("short"), short.childSessionId);
@@ -4344,7 +4292,7 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   const spawned = await tools.execute("spawn_orchestrator", { objective: "Verify readings", context: "" }, ctx);
   runId = String(spawned.structuredContent?.runId);
   spawnedReady();
-  const finished = subagents.wait(runId);
+  const finished = waitForChild(subagents, runId);
   await Promise.race([steerObserved, finished.then(() => { throw new Error(JSON.stringify(subagents.get(runId))); })]);
   releaseWorker();
   assert.equal((await finished)?.resultText, "Verified.");

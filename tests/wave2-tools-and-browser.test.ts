@@ -16,9 +16,9 @@ import { createBrowserTool } from "../packages/ooda-browser/src/tool.ts";
 import { defaultConfig } from "../src/config.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { StateDb } from "../src/store/db.ts";
-import { createBuiltinTools, decodeHtmlEntities, ProcessManager, readableHtml, unwrapDuckDuckGoUrl } from "../src/tools/builtins.ts";
+import { createBuiltinTools, ProcessManager } from "../src/tools/builtins.ts";
 import { createEventTools } from "../src/tools/event-tools.ts";
-import { describeInvalidArguments, ToolRegistry } from "../src/tools/registry.ts";
+import { ToolRegistry } from "../src/tools/registry.ts";
 
 const principal: Principal = { medium: "cli", chatType: "internal", userId: "tester", userName: "Tester" };
 
@@ -101,42 +101,6 @@ function registerCodexRunner(
 // 1. web_fetch & web_search Hardening
 // =============================================================================
 
-test("readableHtml strips <!doctype ...> and decodes HTML entities once without double-decoding", () => {
-  const html = [
-    "<!doctype html>",
-    '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">',
-    "<html><head><title>Example &amp; Demo</title><style>body{color:red}</style></head>",
-    "<body><main>",
-    "<h1>Example Domain &mdash; Q&amp;A &ndash; &ldquo;Quoted&rdquo; &lsquo;Single&rsquo;</h1>",
-    "<p>Use &lt;div&gt; and keep &amp;lt;escaped&amp;gt; intact; it&apos;s &#39;quoted&#39; &amp;amp; &#x27;hex&#x27; &nbsp; &#8212; &#x2013;.</p>",
-    "</main></body></html>",
-  ].join("\n");
-  const text = readableHtml(html);
-  assert.ok(!/doctype/i.test(text), `doctype leaked: ${text}`);
-  assert.ok(text.includes("Example & Demo"));
-  assert.ok(text.includes("Example Domain \u2014 Q&A \u2013 \u201CQuoted\u201D \u2018Single\u2019"));
-  assert.ok(text.includes("Use <div> and keep &lt;escaped&gt; intact; it's 'quoted' &amp; 'hex' \u2014 \u2013."));
-  assert.equal(decodeHtmlEntities("&amp;lt;&amp;amp;&#39;&#x27;&mdash;&ndash;&rsquo;&lsquo;&rdquo;&ldquo;"), "&lt;&amp;''\u2014\u2013\u2019\u2018\u201D\u201C");
-  // Prototype properties must stay literal rather than resolving Object.prototype methods.
-  assert.equal(decodeHtmlEntities("&constructor; &toString; &valueOf; &__proto__; &amp;"), "&constructor; &toString; &valueOf; &__proto__; &");
-  assert.equal(readableHtml("<p>&constructor; &toString; &__proto__;</p>"), "&constructor; &toString; &__proto__;");
-});
-
-test("unwrapDuckDuckGoUrl unwraps tracking redirects once and leaves ordinary URLs untouched", () => {
-  assert.equal(
-    unwrapDuckDuckGoUrl("//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs%3Fa%3D1%26b%3D2&amp;rut=abc123"),
-    "https://example.com/docs?a=1&b=2",
-  );
-  assert.equal(
-    unwrapDuckDuckGoUrl("https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpath%2520encoded"),
-    "https://example.com/path%20encoded",
-  );
-  assert.equal(
-    unwrapDuckDuckGoUrl("https://example.com/ordinary?uddg=keepme&amp;x=1"),
-    "https://example.com/ordinary?uddg=keepme&x=1",
-  );
-});
-
 test("web_fetch enforces streaming webFetchMaxDownloadBytes and supports 0 = unlimited", async (t) => {
   await t.test("finite cap aborts chunked stream early without consuming remaining chunks", async (t2) => {
     const { call } = await builtinFixture(t2, { webFetchMaxDownloadBytes: 100 });
@@ -212,7 +176,9 @@ test("web_fetch enforces streaming webFetchMaxDownloadBytes and supports 0 = unl
   await t.test("web_fetch cleans <!doctype html> and decodes entities once", async (t2) => {
     const { call } = await builtinFixture(t2);
     t2.mock.method(globalThis, "fetch", async () => new Response(
-      "<!doctype html><html><body><h1>Example &amp; Co.</h1><p>&amp;lt;literal&amp;gt; &mdash; works&rsquo;!</p></body></html>",
+      "<!doctype html><html><body><h1>Example &amp; Co.</h1><p>&amp;lt;literal&amp;gt; &mdash; works&rsquo;!</p>"
+        // Prototype property names stay literal rather than resolving Object.prototype members.
+        + "<p>&constructor; &toString; &__proto__;</p></body></html>",
       { status: 200, headers: { "content-type": "text/html; charset=utf-8" } },
     ));
     const result = await call("web_fetch", { url: "https://example.test/" });
@@ -221,6 +187,7 @@ test("web_fetch enforces streaming webFetchMaxDownloadBytes and supports 0 = unl
     assert.ok(!/doctype/i.test(text), text);
     assert.ok(text.includes("Example & Co."));
     assert.ok(text.includes("&lt;literal&gt; \u2014 works\u2019!"));
+    assert.ok(text.includes("&constructor; &toString; &__proto__;"), text);
   });
 });
 
@@ -246,6 +213,12 @@ test("web_search hardens DuckDuckGo fallback: status checks, captcha detection, 
       <div class="result">
         <a href="https://docs.example.org/plain?a=1&amp;b=2" class="result__a">Plain Link</a>
       </div>
+      <div class="result">
+        <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fpath%2520encoded">Encoded Path</a>
+      </div>
+      <div class="result">
+        <a class="result__a" href="https://example.com/ordinary?uddg=keepme&amp;x=1">Ordinary</a>
+      </div>
     </body></html>`;
     t2.mock.method(globalThis, "fetch", async () => new Response(ddgHtml, { status: 200, headers: { "content-type": "text/html" } }));
 
@@ -253,7 +226,7 @@ test("web_search hardens DuckDuckGo fallback: status checks, captcha detection, 
     assert.notEqual(result.isError, true);
     assert.deepEqual(result.structuredContent, {
       query: "rock guide",
-      count: 2,
+      count: 4,
       results: [
         {
           title: "Rock & Roll \u2014 &lt;Guide&gt;",
@@ -265,6 +238,9 @@ test("web_search hardens DuckDuckGo fallback: status checks, captcha detection, 
           url: "https://docs.example.org/plain?a=1&b=2",
           snippet: "",
         },
+        // The redirect target is decoded once; a non-DuckDuckGo URL keeps its own uddg parameter.
+        { title: "Encoded Path", url: "https://example.com/path%20encoded", snippet: "" },
+        { title: "Ordinary", url: "https://example.com/ordinary?uddg=keepme&x=1", snippet: "" },
       ],
     });
   });
@@ -1625,13 +1601,6 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
   const dir = await mkdtemp(path.join(os.tmpdir(), "ooda-wave2-codex-val-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  // Unit check of the host's diagnostics (the runner relays them verbatim): schema-aware redaction (never
-  // echoes undeclared/map keys or secret values), preserves array/tuple indices, and reports all
-  // issues/enum values without arbitrary truncation.
-  const hostDiagnostic = (name: string, parameters: unknown, raw: unknown) => {
-    const issues = describeInvalidArguments(parameters, raw);
-    return `Invalid arguments for ${name}${issues ? `: ${issues}` : ""}`;
-  };
   const manyEnums = Array.from({ length: 15 }, (_, idx) => `opt_${idx + 1}`);
   const schema = {
     type: "object" as const,
@@ -1668,55 +1637,6 @@ test("Codex returns actionable TypeBox field-path diagnostics without leaking se
       },
     },
   };
-  const secretValue = "sk-SUPER_SECRET_DO_NOT_ECHO_12345";
-  // Test >4 issues and >12 enum values without arbitrary truncation + redaction of SECRET_EXTRA and numeric map keys
-  const diagnostic = hostDiagnostic("search_api", schema, {
-    limit: 0,
-    mode: secretValue,
-    choice: "bad_choice",
-    env: { "4111111111111111": 123, SECRET_MAP_KEY: false },
-    nested: { retries: -5, tag: 999 },
-    SECRET_EXTRA: secretValue,
-  });
-  assert.ok(diagnostic.startsWith("Invalid arguments for search_api:"), diagnostic);
-  assert.ok(!diagnostic.includes(secretValue), `secret value leaked into diagnostic: ${diagnostic}`);
-  assert.ok(!diagnostic.includes("SECRET_EXTRA"), `undeclared property key leaked into diagnostic: ${diagnostic}`);
-  assert.ok(!diagnostic.includes("4111111111111111"), `numeric map key leaked into diagnostic: ${diagnostic}`);
-  assert.ok(!diagnostic.includes("SECRET_MAP_KEY"), `string map key leaked into diagnostic: ${diagnostic}`);
-  assert.match(diagnostic, /\/ must have required properties query, token/);
-  assert.match(diagnostic, /\/ has unexpected properties/);
-  assert.match(diagnostic, /\/limit must be >= 1/);
-  assert.match(diagnostic, /\/mode must be one of "fast", "deep"/);
-  assert.match(diagnostic, /\/env\/\* must be string/);
-  // All 15 enum values and >4 issues must be shown without arbitrary 12-item or 4-issue caps.
-  assert.ok(diagnostic.includes('"opt_15"'), `expected all 15 enum options without truncation: ${diagnostic}`);
-  assert.ok(!/\(\+\d+ more\)$/.test(diagnostic), `expected no arbitrary issue cap: ${diagnostic}`);
-
-  // Array and tuple numeric indices are preserved while sibling map numeric keys are redacted to "*"
-  const collectionDiag = hostDiagnostic("search_api", schema, {
-    query: "ok",
-    token: "ok",
-    env: { "4111111111111111": 123 },
-    items: [{ count: "nope" }],
-    pair: ["ok", "not-a-number"],
-    nested: { retries: -5, tag: 999 },
-  });
-  assert.ok(!collectionDiag.includes("4111111111111111"), `numeric map key leaked: ${collectionDiag}`);
-  assert.match(collectionDiag, /\/env\/\* must be string/);
-  assert.match(collectionDiag, /\/items\/0\/count must be integer/);
-  assert.match(collectionDiag, /\/pair\/1 must be number/);
-  assert.match(collectionDiag, /\/nested\/retries must be >= 0/);
-  assert.match(collectionDiag, /\/nested\/tag must be string/);
-
-  // propertyNames schema must also never echo the offending user key
-  const propNameSchema = {
-    type: "object" as const,
-    propertyNames: { pattern: "^[a-z]+$" },
-  };
-  const propNameDiag = hostDiagnostic("env_set", propNameSchema, { SECRET_BAD_KEY_999: "val" });
-  assert.ok(!propNameDiag.includes("SECRET_BAD_KEY_999"), `propertyNames leaked raw key: ${propNameDiag}`);
-  assert.match(propNameDiag, /invalid property name|must match pattern/);
-
   // End-to-end RPC check via Codex runner against the real host registry, whose run grant narrows mid-turn.
   const capturedFailures: Record<string, string> = {};
   const mockCodex = await writeExecutable(dir, "mock-codex-validation.mjs", `

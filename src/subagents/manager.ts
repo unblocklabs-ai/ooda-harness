@@ -137,7 +137,6 @@ interface WaitInput {
   checkInSec?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
-  observer?: boolean;
 }
 type WakeReason = "completed" | "any" | "first_error" | "parent_message" | "check_in" | "aborted";
 type WaitResult = {
@@ -160,7 +159,7 @@ type ChildState =
   | { kind: "executing" }
   | { kind: "stopping"; termination: Termination }
   | { kind: "finalizing"; failure?: FinalizationFailure };
-type Subscriber = { kind: "observer"; notify: () => void } | { kind: "parentWait"; sessionId: string; notify: () => void };
+type Subscriber = { sessionId: string; notify: () => void };
 
 function acceptsWork({ state }: ChildWork): boolean {
   return state.kind === "queued" || state.kind === "executing";
@@ -727,21 +726,7 @@ export class SubagentManager {
     });
   }
 
-  async wait(runId: string, timeoutMs?: number, signal?: AbortSignal, requesterSessionId?: string): Promise<ChildRunRecord | null> {
-    const child = this.get(runId);
-    if (child && requesterSessionId !== undefined && child.parentSessionId !== requesterSessionId) {
-      throw new Error(`Child run not found: ${runId}`);
-    }
-    if (!child || (requesterSessionId === undefined && !this.work.has(runId))) return child;
-    await this.waitMany({
-      requesterSessionId: requesterSessionId ?? child.parentSessionId, runIds: [runId],
-      checkInSec: timeoutMs === undefined ? 0 : undefined, timeoutMs, signal,
-      observer: requesterSessionId === undefined,
-    });
-    return this.get(runId);
-  }
-
-  async waitMany({ requesterSessionId, runId, runIds, caller, wakeOn = "all", checkInSec, timeoutMs, signal, observer }: WaitInput): Promise<WaitResult> {
+  async waitMany({ requesterSessionId, runId, runIds, caller, wakeOn = "all", checkInSec, timeoutMs, signal }: WaitInput): Promise<WaitResult> {
     const implicit = !runId && !runIds?.length;
     const candidates = implicit ? this.db.listChildWaitTargets(requesterSessionId)
       : [...new Set(runId ? [runId] : runIds)].map((id) => this.ownedChild(requesterSessionId, id));
@@ -754,7 +739,7 @@ export class SubagentManager {
     }) : candidates;
     const authorized = ({ runId }: { runId: string }) => controls.get(runId)?.() ?? !caller;
     const initiallyRunning = new Set(targets.filter((child) => child.status === "running").map((child) => child.runId));
-    const requester = observer ? undefined : this.bySession.get(requesterSessionId);
+    const requester = this.bySession.get(requesterSessionId);
     const legacyTimeout = checkInSec === undefined ? timeoutMs : undefined;
     const delay = legacyTimeout ?? (checkInSec ?? this.cfg.subagents.defaultWaitCheckInSec) * 1000;
     if (!isDuration(delay) || (legacyTimeout !== undefined && !Number.isSafeInteger(legacyTimeout))) {
@@ -790,7 +775,7 @@ export class SubagentManager {
       // A parked child controller can yield again while reacquiring its execution slot.
       let completed = result.completed.filter(authorized);
       const stillRunning = result.stillRunning.filter(authorized);
-      if (!observer && result.wakeReason !== "aborted" && !signal?.aborted
+      if (result.wakeReason !== "aborted" && !signal?.aborted
         && !requester?.abort.signal.aborted && !this.engine.activeTurnSignal(requesterSessionId)?.aborted) {
         const returned = this.db.acknowledgeChildWaitReceipts(requesterSessionId,
           completed.map(({ runId }) => runId), implicit ? "implicit_wait" : "explicit_wait");
@@ -831,8 +816,7 @@ export class SubagentManager {
       };
       const wake = (parentMessage?: true) => notify(parentMessage ? "parent_message" : undefined);
       const abort = () => notify("aborted");
-      const subscriber: Subscriber = observer ? { kind: "observer", notify: wake }
-        : { kind: "parentWait", sessionId: requesterSessionId, notify: wake };
+      const subscriber: Subscriber = { sessionId: requesterSessionId, notify: wake };
       const subscriptions = [...initiallyRunning].flatMap((runId) => {
         if (!this.work.has(runId)) return [];
         let waiters = this.subscribers.get(runId);
@@ -841,11 +825,11 @@ export class SubagentManager {
         return [{ runId, waiters }];
       });
       const stopTimer = delay > 0 ? startTimer(delay, () => notify("check_in")) : undefined;
-      const stopSteering = observer ? undefined : this.engine.onParkedSteer(requesterSessionId,
+      const stopSteering = this.engine.onParkedSteer(requesterSessionId,
         (correction) => notify("parent_message", correction));
       const cleanup = () => {
         stopTimer?.();
-        stopSteering?.();
+        stopSteering();
         requester?.waitWakers.delete(wake);
         signal?.removeEventListener("abort", abort);
         requester?.abort.signal.removeEventListener("abort", abort);
@@ -1163,7 +1147,7 @@ export class SubagentManager {
 
   private hasParentWait(subscribers: Iterable<Subscriber>, sessionId: string): boolean {
     for (const subscriber of subscribers) {
-      if (subscriber.kind === "parentWait" && subscriber.sessionId === sessionId) return true;
+      if (subscriber.sessionId === sessionId) return true;
     }
     return false;
   }

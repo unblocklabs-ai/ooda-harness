@@ -46,7 +46,7 @@ const PI_RECEIVED_ARGUMENTS = "\n\nReceived arguments:\n";
  * echoes every supplied value, secrets included, back to the model and into storage; the error
  * paths above it are what the model needs to retry. Applied regardless of length or budget.
  */
-export function stripPiReceivedArguments(text: string): string {
+function stripPiReceivedArguments(text: string): string {
   const at = text.indexOf(PI_RECEIVED_ARGUMENTS);
   return at < 0 ? text : text.slice(0, at) + "\n\nReceived arguments: [omitted]";
 }
@@ -346,7 +346,7 @@ function sourceSnippet(line: string, column?: number): string {
  * literal. `fileTools` are the direct file tools the run can use instead for multi-line content.
  * Everything else in the result, including its structure, is unchanged.
  */
-export function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shift: number,
+function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shift: number,
   fileTools: readonly string[]): AgentToolResult<T> {
   if (!output.isError) return output;
   const index = output.content.findLastIndex((part) => part.type === "text" && part.text.includes(SCRIPT_ERROR));

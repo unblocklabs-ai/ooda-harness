@@ -39,6 +39,13 @@ const ingress: IngestMessageInput = {
   occurredAt: 100,
 };
 
+const childRun = (runId: string, parentSessionId: string) => ({
+  runId, parentSessionId, label: "Fork", task: "Test fork", runner: "pi", model: null,
+  status: "running" as const, medium: null, channelId: null, threadId: null, cardMessageId: null,
+  startedAt: Date.now(), endedAt: null, resultText: null, error: null,
+  telemetry: { depth: 1, profile: "orchestrator", isOrchestrator: true, phase: null, lastActivityAt: 0, progressNote: null, lastTool: null },
+});
+
 test("ingress is durable and deduped across connections; a rolled-back claim can retry", (t) => {
   const { db, reader } = fixture(t);
   const other = new StateDb(db.dbPath);
@@ -85,7 +92,8 @@ test("branch rewrites and archival retire only the ingress that can no longer ru
   const sibling = db.commitIngress({ ...ingress, eventKey: "other-session", sessionKey: "other-session" });
   assert.ok(first.eventId && detached.eventId && sibling.eventId);
   const pending = () => db.listPendingIngress(ingress.principal.medium).map(({ eventId }) => eventId).sort();
-  db.setActiveLeaf(first.sessionId, first.eventId);
+  // Branching from the first message detaches the queued one after it.
+  db.appendEvent(first.sessionId, { parentEventId: first.eventId, kind: "assistant", role: "assistant", payload: { text: "Branch" } });
   assert.deepEqual(pending(), [first.eventId, sibling.eventId].sort());
   assert.equal(db.claimIngressDispatch(detached.eventId, "late-replay"), false);
 
@@ -455,8 +463,9 @@ test("Pi fork copies only the selected ancestry, preserving image bytes and comp
   db.journalPiStep(request, "0", { header, entries: native.getEntries().slice(kept.length) });
   const parentEntries = db.loadPiSession(sessionId)!.entries as SessionEntry[];
 
-  const child = db.forkPiSession(sessionId, prompt, { sessionKey: "subagent:fork", lane: "subagent", principal: ingress.principal });
-  assert.ok(child);
+  const { session: child, forked } = db.createChildRun({ sessionKey: "subagent:fork", lane: "subagent", principal: ingress.principal },
+    childRun("fork-child", sessionId), false, { leafId: prompt });
+  assert.equal(forked, true);
   const saved = db.loadPiSession(child.sessionId)!;
   assert.equal(saved.activeLeafId, prompt);
   assert.equal(saved.forkBaseLeafId, prompt);
@@ -492,16 +501,12 @@ test("failed Pi forks leave no copied session, and an explicit task can fall bac
   db.journalPiStep(req, "0", { header: { type: "session", id: sessionId }, entries });
   const session = { sessionKey: "subagent:atomic-fork", principal: ingress.principal, lane: "subagent" as const };
   for (const leafId of ["absent", "dangling", "cycle-a"]) {
-    assert.equal(db.forkPiSession(sessionId, leafId, session), null);
+    assert.throws(() => db.createChildRun(session, childRun(`fork-${leafId}`, sessionId), false, { leafId }), /explicit task is required/);
     assert.equal(reader.getSessionByKey(session.sessionKey), null);
+    assert.equal(db.getChildRun(`fork-${leafId}`), null);
   }
 
-  const child = {
-    runId: "child", parentSessionId: sessionId, label: "Atomic fork", task: "Test fork", runner: "pi", model: null,
-    status: "running" as const, medium: null, channelId: null, threadId: null, cardMessageId: null,
-    startedAt: Date.now(), endedAt: null, resultText: null, error: null,
-    telemetry: { depth: 1, profile: "orchestrator", isOrchestrator: true, phase: null, lastActivityAt: 0, progressNote: null, lastTool: null },
-  };
+  const child = childRun("child", sessionId);
   const sql = new DatabaseSync(db.dbPath);
   t.after(() => sql.close());
   sql.exec(`CREATE TRIGGER fail_child_insert BEFORE INSERT ON child_runs BEGIN SELECT RAISE(ABORT, 'Child insert failed'); END`);
@@ -538,11 +543,12 @@ test("queued ingress preserves existing prefixes, but a new handle cannot cover 
   assert.equal(db.getBackendHandle(sessionId, "claude-cli")?.nativeHandleId, "claude-cli");
   assert.equal(reader.findActiveIngress(sessionId, "reformatted", { ...ingress.principal, messageId: "2" })?.seq, queued.seq);
   assert.ok(queued.eventId && queued.seq);
-  db.setActiveLeaf(sessionId, queued.eventId);
+  db.appendEvent(sessionId, { parentEventId: queued.eventId, kind: "assistant", role: "assistant", payload: { text: "edited" } });
   assert.throws(() => finish("codex-cli", "stale output"), /branch changed/);
   assert.equal(db.getBackendHandle(sessionId, "claude-cli"), null);
   assert.equal(db.getBackendHandle(sessionId, "codex-cli"), null);
-  assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text), [ingress.prompt, "claude output", "queued"]);
+  assert.deepEqual(reader.readActiveBranch(sessionId)?.events.map(({ payload }) => payload.text),
+    [ingress.prompt, "claude output", "queued", "edited"]);
 });
 
 test("events_search retries FTS5 grammar errors as phrases without changing valid queries", async (t) => {

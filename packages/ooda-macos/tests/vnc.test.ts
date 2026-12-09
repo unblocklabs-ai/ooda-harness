@@ -16,7 +16,6 @@ import {
   MAX_FB_DIMENSION,
   MAX_REASON_BYTES,
   VncClient,
-  desDecryptBlock,
   desEncryptBlock,
   encodePng,
   isLoopbackHost,
@@ -27,6 +26,13 @@ import {
   vncAuthResponse,
   type VncClientOptions,
 } from "../src/vnc.ts";
+
+/** Independent DES-ECB oracle: single DES is 3DES-EDE with the key repeated three times. */
+function desDecrypt(key: Uint8Array, data: Uint8Array): Buffer {
+  const decipher = createDecipheriv("des-ede3-ecb", Buffer.concat([key, key, key]), null);
+  decipher.setAutoPadding(false);
+  return Buffer.concat([decipher.update(data), decipher.final()]);
+}
 
 // ---------------------------------------------------------------------------------------------
 // Independent helpers (deliberately not reusing src/vnc.ts math where a server must verify it)
@@ -274,8 +280,7 @@ class MockRfbServer {
       sock.write(challenge);
       const response = await r.read(16);
       const key = vncAuthKey(o.expectPassword ?? "");
-      const decrypted = Buffer.concat([desDecryptBlock(key, response.subarray(0, 8)), desDecryptBlock(key, response.subarray(8))]);
-      ok = decrypted.equals(challenge);
+      ok = desDecrypt(key, response).equals(challenge);
       s.password = ok ? o.expectPassword : undefined;
     }
     if (!ok || o.failReason) {
@@ -393,7 +398,7 @@ describe("Screen Sharing (RFB 3.8) authentication", () => {
     await assert.rejects(client.captureScreen(), (err: unknown) => err instanceof PeekabooError && err.code === "VNC_PROTOCOL_ERROR");
   });
 
-  it("pure-TS DES matches FIPS test vectors and round-trips", () => {
+  it("pure-TS DES matches FIPS test vectors and node:crypto", () => {
     const vectors: Array<[string, string, string]> = [
       ["133457799BBCDFF1", "0123456789ABCDEF", "85E813540F0AB405"],
       ["0E329232EA6D0D73", "8787878787878787", "0000000000000000"],
@@ -401,14 +406,14 @@ describe("Screen Sharing (RFB 3.8) authentication", () => {
     for (const [key, pt, ct] of vectors) {
       const enc = desEncryptBlock(Buffer.from(key, "hex"), Buffer.from(pt, "hex"));
       assert.equal(enc.toString("hex").toUpperCase(), ct);
-      assert.equal(desDecryptBlock(Buffer.from(key, "hex"), enc).toString("hex").toUpperCase(), pt);
+      assert.equal(desDecrypt(Buffer.from(key, "hex"), enc).toString("hex").toUpperCase(), pt);
     }
     // RFB VNC auth: per-byte bit-reversed key, both 8-byte halves encrypted.
     assert.deepEqual([...vncAuthKey("ab")], [0x86, 0x46, 0, 0, 0, 0, 0, 0]);
     const challenge = Buffer.from("00112233445566778899aabbccddeeff", "hex");
     const resp = vncAuthResponse("secret12XYZ", challenge);
     const key = vncAuthKey("secret12");
-    assert.deepEqual(Buffer.concat([desDecryptBlock(key, resp.subarray(0, 8)), desDecryptBlock(key, resp.subarray(8))]), challenge);
+    assert.deepEqual(desDecrypt(key, resp), challenge);
   });
 
   it("authenticates with standard VNC type 2 from an owner-only passwordFile (trailing CRLF stripped)", async (t) => {

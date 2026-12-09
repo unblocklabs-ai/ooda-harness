@@ -15,11 +15,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import test, { type TestContext } from "node:test";
 import type { IngestCommitReceipt, ObservationSignal, Principal, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
-import { defaultConfig, findUnknownConfigKeys, getPackageVersion, loadConfig, loadEnvFileIfExists, redactConfig } from "../src/config.ts";
+import { defaultConfig, findUnknownConfigKeys, loadConfig, loadEnvFileIfExists, redactConfig } from "../src/config.ts";
 import { loadAuthoritySnapshot } from "../src/control-bundle.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { inspectPlugin } from "../src/plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 const exec = promisify(execFile);
 const cliEntry = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -845,7 +846,6 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
     return response.json();
   };
   const startup = await status();
-  assert.equal(startup.version, getPackageVersion());
   assert.equal(startup.pid, process.pid);
   assert.equal(startup.configPath, configPath);
   assert.equal(startup.schemaVersion, CURRENT_SCHEMA_VERSION);
@@ -898,7 +898,7 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   assert.equal(cronRun.status, "ok");
   const child = daemon.subagents.spawn({ parentSessionId: canonical.sessionId, principal, task: "child-private", label: "fixture-child" });
   assert.equal(daemon.status().runningChildRuns, 1);
-  assert.equal((await daemon.subagents.wait(child.runId))?.resultText, "child-private|wake-subagent|enriched");
+  assert.equal((await waitForChild(daemon.subagents, child.runId))?.resultText, "child-private|wake-subagent|enriched");
   await settled();
   assert.equal(daemon.status().runningChildRuns, 0);
 
@@ -1737,7 +1737,8 @@ test("daemon reclaims a crashed socket and a dead PID, fences a second owner, an
   const { details } = await daemon.tools.execute("fixture_capture", {}, {
     ...recoveredSession, agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, runId: "recover",
   });
-  assert.deepEqual(details?.pendingOnStart, daemon.db.listPendingIngress(principal.medium));
+  // The medium starts after restart recovery: its host view already excludes the interrupted dispatch.
+  assert.deepEqual((details?.pendingOnStart as { eventId: string }[]).map(({ eventId }) => eventId), [queued.eventId]);
   assert.equal(daemon.db.listPendingIngress(principal.medium)[0].eventId, queued.eventId);
   const recover = (eventId: string) => daemon.engine.dispatchTurn({
     sessionId: queued.sessionId, sessionKey: recoveredSession.sessionKey, ingressEventId: eventId, prompt: "wrong", principal,

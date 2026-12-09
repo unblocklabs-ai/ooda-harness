@@ -1094,7 +1094,7 @@ test("MCP startup deadline spans all discovery pages and does not publish partia
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
-  assert.deepEqual(daemon.tools.list().filter(({ name }) => name.startsWith("paged.")), []);
+  assert.deepEqual(daemon.tools.list().filter(({ name }) => name.startsWith("paged__")), []);
   assert.ok(warn.mock.calls.some(({ arguments: [message] }) => /MCP startup timed out after 1100 ms/.test(String(message))));
   await daemon.stop();
 });

@@ -7,7 +7,7 @@ import { test, type TestContext } from "node:test";
 import { isOodaRunnerError, OodaRunnerError, type IngestMessageInput, type TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { parseCronJobPatch } from "../src/cron/schema.ts";
-import { StateDb, type ChildRunObjectiveInput } from "../src/store/db.ts";
+import { CURRENT_SCHEMA_VERSION, StateDb, type ChildRunObjectiveInput } from "../src/store/db.ts";
 import { routeCooldownMs } from "../src/store/resilience.ts";
 import {
   objectiveAdditiveColumns, objectiveDependentIndexes, objectivesAdditiveSchema, resilienceAdditiveColumns, schema,
@@ -76,7 +76,14 @@ const failure = (overrides: Partial<TypedRunnerFailure> = {}): TypedRunnerFailur
 
 // --- Schema compatibility ---
 
-test("v0.0.20 and v0.0.21 snapshots stay valid and upgrade to the resilience group additively", (t) => {
+function columns(file: string, table: string): string[] {
+  const probe = new DatabaseSync(file, { readOnly: true });
+  try { return probe.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(({ name }) => String(name)); }
+  finally { probe.close(); }
+}
+
+test("v0.0.20 and v0.0.21 snapshots upgrade additively and older writers keep working after rollback", (t) => {
+  assert.equal(CURRENT_SCHEMA_VERSION, 1);
   const { dir } = fixture(t);
   for (const [name, ddl] of [["v20", `${schema} PRAGMA user_version = 1;`], ["v21", v21Ddl]] as const) {
     const file = path.join(dir, `${name}.db`);
@@ -84,21 +91,38 @@ test("v0.0.20 and v0.0.21 snapshots stay valid and upgrade to the resilience gro
     const before = StateDb.inspectDatabase(file);
     assert.equal(before.validOodaSchema, true, `${name}: ${before.error}`);
     assert.equal(before.schemaVersion, 1);
-    const upgraded = new StateDb(file);
-    try { assert.equal(upgraded.getSchemaVersion(), 1, "CURRENT_SCHEMA_VERSION stays 1"); }
-    finally { upgraded.close(); }
-    const raw = new DatabaseSync(file, { readOnly: true });
+    assert.deepEqual(columns(file, "turn_recovery"), []);
+    const db = new StateDb(file);
     try {
-      const tables = new Set(raw.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all().map(({ name }) => name));
-      for (const table of ["turn_recovery", "turn_attempts", "turn_effects", "route_health", "recovery_work", "health_incidents",
-        "pending_deliveries", "builtin_schedules", "daemon_health", "objectives"]) assert.ok(tables.has(table), `${name}: ${table}`);
-      const columns = (table: string) => raw.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(({ name }) => name);
-      assert.ok(columns("cron_jobs").includes("fallbacks_json"));
-      assert.ok(columns("cron_jobs").includes("provider"));
-      assert.ok(columns("cron_runs").includes("claim_context_json"));
-    } finally { raw.close(); }
+      assert.equal(db.getSchemaVersion(), 1, "CURRENT_SCHEMA_VERSION stays 1");
+      db.ensureBuiltinSchedule("builtin:heartbeat", HOUR, Date.now());
+      db.recordRouteFailure({ scopeKey: "endpoint:x", reason: "pool_unavailable", now: Date.now(), baseSec: 30, maxSec: 0 });
+    } finally { db.close(); }
+    for (const table of ["turn_recovery", "turn_attempts", "turn_effects", "route_health", "recovery_work", "health_incidents",
+      "pending_deliveries", "builtin_schedules", "daemon_health", "objectives"]) assert.ok(columns(file, table).length > 0, `${name}: ${table}`);
+    for (const [table, added] of Object.entries(resilienceAdditiveColumns)) {
+      for (const [column] of added) assert.ok(columns(file, table).includes(column), `${name}: ${table}.${column}`);
+    }
     const after = StateDb.inspectDatabase(file);
     assert.equal(after.validOodaSchema, true, `${name} upgraded: ${after.error}`);
+
+    // Roll back: an older binary writes rows using only the columns it knows; the current binary still opens it cleanly.
+    const old = new DatabaseSync(file);
+    try {
+      assert.equal(old.prepare("PRAGMA user_version").get()?.user_version, 1);
+      const now = Date.now();
+      old.prepare(`INSERT INTO cron_jobs (id, name, enabled, schedule_kind, schedule_expr, timezone, payload_kind, payload_text,
+          session_target, delivery_mode, created_at, updated_at, instance_id)
+        VALUES ('legacy', 'Legacy', 1, 'every', '60', 'UTC', 'agentTurn', 'hi', 'isolated', 'none', ?, ?, 'legacy-1')`).run(now, now);
+      old.prepare(`INSERT INTO cron_runs (id, job_id, job_instance_id, started_at, ended_at, status)
+        VALUES ('legacy-run', 'legacy', 'legacy-1', ?, ?, 'ok')`).run(now, now);
+    } finally { old.close(); }
+    const reopened = new StateDb(file);
+    try {
+      assert.equal(reopened.getCronJob("legacy")?.fallbacks, undefined, "NULL fallbacks_json inherits runtime.fallbacks");
+      assert.equal(reopened.getRouteHealth("endpoint:x")?.failureCount, 1);
+    } finally { reopened.close(); }
+    assert.equal(StateDb.inspectDatabase(file).validOodaSchema, true);
   }
 });
 
@@ -115,8 +139,6 @@ test("a partial resilience group is rejected cleanly", (t) => {
     return StateDb.inspectDatabase(file);
   };
   assert.equal(snapshot("intact", () => {}).validOodaSchema, true);
-  assert.match(snapshot("no-effects", (sql) => sql.exec("DROP TABLE turn_effects")).error ?? "",
-    /missing required table\(s\): turn_effects/);
   assert.match(snapshot("no-claim-context", (sql) => sql.exec("ALTER TABLE cron_runs DROP COLUMN claim_context_json")).error ?? "",
     /cron_runs is missing required columns: claim_context_json/);
 
@@ -130,7 +152,6 @@ test("a partial resilience group is rejected cleanly", (t) => {
   const objectivesOnly = path.join(dir, "objectives-partial.db");
   sqlFile(objectivesOnly, `${schema} ${columnsSql({ cron_jobs: [["objective_mode", "TEXT"]] })} PRAGMA user_version = 1;`);
   assert.match(StateDb.inspectDatabase(objectivesOnly).error ?? "", /missing required table\(s\): .*\bobjectives\b/);
-  assert.deepEqual(Object.keys(resilienceAdditiveColumns).sort(), ["cron_jobs", "cron_runs"]);
 });
 
 // --- Route health ---

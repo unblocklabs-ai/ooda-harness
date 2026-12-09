@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -20,6 +19,8 @@ import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 import type { ChildRunRecord, OodaConfig, RunnerTurnRequest } from "../src/types.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 const alice = { medium: "slack", workspaceId: "T1", accountId: "work", senderVerified: true,
   userId: "alice", channelId: "C1", threadId: "10.1", chatType: "channel" } as const satisfies Principal;
@@ -101,7 +102,7 @@ test("implicit wait returns full gap and parked completions once, with a terse e
   assert.ok(Array.isArray(previous));
   assert.equal(previous[0]?.resultText, longResult);
   const gap = await Promise.all([spawn(f, "  Review the pending\n design now"), spawn(f, "second gap child")]);
-  await Promise.all(gap.map((id) => f.manager.wait(id))); // Observers must not consume these receipts.
+  await Promise.all(gap.map((id) => waitForChild(f.manager, id))); // Polling must not consume these receipts.
   const live = await spawn(f, "unfinished");
   try {
     const parked = wait({ checkInSec: 0 });
@@ -144,7 +145,7 @@ test("list always shows running children and caps only terminal previews", { tim
     const ids = [];
     for (let i = 0; i < 21; i++) {
       const id = await spawn(f, `Work item ${i}`);
-      await f.manager.wait(id);
+      await waitForChild(f.manager, id);
       ids.push(id);
     }
     const list = async (limit?: number) => payload(await f.call("subagents", { action: "list", ...(limit !== undefined && { limit }) }));
@@ -188,7 +189,7 @@ test("wait filters children by caller authority and preserves unread results aft
     return longResult;
   });
   const unread = await spawn(f, "Unread work");
-  await f.manager.wait(unread);
+  await waitForChild(f.manager, unread);
   const running = await spawn(f, "Pending work");
   const wait = (params: Record<string, unknown> = {}, principal: Principal = alice) =>
     f.call("subagents", { action: "wait", ...params }, { principal }).then(payload);
@@ -257,55 +258,28 @@ test("terminal message and steer receipts disclose outcomes only to an authorize
 test("codemode-only Pi presents direct wait for an authorized profile, never for a denied one", { timeout: 8000 }, async (t) => {
   const observations = new Map<string, string[]>();
   const output = gate<string>();
-  let nextId = 0;
-  const server = createServer(async (req, res) => {
-    try {
-      req.setEncoding("utf8");
-      let body = "";
-      for await (const part of req) body += part;
-      const { tools, input } = JSON.parse(body) as { tools: { name: string }[];
-        input: { role?: string; content?: unknown; type?: string; output?: string }[] };
-      const label = JSON.stringify(input.findLast(({ role }) => role === "user")?.content).includes("authorized")
-        ? "authorized" : "denied";
-      observations.set(label, tools.map(({ name }) => name));
-      const last = input.at(-1);
-      const followUp = last?.type === "function_call_output";
-      if (followUp) output.resolve(last.output ?? "");
-      const id = ++nextId;
-      const item = label === "authorized" && !followUp
-        ? { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: "subagents", status: "completed",
-          arguments: JSON.stringify({ action: "wait", checkInSec: 0 }) }
-        : { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
-          content: [{ type: "output_text", text: "Finished", annotations: [] }] };
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-      emit("response.created", { response: { id: `resp_${id}`, status: "in_progress" } });
-      emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
-      if (item.type === "message") emit("response.output_text.delta", { output_index: 0, delta: "Finished" });
-      emit("response.output_item.done", { output_index: 0, item });
-      emit("response.completed", { response: { id: `resp_${id}`, status: "completed", output: [item],
-        usage: { input_tokens: 10, output_tokens: 5 } } });
-      res.end();
-    } catch (error) {
-      res.end(String(error));
-    }
+  type WireRequest = { tools: { name: string }[]; input: { role?: string; content?: unknown; type?: string; output?: string }[] };
+  const { baseUrl } = await responsesServer<WireRequest>(t, ({ tools, input }) => {
+    const label = JSON.stringify(input.findLast(({ role }) => role === "user")?.content).includes("authorized")
+      ? "authorized" : "denied";
+    observations.set(label, tools.map(({ name }) => name));
+    const last = input.at(-1);
+    const followUp = last?.type === "function_call_output";
+    if (followUp) output.resolve(last.output ?? "");
+    return label === "authorized" && !followUp ? { call: { name: "subagents", args: { action: "wait", checkInSec: 0 } } } : "Finished";
   });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
   const f = await fixture(t, (cfg) => {
     cfg.toolPolicies = { lifecycle: { allow: ["sessions_spawn", "subagents", "report_progress", "spawn_orchestrator", "message_orchestrator"] } };
     cfg.toolAccess = [{ who: ["*"], policy: "lifecycle" }];
     const profile = { runner: "pi", codemode: { mode: "only" as const }, directTools: ["sessions_spawn"] };
     cfg.subagents.profiles = { allowed: profile, denied: { ...profile, toolsDeny: ["subagents", "report_progress"] } };
     Object.assign(cfg.runtime, { provider: "wave1-pi", model: "test-model", thinkingLevel: "off" });
-    cfg.runtime.providers["wave1-pi"] = { baseUrl: `http://127.0.0.1:${address.port}`, api: "openai-responses", models: [{ id: "test-model" }] };
+    cfg.runtime.providers["wave1-pi"] = { baseUrl, api: "openai-responses", models: [{ id: "test-model" }] };
   });
   f.engine.registerRunner(new PiRunner(f.cfg, f.db, f.registry));
   for (const [profile, task] of [["allowed", "authorized"], ["denied", "denied"]]) {
     const id = await spawn(f, task, { profile });
-    const terminal = await f.manager.wait(id);
+    const terminal = await waitForChild(f.manager, id);
     const tools = observations.get(task);
     assert.ok(tools, terminal?.error ?? terminal?.resultText ?? "Pi did not dispatch");
     assert.equal(tools.includes("subagents"), profile === "allowed");
@@ -367,7 +341,7 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
     const finish = async (task: string, overrides: Partial<Parameters<SubagentManager["spawn"]>[0]> = {}) => {
       const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task,
         isOrchestrator: true, wakeOnComplete: true, ...overrides });
-      assert.equal((await f.manager.wait(runId))?.status, "completed");
+      assert.equal((await waitForChild(f.manager, runId))?.status, "completed");
       await nextTick(); // The first wake is already queued behind the busy parent when the next child finishes.
       return runId;
     };
@@ -439,7 +413,7 @@ test("silent batch resolves only attributable deliveries, while a single silent 
     await running.promise;
     const finish = async (task: string) => {
       const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task, isOrchestrator: true, wakeOnComplete: true });
-      await f.manager.wait(runId);
+      await waitForChild(f.manager, runId);
       return runId;
     };
     const posted = await finish("Child posts directly");
@@ -467,7 +441,7 @@ test("silent batch resolves only attributable deliveries, while a single silent 
 test("completion prompt freezes batch membership on first read, not at enqueue", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const [first, second, late] = await Promise.all(["First", "Second", "Late"].map(async (task) => {
-    const child = await f.manager.wait(await spawn(f, task));
+    const child = await waitForChild(f.manager, await spawn(f, task));
     assert.ok(child);
     return child;
   }));

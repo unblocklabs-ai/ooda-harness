@@ -177,7 +177,7 @@ export function windowOnScreen(window: Record<string, unknown>): boolean | undef
 }
 
 /** Format CLI option cleanly, using `--flag=value` when value starts with `-` so Peekaboo doesn't misparse it as a flag. */
-export function flagOpt(flag: string, value: string | number): string[] {
+function flagOpt(flag: string, value: string | number): string[] {
   const s = String(value);
   return s.startsWith("-") ? [`${flag}=${s}`] : [flag, s];
 }

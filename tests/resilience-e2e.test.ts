@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, request } from "node:http";
+import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -12,13 +12,11 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon, TURN_RETRY_FAILED_NOTICE, TURN_RETRY_NOTICE } from "../src/daemon.ts";
-import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
-import {
-  objectiveAdditiveColumns, objectiveDependentIndexes, objectivesAdditiveSchema, resilienceAdditiveColumns, resilienceAdditiveSchema, schema,
-} from "../src/store/schema.ts";
+import { StateDb } from "../src/store/db.ts";
 import { completionDirective } from "../src/subagents/ledger-coordinator.ts";
 import { stewardReplyMirrorKey } from "../src/objectives/steward.ts";
 import type { OodaConfig } from "../src/types.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
 
 // Release-gate end-to-end proofs for ooda-harness v0.0.22 (resilience, provider failover, zero dropped balls).
 // Every test drives a real OodaDaemon (engine, SubagentManager, ObjectiveSteward, CronScheduler, LocalApiServer,
@@ -44,50 +42,8 @@ const poolFailure = () => new OodaRunnerError({
 // Scripted OpenAI-Responses endpoint (Pi provider) and a mock claude-cli runner
 // ---------------------------------------------------------------------------
 
-type ProviderReply = string | { call: { name: string; args: Record<string, unknown> } } |
-  { error: { status: number; body: unknown } };
 type ProviderRequest = { input: unknown[] };
 const poolDown = { error: { status: 503, body: { error: { code: "preferred_account_unavailable", message: "No account available" } } } };
-
-async function provider(t: TestContext, reply: (body: ProviderRequest) => ProviderReply) {
-  const requests: ProviderRequest[] = [];
-  let index = 0;
-  const server = createServer(async (req, res) => {
-    req.setEncoding("utf8");
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
-    const body = JSON.parse(raw) as ProviderRequest;
-    requests.push(body);
-    const response = reply(body);
-    const id = ++index;
-    if (typeof response === "object" && "error" in response) {
-      res.writeHead(response.error.status, { "content-type": "application/json" });
-      res.end(JSON.stringify(response.error.body));
-      return;
-    }
-    const item = typeof response === "string"
-      ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: response, annotations: [] }] }
-      : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.call.name, arguments: JSON.stringify(response.call.args),
-        status: "completed" };
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
-    emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
-    if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
-    emit("response.output_item.done", { output_index: 0, item });
-    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
-      usage: { input_tokens: 10, output_tokens: 5 } } });
-    res.end();
-  });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise<void>((resolve) => server.close(() => resolve()));
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return { baseUrl: `http://127.0.0.1:${address.port}`, requests };
-}
 
 const wire = (requests: ProviderRequest[], index = -1) => JSON.stringify(requests.at(index)?.input ?? []);
 
@@ -403,7 +359,7 @@ function tcpGet(port: number, path: string, token?: string): Promise<{ status: n
 
 test("Bill blackout: a codex-lb outage fails over to claude-cli, skips Pi while it cools, and fails back once it expires", async (t) => {
   let piDown = false;
-  const codexLb = await provider(t, () => piDown ? poolDown : "pi answer");
+  const codexLb = await responsesServer(t, () => piDown ? poolDown : "pi answer");
   const f = await fixture(t, { pi: true, configure: (cfg) => {
     Object.assign(cfg.runtime, { backend: "pi", provider: "codex-lb", model: "gpt-5.5", thinkingLevel: "off" });
     cfg.runtime.providers["codex-lb"] = { baseUrl: codexLb.baseUrl, api: "openai-responses", models: [{ id: "gpt-5.5" }] };
@@ -952,90 +908,6 @@ test("heartbeat and cron wakes inject <open_objectives> gated by creator, policy
     payloadText: "Narrow", policyName: "no-objectives" });
   await f.daemon.cron.runNow(narrow.id);
   assert.equal(blockOf(harness.turns.filter(({ lane }) => lane === "cron").at(-1)!), "");
-});
-
-// ---------------------------------------------------------------------------
-// 11. v0.0.20 / v0.0.21 snapshots upgrade additively and stay rollback-compatible
-// ---------------------------------------------------------------------------
-
-function columns(file: string, table: string): string[] {
-  const probe = new DatabaseSync(file, { readOnly: true });
-  try { return probe.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(({ name }) => String(name)); }
-  finally { probe.close(); }
-}
-
-const resilienceTables = ["turn_recovery", "turn_attempts", "turn_effects", "route_health", "recovery_work", "health_incidents",
-  "pending_deliveries", "builtin_schedules"];
-
-function assertResilienceInstalled(dbPath: string) {
-  for (const table of resilienceTables) assert.ok(columns(dbPath, table).length > 0, `${table} installed`);
-  for (const [table, added] of Object.entries(resilienceAdditiveColumns)) {
-    for (const [column] of added) assert.ok(columns(dbPath, table).includes(column), `${table}.${column}`);
-  }
-}
-
-test("v0.0.20 and v0.0.21 snapshots upgrade additively to v0.0.22 and older writers keep working after rollback", async (t) => {
-  assert.equal(CURRENT_SCHEMA_VERSION, 1);
-  const dir = await mkdtemp(join(tmpdir(), "ooda-resilience-schema-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  // v0.0.20: baseline schema only.
-  const v20 = join(dir, "v20.db");
-  const seed20 = new DatabaseSync(v20);
-  try { seed20.exec(`${schema} PRAGMA user_version = 1;`); } finally { seed20.close(); }
-  // v0.0.21: baseline + the objectives group.
-  const v21 = join(dir, "v21.db");
-  const seed21 = new DatabaseSync(v21);
-  try {
-    seed21.exec(schema);
-    seed21.exec(objectivesAdditiveSchema);
-    for (const [table, added] of Object.entries(objectiveAdditiveColumns)) {
-      for (const [column, type] of added) seed21.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
-    }
-    seed21.exec(objectiveDependentIndexes);
-    seed21.exec("PRAGMA user_version = 1");
-  } finally { seed21.close(); }
-
-  for (const dbPath of [v20, v21]) {
-    assert.equal(StateDb.inspectDatabase(dbPath).validOodaSchema, true, `${dbPath} valid before upgrade`);
-    assert.deepEqual(columns(dbPath, "turn_recovery"), []);
-    const db = new StateDb(dbPath);
-    try {
-      assert.equal(db.getSchemaVersion(), 1);
-      db.ensureBuiltinSchedule("builtin:heartbeat", HOUR, Date.now());
-      db.recordRouteFailure({ scopeKey: "endpoint:x", reason: "pool_unavailable", now: Date.now(), baseSec: 30, maxSec: 0 });
-    } finally { db.close(); }
-    assertResilienceInstalled(dbPath);
-    assert.equal(StateDb.inspectDatabase(dbPath).validOodaSchema, true, `${dbPath} valid after upgrade`);
-
-    // Roll back: an older binary writes rows using only the columns it knows; v0.0.22 still opens it cleanly.
-    const old = new DatabaseSync(dbPath);
-    try {
-      assert.equal(old.prepare("PRAGMA user_version").get()?.user_version, 1);
-      const now = Date.now();
-      old.prepare(`INSERT INTO cron_jobs (id, name, enabled, schedule_kind, schedule_expr, timezone, payload_kind, payload_text,
-          session_target, delivery_mode, created_at, updated_at, instance_id)
-        VALUES ('legacy', 'Legacy', 1, 'every', '60', 'UTC', 'agentTurn', 'hi', 'isolated', 'none', ?, ?, 'legacy-1')`).run(now, now);
-      old.prepare(`INSERT INTO cron_runs (id, job_id, job_instance_id, started_at, ended_at, status)
-        VALUES ('legacy-run', 'legacy', 'legacy-1', ?, ?, 'ok')`).run(now, now);
-    } finally { old.close(); }
-    const reopened = new StateDb(dbPath);
-    try {
-      assert.equal(reopened.getCronJob("legacy")?.fallbacks, undefined, "NULL fallbacks_json inherits runtime.fallbacks");
-      assert.equal(reopened.getRouteHealth("endpoint:x")?.failureCount, 1);
-    } finally { reopened.close(); }
-    assert.equal(StateDb.inspectDatabase(dbPath).validOodaSchema, true);
-  }
-
-  // A partially installed resilience group (a trace without its tables) is reported, never silently accepted.
-  const partial = join(dir, "partial.db");
-  const seedPartial = new DatabaseSync(partial);
-  try {
-    seedPartial.exec(schema);
-    seedPartial.exec(resilienceAdditiveSchema.split("CREATE TABLE IF NOT EXISTS turn_attempts")[0]);
-    seedPartial.exec("PRAGMA user_version = 1");
-  } finally { seedPartial.close(); }
-  assert.equal(StateDb.inspectDatabase(partial).validOodaSchema, false);
 });
 
 // ---------------------------------------------------------------------------

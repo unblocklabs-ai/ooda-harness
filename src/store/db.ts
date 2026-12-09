@@ -14,7 +14,7 @@ import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock 
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
-  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, LedgerEntry, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
+  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
   OrchestratorResolution, RunnerTurnRequest,
 } from "../types.ts";
 import * as ledger from "./ledger.ts";
@@ -735,18 +735,6 @@ export class StateDb {
     return event;
   }
 
-  setActiveLeaf(sessionId: string, eventId: string | null): void {
-    this.write(() => {
-      const session = this.getSessionById(sessionId);
-      if (!session) throw new Error(`Unknown session ${sessionId}`);
-      if (session.activeLeafEventId === eventId) return;
-      if (eventId !== null && !this.db.prepare("SELECT 1 FROM events WHERE session_id = ? AND event_id = ?").get(sessionId, eventId)) {
-        throw new Error(`Event ${eventId} does not belong to session ${sessionId}`);
-      }
-      this.updateLeaf(sessionId, session.conversationId, eventId, true, Date.now());
-    });
-  }
-
   private updateLeaf(sessionId: string, conversationId: string, eventId: string | null, rewritten: boolean, now: number): void {
     this.db.prepare("UPDATE sessions SET active_leaf_event_id = ?, updated_at = ?, rewrite_generation = rewrite_generation + ? WHERE session_id = ?")
       .run(eventId, now, Number(rewritten), sessionId);
@@ -795,10 +783,6 @@ export class StateDb {
         ? { type: "custom", id: String(entry_id), parentId: null, timestamp: "", customType: "ooda-audit-id" }
         : JSON.parse(String(entry)) as unknown),
     };
-  }
-
-  forkPiSession(parentSessionId: string, forkLeafId: string, child: SessionInput) {
-    return this.write((_, onCommit) => this.copyPiFork(parentSessionId, child, { leafId: forkLeafId }, onCommit));
   }
 
   private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt }: PiFork, onCommit?: (fn: () => void) => void) {
@@ -1356,11 +1340,6 @@ export class StateDb {
     return entry ? ledger.resolutionReceipt(entry) : null;
   }
 
-  resolveChildRun(runId: string, resolution: OrchestratorResolution, note?: string | null,
-    opts?: { initialCheckDelaySec?: number }): LedgerEntry | null {
-    return this.resolveLedgerAndObjective(runId, resolution, note, opts);
-  }
-
   /** Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction. */
   private resolveLedgerAndObjective(runId: string, resolution: OrchestratorResolution, note: string | null | undefined,
     { initialCheckDelaySec, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number } = {}) {
@@ -1471,7 +1450,6 @@ export class StateDb {
   scheduleTurnRecovery(input: resilience.ScheduleTurnRecoveryInput) { return this.write(() => resilience.scheduleTurnRecovery(this.db, input)); }
   getTurnRecovery(eventId: string) { return resilience.getTurnRecovery(this.db, eventId); }
   listTurnRecoveries(opts?: Parameters<typeof resilience.listTurnRecoveries>[1]) { return resilience.listTurnRecoveries(this.db, opts); }
-  countTurnRecoveries(states: readonly resilience.TurnRecoveryState[]) { return resilience.countTurnRecoveries(this.db, states); }
   nextClaimableTurnRecoveryAt() { return resilience.nextClaimableTurnRecoveryAt(this.db); }
   claimDueTurnRecovery(now: number, limit = 0) { return this.write(() => resilience.claimDueTurnRecovery(this.db, now, limit)); }
   settleTurnRecovery(eventId: string, input: Parameters<typeof resilience.settleTurnRecovery>[2]) {

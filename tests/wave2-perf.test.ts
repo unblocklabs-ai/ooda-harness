@@ -526,7 +526,7 @@ test("a runner failure after host tools ran records those calls on the branch wi
     if (mode === "fail") throw watchdog;
     if (mode === "rewind-then-fail") {
       // An edit/rewind lands while the turn runs: its partial tool calls belong to an abandoned branch.
-      db.setActiveLeaf(req.sessionId, null);
+      db.appendEvent(req.sessionId, { parentEventId: null, kind: "user", role: "user", payload: { text: "Edited from the start" } });
       throw watchdog;
     }
     return { runId: req.runId, sessionId: req.sessionId, runner: "mock-runner", model: "mock-model", text: "first reply",
@@ -823,7 +823,7 @@ test("incremental Pi journaling skips redundant header serialization and full ev
   // Branch rewriteGeneration fence: rewinding leaf rejects stale journalPiStep & finishTurn of an in-flight run
   assert.equal(db.claimIngressDispatch(queued.eventId!, "run-stale"), true);
   const staleReq: TurnCommitRequest = { ...req, runId: "run-stale", commitContext: { ...req.commitContext!, ingressEventId: queued.eventId! } };
-  db.setActiveLeaf(sessionId, ingressEventId);
+  db.appendEvent(sessionId, { parentEventId: ingressEventId, kind: "assistant", role: "assistant", payload: { text: "Edited" } });
   assert.throws(() => db.journalPiStep(staleReq, "0", {
     header: trackedHeader,
     entries: [{ id: "stale-entry" }],

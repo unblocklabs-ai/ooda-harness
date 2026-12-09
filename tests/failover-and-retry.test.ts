@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -24,6 +24,7 @@ import {
 import { OodaDaemon } from "../src/daemon.ts";
 import { piProviderFailure } from "../src/runners/pi-runner.ts";
 import type { OodaConfig } from "../src/types.ts";
+import { responsesServer, type ResponsesReply } from "./helpers/responses-server.ts";
 
 const owner = { medium: "api", chatType: "internal", userId: "owner" } satisfies Principal;
 const human = { medium: "slack", chatType: "direct", accountId: "T1", userId: "U1" } satisfies Principal;
@@ -153,50 +154,9 @@ test("failover eligibility separates transient outages, independent routes, and 
 // Engine integration
 // ---------------------------------------------------------------------------
 
-type ProviderReply = string | { call: { name: string; args: Record<string, unknown> } } |
-  { error: { status: number; body: unknown; headers?: Record<string, string> } };
 type ProviderRequest = { input: unknown[]; tools?: unknown[] };
-
-/** A minimal OpenAI Responses endpoint whose behavior each test scripts per request. */
-async function provider(t: TestContext, reply: (body: ProviderRequest, headers: IncomingHttpHeaders) => ProviderReply) {
-  const requests: ProviderRequest[] = [];
-  let index = 0;
-  const server = createServer(async (req, res) => {
-    req.setEncoding("utf8");
-    let raw = "";
-    for await (const chunk of req) raw += chunk;
-    const body = JSON.parse(raw) as ProviderRequest;
-    requests.push(body);
-    const response = reply(body, req.headers);
-    const id = ++index;
-    if (typeof response === "object" && "error" in response) {
-      res.writeHead(response.error.status, { "content-type": "application/json", ...response.error.headers });
-      res.end(JSON.stringify(response.error.body));
-      return;
-    }
-    const item = typeof response === "string"
-      ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: response, annotations: [] }] }
-      : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.call.name, arguments: JSON.stringify(response.call.args),
-        status: "completed" };
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
-    emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
-    if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
-    emit("response.output_item.done", { output_index: 0, item });
-    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
-      usage: { input_tokens: 10, output_tokens: 5 } } });
-    res.end();
-  });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => {
-    server.closeAllConnections();
-    return new Promise<void>((resolve) => server.close(() => resolve()));
-  });
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  return { baseUrl: `http://127.0.0.1:${address.port}`, requests };
-}
+const provider = (t: TestContext, reply: (body: ProviderRequest, headers: IncomingHttpHeaders) => ResponsesReply) =>
+  responsesServer<ProviderRequest>(t, reply);
 
 const poolDown = { error: { status: 503, body: { error: { code: "preferred_account_unavailable", message: "No account available" } } } };
 const badRequest = { error: { status: 400, body: { error: { code: "invalid_request_error", message: "Malformed" } } } };
@@ -432,7 +392,6 @@ test("durable turn retry waits out a pool outage, skips request-shaped failures,
   const waiting = db.getTurnRecovery(recovery.eventId)!;
   assert.deepEqual([waiting.state, waiting.round, waiting.reason], ["pending", 0, "pool_unavailable"]);
   assert.ok(waiting.nextAt !== null && waiting.nextAt > Date.now() - 1000);
-  assert.equal(engine.pendingTurnRecoveryCount, 1);
   assert.equal(primary.requests.length + backup.requests.length, 2, "both routes were tried before queueing");
 
   // A request-shaped failure never burns a retry, and never fails over.
@@ -461,7 +420,6 @@ test("durable turn retry waits out a pool outage, skips request-shaped failures,
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].result.text, "recovered primary");
   assert.equal(db.getTurnRecovery(recovery.eventId)?.state, "settled");
-  assert.equal(engine.pendingTurnRecoveryCount, 0);
   const { sessionId } = db.getSessionByKey(sessionKey)!;
   assert.deepEqual(replies(transcripts, sessionId), ["recovered primary"], "exactly one canonical answer");
   // A settled turn is never replayed again.

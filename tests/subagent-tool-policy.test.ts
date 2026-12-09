@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { OodaRunner, Principal, RunnerTurnRequest, ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 const owner = { medium: "slack", workspaceId: "TTEST", accountId: "work", userId: "UOWNER", senderVerified: true,
   channelId: "C1", threadId: "1.0", chatType: "channel", isBot: false, isGuest: false } as const satisfies Principal;
@@ -255,7 +256,7 @@ test("after restart a worker follow-up uses the current profile allow, deny, and
   const run = (daemon: OodaDaemon, prompt: string) => daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt });
   await run(first, "spawn worker");
   const child = await spawned.promise;
-  assert.equal((await first.subagents.wait(child.runId))?.status, "completed");
+  assert.equal((await waitForChild(first.subagents, child.runId))?.status, "completed");
   await first.stop();
 
   cfg.subagents.profiles.worker = { toolsAllow: ["deny_probe", "guard_probe"], toolsDeny: ["deny_probe"], toolsGuard: ["guard_probe"] };
@@ -401,7 +402,7 @@ test("restricted workers decline non-enforcing runners unless their controlling 
       await daemon.start();
       await daemon.engine.runTurn({ sessionKey: "main", lane: "user", principal: guest, prompt: "spawn child" });
       assert.ok(childId);
-      const child = await daemon.subagents.wait(childId);
+      const child = await waitForChild(daemon.subagents, childId);
       assert.equal(child?.status, optIn ? "completed" : "failed");
       if (!optIn) assert.match(child?.error ?? "", /does not enforce the harness tool list/);
       assert.equal(childDispatches, optIn ? 1 : 0);

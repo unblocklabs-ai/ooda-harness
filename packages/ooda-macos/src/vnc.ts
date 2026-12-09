@@ -239,27 +239,18 @@ function desFeistel(r: number[], subkey: number[]): number[] {
   return permute(out, P);
 }
 
-function desBlock(key: Uint8Array, block: Uint8Array, decrypt: boolean): Buffer {
+/** Standard single-block DES-ECB encryption (FIPS 46-3). */
+export function desEncryptBlock(key: Uint8Array, block: Uint8Array): Buffer {
   if (block.length !== 8) throw new Error("DES block must be 8 bytes");
   const subkeys = desSubkeys(key);
   const bits = permute(toBits(block), IP);
   let l = bits.slice(0, 32);
   let r = bits.slice(32);
   for (let round = 0; round < 16; round += 1) {
-    const f = desFeistel(r, subkeys[decrypt ? 15 - round : round]);
+    const f = desFeistel(r, subkeys[round]);
     [l, r] = [r, l.map((bit, i) => bit ^ f[i])];
   }
   return fromBits(permute([...r, ...l], FP));
-}
-
-/** Standard single-block DES-ECB encryption (FIPS 46-3). */
-export function desEncryptBlock(key: Uint8Array, block: Uint8Array): Buffer {
-  return desBlock(key, block, false);
-}
-
-/** Standard single-block DES-ECB decryption (FIPS 46-3). */
-export function desDecryptBlock(key: Uint8Array, block: Uint8Array): Buffer {
-  return desBlock(key, block, true);
 }
 
 function reverseBits(byte: number): number {

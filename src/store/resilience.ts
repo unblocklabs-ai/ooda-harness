@@ -182,11 +182,6 @@ export function listTurnRecoveries(db: DatabaseSync, opts: {
     ORDER BY created_at, event_id LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapTurnRecovery);
 }
 
-export function countTurnRecoveries(db: DatabaseSync, states: readonly TurnRecoveryState[]): number {
-  return Number(db.prepare("SELECT COUNT(*) AS n FROM turn_recovery WHERE state IN (SELECT value FROM json_each(?))")
-    .get(JSON.stringify(states))?.n ?? 0);
-}
-
 /** r is its session's oldest pending row and the session has no running row (one replay per session, in order). */
 const claimableRecovery = `r.state = 'pending' AND r.next_at IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM turn_recovery o WHERE o.session_id = r.session_id AND o.state = 'running')

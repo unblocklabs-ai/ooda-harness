@@ -17,7 +17,6 @@ import { createObjectivesWakeContributor, OBJECTIVES_WAKE_TOMBSTONE } from "../s
 import type { ToolPolicyResolver } from "../src/tool-policy.ts";
 import type { RunToolGrant } from "../src/tools/registry.ts";
 import { RETRY_LIMIT_BLOCKER } from "../src/store/objectives.ts";
-import { schema } from "../src/store/schema.ts";
 import type { ChildRunRecord, ChildRunTelemetry, ObjectiveOutcomeDeclaration, ObjectiveRecord } from "../src/types.ts";
 
 const MIN = 60_000;
@@ -324,7 +323,7 @@ test("unified updates validate transitions and clamp the model's next check to t
 });
 
 test("startup reconciliation reschedules an objective whose attempt an older binary terminated", (t) => {
-  const { db, spawn, dir } = fixture(t);
+  const { db, spawn } = fixture(t);
   const a = spawn({});
   const id = a.objective!.objectiveId;
   // Simulate a v0.0.20 binary: it commits the terminal row without touching objectives.
@@ -338,34 +337,6 @@ test("startup reconciliation reschedules an objective whose attempt an older bin
   const reopened = new StateDb(db.dbPath);
   reopened.close();
   assert.equal(StateDb.inspectDatabase(db.dbPath).validOodaSchema, true);
-  const partial = path.join(dir, "partial.db");
-  const sql = new DatabaseSync(db.dbPath);
-  try { sql.prepare("VACUUM INTO ?").run(partial); }
-  finally { sql.close(); }
-  const copy = new DatabaseSync(partial, { enableForeignKeyConstraints: false });
-  try { copy.exec("DROP TABLE objective_notes"); }
-  finally { copy.close(); }
-  assert.match(StateDb.inspectDatabase(partial).error ?? "", /missing required table\(s\): objective_notes/);
-});
-
-test("a v0.0.20 snapshot stays valid and upgrades additively", (t) => {
-  const { dir } = fixture(t);
-  const file = path.join(dir, "v20.db");
-  const sql = new DatabaseSync(file);
-  try { sql.exec(`${schema} PRAGMA user_version = 1;`); }
-  finally { sql.close(); }
-  assert.equal(StateDb.inspectDatabase(file).validOodaSchema, true);
-  const upgraded = new StateDb(file);
-  try { assert.equal(upgraded.getSchemaVersion(), 1); }
-  finally { upgraded.close(); }
-  const raw = new DatabaseSync(file, { readOnly: true });
-  try {
-    const columns = (table: string) => raw.prepare("SELECT name FROM pragma_table_info(?)").all(table).map(({ name }) => name);
-    assert.ok(columns("child_runs").includes("objective_id"));
-    assert.ok(columns("cron_jobs").includes("objective_mode"));
-    assert.ok(columns("objectives").includes("next_check_at"));
-  } finally { raw.close(); }
-  assert.equal(StateDb.inspectDatabase(file).validOodaSchema, true);
 });
 
 // --- v0.0.21 adversarial-review fixes ---

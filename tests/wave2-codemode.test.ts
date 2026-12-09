@@ -8,9 +8,7 @@ import type { TestContext } from "node:test";
 import type { OodaTool, Principal, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { defaultConfig } from "../src/config.ts";
-import { redundantCronAliases } from "../src/cron/tools.ts";
 import { OodaDaemon } from "../src/daemon.ts";
-import { withSyntaxErrorHint } from "../src/runners/pi-history.ts";
 import { toolParameters } from "../src/tools/params.ts";
 import { describeInvalidArguments, ToolRegistry } from "../src/tools/registry.ts";
 import { startMcpBridge } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
@@ -186,9 +184,6 @@ test("codemode-only lists direct tools once, keeps them callable, and gives thei
 });
 
 test("cron and automations present one declaration when both are allowed, and alias-only grants keep automations", { timeout: 20_000 }, async (t) => {
-  assert.deepEqual([...redundantCronAliases(["cron", "automations", "lookup"])], ["automations"]);
-  assert.deepEqual([...redundantCronAliases(["automations"])], []);
-  assert.deepEqual([...redundantCronAliases(["cron"])], []);
   const status = (output: string) => JSON.parse(output.replace(/^Script completed\nWall time [^\n]+\nOutput:\n/u, ""));
 
   await t.test("direct declarations with both tools", async (t) => {
@@ -251,6 +246,7 @@ test("a codemode SyntaxError carries a line-accurate, actionable hint without ch
     "const raw = 'not json';\nreturn JSON.parse(raw);",
     "return missingName;",
     "return 1;",
+    `const x = "${"a".repeat(500)}" +;`,
   ];
   const wire: WireRequest[] = [];
   configureProvider(cfg, await endpoint(t, (request) => {
@@ -260,7 +256,7 @@ test("a codemode SyntaxError carries a line-accurate, actionable hint without ch
   }));
   await daemon.start();
   await engine.runTurn({ sessionKey: "wave2:syntax", principal, prompt: "Run scripts" });
-  const [shell, template, json, reference, ok] = wire.slice(1).map(lastOutput);
+  const [shell, template, json, reference, ok, long] = wire.slice(1).map(lastOutput);
   for (const output of [shell, template, json, reference]) assert.match(output, /^Script failed\nWall time [^\n]+\nOutput:\n[^]*Script error:\n/);
   // The injected @options line is not counted: line numbers match the model's own code.
   assert.match(shell, /^SyntaxError: [^\n]+\n\s+at codemode\.js:2:\d+/m);
@@ -273,24 +269,10 @@ test("a codemode SyntaxError carries a line-accurate, actionable hint without ch
   assert.match(reference, /ReferenceError: missingName is not defined\n\s+at <anonymous> \(codemode\.js:1:\d+\)/);
   assert.doesNotMatch(reference, /Hint:/);
   assert.match(ok, /^Script completed\n[^]*\n1$/);
-});
-
-test("withSyntaxErrorHint leaves successes untouched and quotes a window of very long lines", () => {
-  const success = { content: [{ type: "text" as const, text: "Script completed\n" }], details: {} };
-  assert.equal(withSyntaxErrorHint(success, "return 1;", 1, []), success);
-  const long = `const x = "${"a".repeat(500)}" +;`;
-  const failure = { isError: true, details: {}, content: [
-    { type: "text" as const, text: "Script failed\nWall time 0.0 seconds\nOutput:\n" },
-    { type: "text" as const, text: `Script error:\nSyntaxError: unexpected token in expression: ';'\n    at codemode.js:2:${long.length}\n\nNo tool calls were made.` },
-  ] };
-  const hinted = withSyntaxErrorHint(failure, `// @options: {}\n${long}`, 1, []);
-  assert.equal(hinted.content.length, 2);
-  assert.equal(hinted.content[0], failure.content[0]);
-  const text = (hinted.content[1] as { text: string }).text;
-  assert.match(text, /at codemode\.js:1:/);
-  const hint = text.split("\n").at(-1)!;
-  assert.match(hint, /^Hint: line 1 …"a+\\" \+;" does not parse\. Tip: use String\.raw`\.\.\.` or avoid unescaped backticks\/escapes inside shell commands\.$/);
-  assert.ok(hint.length < long.length);
+  // A very long line is quoted as a window around the error column, not in full.
+  const longHint = long.split("\n").at(-1)!;
+  assert.match(longHint, /^Hint: line 1 …"a+\\" \+;" does not parse\. Tip: use String\.raw/);
+  assert.ok(longHint.length < scripts.at(-1)!.length, longHint);
 });
 
 test("ToolRegistry reports field paths and schema expectations, never argument values, and only after authorization", async () => {
@@ -430,6 +412,7 @@ test("argument diagnostics render expectations from the schema, never from valid
       code: { type: "string", pattern: "^[A-Z]{3}$" },
       tags: { type: "array", minItems: 2, uniqueItems: true },
       when: { type: "object", properties: { a: { type: "string" }, b: { type: "string" } }, dependentRequired: { a: ["b"] } },
+      choice: { enum: Array.from({ length: 15 }, (_, index) => `opt_${index + 1}`) },
     },
   };
   const describe = (value: unknown) => [describeInvalidArguments(schema, value)];
@@ -440,5 +423,9 @@ test("argument diagnostics render expectations from the schema, never from valid
     assert.equal(text, "/count must be <= 10; /tags must not have fewer than 2 items; /when must have properties b when property a is present");
   }
   for (const text of describe({ SECRET_ONLY: 1 })) assert.equal(text, "/ must have required properties mode, count");
+  // Long enums are listed in full, never truncated.
+  for (const text of describe({ mode: "fast", count: 2, choice: "SECRET_CHOICE" })) {
+    assert.equal(text, `/choice must be one of ${Array.from({ length: 15 }, (_, index) => `"opt_${index + 1}"`).join(", ")}`);
+  }
   for (const text of describe({ mode: "fast", count: -1, code: "SECRET" })) assert.equal(text, '/count must be > 0; /count must be multiple of 2; /code must match pattern "^[A-Z]{3}$"');
 });

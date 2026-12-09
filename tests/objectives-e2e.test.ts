@@ -14,6 +14,7 @@ import { OodaDaemon } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
 import { schema } from "../src/store/schema.ts";
 import type { ObjectiveRecord, OodaConfig } from "../src/types.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 // Release-gate end-to-end proofs for the v0.0.21 objective tracker (spec §9). Every test drives a real
 // OodaDaemon (engine, SubagentManager, ObjectiveSteward, CronScheduler, LocalApiServer, StateDb) through a
@@ -416,7 +417,7 @@ test("gate 2: the outcome judge blocks an undeclared attempt through CAS and sch
   const id = spawned.objectiveId;
   const opened = objective(id);
   assert.equal(opened.status, "open");
-  const child = await daemon.subagents.wait(spawned.runId);
+  const child = await waitForChild(daemon.subagents, spawned.runId);
   assert.equal(child?.status, "completed");
   const input = await judged.promise;
   await daemon.steward.drain();
@@ -445,7 +446,7 @@ test("gate 2: a late judge verdict loses CAS and never resurrects a cancelled or
 
   // Cancelled while the judge deliberates.
   const a = detailsOf<SpawnDetails>(await toolAs(owner, "spawn_orchestrator", { objective: "Cancel me", fork: false }));
-  await daemon.subagents.wait(a.runId);
+  await waitForChild(daemon.subagents, a.runId);
   await called[0].promise;
   detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: a.objectiveId, status: "cancelled", note: "never mind" }));
   pending[0].verdict.resolve(late);
@@ -458,7 +459,7 @@ test("gate 2: a late judge verdict loses CAS and never resurrects a cancelled or
 
   // A human edit bumps the version while the judge deliberates.
   const b = detailsOf<SpawnDetails>(await toolAs(owner, "spawn_orchestrator", { objective: "Edit me", fork: false }));
-  await daemon.subagents.wait(b.runId);
+  await waitForChild(daemon.subagents, b.runId);
   await called[1].promise;
   const before = objective(b.objectiveId!);
   detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: b.objectiveId, title: "Edited by human" }));
@@ -502,7 +503,7 @@ test("gate 2: concurrent resumes admit one attempt; cancelling kills it and bloc
 
   // Cancelling through the objectives tool kills the running attempt tree.
   detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "cancelled" }));
-  const killed = await daemon.subagents.wait(runId);
+  const killed = await waitForChild(daemon.subagents, runId);
   assert.equal(killed?.status, "killed");
   assert.equal(objective(id).status, "cancelled", "the kill's terminal commit never resurrects the objective");
   assert.match(errorText(await toolAs(owner, "spawn_orchestrator", { objectiveId: id, fork: false })), /cancel/i);
@@ -556,7 +557,7 @@ test("gate 2: steward spawns are pinned to the origin conversation, scoped, and 
   assert.equal(objective(id).latestRunId, spawned.runId);
 
   // Completion wakes the origin session and is delivered to the origin medium/thread.
-  assert.equal((await daemon.subagents.wait(spawned.runId))?.status, "completed");
+  assert.equal((await waitForChild(daemon.subagents, spawned.runId))?.status, "completed");
   const wake = await harness.waitDelivery(({ text }) => text.includes("reagents are ordered"));
   assert.deepEqual(wake.target, { channelId: "C-shared", threadId: "T-77" });
   const wakeTurn = await harness.waitTurn(({ prompt }) => prompt.includes("Internal child completion:"));
@@ -579,7 +580,7 @@ test("gate 2: steward spawns are pinned to the origin conversation, scoped, and 
   const resumed = detailsOf<SpawnDetails>(await toolAs(thread, "spawn_orchestrator", { objectiveId: id, fork: false }));
   assert.equal(resumed.objectiveId, id);
   assert.equal(objective(id).autoAttemptCount, 0);
-  await daemon.subagents.wait(resumed.runId);
+  await waitForChild(daemon.subagents, resumed.runId);
 });
 
 // ---------------------------------------------------------------------------
@@ -749,7 +750,7 @@ for (const policy of ["agentic", "origin_and_owner_only", "owner_only", "none"] 
       assert.ok(daemon.db.listObjectiveNotes(id).some(({ kind }) => kind === "outreach_sent"));
     }
     assert.ok(daemon.db.listObjectiveNotes(id).some(({ summary }) => summary === `checked under ${policy}`));
-    await daemon.subagents.wait(spawned.runId);
+    await waitForChild(daemon.subagents, spawned.runId);
     if (policy === "owner_only" || policy === "none") {
       // Locked-down outreach: the attempt stays pinned to the origin session and objective, but has no card
       // route, never wakes the origin, and releases the ledger so the Steward owns the follow-up.
@@ -895,7 +896,7 @@ test("gate 4: spawn_orchestrator aliases profile default and inherits the orches
   });
   const childTurn = async (args: Record<string, unknown>) => {
     const spawned = detailsOf<SpawnDetails>(await toolAs(owner, "spawn_orchestrator", { fork: false, ...args }));
-    await daemon.subagents.wait(spawned.runId);
+    await waitForChild(daemon.subagents, spawned.runId);
     const child = daemon.db.getChildRun(spawned.runId)!;
     const turn = harness.turns.find(({ sessionId }) => sessionId === spawned.childSessionId)!;
     return { child, turn, spawned };
@@ -995,7 +996,7 @@ test("gate 5: a blocked objective resurfaces in wake and a follow-up resumes it 
     return { outcome: "blocked", blockerKind: "missing_tool", blockerSummary: "No Instagram API access", confidence: 0.9 };
   };
   const first = detailsOf<SpawnDetails>(await toolAs(owner, "spawn_orchestrator", { objective: "Post the weekly Instagram report", fork: false }));
-  await daemon.subagents.wait(first.runId);
+  await waitForChild(daemon.subagents, first.runId);
   await judged.promise;
   await daemon.steward.drain();
   const id = first.objectiveId!;
@@ -1024,7 +1025,7 @@ test("gate 5: a blocked objective resurfaces in wake and a follow-up resumes it 
   assert.equal(childTurn.thinkingLevel, "high");
   assert.match(childTurn.prompt, /<objective>/);
   assert.ok(childTurn.prompt.includes("No Instagram API access"), "the resumed attempt is briefed with the prior blocker");
-  await daemon.subagents.wait(spawned.runId);
+  await waitForChild(daemon.subagents, spawned.runId);
 });
 
 // ---------------------------------------------------------------------------
@@ -1043,7 +1044,7 @@ test("review: sessions_spawn cannot inject steward, objective, or orchestrator f
   });
   if (!injected.isError) {
     const { runId } = injected.details as SpawnDetails;
-    const child = (await daemon.subagents.wait(runId))!;
+    const child = (await waitForChild(daemon.subagents, runId))!;
     assert.equal(child.objectiveId ?? null, null, "the worker is never bound to an objective");
     assert.equal(child.telemetry?.isOrchestrator, false);
     assert.equal(child.parentSessionId, daemon.db.getSessionByKey(sessionKeyOf(owner))!.sessionId, "no steward re-parenting");
@@ -1075,7 +1076,7 @@ test("review: objectives is denied in the subagent lane and report_outcome binds
   const mainTurn = harness.turns.findLast(({ lane, prompt }) => lane === "user" && prompt === "tool spawn_orchestrator")!;
   assert.ok(!mainTurn.allowedToolNames.includes("report_outcome"), "the main lane never offers report_outcome");
   assert.ok(mainTurn.allowedToolNames.includes("objectives"));
-  const child = await daemon.subagents.wait(spawned.runId);
+  const child = await waitForChild(daemon.subagents, spawned.runId);
   assert.equal(child?.status, "completed");
   assert.ok(seen.childTools?.includes("report_outcome") && !seen.childTools.includes("objectives"));
   assert.match(seen.objectives ?? "", /refused|error/);
@@ -1125,7 +1126,7 @@ test("review: a killed attempt parks its objective and later human chatter never
   const spawned = detailsOf<SpawnDetails>(await toolAs(owner, "spawn_orchestrator", { objectiveId: id, fork: false }));
   await running.promise;
   assert.ok(daemon.subagents.kill(spawned.runId));
-  assert.equal((await daemon.subagents.wait(spawned.runId))?.status, "killed");
+  assert.equal((await waitForChild(daemon.subagents, spawned.runId))?.status, "killed");
   const parked = objective(id);
   assert.notEqual(parked.parkedAt, null);
   await userTurn(owner, "any update on the migration?");

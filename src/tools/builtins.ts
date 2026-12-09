@@ -286,7 +286,7 @@ const namedHtmlEntities: Record<string, string> = Object.assign(Object.create(nu
   trade: "\u2122",
 });
 
-export function decodeHtmlEntities(input: string): string {
+function decodeHtmlEntities(input: string): string {
   return input.replace(/&(?:#(\d+)|#x([0-9a-f]+)|([a-z]+));/gi, (match, dec?: string, hex?: string, named?: string) => {
     const numeric = dec ?? hex;
     if (numeric !== undefined) {
@@ -304,7 +304,7 @@ export function decodeHtmlEntities(input: string): string {
   });
 }
 
-export function unwrapDuckDuckGoUrl(rawHref: string): string {
+function unwrapDuckDuckGoUrl(rawHref: string): string {
   const decodedHref = decodeHtmlEntities(rawHref).trim();
   let parsed: URL;
   try {
@@ -373,7 +373,7 @@ async function readResponseBytes(
   }
 }
 
-export function readableHtml(html: string): string {
+function readableHtml(html: string): string {
   const tags = /<!--|<!doctype\b[^>]*>|<(\/?)([a-z][\w:-]*)\b[^<>]*>/gi;
   const skipped = /<\/(script|style|noscript|svg|nav|footer)\s*>/gi;
   const omit = new Set(["script", "style", "noscript", "svg", "nav", "footer"]);

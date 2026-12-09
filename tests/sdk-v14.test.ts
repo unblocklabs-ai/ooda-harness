@@ -9,6 +9,7 @@ import { OODA_PLUGIN_API_MINOR, type WakeContext } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { inspectPlugin } from "../src/plugins/loader.ts";
+import { waitForChild } from "./helpers/subagents.ts";
 
 async function workspace(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "ooda-sdk14-"));
@@ -236,10 +237,10 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
   assert.equal(reply.shared, text.configured);
   assert.equal(reply.bundled, text.bundled);
   assert.deepEqual(reply.badSkills, [[true, "Skill not found: escaped"], [true, "Skill not found: directory"]]);
-  const child = await daemon.subagents.wait(reply.childId);
+  const child = await waitForChild(daemon.subagents, reply.childId);
   assert.equal(child?.status, "completed", child?.error ?? undefined);
   const childReply = JSON.parse(child!.resultText!);
-  const grandchild = await daemon.subagents.wait(childReply.childId);
+  const grandchild = await waitForChild(daemon.subagents, childReply.childId);
   assert.equal(grandchild?.status, "completed", grandchild?.error ?? undefined);
   await daemon.subagents.settleSession(child!.childSessionId);
   const probes: Array<{ runId: string; text: string }> = [];

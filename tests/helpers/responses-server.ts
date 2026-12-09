@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { createServer, type IncomingHttpHeaders } from "node:http";
+import type { TestContext } from "node:test";
+
+/** One scripted answer: assistant text, a single tool call, or an HTTP error response. */
+export type ResponsesReply = string | { call: { name: string; args: Record<string, unknown> } } |
+  { error: { status: number; body: unknown; headers?: Record<string, string> } };
+
+/**
+ * A minimal local OpenAI Responses endpoint for Pi turns. Each request body is recorded, then answered
+ * with whatever `reply` scripts for it as one streamed output item. The server closes when the test ends.
+ */
+export async function responsesServer<Body = { input: unknown[] }>(
+  t: TestContext,
+  reply: (body: Body, headers: IncomingHttpHeaders) => ResponsesReply | Promise<ResponsesReply>,
+): Promise<{ baseUrl: string; requests: Body[] }> {
+  const requests: Body[] = [];
+  let index = 0;
+  const server = createServer(async (req, res) => {
+    req.setEncoding("utf8");
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    const body = JSON.parse(raw) as Body;
+    requests.push(body);
+    const response = await reply(body, req.headers);
+    const id = ++index;
+    if (typeof response === "object" && "error" in response) {
+      res.writeHead(response.error.status, { "content-type": "application/json", ...response.error.headers });
+      res.end(JSON.stringify(response.error.body));
+      return;
+    }
+    const item = typeof response === "string"
+      ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: response, annotations: [] }] }
+      : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.call.name,
+        arguments: JSON.stringify(response.call.args), status: "completed" };
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
+    emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
+    if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
+    emit("response.output_item.done", { output_index: 0, item });
+    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
+      usage: { input_tokens: 10, output_tokens: 5 } } });
+    res.end();
+  });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  return { baseUrl: `http://127.0.0.1:${address.port}`, requests };
+}

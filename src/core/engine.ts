@@ -1168,11 +1168,6 @@ export class OodaEngine {
       nextAt: now + delayMs, reason: input.failure.kind, now });
   }
 
-  /** Durable retries waiting for their next attempt. */
-  get pendingTurnRecoveryCount(): number {
-    return this.db.countTurnRecoveries(["pending"]);
-  }
-
   /** Earliest *claimable* durable retry, for the daemon's timer; null when none is. */
   nextTurnRecoveryAt(): number | null {
     return this.db.nextClaimableTurnRecoveryAt();
