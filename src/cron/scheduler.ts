@@ -12,7 +12,7 @@ import type { HarnessEventBus } from "../core/events.ts";
 import { trackPending } from "../core/queue.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
-import { rawPrincipal, verifiedHandle } from "../identities.ts";
+import { internalIdentityMedia, rawPrincipal, verifiedHandle } from "../identities.ts";
 import { bindCronWakeClaim } from "../objectives/wake.ts";
 import type { StateDb } from "../store/db.ts";
 import { rawAuthority, uniqueAuthorities } from "../subagents/tool-authority.ts";
@@ -221,9 +221,14 @@ export class CronScheduler {
   }
 
   toolCaller(ctx: ToolCallContext) {
-    const authority = this.engine.getRunToolAuthority(ctx.runId) ?? { principal: rawPrincipal(ctx.principal), lane: ctx.lane };
-    const constraints = this.engine.getRunToolConstraints(ctx.runId);
     const current = this.engine.getRunToolPolicy(ctx.runId);
+    // An unscoped (legacy) subagent acts for its attested human origin; an unverified or internal origin never stands in.
+    const origin = current === undefined && ctx.principal.medium === "subagent" && ctx.originPrincipal?.senderVerified === true
+      && !internalIdentityMedia.has(ctx.originPrincipal.medium) && ctx.originPrincipal.userId === ctx.principal.userId
+      ? ctx.originPrincipal : undefined;
+    const authority = origin ? { principal: rawPrincipal(origin), lane: ctx.lane }
+      : this.engine.getRunToolAuthority(ctx.runId) ?? { principal: rawPrincipal(ctx.principal), lane: ctx.lane };
+    const constraints = this.engine.getRunToolConstraints(ctx.runId);
     const legacyCap = current === undefined ? this.engine.getRunLegacyToolCap(ctx.runId) : undefined;
     const grant = current ?? this.engine.resolveToolAuthority(authority, constraints);
     if (legacyCap) grant.allowed = new Set(legacyCap.filter((name) => grant.allowed.has(name)));

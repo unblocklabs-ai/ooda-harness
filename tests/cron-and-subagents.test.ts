@@ -605,7 +605,7 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   const summary = JSON.parse(ledgerTurns[0].prompt.split("\n")[1]);
   assert.deepEqual(summary.find(({ runId }: { runId: string }) => runId === stale), {
     runId: stale, status: "running", label: "Hold work stale", error: null, lastPhase: "observe",
-    progressNote: null, elapsedSec: 6, remindCount: 1,
+    progressNote: null, elapsedSec: 6, remindCount: 1, deliveredToUser: false,
   });
   assert.equal(summary.find(({ runId }: { runId: string }) => runId === failed)?.error, "fixture failed");
   assert.deepEqual(delivered, ["Completion acknowledged", "Work needs attention"]);
@@ -1872,6 +1872,34 @@ test("sessions_send preserves managed overrides and the target audience for boot
   assert.match(followup.systemPrompt, /Read-only follow-up policy/);
   assert.doesNotMatch(followup.systemPrompt, /Private follow-up marker/);
   assert.deepEqual(followup.allowedToolNames, ["report_progress"]);
+});
+
+test("sessions_send blocks child-to-ancestor ghost turns, still reaches children, and delivers medium replies", { timeout: 5000 }, async (t) => {
+  const posted: Array<[string, unknown, string]> = [];
+  const f = await fixture(t, async (medium, target, text) => { posted.push([medium, target, text]); return { messageId: "m1" }; });
+  f.setResponse(async ({ prompt }) => ({ text: prompt === "Quiet" ? "NO_REPLY" : `Re: ${prompt}` }));
+  const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check" });
+  await waitForChild(f.subagents, child.runId);
+  const grandchild = f.subagents.spawn({ parentSessionId: child.childSessionId, principal: f.ctx.principal, task: "Nested check" });
+  await waitForChild(f.subagents, grandchild.runId);
+  await f.subagents.settleSession(f.parent.sessionId);
+  const asChild = (sessionId: string) => ({ ...f.ctx, sessionId, lane: "subagent" as const, principal: { ...f.ctx.principal, medium: "subagent" } });
+  for (const [from, to] of [[child.childSessionId, f.parent.sessionId], [grandchild.childSessionId, f.parent.sessionId]]) {
+    const ghost = await f.registry.execute("sessions_send", { sessionId: to, text: "Ghost" }, asChild(from));
+    assert.equal(ghost.isError, true);
+    assert.match(JSON.stringify(ghost.content), /Do not use sessions_send to message a parent or ancestor session/);
+  }
+  const down = await f.call("sessions_send", { sessionId: child.childSessionId, text: "Check again" });
+  assert.equal(down.details?.status, "queued");
+  assert.match(String(down.details?.note), /not be delivered to any human channel/);
+  for (const text of ["Quiet", "Ping"]) {
+    const sent = await f.call("sessions_send", { sessionKey: f.parent.sessionKey, text });
+    assert.deepEqual(sent.details, { sessionId: f.parent.sessionId, status: "queued" });
+  }
+  while (!posted.length) await nextTick();
+  assert.deepEqual(posted, [["slack", { channelId: "C1", threadId: "102.1", accountId: undefined }, "Re: Ping"]]);
+  assert.ok(f.requests.some(({ prompt, sessionId }) => prompt === "Check again" && sessionId === child.childSessionId));
+  assert.ok(!f.requests.some(({ prompt }) => prompt === "Ghost"));
 });
 
 test("sessions_send rejects archived IDs and cannot retarget a queued prompt after archival", { timeout: 5000 }, async (t) => {

@@ -1,6 +1,7 @@
 import { Type, type Static, type TObject } from "typebox";
 import { isSharedAudience, thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
+import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
 import { objectiveStatuses, orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
@@ -249,6 +250,14 @@ export function createSubagentAndSessionTools(
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
       subagents.assertSessionAccess(ctx, session);
+      // A child's sessions_send into an ancestor is a ghost turn: its reply never reaches the user.
+      const seen = new Set<string>();
+      for (let id = db.getSession(ctx.sessionId)?.parentSessionId; id && !seen.has(id); id = db.getSession(id)?.parentSessionId) {
+        if (id === session.sessionId) {
+          return fail("Do not use sessions_send to message a parent or ancestor session — return your result or blocker normally (or call report_outcome) so the harness wakes your parent and delivers to the user.");
+        }
+        seen.add(id);
+      }
       const prompt = params.text ?? params.message;
       if (!prompt?.trim()) return fail("text is required");
       if (session.status === "archived") return fail("Target session is archived");
@@ -266,13 +275,22 @@ export function createSubagentAndSessionTools(
         return await engine.steer(session.sessionId, prompt, undefined, canDeliver)
           ? result({ sessionId: session.sessionId, status: "steered" }) : fail("Session is not accepting steering");
       }
+      // No ingress path delivers this turn's reply, so a medium-backed target gets it through the shared deliver path.
+      const conversation = db.getConversation(session.conversationId);
+      const channelId = conversation && !internalIdentityMedia.has(conversation.medium) ? conversation.nativeChannelId : null;
+      const deliver = channelId && subagents.canDiscoverSession(ctx, session) ? subagents.deliver : undefined;
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
-        principal: ctx.principal, suppressHumanIngress: true }).catch((err: unknown) => {
+        principal: ctx.principal, suppressHumanIngress: true }).then(async (reply) => {
+        if (!deliver || !conversation || !channelId || reply.aborted || reply.noReply || !reply.text.trim()) return;
+        await deliver(conversation.medium, { channelId, threadId: conversation.threadId ?? undefined,
+          accountId: conversation.accountId ?? undefined }, reply.text, reply);
+      }).catch((err: unknown) => {
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
-      return result({ sessionId: session.sessionId, status: "queued" });
+      return result({ sessionId: session.sessionId, status: "queued",
+        ...(!deliver && { note: "The target's reply will not be delivered to any human channel." }) });
     }),
     tool(names.search, "Search session metadata and active transcript text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,

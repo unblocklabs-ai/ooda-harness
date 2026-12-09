@@ -58,7 +58,7 @@ async function daemonFixture(cfg: OodaConfig, daemons: OodaDaemon[]) {
   }
   await daemon.start();
   let turns = 0;
-  type CallOptions = Pick<DispatchTurnInput, "toolConstraints" | "capToolNames" | "guardToolNames"> & { tool?: string };
+  type CallOptions = Pick<DispatchTurnInput, "toolConstraints" | "capToolNames" | "guardToolNames" | "lane" | "originPrincipal"> & { tool?: string };
   async function call(params: Record<string, unknown>, principal = creator, { tool = "cron", ...scope }: CallOptions = {}) {
     const prompt = `cron-request-${++turns}`;
     answers.set(prompt, { tool, params });
@@ -270,6 +270,21 @@ test("automations-only access can create an owned job but cannot create an anony
   const anonymous = await call(add, { ...creator, workspaceId: undefined }, { tool: "automations" });
   assert.equal(anonymous.isError, true);
   assert.match(message(anonymous), /verified handle/);
+  assert.equal(daemon.cron.listJobs().length, 1);
+});
+
+test("a legacy subagent creates cron as its verified Slack origin; an unverified origin fails closed", async (t) => {
+  const { cfg, boot } = await configuration(t);
+  Object.assign(cfg, { identities: undefined, toolAccess: undefined, toolPolicies: undefined });
+  cfg.permissions.cron.allowFrom = ["*"];
+  const { daemon, call } = await boot();
+  const child: Principal = { ...creator, medium: "subagent" };
+  const added = await call({ action: "add", ...reminder }, child, { lane: "subagent", originPrincipal: creator });
+  assert.equal(added.isError, false, message(added));
+  assert.equal(daemon.cron.listJobs()[0]?.createdBy, "UCREATOR");
+  const unverified = await call({ action: "add", ...reminder }, child,
+    { lane: "subagent", originPrincipal: { ...creator, senderVerified: false } });
+  assert.match(message(unverified), /Cron creation requires a verified handle/);
   assert.equal(daemon.cron.listJobs().length, 1);
 });
 

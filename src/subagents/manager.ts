@@ -187,6 +187,8 @@ export class SubagentManager {
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
   private readonly engine: OodaEngine;
+  /** Medium delivery for a reply that no ingress path will deliver (e.g. a sessions_send prompt). */
+  readonly deliver?: Deliver;
   private readonly bus: HarnessEventBus;
   private ordinaryRunning = 0;
   private controlInUse = false;
@@ -200,6 +202,7 @@ export class SubagentManager {
     this.db = db;
     this.engine = engine;
     this.bus = bus;
+    this.deliver = deliver;
     this.ledger = new LedgerCoordinator({ cfg, db, engine, deliver, onCliWake,
       liveRuns: () => Array.from(this.work.values(), (work) => ({
         child: work.child, telemetry: work.telemetry, ending: !acceptsWork(work),

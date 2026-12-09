@@ -438,6 +438,40 @@ test("silent batch resolves only attributable deliveries, while a single silent 
   }
 });
 
+test("wakes offer NO_REPLY only when the child's own post survives, never for a progress card alone", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const prompts: string[] = [];
+  const post = (sessionId: string, runId: string) => f.db.recordOutboundIntent({ sessionId, runId, operationId: `post:${runId}`,
+    status: "committed", medium: alice.medium, target: { channelId: alice.channelId, threadId: alice.threadId, accountId: alice.accountId },
+    platformReceipt: { action: "post", messageId: `message:${runId}` } });
+  f.setResponse(async (req) => {
+    if (req.prompt === "Child posts directly") post(req.sessionId, req.runId);
+    if (req.lane !== "user") return longResult;
+    prompts.push(req.prompt);
+    return "NO_REPLY";
+  });
+  const finish = async (task: string) => {
+    const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task, isOrchestrator: true, wakeOnComplete: true });
+    post(f.parent.sessionId, runId); // The Slack progress card: parent session, child run ID.
+    await waitForChild(f.manager, runId);
+    await f.manager.settleSession(f.parent.sessionId);
+    return runId;
+  };
+  const carded = await finish("Child only has a progress card");
+  const [cardOnly] = prompts;
+  assert.match(cardOnly, /No final answer has been posted to this thread yet .* do NOT reply NO_REPLY\./);
+  assert.doesNotMatch(cardOnly, /already been posted directly to the originating thread, reply NO_REPLY/);
+  assert.equal(f.db.getChildRun(carded)?.wakeDelivered, false);
+  await finish("Child posts directly");
+  assert.match(prompts[1], /already been posted directly to the originating thread, reply NO_REPLY/);
+  assert.doesNotMatch(prompts[1], /No final answer has been posted/);
+  assert.equal((await f.manager.sweepLedger()).notifiedRuns, 1);
+  const reminder = prompts[2];
+  assert.match(reminder, new RegExp(`"runId":"${carded}".*"deliveredToUser":false`));
+  assert.match(reminder, /no final answer posted to this thread yet .* do NOT reply NO_REPLY/);
+  assert.doesNotMatch(reminder, /do not repeat it/);
+});
+
 test("completion prompt freezes batch membership on first read, not at enqueue", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const [first, second, late] = await Promise.all(["First", "Second", "Late"].map(async (task) => {

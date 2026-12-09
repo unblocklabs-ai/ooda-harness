@@ -835,6 +835,19 @@ test("objective judge registers ooda.objectiveJudge.v1 and classifies achieved a
   assert.equal(server.requests.length, 2);
 });
 
+test("objective judge rubric never lets a handed-back required step count as achieved", async t => {
+  const server = await mockHttp(t, () => ({ body: { model, answers: {
+    outcome: { type: "choice", choice: "incomplete", confidence: 0.8, probabilities: { achieved: 0.1, blocked: 0.1, incomplete: 0.8 } },
+  } } }));
+  const judge = (await registerCapabilities(server.config)).capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  await judge(sampleJudgeInput({ objective: "Summarize the report and schedule a follow-up reminder.",
+    resultText: "Posted the summary. Could not schedule the follow-up; handing that back to the parent." }), { signal: new AbortController().signal });
+  const outcome = JSON.stringify((server.requests[0]?.body.questions as Record<string, unknown>).outcome);
+  assert.match(outcome, /handed back to the parent\/operator .* means the objective is NOT achieved/);
+  assert.match(outcome, /Every requested part of the objective was genuinely completed and verified/);
+  assert.match(outcome, /a required step failed or was handed off without an external blocker/);
+});
+
 test("objective judge classifies blocked with blockerKind and extracted blocker details", async t => {
   const server = await mockHttp(t, ({ path, body }) => {
     if (path === "/v1/decisions") {

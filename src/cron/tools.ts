@@ -62,7 +62,7 @@ export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): Harn
       const assignedPolicy = action === "add" && fields.policyName === undefined ? cfg.cron.policyName : fields.policyName;
       const { authority, constraints, grant, scoped, principal: resolved } = scheduler.toolCaller(ctx);
       const strict = scoped || cfg.toolAccess !== undefined || job?.toolCap !== undefined || job?.policyName !== undefined || assignedPolicy !== undefined;
-      const principal = strict ? resolved : ctx.principal;
+      const principal = strict || ctx.principal.medium === "subagent" ? resolved : ctx.principal;
       const localOperator = strict && grant.isOwner && authority.lane === "cli";
       if (!localOperator && !canManageCron(cfg, principal)) return denied("Cron access denied by permissions.cron.allowFrom");
       if (strict && !cronToolNames.some((name) => grant.allowed.has(name))) return denied("Cron access requires the cron or automations tool");
