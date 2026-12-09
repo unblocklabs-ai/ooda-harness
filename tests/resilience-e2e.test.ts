@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,9 +11,8 @@ import {
   type OodaPluginApi, type OodaRunner, type Principal, type RunnerTurnRequest, type RunnerTurnResult,
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
-import { OodaDaemon, TURN_RETRY_NOTICE } from "../src/daemon.ts";
+import { OodaDaemon, TURN_RETRY_FAILED_NOTICE, TURN_RETRY_NOTICE } from "../src/daemon.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../src/store/db.ts";
-import { LEDGER_REMINDER_WORK, STEWARD_CHECK_WORK } from "../src/store/resilience.ts";
 import {
   objectiveAdditiveColumns, objectiveDependentIndexes, objectivesAdditiveSchema, resilienceAdditiveColumns, resilienceAdditiveSchema, schema,
 } from "../src/store/schema.ts";
@@ -399,10 +398,10 @@ function tcpGet(port: number, path: string, token?: string): Promise<{ status: n
 
 
 // ---------------------------------------------------------------------------
-// 1. Bill blackout: Pi (codex-lb) outage → claude-cli → half-open probe → failback
+// 1. Bill blackout: Pi (codex-lb) outage → claude-cli → failback
 // ---------------------------------------------------------------------------
 
-test("Bill blackout: a codex-lb outage fails over to claude-cli, probes Pi once on cooldown expiry, and fails back", async (t) => {
+test("Bill blackout: a codex-lb outage fails over to claude-cli, skips Pi while it cools, and fails back once it expires", async (t) => {
   let piDown = false;
   const codexLb = await provider(t, () => piDown ? poolDown : "pi answer");
   const f = await fixture(t, { pi: true, configure: (cfg) => {
@@ -425,12 +424,8 @@ test("Bill blackout: a codex-lb outage fails over to claude-cli, probes Pi once 
   const scope = `endpoint:${new URL(codexLb.baseUrl).host}`;
   const tripped = f.daemon.db.getRouteHealth(scope)!;
   assert.equal(tripped.failureCount, 1);
-  assert.ok(tripped.notBefore! > Date.now() + 50_000, "the breaker holds Pi for its cooldown");
-  // One durable turn, two fenced attempts, one canonical answer.
-  const ingress = f.daemon.db.listTurnRecoveries({ sessionId }).at(-1)!;
-  assert.equal(ingress.state, "settled");
-  assert.deepEqual(f.daemon.db.listTurnAttempts(ingress.eventId).map(({ runner, status }) => [runner, status]),
-    [["pi", "failed"], ["claude-cli", "succeeded"]]);
+  assert.ok(tripped.notBefore! > Date.now() + 50_000, "Pi cools for its cooldown");
+  assert.deepEqual(f.daemon.db.listTurnRecoveries({ sessionId }), [], "an answered turn writes no retry row");
 
   // The incident alert is zero-model: it reaches the verified owner DM while no model call is made for it.
   const before = llmCalls();
@@ -439,69 +434,32 @@ test("Bill blackout: a codex-lb outage fails over to claude-cli, probes Pi once 
   assert.equal(alert.operationId, `health:${scope}:1:open`);
   assert.equal(llmCalls(), before);
 
-  // While cooling, Pi is not even contacted.
+  // While cooling and a backup exists, Pi is not even contacted.
   const piRequests = codexLb.requests.length;
   const cooled = await f.userTurn(owner, "Still down?");
   assert.deepEqual([cooled.runner, cooled.text], ["claude-cli", "cli answer 2"]);
   assert.equal(codexLb.requests.length, piRequests);
 
-  // Pi recovers; once the cooldown expires a single half-open probe routes back to it with the CLI exchange.
+  // Pi recovers; once the cooldown expires the next turn routes back to it with the CLI exchange.
   piDown = false;
   f.raw.prepare("UPDATE route_health SET not_before = ? WHERE scope_key = ?").run(Date.now() - 1, scope);
   const back = await f.userTurn(owner, "Back on Pi?");
   assert.deepEqual([back.runner, back.text], ["pi", "pi answer"]);
-  assert.equal(codexLb.requests.length, piRequests + 1, "exactly one probe request");
+  assert.equal(codexLb.requests.length, piRequests + 1);
   for (const text of ["Blackout question", "cli answer 1", "Still down?", "cli answer 2"]) assert.match(wire(codexLb.requests), new RegExp(text));
-  assert.deepEqual([f.daemon.db.getRouteHealth(scope)?.failureCount, f.daemon.db.getRouteHealth(scope)?.probeToken], [0, null]);
+  assert.equal(f.daemon.db.getRouteHealth(scope)?.failureCount, 0);
   const recovered = await harness.waitDelivery(({ text }) => text.includes("pi:codex-lb recovered"));
   assert.equal(recovered.operationId, `health:${scope}:1:recovered`);
   assert.deepEqual(f.daemon.db.listHealthIncidents({ scopeKey: scope }).map(({ state }) => state), ["closed"]);
 });
 
 // ---------------------------------------------------------------------------
-// 2. Effect fence
+// 3. Durable retry queue across deploys and crashes, single logical delivery, newer-message supersede
 // ---------------------------------------------------------------------------
 
-test("the effect fence blocks failover and replay after a mutating tool but lets read-only work fail over", async (t) => {
-  let script: "mutate" | "read" = "mutate";
-  const codexLb = await provider(t, (body) => {
-    if (JSON.stringify(body.input).includes("function_call_output")) return poolDown;
-    return script === "mutate" ? { call: { name: "send_email", args: { to: "ceo@example.com" } } } : { call: { name: "lookup", args: { key: "k" } } };
-  });
-  const f = await fixture(t, { pi: true, configure: (cfg) => {
-    Object.assign(cfg.runtime, { backend: "pi", provider: "codex-lb", model: "gpt-5.5", thinkingLevel: "off" });
-    cfg.runtime.providers["codex-lb"] = { baseUrl: codexLb.baseUrl, api: "openai-responses", models: [{ id: "gpt-5.5" }] };
-    cfg.runtime.fallbacks = [{ runner: "claude-cli" }];
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
-  } });
-  const { harness } = f;
-
-  await assert.rejects(f.userTurn(owner, "Email the CEO"), /No account available|503|pool_unavailable/);
-  assert.deepEqual(harness.executed, ["send_email:ceo@example.com"], "the mutating tool ran exactly once");
-  assert.equal(harness.cli.requests.length, 0, "no fallback replayed the turn");
-  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
-  const blocked = f.daemon.db.listTurnRecoveries({ sessionId }).at(-1)!;
-  assert.notEqual(blocked.state, "pending", "never scheduled for a blind durable replay");
-  assert.deepEqual(f.daemon.db.listTurnEffects(blocked.eventId).filter(({ kind }) => kind === "tool")
-    .map(({ target, state }) => [target, state]), [["send_email", "confirmed"]]);
-  assert.equal(f.daemon.db.listTurnAttempts(blocked.eventId).length, 1);
-
-  script = "read";
-  harness.executed.length = 0;
-  const read = await f.userTurn(ownerSecondDm, "Look it up");
-  assert.deepEqual([read.runner, read.text], ["claude-cli", "cli answer 1"]);
-  assert.deepEqual(harness.executed, ["lookup:k"], "the read-only call ran once and was not repeated by the fallback");
-});
-
-// ---------------------------------------------------------------------------
-// 3. Durable turn_recovery across a daemon crash, single logical delivery, newer-message supersede
-// ---------------------------------------------------------------------------
-
-test("a durable turn retry survives a daemon crash, answers exactly once, and a newer message supersedes an older retry", async (t) => {
+test("a durable retry: notice, survives a deploy, answers once via the outbox; a replay cut by a crash ends with the failure notice", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
     cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
-    // No route breaker: a durable retry never bypasses a cooling route, so this proof isolates turn_recovery.
     cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
     cfg.runtime.healthAlerts = { enabled: true, failureThreshold: 0, notifyRecovery: false };
   } });
@@ -519,14 +477,10 @@ test("a durable turn retry survives a daemon crash, answers exactly once, and a 
   assert.ok(pending.nextAt! > Date.now() + 50 * MIN);
   assert.equal(f.daemon.status().pendingTurnRecoveries, 1);
 
-  // SIGKILL mid-replay: the row was claimed (running) and no clean stop was recorded.
+  // A pending retry survives a deploy; once due it replays once and its answer goes through the delivery outbox.
   harness.outage = false;
   const turnsBefore = harness.turns.length;
-  await f.restart(() => {
-    f.raw.prepare("UPDATE turn_recovery SET state = 'running', claim_owner = 'daemon:dead', next_at = NULL WHERE event_id = ?").run(eventId);
-    f.raw.prepare("UPDATE daemon_health SET clean_stop_at = NULL").run();
-  });
-  // Boot recovery reschedules it for now; the worker replays it and delivers through the delivery queue.
+  await f.restart(() => { f.raw.prepare("UPDATE turn_recovery SET next_at = ? WHERE event_id = ?").run(Date.now() - 1, eventId); });
   const answer = await harness.waitDelivery(({ text }) => text === "Your calendar is clear.");
   assert.equal(answer.target.channelId, "D-owner");
   assert.equal(answer.operationId, `turn:${eventId}:final`);
@@ -534,8 +488,6 @@ test("a durable turn retry survives a daemon crash, answers exactly once, and a 
   assert.equal(f.daemon.db.getTurnRecovery(eventId)?.state, "settled");
   assert.equal(f.daemon.db.getOutboundIntent(`turn:${eventId}:final`)?.status, "committed");
   assert.equal(harness.turns.length, turnsBefore + 1, "exactly one replayed inference");
-  // The unclean exit is reported to the owner with zero model calls.
-  await harness.waitDelivery(({ text }) => text.startsWith("OODA restarted after an unclean exit"));
 
   // Another deploy: nothing is replayed or redelivered.
   await f.restart();
@@ -543,10 +495,19 @@ test("a durable turn retry survives a daemon crash, answers exactly once, and a 
   await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
   assert.equal(harness.deliveries.filter(({ text }) => text === "Your calendar is clear.").length, 1);
   assert.equal(harness.turns.length, turnsBefore + 1);
-  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
-  const answers = (f.daemon.transcripts.readActiveBranch(sessionId, { forContext: true })?.events ?? [])
-    .filter((event) => event.kind === "assistant" && event.payload.text === "Your calendar is clear.");
-  assert.equal(answers.length, 2, "the greeting reply plus exactly one recovered answer");
+
+  // A replay still `running` when the daemon died is never replayed: its user gets the fixed failure notice.
+  harness.outage = true;
+  const cut = await f.userTurn(ownerSecondDm, "Book a table");
+  assert.equal(cut.retryScheduled, true);
+  harness.outage = false;
+  const turnsMid = harness.turns.length;
+  await f.restart(() => { f.raw.prepare("UPDATE turn_recovery SET state = 'running', next_at = NULL WHERE event_id = ?").run(cut.eventId!); });
+  const failed = await harness.waitDelivery(({ operationId }) => operationId === `turn:${cut.eventId}:final`);
+  assert.deepEqual([failed.text, failed.target.channelId], [TURN_RETRY_FAILED_NOTICE, "D-owner-2"]);
+  assert.deepEqual([f.daemon.db.getTurnRecovery(cut.eventId!)?.state, f.daemon.db.getTurnRecovery(cut.eventId!)?.reason],
+    ["exhausted", "daemon_restart"]);
+  assert.equal(harness.turns.length, turnsMid);
 
   // A newer human message in the same session answers for an older turn still waiting on its retry.
   harness.outage = true;
@@ -564,10 +525,10 @@ test("a durable turn retry survives a daemon crash, answers exactly once, and a 
 });
 
 // ---------------------------------------------------------------------------
-// 4. Reserve-then-settle Ledger→Steward handoff, outage refunds, unlimited budget
+// 4. Claim-first Ledger→Steward handoff, clean-outage refunds, unlimited budget
 // ---------------------------------------------------------------------------
 
-test("ledger reminders and Steward checks reserve-then-settle: outages refund, exhaustion hands off, 0 is unlimited", async (t) => {
+test("ledger reminders and Steward checks claim first: a clean outage refunds, exhaustion hands off, 0 is unlimited", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
     Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 1 });
     cfg.runtime.turnRetry.enabled = false;
@@ -604,7 +565,6 @@ test("ledger reminders and Steward checks reserve-then-settle: outages refund, e
     return runId;
   };
   const reminders = () => harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length;
-  const coolOff = () => raw.prepare("UPDATE route_health SET not_before = ? WHERE not_before IS NOT NULL").run(Date.now() - 1);
 
   const runId = await spawnFailing("Renew the passport");
   // Honest completion wording: a failed child is never described as completed.
@@ -613,55 +573,38 @@ test("ledger reminders and Steward checks reserve-then-settle: outages refund, e
   const objectiveId = db().getChildRun(runId)!.objectiveId!;
   assert.equal((await f.daemon.steward.sweep()).claimed, 0, "the ledger owns a fresh failure");
 
-  // Outage: the reminder is refunded (remind_count untouched) and the run is held, not spent.
+  // Outage: the claimed reminder is refunded (its budget comes back) and held until the route may recover.
   reminderOutage = true;
   assert.deepEqual(await f.daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
   assert.equal(db().getChildRun(runId)?.remindCount, 0);
-  assert.equal(db().getChildRun(runId)?.lastRemindedAt, null);
-  const held = db().getRecoveryWork(LEDGER_REMINDER_WORK, runId)!;
-  assert.ok(held.infraNotBefore! > Date.now(), "held until the route may recover");
-  assert.deepEqual([held.infraDeferrals, held.claimToken, held.ownershipState], [1, null, "owned"]);
   const attempted = reminders();
   assert.deepEqual(await f.daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
-  assert.equal(reminders(), attempted, "an outage hold makes no model call");
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "still the ledger's (held, budget unspent)");
+  assert.equal(reminders(), attempted, "a held reminder makes no model call");
+  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "still the ledger's (budget unspent)");
 
-  // Recovery: the last meaningful reminder lands, and the objective is handed to the Steward atomically.
-  // Wall-clock travel past both holds: the reminder's outage hold and the route breaker's cooldown (a durable
-  // wake never bypasses a cooling route).
+  // Recovery (wall-clock travel past the hold): the last meaningful reminder lands and hands off to the Steward.
   reminderOutage = false;
-  raw.prepare("UPDATE recovery_work SET infra_not_before = ? WHERE kind = ? AND subject_id = ?").run(Date.now() - 1, LEDGER_REMINDER_WORK, runId);
-  coolOff();
+  raw.prepare("UPDATE child_runs SET last_reminded_at = ? WHERE run_id = ?").run(Date.now() - 2 * MIN, runId);
   assert.equal((await f.daemon.subagents.sweepLedger()).notifiedRuns, 1);
   assert.equal(db().getChildRun(runId)?.remindCount, 1);
-  assert.equal(db().getRecoveryWork(LEDGER_REMINDER_WORK, runId)?.ownershipState, "released");
   assert.ok(db().getObjective(objectiveId)!.nextCheckAt! <= Date.now(), "due for the Steward now");
 
-  // A Steward check during an outage is refunded too: backoff restored, objective held via infra_not_before.
-  const beforeCheck = db().getObjective(objectiveId)!;
+  // A Steward check during an outage is refunded too: held, with no backoff step spent and no model call while held.
   stewardOutage = true;
   const deferred = await f.daemon.steward.sweep();
   assert.deepEqual([deferred.claimed, deferred.deferred, deferred.dispatched], [1, 1, 0]);
   const refunded = db().getObjective(objectiveId)!;
-  assert.deepEqual([refunded.lastCheckedAt, refunded.nextCheckAt], [beforeCheck.lastCheckedAt, beforeCheck.nextCheckAt]);
-  const hold = db().getRecoveryWork(STEWARD_CHECK_WORK, objectiveId)!;
-  assert.ok(hold.infraNotBefore! > Date.now());
+  assert.equal(refunded.lastCheckedAt, null, "the claim's backoff step was given back");
+  assert.ok(refunded.nextCheckAt! > Date.now(), "held until the route may recover");
   const stewardTurns = harness.turnsFor("objective-steward:").length;
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "held: no claim, no backoff, no model call");
+  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "held: no claim, no model call");
   assert.equal(harness.turnsFor("objective-steward:").length, stewardTurns);
-  // Outage-held objectives never age toward check-in or auto-park.
-  raw.prepare("UPDATE objectives SET last_progress_at = ? WHERE objective_id = ?").run(Date.now() - 30 * 24 * HOUR, objectiveId);
-  const stale = db().listStaleObjectivesForCheckinOrPark({ now: Date.now(), autoParkAfterDays: 5, parkGraceHours: 24 });
-  assert.ok(![...stale.checkin, ...stale.park].some((objective) => objective.objectiveId === objectiveId));
-  raw.prepare("UPDATE objectives SET last_progress_at = ? WHERE objective_id = ?").run(refunded.lastProgressAt, objectiveId);
 
   stewardOutage = false;
-  raw.prepare("UPDATE recovery_work SET infra_not_before = ? WHERE kind = ? AND subject_id = ?").run(Date.now() - 1, STEWARD_CHECK_WORK, objectiveId);
-  coolOff();
+  f.due(objectiveId);
   const checked = await f.daemon.steward.sweep();
   assert.deepEqual([checked.claimed, checked.dispatched], [1, 1]);
-  assert.deepEqual([db().getRecoveryWork(STEWARD_CHECK_WORK, objectiveId)?.claimToken, db().getRecoveryWork(STEWARD_CHECK_WORK, objectiveId)?.infraNotBefore],
-    [null, null]);
+  assert.ok(db().getObjective(objectiveId)!.lastCheckedAt !== null, "a check that ran is spent");
 
   // maxRemindersPerRun: 0 = unlimited: the ledger keeps reminding and never hands off.
   f.daemon.cfg.subagents.ledger.maxRemindersPerRun = 0;
@@ -672,14 +615,12 @@ test("ledger reminders and Steward checks reserve-then-settle: outages refund, e
     assert.deepEqual(sweep.entries.map((entry) => entry.runId), [unlimited]);
     assert.equal(db().getChildRun(unlimited)?.remindCount, n);
   }
-  assert.equal(db().getRecoveryWork(LEDGER_REMINDER_WORK, unlimited)?.ownershipState, "owned");
   const unlimitedObjective = db().getChildRun(unlimited)!.objectiveId!;
-  raw.prepare("UPDATE objectives SET next_check_at = ? WHERE objective_id = ?").run(Date.now() - 1, unlimitedObjective);
+  f.due(unlimitedObjective);
   const versionBefore = db().getObjective(unlimitedObjective)!.version;
   await f.daemon.steward.sweep();
   const after = db().getObjective(unlimitedObjective)!;
   assert.deepEqual([after.version, after.lastCheckedAt], [versionBefore, null], "an unlimited ledger keeps ownership: the Steward never claims it");
-  assert.equal(db().getRecoveryWork(STEWARD_CHECK_WORK, unlimitedObjective), null);
 });
 
 test("completion wake wording is status-aware for failed, interrupted, killed, and mixed batches", () => {
@@ -721,15 +662,12 @@ test("a fired one-shot `at` job stays enabled, is marked spent, and still captur
   assert.deepEqual([Number(row.enabled), row.next_run_at], [1, null], "operator intent kept; slot consumed");
   assert.equal(f.daemon.cron.getJob(job.id)?.spent, true);
   const [run] = f.daemon.db.listCronRuns(job.id, 1);
-  const claim = f.daemon.db.getCronRunClaimContext(run.id) as Record<string, unknown>;
-  assert.deepEqual([claim.oneShot, claim.scheduleKind, claim.instanceId], [true, "at", job.instanceId]);
   const objective = f.daemon.db.listObjectives({ statuses: ["open", "blocked"] }).find(({ cronJobId }) => cronJobId === job.id);
   assert.ok(objective, "a failed one-shot is not discarded as disabled");
   assert.equal(objective.source, "cron");
   assert.notEqual(objective.nextCheckAt, null);
   const note = f.daemon.db.listObjectiveNotes(objective.objectiveId).find(({ kind }) => kind === "cron_failure")!;
   assert.equal((note.detail as { cronRunId: string }).cronRunId, run.id);
-  assert.equal((note.detail as { claim: { oneShot: boolean } }).claim.oneShot, true, "settled under captured claim provenance");
 
   // A spent slot never fires again.
   poll();
@@ -772,7 +710,7 @@ test("health incidents alert the owner with zero model calls while every route i
   assert.equal(f.daemon.db.getOutboundIntent(openOp)?.status, "committed");
 
   // Crash after the medium accepted the post but before the queue settled: boot requeues it, the committed
-  // outbound intent (reserveOutboundIntentIfAbsent) recognizes it, and nothing is posted twice.
+  // outbound intent recognizes it, and nothing is posted twice.
   await f.restart(() => { raw.prepare("UPDATE pending_deliveries SET state = 'delivering' WHERE operation_id = ?").run(openOp); });
   await until(() => f.daemon.db.getPendingDelivery(openOp)?.state === "delivered", 5_000, "requeued delivery settles");
   assert.equal(harness.deliveries.filter(({ operationId }) => operationId === openOp).length, 1);
@@ -1084,7 +1022,6 @@ test("v0.0.20 and v0.0.21 snapshots upgrade additively to v0.0.22 and older writ
     const reopened = new StateDb(dbPath);
     try {
       assert.equal(reopened.getCronJob("legacy")?.fallbacks, undefined, "NULL fallbacks_json inherits runtime.fallbacks");
-      assert.equal(reopened.getCronRunClaimContext("legacy-run"), null);
       assert.equal(reopened.getRouteHealth("endpoint:x")?.failureCount, 1);
     } finally { reopened.close(); }
     assert.equal(StateDb.inspectDatabase(dbPath).validOodaSchema, true);
@@ -1102,171 +1039,9 @@ test("v0.0.20 and v0.0.21 snapshots upgrade additively to v0.0.22 and older writ
 });
 
 // ---------------------------------------------------------------------------
-// 12. Fix Track B2 regression proofs
+// 13. Degraded MCP namespaces, Steward ownership, and background wake ACLs
 // ---------------------------------------------------------------------------
 
-const retryForever = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
-const mediums = (daemon: OodaDaemon) => (daemon as unknown as { mediums: Map<string, unknown> }).mediums;
-
-test("B2: a confirmed mutation before a crash parks the turn at needs_review, never replays it, and tells the user and the owner", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = retryForever;
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts = { enabled: true, failureThreshold: 0, notifyRecovery: false };
-  } });
-  const { harness } = f;
-  harness.handlers.push(async (req, call) => {
-    if (req.lane !== "user" || !req.prompt.includes("Close the ticket")) return undefined;
-    await call("update_record", { id: "T-1" });
-    return "Closed.";
-  });
-  await f.userTurn(owner, "Hi");
-
-  harness.outage = true;
-  const notice = await f.userTurn(ownerSecondDm, "Close the ticket");
-  assert.equal(notice.retryScheduled, true);
-  const eventId = notice.eventId!;
-  harness.outage = false;
-
-  // SIGKILL mid-replay: the dead incarnation had claimed the retry and its update_record effect was confirmed.
-  const turnsBefore = harness.turns.length;
-  await f.restart(() => {
-    f.raw.prepare("UPDATE turn_recovery SET state = 'running', claim_owner = 'daemon:dead', next_at = NULL WHERE event_id = ?").run(eventId);
-    const now = Date.now();
-    f.raw.prepare(`INSERT INTO turn_attempts (attempt_id, event_id, ordinal, generation, runner, status, started_at)
-      VALUES ('dead-attempt', ?, (SELECT COALESCE(MAX(ordinal), 0) + 1 FROM turn_attempts WHERE event_id = ?), 0, 'fixture-model', 'running', ?)`)
-      .run(eventId, eventId, now);
-    f.raw.prepare(`INSERT INTO turn_effects (event_id, operation_id, attempt_id, kind, target, state, created_at, updated_at)
-      VALUES (?, 'tool:dead-attempt:call-x', 'dead-attempt', 'tool', 'update_record', 'confirmed', ?, ?)`).run(eventId, now, now);
-    f.raw.prepare("UPDATE daemon_health SET clean_stop_at = NULL").run();
-  });
-  assert.deepEqual([f.daemon.db.getTurnRecovery(eventId)?.state, f.daemon.db.getTurnRecovery(eventId)?.reason], ["needs_review", "effect_barrier"]);
-
-  // The user is told (fixed text, in their own conversation); the owner gets a zero-model review alert.
-  const userNotice = await harness.waitDelivery(({ operationId }) => operationId === `turn:${eventId}:final`);
-  assert.equal(userNotice.target.channelId, "D-owner-2");
-  assert.match(userNotice.text, /may already have taken an action/);
-  const ownerAlert = await harness.waitDelivery(({ operationId }) => operationId === `turn:${eventId}:needs_review`);
-  assert.match(ownerAlert.text, /held a retried turn for review/);
-  assert.doesNotMatch(ownerAlert.text, /Close the ticket/, "never echoes user text");
-
-  // Never replayed: no inference, no second mutation, even far in the future and across another restart.
-  await f.daemon.runDueTurnRecoveries(Date.now() + 10 * HOUR);
-  await f.restart();
-  await f.daemon.runDueTurnRecoveries(Date.now() + 10 * HOUR);
-  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
-  assert.equal(harness.turns.length, turnsBefore, "zero model calls for the parked turn");
-  assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), []);
-  assert.equal(harness.deliveries.filter(({ operationId }) => operationId === `turn:${eventId}:final`).length, 1);
-  assert.equal(harness.deliveries.filter(({ operationId }) => operationId === `turn:${eventId}:needs_review`).length, 1);
-  assert.equal(f.daemon.status().turnRecoveriesNeedingReview, 1);
-});
-
-test("B2: a single-route (fallbacks: []) durable retry survives a crash and enqueues its final reply atomically, even while the medium is away", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.fallbacks = [];
-    cfg.runtime.turnRetry = retryForever;
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts = { enabled: false, failureThreshold: 0, notifyRecovery: false };
-  } });
-  const { harness } = f;
-  harness.handlers.push((req) => req.lane === "user" ? `answer to ${req.prompt}` : undefined);
-  await f.userTurn(owner, "Hi");
-
-  // Crash while the only route is down and the retry was mid-replay.
-  harness.outage = true;
-  const first = await f.userTurn(owner, "First question");
-  assert.equal(first.retryScheduled, true);
-  harness.outage = false;
-  await f.restart(() => {
-    f.raw.prepare("UPDATE turn_recovery SET state = 'running', claim_owner = 'daemon:dead', next_at = NULL WHERE event_id = ?").run(first.eventId!);
-    f.raw.prepare("UPDATE daemon_health SET clean_stop_at = NULL").run();
-  });
-  const answered = await harness.waitDelivery(({ operationId }) => operationId === `turn:${first.eventId}:final`);
-  assert.equal(answered.text, "answer to First question");
-  await until(() => f.daemon.db.getPendingDelivery(`turn:${first.eventId}:final`)?.state === "delivered", 5_000, "first delivery");
-  assert.equal(f.daemon.db.getTurnRecovery(first.eventId!)?.state, "settled");
-
-  // The medium is temporarily unloaded when the retry answers: the turn still settles together with its outbox row.
-  harness.outage = true;
-  const second = await f.userTurn(owner, "Second question");
-  assert.equal(second.retryScheduled, true);
-  harness.outage = false;
-  const medium = mediums(f.daemon).get(MEDIUM)!;
-  mediums(f.daemon).delete(MEDIUM);
-  await f.daemon.runDueTurnRecoveries(Date.now() + 2 * HOUR);
-  const finalOp = `turn:${second.eventId}:final`;
-  assert.equal(f.daemon.db.getTurnRecovery(second.eventId!)?.state, "settled");
-  const planned = f.daemon.db.getPendingDelivery(finalOp)!;
-  assert.ok(planned, "settled ⇒ the final reply is durably planned");
-  assert.deepEqual([planned.medium, planned.target.channelId, (planned.payload as { text: string }).text],
-    [MEDIUM, "D-owner", "answer to Second question"]);
-  await f.daemon.processDueDeliveries(Date.now() + 2 * HOUR);
-  assert.equal(f.daemon.db.getPendingDelivery(finalOp)?.state, "pending", "provably unsent while the medium is away: retried");
-  assert.equal(f.daemon.db.getPendingDelivery(finalOp)?.lastError, "medium_unavailable");
-
-  // Medium back: delivered exactly once, with no second inference.
-  const turns = harness.turns.length;
-  mediums(f.daemon).set(MEDIUM, medium);
-  await f.daemon.processDueDeliveries(Date.now() + 4 * HOUR);
-  assert.equal(f.daemon.db.getPendingDelivery(finalOp)?.state, "delivered");
-  assert.equal(harness.deliveries.filter(({ operationId }) => operationId === finalOp).length, 1);
-  assert.equal(harness.turns.length, turns);
-});
-
-test("B2: an ambiguous delivery throw on a non-idempotent medium records unknown and is never resent; bounds and kind routing hold", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 1, maxDelaySec: 0, maxRetries: 2, maxAgeSec: 0 };
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts = { enabled: true, failureThreshold: 1, notifyRecovery: false };
-  }, harness: (harness) => { harness.ownerDmMedium = true; } });
-  const { harness } = f;
-  await f.userTurn(owner, "Hi");
-  const scope = "runner:fixture-model";
-  const openOp = `health:${scope}:1:open`;
-
-  // Non-idempotent medium: the post may have landed, so the outcome is `unknown` and it is never retried.
-  harness.ambiguousDeliver = (text) => text.startsWith("OODA health alert");
-  harness.outage = true;
-  assert.equal((await f.userTurn(owner, "Fails")).retryScheduled, true);
-  harness.outage = false;
-  await until(() => f.daemon.db.getPendingDelivery(openOp)?.state === "unknown", 5_000, "unknown outcome");
-  assert.equal(f.daemon.db.getOutboundIntent(openOp)?.status, "unknown");
-  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
-  await f.restart();
-  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
-  assert.equal(harness.deliveries.filter(({ operationId }) => operationId === openOp).length, 1, "never duplicated");
-  assert.equal(f.daemon.status().unknownDeliveries, 1, "surfaced on authenticated status");
-
-  // An idempotent medium may safely retry the same operation ID after an ambiguous throw.
-  harness.idempotentDelivery = true;
-  let failOnce = true;
-  harness.ambiguousDeliver = (text) => text === "idempotent hello" && (failOnce ? !(failOnce = false) : false);
-  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
-  const now = Date.now();
-  f.daemon.db.enqueuePendingDelivery({ operationId: "b2:idempotent", sessionId, medium: MEDIUM, target: { channelId: "D-owner" },
-    payload: { kind: "turn_final", text: "idempotent hello" }, now });
-  await f.daemon.processDueDeliveries(now);
-  assert.equal(f.daemon.db.getPendingDelivery("b2:idempotent")?.state, "pending");
-  await f.daemon.processDueDeliveries(now + HOUR);
-  assert.equal(f.daemon.db.getPendingDelivery("b2:idempotent")?.state, "delivered");
-  assert.deepEqual(harness.deliveries.filter(({ text }) => text === "idempotent hello").map(({ operationId }) => operationId),
-    ["b2:idempotent", "b2:idempotent"], "same logical operation; the medium dedupes it");
-
-  // turnRetry.maxRetries bounds a permanently undeliverable row: it settles `failed` instead of looping forever.
-  f.daemon.db.enqueuePendingDelivery({ operationId: "b2:ghost", sessionId, medium: "ghost-medium", target: { channelId: "X" },
-    payload: { kind: "turn_final", text: "nowhere" }, now });
-  for (let n = 1; n <= 4; n++) await f.daemon.processDueDeliveries(now + n * HOUR);
-  const ghost = f.daemon.db.getPendingDelivery("b2:ghost")!;
-  assert.deepEqual([ghost.state, ghost.attempts, ghost.lastError], ["failed", 3, "medium_unavailable"]);
-
-  // Routing is by delivery kind, never by medium name: a real plugin medium called `owner-dm` keeps its replies.
-  f.daemon.db.enqueuePendingDelivery({ operationId: "b2:plugin-owner-dm", sessionId, medium: "owner-dm", target: { channelId: "C-real" },
-    payload: { kind: "turn_final", text: "reply for the owner-dm medium" }, now });
-  await f.daemon.processDueDeliveries(now + 5 * HOUR);
-  assert.deepEqual(harness.ownerDmDeliveries.map(({ target, text }) => [target.channelId, text]), [["C-real", "reply for the owner-dm medium"]]);
-  assert.equal(harness.deliveries.some(({ text }) => text === "reply for the owner-dm medium"), false);
-});
 
 test("B2: an exact deny on a degraded MCP namespace boots cleanly and blocks the tool on rediscovery; a removed namespace retires quietly", async (t) => {
   const f = await fixture(t, {
@@ -1346,11 +1121,10 @@ test("B2: with subagents.ledger.enabled false the Steward still claims and check
   const sweep = await f.daemon.steward.sweep();
   assert.deepEqual([sweep.claimed, sweep.dispatched], [1, 1]);
   assert.equal(harness.turnsFor("objective-steward:").length, stewardTurns + 1);
-  assert.equal(f.daemon.db.getRecoveryWork(LEDGER_REMINDER_WORK, runId)?.ownershipState, "released");
   assert.ok(f.daemon.db.getObjective(objectiveId)!.lastCheckedAt !== null, "the check was spent");
 });
 
-test("B2: background wakes are ACL-isolated: a creator-less custom job sees no owner objectives and an audience change isolates history", async (t) => {
+test("background wakes are ACL-isolated: a creator-less job sees no owner objectives; a re-targeted job keeps its session but not the DM's objectives", async (t) => {
   const f = await fixture(t);
   const { harness } = f;
   harness.handlers.push((req) => req.lane === "cron" ? `CRON_REPLY ${req.sessionKey}` : undefined);
@@ -1366,24 +1140,24 @@ test("B2: background wakes are ACL-isolated: a creator-less custom job sees no o
   assert.doesNotMatch(blockOf(lastCron()), /OWNER_SECRET_GOAL/);
   assert.equal(blockOf(lastCron()), "");
 
-  // An owner (CLI) job keeps one main session per delivery audience: re-targeting it never carries the old history.
+  // An owner (CLI) job keeps one main session (`cron:<id>:<instanceId>:main`) across edits, so its history survives.
   const job = f.daemon.cron.upsertJob({ name: "digest", scheduleKind: "every", scheduleExpr: "86400", payloadKind: "agentTurn",
     payloadText: "Digest", sessionTarget: "main", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "D-owner",
     creatorPrincipal: { principal: { medium: "cli", chatType: "direct" }, lane: "cli" } });
   await f.daemon.cron.runNow(job.id);
   const privateTurn = lastCron();
   await f.daemon.cron.runNow(job.id);
-  assert.equal(lastCron().sessionKey, privateTurn.sessionKey, "same audience: same main session");
-  assert.ok(lastCron().recentTexts.some((text) => text.startsWith("CRON_REPLY")), "same audience keeps its history");
+  assert.equal(privateTurn.sessionKey, `cron:${job.id}:${f.daemon.cron.getJob(job.id)!.instanceId}:main`);
+  assert.equal(lastCron().sessionKey, privateTurn.sessionKey);
+  assert.ok(lastCron().recentTexts.some((text) => text.startsWith("CRON_REPLY")), "the job keeps its history");
   f.daemon.cron.upsertJob({ id: job.id, deliveryChannel: "C-shared" });
   await f.daemon.cron.runNow(job.id);
   const shared = lastCron();
-  assert.notEqual(shared.sessionKey, privateTurn.sessionKey, "a new audience gets a new session");
-  assert.equal(shared.recentTexts.some((text) => text.startsWith("CRON_REPLY")), false, "no private history leaks into the shared audience");
-  assert.doesNotMatch(blockOf(shared), /OWNER_SECRET_GOAL/, "a DM objective never reaches a shared announcement");
+  assert.equal(shared.sessionKey, privateTurn.sessionKey, "a config edit never mints a new session");
+  assert.doesNotMatch(blockOf(shared), /OWNER_SECRET_GOAL/, "the wake ACL follows the live delivery audience: no DM objective in a shared announcement");
 });
 
-test("B2: an effect-barrier-tripped Ledger reminder or Steward check is spent, never refunded as a fresh retry", async (t) => {
+test("an effect-barrier-tripped Ledger reminder or Steward check is spent, never refunded as a fresh retry", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
     Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 3 });
     cfg.runtime.turnRetry.enabled = false;
@@ -1414,9 +1188,7 @@ test("B2: an effect-barrier-tripped Ledger reminder or Steward check is spent, n
   await until(() => f.daemon.subagents.pendingWakeCount === 0, 5_000, "completion wake");
   await f.daemon.subagents.sweepLedger();
   assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), ["update_record:ledger"]);
-  const reminderWork = db().getRecoveryWork(LEDGER_REMINDER_WORK, runId)!;
   assert.equal(db().getChildRun(runId)?.remindCount, 1, "spent, not refunded");
-  assert.deepEqual([reminderWork.infraNotBefore, reminderWork.infraDeferrals, reminderWork.claimToken], [null, 0, null]);
   const reminders = harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length;
   await f.daemon.subagents.sweepLedger();
   assert.equal(harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length, reminders,
@@ -1429,8 +1201,6 @@ test("B2: an effect-barrier-tripped Ledger reminder or Steward check is spent, n
   assert.equal(sweep.claimed, 1);
   assert.equal(sweep.deferred ?? 0, 0, "never refunded");
   assert.ok(harness.executed.includes("update_record:steward"));
-  const work = db().getRecoveryWork(STEWARD_CHECK_WORK, objectiveId)!;
-  assert.deepEqual([work.claimToken, work.infraNotBefore, work.infraDeferrals], [null, null, 0]);
   const checked = db().getObjective(objectiveId)!;
   assert.ok(checked.lastCheckedAt !== null && checked.nextCheckAt! > Date.now(), "backoff advanced");
   const stewardTurns = harness.turnsFor("objective-steward:").length;
@@ -1440,43 +1210,8 @@ test("B2: an effect-barrier-tripped Ledger reminder or Steward check is spent, n
 });
 
 // ---------------------------------------------------------------------------
-// v0.0.22 Round 2 regressions
+// 14. MCP exact-deny continuity, route-recovery wake, retired MCP incidents
 // ---------------------------------------------------------------------------
-
-test("R2 P0 #1: a Ledger reminder that mutated before a clean shutdown is spent, never released back as due", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 3600, maxRemindersPerRun: 3 });
-    cfg.runtime.turnRetry.enabled = false;
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness } = f;
-  let mutated = false;
-  harness.handlers.push(async (req, call) => {
-    if (req.lane === "subagent") throw new Error("child crashed");
-    if (req.prompt.includes("Internal child completion:")) return "NO_REPLY";
-    if (!req.prompt.startsWith("Internal orchestrator ledger reminder.")) return undefined;
-    await call("update_record", { id: "ledger" });
-    mutated = true;
-    // Shutdown lands mid-turn, after the mutation: the runner returns an aborted result instead of throwing.
-    await new Promise((resolve) => req.signal?.addEventListener("abort", resolve, { once: true }));
-    return { aborted: true };
-  });
-  const out = await f.toolAs(owner, "spawn_orchestrator", { objective: "File the taxes", context: "" });
-  const { runId } = out.details as { runId: string };
-  await until(() => f.daemon.db.getChildRun(runId)?.status === "failed", 5_000, "child failure");
-  await until(() => f.daemon.subagents.pendingWakeCount === 0, 5_000, "completion wake");
-  void f.daemon.subagents.sweepLedger();
-  await until(() => mutated, 5_000, "reminder mutation");
-  await f.restart();
-  const db = f.daemon.db;
-  assert.equal(db.getChildRun(runId)?.remindCount, 1, "spent: the aborted reminder may already have acted");
-  assert.equal(db.getRecoveryWork(LEDGER_REMINDER_WORK, runId)?.claimToken, null);
-  const reminders = () => harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length;
-  const before = reminders();
-  await f.daemon.subagents.sweepLedger();
-  assert.equal(reminders(), before, "no fresh reminder turn after the restart");
-  assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), ["update_record:ledger"]);
-});
 
 test("R2 P0 #4: the host fails a recovered namespace closed when an exact deny no longer names one of its tools", async (t) => {
   const f = await fixture(t, {
@@ -1493,7 +1228,7 @@ test("R2 P0 #4: the host fails a recovered namespace closed when an exact deny n
   f.harness.api.host.validateToolNamespace!({ namespace: "linear", toolPrefix: "linear__", toolNames: ["linear__list"] });
 });
 
-test("R2 Fable P1-B: a route recovery wakes queued durable retries immediately instead of after their backoff", async (t) => {
+test("a route recovery wakes queued durable retries immediately instead of after their backoff", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
     cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
     cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
@@ -1507,77 +1242,13 @@ test("R2 Fable P1-B: a route recovery wakes queued durable retries immediately i
   const eventId = waiting.eventId!;
   assert.ok(f.daemon.db.getTurnRecovery(eventId)!.nextAt! > Date.now() + 30 * MIN, "an hour of backoff");
   harness.outage = false;
-  // Another session's turn probes the route and recovers it: the queued retry runs now, not in an hour.
+  // Another session's turn succeeds on the route and recovers it: the queued retry runs now, not in an hour.
   await f.userTurn(owner, "Anyone there?");
   // Well inside the 30 s liveness tick: only the recovery wake itself can deliver this fast.
   await until(() => harness.deliveries.some(({ operationId }) => operationId === `turn:${eventId}:final`), 5_000, "woken retry");
   const delivered = harness.deliveries.find(({ operationId }) => operationId === `turn:${eventId}:final`)!;
   assert.equal(delivered.target.channelId, "D-owner-2");
   assert.equal(f.daemon.db.getTurnRecovery(eventId)?.state, "settled");
-});
-
-test("R2 Astra P1 #3: a live turn that mutates and then hits an outage tells the user and the owner", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = retryForever;
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness } = f;
-  harness.handlers.push(async (req, call) => {
-    if (req.lane !== "user" || !req.prompt.includes("Close the ticket")) return undefined;
-    await call("update_record", { id: "T-9" });
-    throw poolFailure();
-  });
-  await f.userTurn(owner, "Hi");
-  const failed = await f.userTurn(ownerSecondDm, "Close the ticket").then(() => undefined, (error: unknown) => error);
-  assert.ok(failed instanceof Error, "never reported as a scheduled retry");
-  const [parked] = f.daemon.db.listTurnRecoveries({ states: ["needs_review"] });
-  assert.ok(parked, "parked at needs_review on the live attempt");
-  const delivered = (operationId: string) => harness.deliveries.find((delivery) => delivery.operationId === operationId);
-  await until(() => !!delivered(`turn:${parked.eventId}:final`) && !!delivered(`turn:${parked.eventId}:needs_review`), 5_000,
-    "needs_review notices");
-  const userNotice = delivered(`turn:${parked.eventId}:final`)!;
-  assert.equal(userNotice.target.channelId, "D-owner-2");
-  assert.match(userNotice.text, /may already have taken an action/);
-  const ownerAlert = delivered(`turn:${parked.eventId}:needs_review`)!;
-  assert.doesNotMatch(ownerAlert.text, /Close the ticket/, "never echoes user text");
-  await f.daemon.runDueTurnRecoveries(Date.now() + 10 * HOUR);
-  assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), ["update_record:T-9"], "never replayed");
-});
-
-test("R2 Astra P1 #4 / P2: an ambiguous idempotent send stays unknown across an adapter swap; expired rows never reach the adapter", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 1, maxDelaySec: 0, maxRetries: 5, maxAgeSec: 3600 };
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness } = f;
-  const db = f.daemon.db;
-  await f.userTurn(owner, "Hi");
-  const { sessionId } = db.getSessionByKey(sessionKeyOf(owner))!;
-  const sends = (text: string) => harness.deliveries.filter((delivery) => delivery.text === text).length;
-  const now = Date.now();
-
-  // An idempotent medium throws after the post may have landed: the intent is ambiguous (`unknown`), not `failed`.
-  harness.idempotentDelivery = true;
-  harness.ambiguousDeliver = (text) => text === "swap hello";
-  db.enqueuePendingDelivery({ operationId: "r2:swap", sessionId, medium: MEDIUM, target: { channelId: "D-owner" },
-    payload: { kind: "turn_final", text: "swap hello" }, now });
-  await f.daemon.processDueDeliveries(now);
-  assert.equal(db.getOutboundIntent("r2:swap")?.status, "unknown");
-  // The medium is replaced by a non-idempotent adapter: the ambiguous send is parked, never resent.
-  harness.idempotentDelivery = false;
-  harness.ambiguousDeliver = undefined;
-  await f.daemon.processDueDeliveries(now + 10 * MIN);
-  await until(() => db.getPendingDelivery("r2:swap")?.state === "unknown", 5_000, "parked as unknown");
-  assert.equal(sends("swap hello"), 1, "never duplicated through the non-idempotent adapter");
-
-  // A delivery older than turnRetry.maxAgeSec is settled failed without invoking the adapter at all.
-  db.enqueuePendingDelivery({ operationId: "r2:expired", sessionId, medium: MEDIUM, target: { channelId: "D-owner" },
-    payload: { kind: "turn_final", text: "stale hello" }, now: now - 2 * HOUR });
-  await f.daemon.processDueDeliveries(now);
-  const expired = db.getPendingDelivery("r2:expired")!;
-  assert.deepEqual([expired.state, expired.lastError], ["failed", "max_age"]);
-  assert.equal(sends("stale hello"), 0);
 });
 
 test("R2 P2: persisted mcp:* incidents close quietly once the MCP plugin is gone", async (t) => {
@@ -1596,136 +1267,146 @@ test("R2 P2: persisted mcp:* incidents close quietly once the MCP plugin is gone
 });
 
 // ---------------------------------------------------------------------------
-// v0.0.22 Round 3 regressions
+// 12. Delivery outbox, v0.0.22 state compatibility, and stable cron sessions
 // ---------------------------------------------------------------------------
 
-test("R3 Astra P0 #1: a single-route Steward turn that mutates and then crashes is fenced durably, so boot consumes its claim", async (t) => {
-  const configure = (cfg: OodaConfig) => {
-    cfg.runtime.fallbacks = [];
-    cfg.runtime.turnRetry.enabled = false;
-    cfg.runtime.healthAlerts.enabled = false;
-    cfg.objectives.steward.minRecheckSec = 3600;
-  };
-  const f = await fixture(t, { configure });
-  let mutated = false;
-  f.harness.handlers.push(async (req, call) => {
-    if (!req.sessionKey.startsWith("objective-steward:")) return undefined;
-    await call("update_record", { id: "steward" });
-    mutated = true;
-    // The process dies mid-turn: the turn never settles (only the test teardown's drain ends it).
-    await new Promise((resolve) => req.signal?.addEventListener("abort", resolve, { once: true }));
-    return { aborted: true };
+test("the delivery outbox resends only on an idempotent medium and routes owner alerts by kind, never by medium name", async (t) => {
+  const f = await fixture(t, {
+    configure: (cfg) => { cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 3, maxAgeSec: 0 }; },
+    harness: (harness) => { harness.ownerDmMedium = true; },
   });
-  const objectiveId = await f.createObjective(owner, "Steward crash goal");
-  f.due(objectiveId);
-  void f.daemon.steward.sweep().catch(() => {});
-  await until(() => mutated, 5_000, "steward mutation");
-
-  // SIGKILL: the durable state at this instant is exactly what the next incarnation boots from.
-  const crashImage = join(f.root, "crash.db");
-  f.raw.exec(`VACUUM INTO '${crashImage}'`);
-  const image = new DatabaseSync(crashImage);
-  const claimToken = image.prepare("SELECT claim_token FROM recovery_work WHERE kind = ? AND subject_id = ?")
-    .get(STEWARD_CHECK_WORK, objectiveId)?.claim_token;
-  assert.equal(typeof claimToken, "string", "the check was claimed by the crashed incarnation");
-  const fenced = image.prepare(`SELECT e.event_id, e.target, e.state, r.state AS recovery_state, json_extract(r.admission_json, '$.background') AS background
-    FROM turn_effects e JOIN turn_recovery r USING (event_id)
-    JOIN ingress_dispatches d USING (event_id) WHERE d.recovery_meta_json IS NOT NULL`).all();
-  image.close();
-  // Recorded by the real engine for a single-route (fallbacks: []) Steward wake, linked to its recoveryMeta claim.
-  assert.deepEqual(fenced.map(({ target, state, recovery_state: recovery, background }) => [target, state, recovery, background]),
-    [["update_record", "confirmed", "running", 1]]);
-  const stewardEvent = String(fenced[0].event_id);
-
-  // A fresh incarnation boots from the crash image.
-  const g = await fixture(t, { configure, beforeStart: ({ dbPath }) => copyFile(crashImage, dbPath) });
-  const db = g.daemon.db;
-  assert.deepEqual([db.getTurnRecovery(stewardEvent)?.state, db.getTurnRecovery(stewardEvent)?.reason], ["needs_review", "effect_barrier"]);
-  assert.equal(db.getRecoveryWork(STEWARD_CHECK_WORK, objectiveId)?.claimToken, null, "consumed, not released back as due");
-  assert.ok(db.getObjective(objectiveId)!.nextCheckAt! > Date.now() + 30 * MIN, "the next check is held out for review");
-  assert.equal((await g.daemon.steward.sweep()).claimed, 0, "no fresh Steward check re-runs the mutation");
-  assert.equal(g.harness.turnsFor("objective-steward:").length, 0);
-  assert.deepEqual(g.harness.executed, []);
-  // The owner hears (zero-model); a background wake never sends a user notice.
-  await g.harness.waitDelivery(({ operationId }) => operationId === `turn:${stewardEvent}:needs_review`);
-  assert.equal(db.getPendingDelivery(`turn:${stewardEvent}:final`), null);
-});
-
-test("R3 Astra P1 #10: a daemon drain after a confirmed tool mutation parks the turn at needs_review and sends both notices", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = retryForever;
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
   const { harness } = f;
-  let mutated = false;
-  harness.handlers.push(async (req, call) => {
-    if (req.lane !== "user" || !req.prompt.includes("Close the ticket")) return undefined;
-    await call("update_record", { id: "T-10" });
-    mutated = true;
-    // The drain lands after the mutation was confirmed: the runner reports an aborted result.
-    await new Promise((resolve) => req.signal?.addEventListener("abort", resolve, { once: true }));
-    return { aborted: true };
-  });
   await f.userTurn(owner, "Hi");
-  const turn = f.userTurn(ownerSecondDm, "Close the ticket").then((result) => result, (error: unknown) => error);
-  await until(() => mutated, 5_000, "confirmed mutation");
-  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(ownerSecondDm))!;
-  assert.equal(await f.daemon.engine.abortForDrain(sessionId), true);
-  await turn;
-  const [row] = f.daemon.db.listTurnRecoveries({ sessionId });
-  assert.deepEqual([row.state, row.reason], ["needs_review", "effect_barrier"], "held for review, never silently cancelled");
-  assert.deepEqual(f.daemon.db.listTurnEffects(row.eventId).map(({ target, state }) => [target, state]), [["update_record", "confirmed"]]);
-  const delivered = (operationId: string) => harness.deliveries.find((delivery) => delivery.operationId === operationId);
-  await until(() => !!delivered(`turn:${row.eventId}:final`) && !!delivered(`turn:${row.eventId}:needs_review`), 5_000, "review notices");
-  assert.equal(delivered(`turn:${row.eventId}:final`)!.target.channelId, "D-owner-2");
-  assert.match(delivered(`turn:${row.eventId}:final`)!.text, /may already have taken an action/);
-  await f.daemon.runDueTurnRecoveries(Date.now() + 10 * HOUR);
-  assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), ["update_record:T-10"], "never replayed");
-});
+  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
+  const db = () => f.daemon.db;
+  const enqueue = (operationId: string, text: string, medium = MEDIUM) => db().enqueuePendingDelivery({
+    operationId, sessionId, medium, target: { channelId: "D-owner" }, payload: { kind: "turn_final", text }, now: Date.now() });
+  const sent = (text: string) => harness.deliveries.filter((delivery) => delivery.text === text).length;
 
-test("R3 Astra P1 #11: an ambiguous send from a non-idempotent adapter is never resent after a swap to an idempotent one", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 1, maxDelaySec: 0, maxRetries: 5, maxAgeSec: 3600 };
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness } = f;
-  const db = f.daemon.db;
-  await f.userTurn(owner, "Hi");
-  const { sessionId } = db.getSessionByKey(sessionKeyOf(owner))!;
-  const sends = (text: string) => harness.deliveries.filter((delivery) => delivery.text === text).length;
-  const now = Date.now();
-  const enqueue = (operationId: string, text: string) => db.enqueuePendingDelivery({ operationId, sessionId, medium: MEDIUM,
-    target: { channelId: "D-owner" }, payload: { kind: "turn_final", text }, now });
-  // A medium crash mid-send leaves the intent ambiguous and its outbox row back to pending (boot recovery).
-  const crashMidSend = (operationId: string) => {
-    f.raw.prepare("UPDATE outbound_intents SET status = 'unknown' WHERE operation_id = ?").run(operationId);
-    f.raw.prepare("UPDATE pending_deliveries SET state = 'pending', next_at = ? WHERE operation_id = ?").run(now, operationId);
-  };
+  // A non-idempotent medium threw after the post may have landed: the row is `unknown` and never resent.
+  harness.ambiguousDeliver = (text) => text === "ambiguous";
+  enqueue("op:ambiguous", "ambiguous");
+  await f.daemon.processDueDeliveries();
+  assert.equal(db().getPendingDelivery("op:ambiguous")?.state, "unknown");
+  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
+  assert.equal(sent("ambiguous"), 1);
 
-  // A non-idempotent adapter's send may have landed (it cannot dedupe a repeat).
-  harness.idempotentDelivery = false;
-  harness.ambiguousDeliver = (text) => text === "plain hello";
-  enqueue("r3:plain", "plain hello");
-  await f.daemon.processDueDeliveries(now);
-  assert.deepEqual([db.getOutboundIntent("r3:plain")?.status, db.getOutboundIntent("r3:plain")?.idempotentSend], ["unknown", false]);
-  crashMidSend("r3:plain");
-  // The medium is replaced by an idempotent adapter: it cannot dedupe a post it never made, so it must not resend.
+  // A medium that dedupes by operation ID may retry the same operation until it lands.
   harness.idempotentDelivery = true;
-  harness.ambiguousDeliver = undefined;
-  await f.daemon.processDueDeliveries(now + 10 * MIN);
-  await until(() => db.getPendingDelivery("r3:plain")?.state === "unknown", 5_000, "parked as unknown");
-  assert.equal(sends("plain hello"), 1, "never duplicated through the swapped-in idempotent adapter");
-  assert.equal(db.getOutboundIntent("r3:plain")?.status, "unknown");
+  harness.ambiguousDeliver = (text) => text === "flaky" && sent("flaky") === 1;
+  enqueue("op:flaky", "flaky");
+  await f.daemon.processDueDeliveries();
+  assert.equal(db().getPendingDelivery("op:flaky")?.state, "pending", "retried with backoff");
+  await f.daemon.processDueDeliveries(Date.now() + 10 * HOUR);
+  assert.equal(db().getPendingDelivery("op:flaky")?.state, "delivered");
+  assert.equal(db().getOutboundIntent("op:flaky")?.status, "committed");
 
-  // Control: an ambiguity recorded by an idempotent adapter is safely resent under the same operation ID.
-  harness.ambiguousDeliver = (text) => text === "dedupe hello" && sends("dedupe hello") === 1;
-  enqueue("r3:dedupe", "dedupe hello");
-  await f.daemon.processDueDeliveries(now);
-  assert.deepEqual([db.getOutboundIntent("r3:dedupe")?.status, db.getOutboundIntent("r3:dedupe")?.idempotentSend], ["unknown", true]);
-  await f.daemon.processDueDeliveries(now + 10 * MIN);
-  await until(() => db.getPendingDelivery("r3:dedupe")?.state === "delivered", 5_000, "idempotent resend");
-  assert.equal(db.getOutboundIntent("r3:dedupe")?.status, "committed");
-  assert.deepEqual(harness.deliveries.filter(({ text }) => text === "dedupe hello").map(({ operationId }) => operationId),
-    ["r3:dedupe", "r3:dedupe"], "the resend reuses the operation ID the platform dedupes on");
+  // A plugin medium literally named `owner-dm` keeps its own replies: only the delivery kind routes to the owner.
+  enqueue("op:plugin", "to the plugin", "owner-dm");
+  await f.daemon.processDueDeliveries();
+  assert.deepEqual(harness.ownerDmDeliveries.map(({ text }) => text), ["to the plugin"]);
+});
+
+test("a database left by v0.0.22 with in-flight rows of every kind opens cleanly and is settled without replaying risk", async (t) => {
+  const f = await fixture(t, { configure: (cfg) => {
+    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 3600, maxDelaySec: 0, maxRetries: 0, maxAgeSec: 0 };
+    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
+  } });
+  const { harness, raw } = f;
+  harness.handlers.push((req) => req.lane === "user" ? "Recovered answer." : undefined);
+  await f.userTurn(owner, "Hi");
+  harness.outage = true;
+  const pending = await f.userTurn(owner, "Pending under v0.0.22");
+  const running = await f.userTurn(ownerSecondDm, "Running under v0.0.22");
+  harness.outage = false;
+  const { sessionId } = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
+  const now = Date.now();
+  await f.restart(() => {
+    // What a live v0.0.22 daemon leaves behind (written by hand with its columns and states).
+    raw.prepare(`UPDATE turn_recovery SET generation = 3, claim_owner = 'daemon:v22', active_attempt_id = 'a-1', next_at = ?,
+      admission_json = json_set(admission_json, '$.resolvedIsOwner', json('true'), '$.eligibleRoutes', json('["fixture-model"]'),
+        '$.eligibleScopes', json('["runner:fixture-model"]'), '$.guardedToolNames', json('[]'))
+      WHERE event_id = ?`).run(now - 1, pending.eventId!);
+    raw.prepare("UPDATE turn_recovery SET state = 'running', next_at = NULL, claim_owner = 'daemon:v22' WHERE event_id = ?").run(running.eventId!);
+    raw.prepare(`INSERT INTO turn_recovery (event_id, session_id, state, admission_json, round, reason, created_at, updated_at)
+      VALUES ('v22-review', ?, 'needs_review', NULL, 0, 'effect_barrier', ?, ?)`).run(sessionId, now, now);
+    raw.prepare(`INSERT INTO turn_attempts (attempt_id, event_id, ordinal, generation, runner, status, started_at)
+      VALUES ('a-1', ?, 1, 3, 'fixture-model', 'running', ?)`).run(pending.eventId!, now);
+    raw.prepare(`INSERT INTO turn_effects (event_id, operation_id, attempt_id, kind, state, created_at, updated_at)
+      VALUES ('v22-review', 'tool:a-0:c-1', 'a-0', 'tool', 'uncertain', ?, ?)`).run(now, now);
+    raw.prepare(`INSERT OR REPLACE INTO route_health (scope_key, failure_count, not_before, probe_token, probe_owner, probe_started_at, updated_at)
+      VALUES ('runner:fixture-model', 2, ?, 'probe-v22', 'daemon:v22', ?, ?)`).run(now + HOUR, now, now);
+    raw.prepare(`INSERT INTO recovery_work (kind, subject_id, claim_token, daemon_id, infra_not_before, infra_deferrals, updated_at)
+      VALUES ('steward_check', 'obj-v22', 'claim-v22', 'daemon:v22', ?, 1, ?)`).run(now + HOUR, now);
+    raw.prepare("INSERT INTO daemon_health (id, daemon_id, booted_at, boot_count, updated_at) VALUES ('daemon', 'daemon:v22', ?, 7, ?)").run(now, now);
+    for (const [operationId, state, text] of [["v22:delivering", "delivering", "Delivering under v0.0.22"], ["v22:unknown", "unknown", "Unknown under v0.0.22"]]) {
+      raw.prepare(`INSERT INTO pending_deliveries (operation_id, session_id, medium, target_json, payload_json, state, attempts, created_at, updated_at)
+        VALUES (?, ?, ?, '{"channelId":"D-owner"}', ?, ?, 1, ?, ?)`).run(operationId, sessionId, MEDIUM, JSON.stringify({ kind: "turn_final", text }), state, now, now);
+    }
+    // The outage clock v0.0.22 installed outside schema.ts: left exactly as found (a rollback still needs it).
+    raw.exec(`CREATE TABLE IF NOT EXISTS objective_outage_intervals (
+        objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE, started_at INTEGER NOT NULL, until_at INTEGER NOT NULL,
+        PRIMARY KEY(objective_id, started_at));
+      CREATE TRIGGER IF NOT EXISTS record_objective_outage AFTER UPDATE OF infra_not_before ON recovery_work
+      WHEN NEW.infra_not_before > NEW.updated_at AND NEW.kind IN ('steward_check', 'ledger_reminder')
+      BEGIN
+        INSERT INTO objective_outage_intervals SELECT objective_id, NEW.updated_at, NEW.infra_not_before FROM objectives
+          WHERE (NEW.kind = 'steward_check' AND objective_id = NEW.subject_id)
+             OR (NEW.kind = 'ledger_reminder' AND latest_run_id = NEW.subject_id)
+          ON CONFLICT(objective_id, started_at) DO UPDATE SET until_at = MAX(until_at, excluded.until_at);
+      END;`);
+  });
+  const db = f.daemon.db;
+  assert.equal(db.getSchemaVersion(), 1);
+  // `running` at boot: exhausted with the fixed notice, never replayed.
+  const notice = await harness.waitDelivery(({ operationId }) => operationId === `turn:${running.eventId}:final`);
+  assert.equal(notice.text, TURN_RETRY_FAILED_NOTICE);
+  assert.equal(db.getTurnRecovery(running.eventId!)?.state, "exhausted");
+  // `pending` with the wider v0.0.22 admission: replayed normally (its only route is cooling with a stale v0.0.22
+  // probe, and is attempted anyway) and answered through the outbox.
+  const answer = await harness.waitDelivery(({ operationId }) => operationId === `turn:${pending.eventId}:final`);
+  assert.equal(answer.text, "Recovered answer.");
+  await until(() => db.getTurnRecovery(pending.eventId!)?.state === "settled", 5_000, "settled replay");
+  // `needs_review` is left alone (never claimed) but still counted; `delivering` is sent; `unknown` is left.
+  assert.equal(db.getTurnRecovery("v22-review")?.state, "needs_review");
+  assert.equal(f.daemon.status().turnRecoveriesNeedingReview, 1);
+  await harness.waitDelivery(({ operationId }) => operationId === "v22:delivering");
+  assert.equal(db.getPendingDelivery("v22:unknown")?.state, "unknown");
+  assert.equal(harness.deliveries.some(({ operationId }) => operationId === "v22:unknown"), false);
+  // Rows and objects this binary no longer writes are untouched, and the file stays valid for v0.0.22 to reopen.
+  assert.equal(raw.prepare("SELECT claim_token FROM recovery_work WHERE subject_id = 'obj-v22'").get()?.claim_token, "claim-v22");
+  assert.equal(raw.prepare("SELECT boot_count FROM daemon_health").get()?.boot_count, 7);
+  assert.ok(raw.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'record_objective_outage'").get());
+  assert.ok(raw.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'objective_outage_intervals'").get());
+  assert.equal(StateDb.inspectDatabase(db.dbPath).validOodaSchema, true);
+});
+
+test("a cron job's session key is identical before and after an MCP namespace degrades and recovers", async (t) => {
+  const f = await fixture(t, {
+    harness: (harness) => {
+      harness.mcpDegraded = [];
+      harness.mcpStatuses = [{ namespace: "github", status: "healthy" }];
+    },
+  });
+  const { harness } = f;
+  harness.handlers.push((req) => req.lane === "cron" || req.lane === "heartbeat" ? `CRON ${req.sessionKey}` : undefined);
+  const job = f.daemon.cron.upsertJob({ name: "digest", scheduleKind: "every", scheduleExpr: "86400", payloadKind: "agentTurn",
+    payloadText: "Digest", sessionTarget: "main", creatorPrincipal: { principal: { medium: "cli", chatType: "direct" }, lane: "cli" } });
+  const key = `cron:${job.id}:${f.daemon.cron.getJob(job.id)!.instanceId}:main`;
+  const lastCron = () => harness.turns.filter(({ lane }) => lane === "cron").at(-1)!;
+  await f.daemon.cron.runNow(job.id);
+  assert.equal(lastCron().sessionKey, key);
+  harness.mcpDegraded = [{ namespace: "github", error: "down", toolPrefix: "github__" }];
+  harness.mcpStatuses = [{ namespace: "github", status: "unreachable" }];
+  f.daemon.tick();
+  await f.daemon.cron.runNow(job.id);
+  assert.equal(lastCron().sessionKey, key, "a degraded namespace never renames the session");
+  harness.api.registerTool({ name: "github__list_issues", label: "list", description: "list", parameters: { type: "object", properties: {} },
+    async execute() { return { content: [{ type: "text", text: "ok" }] }; } });
+  harness.mcpDegraded = [];
+  harness.mcpStatuses = [{ namespace: "github", status: "healthy" }];
+  f.daemon.tick();
+  await f.daemon.cron.runNow(job.id);
+  assert.equal(lastCron().sessionKey, key, "nor does its recovery with new tools");
+  assert.ok(lastCron().recentTexts.filter((text) => text.startsWith("CRON")).length >= 2, "the job's history survives the flap");
 });

@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { fallbackTargetsSchema, thinkingLevelSchema } from "../config.ts";
@@ -88,10 +87,8 @@ export function cronDelivery(job: CronJob) {
     accountId: creator && creator.medium === job.deliveryMedium && creator.channelId === job.deliveryChannel ? creator.accountId ?? null : null };
 }
 
-export function cronSessionKey(job: CronJobInstance, liveAuthority?: unknown): string {
-  const hash = createHash("sha256").update(JSON.stringify([job.instanceId, job.sessionTarget, job.payloadKind, job.deliveryMode,
-    cronDelivery(job), job.createdBy, job.creatorPrincipal, job.policyName, job.toolCap, job.guardTools, liveAuthority])).digest("hex");
-  return `cron:${job.id}:${hash}:main`;
+export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobInstance, "id" | "instanceId" | "sessionTarget">): string {
+  return sessionTarget === "main" ? `cron:${id}:${instanceId}:main` : sessionTarget;
 }
 
 export function serializeCronJob({ instanceId: _instanceId, creatorPrincipal: _creatorPrincipal, ...job }: CronJob & { instanceId?: string }) {

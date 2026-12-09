@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener } from "node:http";
@@ -67,10 +67,9 @@ async function listen(t: TestContext, handle: RequestListener) {
 
 test("MCP rediscovers a namespace down at boot without renaming published tools", { timeout: 5_000 }, async t => {
   let state: "down" | "invalid" | "ready" = "down";
-  let unavailable = "/down";
   const calls: string[] = [];
   const endpoint = await listen(t, async (req, res) => {
-    if (req.url === unavailable && state === "down") {
+    if (req.url === "/down" && state === "down") {
       res.writeHead(503).end("Not ready");
       return;
     }
@@ -91,14 +90,12 @@ test("MCP rediscovers a namespace down at boot without renaming published tools"
     await mcp.connect(transport);
     await transport.handleRequest(req, res);
   });
-  const servers = {
-    "same.name": { url: `${endpoint}/down` }, same_name: { url: `${endpoint}/up` },
-  };
-  const { tools, service } = await setupMcp(servers, undefined, { rediscoveryBaseSec: 0.02 });
+  const { tools, service } = await setupMcp({ "team.docs": { url: `${endpoint}/down` }, local: { url: `${endpoint}/up` } },
+    undefined, { rediscoveryBaseSec: 0.02 });
   t.after(() => service.stop());
   await service.start();
-  assert.deepEqual(service.degradedNamespaces?.().map(entry => entry.namespace), ["same.name"]);
-  const existing = tools.get("same_name__find_item");
+  assert.deepEqual(service.degradedNamespaces?.().map(({ namespace, toolPrefix }) => [namespace, toolPrefix]), [["team.docs", "team_docs__"]]);
+  const existing = tools.get("local__find_item");
   assert(existing);
   await existing.execute({}, ctx);
   state = "invalid";
@@ -110,23 +107,12 @@ test("MCP rediscovers a namespace down at boot without renaming published tools"
   while (tools.size === 1 && !t.signal.aborted) await delay(10, undefined, { signal: t.signal });
   assert.equal(tools.get(existing.name), existing);
   assert.deepEqual(calls, ["/up:find_item"]);
-  const recovered = [...tools.values()].find(tool => tool !== existing);
-  assert(recovered);
+  const recovered = tools.get("team_docs__find_item");
+  assert(recovered, [...tools.keys()].join());
   assert.deepEqual(await recovered.execute({}, ctx), { content: [{ type: "text", text: "/down:find.item" }], isError: false });
   assert.deepEqual(service.degradedNamespaces?.(), []);
-  assert.ok(service.namespaceStatuses?.().every(s => s.status === "healthy"));
-  await service.stop();
-  // Reverse which namespace is reachable at boot. The *same grant* must call the same remote.
-  unavailable = "/up";
-  state = "down";
-  const reversed = await setupMcp(servers, undefined, { rediscoveryBaseSec: 0.02 });
-  t.after(() => reversed.service.stop());
-  await reversed.service.start();
-  assert.deepEqual([...reversed.tools.keys()], [recovered.name]);
-  state = "ready";
-  while (!reversed.tools.has(existing.name)) await delay(10, undefined, { signal: t.signal });
-  await reversed.tools.get(existing.name)!.execute({}, ctx);
-  assert.equal(calls.at(-1), "/up:find_item");
+  assert.deepEqual(service.namespaceStatuses?.().map(({ toolPrefix, status }) => [toolPrefix, status]),
+    [["team_docs__", "healthy"], ["local__", "healthy"]]);
 });
 
 for (const mode of ["off", "stop", "reload"] as const) {
@@ -344,52 +330,43 @@ test("MCP list-changed invalidates a catalog snapshot already selected for dispa
   assert.equal(calls, 0);
 });
 
-test("HTTP MCP aliases preserve colliding raw tools across discovery orders", async t => {
+test("MCP wire names are natural and sanitised; only a real collision gets a deterministic suffix", async t => {
   const long = "x".repeat(70);
-  const firstNames = ["find.item", "find_item", long + "a", long + "b", "plain", "filtered"];
-  const secondNames = ["find_item"];
-  let reverse = false;
   const endpoint = await listen(t, async (req, res) => {
-    const primary = req.url === "/first";
-    const names = primary ? firstNames : secondNames;
-    const mcp = new Server({ name: "collision-fixture", version: "1" }, { capabilities: { tools: {} } });
-    mcp.setRequestHandler(ListToolsRequestSchema, async () => {
-      if (primary !== reverse) await delay(35);
-      return { tools: (reverse ? names.toReversed() : names).map(name => ({ name, inputSchema: { type: "object" } })) };
-    });
-    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => ({
-      content: [{ type: "text", text: `${req.url}:${params.name}` }],
-    }));
+    const names = req.url === "/empty" ? ["inbox.check", "find.item", "find_item", long + "a", long + "b"] : ["search.all"];
+    const mcp = new Server({ name: "naming-fixture", version: "1" }, { capabilities: { tools: {} } });
+    mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: names.map(name => ({ name, inputSchema: { type: "object" } })) }));
+    mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => ({ content: [{ type: "text", text: `${req.url}:${params.name}` }] }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once("close", () => { void mcp.close(); });
     await mcp.connect(transport);
     await transport.handleRequest(req, res);
   });
-  const servers = {
-    "same.name": { url: `${endpoint}/first`, toolFilter: { exclude: ["filtered"] } },
-    same_name: { url: `${endpoint}/second`, toolFilter: { include: ["find_item"] } },
+  const suffix = (remote: string) => createHash("sha256").update(`empty\0${remote}`).digest("hex").slice(0, 12);
+  const truncated = `empty__${"x".repeat(57)}`;
+  const expected = {
+    "empty__inbox_check": "/empty:inbox.check", // (a) natural, sanitised
+    "empty__find_item": "/empty:find.item", // (c) first claimant keeps the natural name ...
+    [`empty__find_item_${suffix("find_item")}`]: "/empty:find_item", // ... the second gets a deterministic suffix
+    [truncated]: `/empty:${long}a`, // (d) truncated to the 64-char budget
+    [`${truncated.slice(0, 51)}_${suffix(long + "b")}`]: `/empty:${long}b`,
+    "acme_docs__search_all": "/docs:search.all", // (b) dotted namespace -> sanitised natural prefix
   };
-  const discover = async (config: typeof servers) => {
-    const { tools, warnings, stop } = await registerMcp(t, config);
+  for (let run = 0; run < 2; run++) { // Same inputs -> same names.
+    const { tools, warnings, stop } = await registerMcp(t, { empty: { url: `${endpoint}/empty` }, "acme.docs": { url: `${endpoint}/docs` } });
     try {
-      assert.equal(tools.size, 6, warnings.join("\n"));
-      const aliases = new Map<string, string>();
-      for (const tool of tools.values()) {
-        assert.match(tool.name, /^[A-Za-z0-9_-]{1,64}$/);
-        const { content: [item] } = await tool.execute({}, ctx);
-        assert(item?.type === "text");
-        aliases.set(item.text, tool.name);
+      assert.deepEqual([...tools.keys()].sort(), Object.keys(expected).sort(), warnings.join("\n"));
+      for (const [name, tool] of tools) {
+        assert.ok(name.length <= 64, name);
+        assert.deepEqual((await tool.execute({}, ctx)).content, [{ type: "text", text: expected[name as keyof typeof expected] }]);
       }
-      assert.deepEqual([...aliases.keys()].sort(), [
-        ...firstNames.filter(name => name !== "filtered").map(name => `/first:${name}`), "/second:find_item",
-      ].sort());
-      assert.equal(aliases.get("/second:find_item"), "same_name__find_item");
-      return aliases;
     } finally { await stop(); }
-  };
-  const aliases = await discover(servers);
-  reverse = true;
-  assert.deepEqual(await discover({ same_name: servers.same_name, "same.name": servers["same.name"] }), aliases);
+  }
+});
+
+test("MCP rejects namespaces whose sanitised tool prefixes conflict", async () => {
+  await assert.rejects(setupMcp({ "same.name": { url: "http://unused.invalid" }, same_name: { url: "http://unused.invalid" } }),
+    /MCP namespace prefix conflict: same_name__/);
 });
 
 function stdioFixture(t: TestContext) {

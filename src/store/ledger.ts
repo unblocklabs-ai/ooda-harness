@@ -1,7 +1,7 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OrchestratorResolution } from "../types.ts";
 import { sqlLimit, textOrNull, type Row } from "./records.ts";
-import { LEDGER_REMINDER_WORK, releaseLedgerOwnership, reserveRecoveryWork, settleRecoveryWork } from "./resilience.ts";
+import { objectiveActiveStatusSql } from "./schema.ts";
 
 export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
 export const LEDGER_SCOPE_SQL = `CASE WHEN json_valid(telemetry_json) THEN
@@ -131,10 +131,17 @@ export function countUnresolvedOrchestrators(db: DatabaseSync): number {
   return Number(db.prepare(`SELECT COUNT(*) AS count FROM child_runs WHERE resolution IS NULL AND ${LEDGER_SCOPE_SQL}`).get()?.count);
 }
 
-function reminderEligibility(opts: ReminderClaim) {
+/**
+ * Claim due reminders before dispatch (all triggers share the same cooldown). A claim that spends a run's last
+ * reminder (`maxRemindersPerRun` > 0) hands its linked objective to the Steward: it becomes due now.
+ */
+export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts: ReminderClaim): LedgerEntry[] {
   const { now, staleRunningSec, remindCooldownSec, maxRemindersPerRun, runIds, includeInterrupted = true,
     excludedRunIds = [], liveActiveRunIds = [] } = opts;
-  const where = `resolution IS NULL AND ${LEDGER_SCOPE_SQL}
+  if (runIds?.length === 0) return [];
+  return write(() => {
+    const claimed = db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
+    WHERE resolution IS NULL AND ${LEDGER_SCOPE_SQL}
       AND (status = 'failed' OR (:includeInterrupted = 1 AND status = 'interrupted')
         OR (status = 'completed' AND wake_delivered = 0)
         OR (status = 'running' AND :stale > 0
@@ -145,71 +152,38 @@ function reminderEligibility(opts: ReminderClaim) {
       AND COALESCE(json_extract(telemetry_json, '$.suppressOriginWake'), 0) NOT IN (1, 'true')
       AND run_id NOT IN (SELECT value FROM json_each(:excluded))
       ${runIds === undefined ? "" : "AND run_id IN (SELECT value FROM json_each(:runIds))"}
-      AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')`;
-  const params = {
-    now, stale: staleRunningSec * 1000, cooldown: remindCooldownSec * 1000, max: maxRemindersPerRun,
-    includeInterrupted: Number(includeInterrupted), excluded: JSON.stringify(excludedRunIds), active: JSON.stringify(liveActiveRunIds),
-    ...(runIds !== undefined && { runIds: JSON.stringify(runIds) }),
-  };
-  return { where, params };
-}
-
-/**
- * Reserve-then-settle reminders (v0.0.22): select eligible due reminders and reserve a `recovery_work` claim for
- * each, WITHOUT advancing `remind_count` or `last_reminded_at`. Call commitOrchestratorReminderDelivered once the
- * reminder is durably delivered, or deferRecoveryWorkOnOutage when infra failed so the budget is refunded.
- * Runs released to the Steward, held by an outage, or already claimed are skipped.
- */
-export function reserveOrchestratorReminders(db: DatabaseSync, write: Write, opts: ReminderClaim & { daemonId: string }):
-  Array<{ entry: LedgerEntry; claimToken: string }> {
-  if (opts.runIds?.length === 0) return [];
-  const { where, params } = reminderEligibility(opts);
-  return write(() => {
-    const reserved: Array<{ entry: LedgerEntry; claimToken: string }> = [];
-    for (const row of db.prepare(`SELECT * FROM child_runs WHERE ${where} ORDER BY started_at, rowid`).all(params)) {
-      const entry = mapLedgerEntry(row);
-      const claimToken = reserveRecoveryWork(db, {
-        kind: LEDGER_REMINDER_WORK, subjectId: entry.runId, daemonId: opts.daemonId, version: entry.remindCount, now: opts.now,
-      });
-      if (claimToken) reserved.push({ entry, claimToken });
-    }
-    return reserved;
+      AND parent_session_id IN (SELECT session_id FROM sessions WHERE status <> 'archived')
+      -- A v0.0.22 Ledger→Steward release is honoured read-only.
+      AND run_id NOT IN (SELECT subject_id FROM recovery_work WHERE kind = 'ledger_reminder' AND ownership_state = 'released')
+    RETURNING *`).all({
+      now, stale: staleRunningSec * 1000, cooldown: remindCooldownSec * 1000, max: maxRemindersPerRun,
+      includeInterrupted: Number(includeInterrupted), excluded: JSON.stringify(excludedRunIds), active: JSON.stringify(liveActiveRunIds),
+      ...(runIds !== undefined && { runIds: JSON.stringify(runIds) }),
+    }).map((row) => mapLedgerEntry(row));
+    const exhausted = claimed.filter(({ remindCount }) => maxRemindersPerRun > 0 && remindCount >= maxRemindersPerRun);
+    const handOff = db.prepare(`UPDATE objectives AS o SET next_check_at = :now, version = version + 1, updated_at = :now
+      WHERE o.latest_run_id = :runId AND o.objective_id = (SELECT c.objective_id FROM child_runs c WHERE c.run_id = :runId)
+        AND o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND (o.next_check_at IS NULL OR o.next_check_at > :now)`);
+    for (const { runId } of exhausted) handOff.run({ now, runId });
+    return claimed;
   });
 }
 
 /**
- * A reserved reminder was delivered: advance the budget, settle the claim, and once the last meaningful reminder
- * is spent (maxRemindersPerRun > 0) atomically release ledger ownership and make the linked objective due now.
- * Must run inside a write transaction.
+ * A claimed reminder's turn hit a proven-clean model outage: give the reminder back. `lastRemindedAt` is what
+ * the claim's cooldown should count from (null makes it due at once); guarded so a newer claim is never undone.
  */
-export function commitOrchestratorReminderDelivered(db: DatabaseSync, runId: string, now: number, maxRemindersPerRun: number,
-  claimToken?: string): { entry: LedgerEntry | null; released: boolean; objectiveId: string | null } {
-  if (claimToken === undefined || !settleRecoveryWork(db, LEDGER_REMINDER_WORK, runId, claimToken, now)) {
-    return { entry: null, released: false, objectiveId: null };
-  }
-  const row = db.prepare(`UPDATE child_runs SET last_reminded_at = ?, remind_count = remind_count + 1
-    WHERE run_id = ? AND ${LEDGER_SCOPE_SQL} RETURNING *`).get(now, runId);
-  if (!row) return { entry: null, released: false, objectiveId: null };
-  const entry = mapLedgerEntry(row);
-  if (maxRemindersPerRun > 0 && entry.remindCount >= maxRemindersPerRun) {
-    const { released, objectiveId } = releaseLedgerOwnership(db, runId, now);
-    return { entry, released, objectiveId };
-  }
-  return { entry, released: false, objectiveId: null };
+export function refundOrchestratorReminder(db: DatabaseSync, claimed: Pick<LedgerEntry, "runId" | "remindCount" | "lastRemindedAt">,
+  lastRemindedAt: number | null): boolean {
+  return db.prepare(`UPDATE child_runs SET remind_count = remind_count - 1, last_reminded_at = ?
+    WHERE run_id = ? AND remind_count = ? AND last_reminded_at IS ? AND remind_count > 0`)
+    .run(lastRemindedAt, claimed.runId, claimed.remindCount, claimed.lastRemindedAt).changes > 0;
 }
 
 /** Unresolved orchestrator runs that predate objectives (or were never linked), for `ooda ledger adopt`. */
 export function listUnlinkedUnresolvedOrchestrators(db: DatabaseSync, limit = 0): LedgerEntry[] {
   return db.prepare(`SELECT * FROM child_runs WHERE resolution IS NULL AND objective_id IS NULL AND ${LEDGER_SCOPE_SQL}
     ORDER BY started_at DESC, rowid DESC LIMIT ?`).all(sqlLimit(limit)).map((row) => mapLedgerEntry(row));
-}
-
-export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts: ReminderClaim): LedgerEntry[] {
-  if (opts.runIds?.length === 0) return [];
-  const { where, params } = reminderEligibility(opts);
-  // Commit the claim before dispatch; all triggers share the same cooldown.
-  return write(() => db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
-    WHERE ${where} RETURNING *`).all(params).map((row) => mapLedgerEntry(row)));
 }
 
 export function getChildRunBySession(db: DatabaseSync, sessionId: string): ChildRunRecord | null {

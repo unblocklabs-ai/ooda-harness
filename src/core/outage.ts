@@ -5,9 +5,9 @@ import { classifyRunnerFailure, isRetryableTurnFailure } from "./failover.ts";
 import { clampRetryAfterMs, routeCooldownMs } from "../store/resilience.ts";
 
 /**
- * Shared reserve-then-settle outage policy (v0.0.22) for background work that a model outage must not consume:
- * ledger reminders and Steward checks. Only a retryable *infra* failure (rate limit, overload, 5xx, network,
- * timeout, pool unavailable) is an outage; request-shaped failures still spend the work as before.
+ * Outage policy for background work a model outage must not consume (Ledger reminders, Steward checks): the work is
+ * claimed first and refunded only on a retryable *infra* failure (rate limit, overload, 5xx, network, timeout, pool
+ * unavailable) with no effect barrier tripped. Request-shaped failures spend the work as before.
  */
 
 /** The retryable outage behind a failed turn, or undefined when the failure was not infra-shaped. */
@@ -37,14 +37,14 @@ export function outageHoldUntil(cfg: Pick<OodaConfig, "runtime">, db: Pick<State
 }
 
 // ---------------------------------------------------------------------------
-// Effect barrier disposition (v0.0.22)
+// Effect barrier disposition
 // ---------------------------------------------------------------------------
 
 const EFFECT_BARRIER = "effectBarrierTripped";
 
 /**
  * Marks a failed turn's error (or an aborted result) as having passed an irreversible effect barrier: a
- * potentially mutating host tool ran or was reserved, or an opaque CLI received the prompt. Idempotent; a
+ * potentially mutating host tool ran, or an opaque CLI received the prompt. Idempotent; a
  * non-object value cannot carry the marker.
  */
 export function markEffectBarrierTripped<T>(value: T): T {
@@ -57,7 +57,7 @@ export function markEffectBarrierTripped<T>(value: T): T {
 
 /**
  * Whether a failed turn may already have mutated something (see markEffectBarrierTripped). Background work
- * (ledger reminders, Steward checks) must then settle the work instead of refunding it and launching a fresh
+ * (ledger reminders, Steward checks) must then keep the work spent instead of refunding it and launching a fresh
  * turn: a replay could repeat the mutation, and an opaque CLI's post-submit outcome is unknowable. Checks the
  * value and its `cause` chain.
  */
@@ -69,22 +69,4 @@ export function isEffectBarrierTripped(err: unknown): boolean {
     if (Reflect.get(value, EFFECT_BARRIER) === true) return true;
   }
   return false;
-}
-
-/** The abort reason the engine uses for a daemon drain (shutdown/quiesce), distinct from a user abort. */
-export function daemonDrainError(message = "Engine is stopping"): Error {
-  return Object.assign(new Error(message), { name: "AbortError", code: "DAEMON_DRAINING" });
-}
-
-/** Whether an abort reason / error is our own drain (never a user's cancel). */
-export function isDaemonDrain(reason: unknown): boolean {
-  return !!reason && typeof reason === "object" && Reflect.get(reason, "code") === "DAEMON_DRAINING";
-}
-
-/** Whether a failure is our own shutdown/maintenance drain rather than work that ran. */
-export function isDrainOrAbort(error: unknown, signal?: AbortSignal): boolean {
-  if (signal?.aborted) return true;
-  if (!error || typeof error !== "object") return false;
-  return Reflect.get(error, "code") === "DAEMON_DRAINING" || (error instanceof Error && error.name === "AbortError")
-    || (error instanceof Error && /^Engine is stopping$/.test(error.message));
 }

@@ -5,11 +5,10 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import type { DispatchTurnInput } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
-import { isDrainOrAbort, isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
+import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { ObjectiveConflictError, type StateDb } from "../store/db.ts";
-import { HARNESS_AUTHOR, type ReservedObjectiveCheck } from "../store/objectives.ts";
-import { STEWARD_CHECK_WORK } from "../store/resilience.ts";
+import { HARNESS_AUTHOR, type ClaimedObjective } from "../store/objectives.ts";
 import type { ToolPolicyResolver } from "../tool-policy.ts";
 import {
   objectiveBlockerKinds,
@@ -69,7 +68,7 @@ export function stewardReplyMirrorKey(operationId: string): string {
 export interface ObjectiveStewardOptions {
   cfg: Live<OodaConfig>;
   db: StateDb;
-  engine: { runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult>; readonly daemonId?: string };
+  engine: { runTurn(input: DispatchTurnInput): Promise<RunnerTurnResult> };
   identities: Live<IdentitySnapshot>;
   policyResolver: Live<ToolPolicyResolver>;
   isQuiescing: () => boolean;
@@ -100,7 +99,7 @@ export interface JudgeTerminalRunInput {
 
 export interface ObjectiveSweepResult {
   skipped?: "disabled" | "stopping" | "quiescing";
-  /** Checks refunded by a retryable model outage (held via infra_not_before; no backoff spent). */
+  /** Checks refunded by a proven-clean model outage (held until routes may recover; no backoff spent). */
   deferred?: number;
   checkinsSent: number;
   checkinsPending: number;
@@ -167,9 +166,7 @@ function principalKey(objective: ObjectiveRecord, identities: IdentitySnapshot, 
 
 // --- Steward ---
 
-type Group = { objectives: ObjectiveRecord[]; authority: LiveObjectiveAuthority };
-type Reservation = Pick<ReservedObjectiveCheck, "claimToken" | "previous"> & { claimedVersion: number };
-type CheckSettlement = { kind: "spent" } | { kind: "outage"; holdUntil: number } | { kind: "released" };
+type Group = { objectives: ClaimedObjective[]; authority: LiveObjectiveAuthority };
 /** What a Steward turn claimed, so delivery can tell its own progress from an outside change. */
 type Claim = { version: number; lastProgressAt: number };
 type TurnScope = { claims: Map<string, Claim>; acted: Set<string> };
@@ -185,8 +182,6 @@ export class ObjectiveSteward {
   /** sessionKey → objectives that in-flight Steward turn claimed. */
   private readonly scopes = new Map<string, TurnScope>();
   private stopTimer?: () => void;
-  /** objectiveId → recovery_work claim held by the running sweep. */
-  private readonly reservations = new Map<string, Reservation>();
   private sweeping?: Promise<ObjectiveSweepResult>;
   private stopped = false;
 
@@ -376,74 +371,32 @@ export class ObjectiveSteward {
     if (this.stopped || this.abort.signal.aborted) return { ...result, skipped: "stopping" };
     if (this.options.isQuiescing()) return { ...result, skipped: "quiescing" };
 
-    // Step B: zero-model reserve-then-settle claim. Nothing due means no model call at all. Each claim holds a
-    // recovery_work reservation, so a model outage refunds the check instead of spending the Steward's backoff.
-    // Due checks run before stale check-in/auto-park (step A), so an objective coming off an outage hold is
-    // checked on fresh state before any stale-park evaluation can retire it.
+    // Step B: zero-model claim, committed before any model call. Nothing due means no model call at all. Due checks
+    // run before stale check-in/auto-park (step A), so an objective is checked on fresh state before it can be parked.
     const { steward } = cfg.objectives;
-    const reserved = this.options.db.reserveDueObjectives({
+    const { ledger } = cfg.subagents;
+    const claimed = this.options.db.claimDueObjectives({
       now: Date.now(), minRecheckSec: steward.minRecheckSec, maxBackoffSec: steward.maxBackoffSec,
       initialBackoffSec: steward.initialCheckDelaySec, maxItems: 0, activeConversationIds: [...this.options.getActiveConversationIds()],
-      // Track B1 reconciliation: a disabled ledger, an exhausted reminder budget, or a one-shot cooldown releases
-      // ledger ownership atomically inside this claim, so the Steward can always pick the objective up.
-      ledgerEnabled: cfg.subagents.ledger.enabled,
-      maxRemindersPerRun: cfg.subagents.ledger.maxRemindersPerRun,
-      remindCooldownSec: cfg.subagents.ledger.remindCooldownSec,
-      daemonId: this.options.engine.daemonId ?? "objective-steward",
+      // Objectives the ledger can no longer remind about belong to the Steward (Ledger→Steward handoff).
+      ledgerEnabled: ledger.enabled, maxRemindersPerRun: ledger.maxRemindersPerRun, remindCooldownSec: ledger.remindCooldownSec,
     });
-    for (const { objective, claimToken, previous } of reserved) {
-      this.reservations.set(objective.objectiveId, { claimToken, previous, claimedVersion: objective.version });
-    }
-    const claimed = reserved.map(({ objective }) => objective);
     result.claimed = claimed.length;
-
-    if (claimed.length) {
-      try {
-        // Step C: one isolated turn per authority group.
-        const groups = this.groupByAuthority(claimed, result);
-        result.groups = groups.length;
-        const outcomes = await Promise.allSettled(groups.map((group) => this.track(this.runGroup(group, result))));
-        for (const outcome of outcomes) {
-          if (outcome.status === "rejected") {
-            result.errors++;
-            if (!this.abort.signal.aborted) this.log.error("[objective steward] turn failed", { error: errorMessage(outcome.reason) });
-          }
-        }
-      } finally {
-        // Paused, closed, or otherwise unsettled claims were checked (or refused): spend them.
-        this.settleChecks(claimed.map(({ objectiveId }) => objectiveId), { kind: "spent" });
+    // Step C: one isolated turn per authority group.
+    const groups = this.groupByAuthority(claimed, result);
+    result.groups = groups.length;
+    const outcomes = await Promise.allSettled(groups.map((group) => this.track(this.runGroup(group, result))));
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") {
+        result.errors++;
+        if (!this.abort.signal.aborted) this.log.error("[objective steward] turn failed", { error: errorMessage(outcome.reason) });
       }
     }
-    if (this.halted(result)) return result;
-    // Step A: zero-model pre-park check-in and grace-expired auto-park, on state the checks above just refreshed.
+    // Step A: zero-model pre-park check-in and grace-expired auto-park. Skipped while the model is out: an outage
+    // (minutes) is not a lack of progress (days), so nothing is parked on its account.
+    if (this.halted(result) || result.deferred) return result;
     await this.checkinAndPark(result);
     return result;
-  }
-
-  /** Settle this sweep's recovery_work reservations: spent, refunded on an outage (with a hold), or released. */
-  private settleChecks(objectiveIds: readonly string[], settlement: CheckSettlement): number {
-    const { db } = this.options;
-    let refunded = 0;
-    for (const objectiveId of objectiveIds) {
-      const reservation = this.reservations.get(objectiveId);
-      if (!reservation) continue;
-      this.reservations.delete(objectiveId);
-      const now = Date.now();
-      try {
-        if (settlement.kind === "spent") {
-          db.settleRecoveryWork(STEWARD_CHECK_WORK, objectiveId, reservation.claimToken, now);
-          continue;
-        }
-        const { refunded: ok } = db.refundObjectiveCheck({
-          objectiveId, claimToken: reservation.claimToken, claimedVersion: reservation.claimedVersion, previous: reservation.previous,
-          notBefore: settlement.kind === "outage" ? settlement.holdUntil : null, now,
-        });
-        if (ok) refunded++;
-      } catch (err) {
-        this.log.warn("[objective steward] could not settle check", { objectiveId, error: errorMessage(err) });
-      }
-    }
-    return refunded;
   }
 
   /**
@@ -588,7 +541,7 @@ export class ObjectiveSteward {
     return last !== null && now - last < cooldownSec * 1000;
   }
 
-  private groupByAuthority(claimed: readonly ObjectiveRecord[], result: ObjectiveSweepResult): Group[] {
+  private groupByAuthority(claimed: readonly ClaimedObjective[], result: ObjectiveSweepResult): Group[] {
     const cfg = this.cfg;
     const identities = live(this.options.identities);
     const groups = new Map<string, Group>();
@@ -647,7 +600,6 @@ export class ObjectiveSteward {
     };
     this.scopes.set(sessionKey, scope);
     let turn: RunnerTurnResult | undefined;
-    const objectiveIds = group.objectives.map(({ objectiveId }) => objectiveId);
     try {
       try {
         turn = await engine.runTurn({
@@ -661,30 +613,25 @@ export class ObjectiveSteward {
           // A principal promoted since the objective froze its ceiling never lends it owner privileges.
           maxIsOwner: group.authority.grant.isOwner,
           originPrincipal: first.originPrincipal, signal: this.abort.signal,
-          // Link each claim to this turn, so boot reclamation can see its effect barrier (never re-run a check that acted).
-          recoveryMeta: { recoveryWork: objectiveIds.flatMap((objectiveId) => {
-            const claimToken = this.reservations.get(objectiveId)?.claimToken;
-            return claimToken ? [{ kind: STEWARD_CHECK_WORK, subjectId: objectiveId, claimToken }] : [];
-          }) },
         });
       } catch (err) {
-        // Past an effect barrier the check may already have acted: spend it (falls through to the finally
-        // below). Refunding would launch a fresh Steward turn that could repeat the effect.
-        const barrier = isEffectBarrierTripped(err);
-        const outage = barrier ? undefined : retryableOutage(err);
-        if (outage) {
-          // A model outage is not a Steward check: refund it and hold the objectives until routes may recover.
-          const refunded = this.settleChecks(objectiveIds, { kind: "outage", holdUntil: outageHoldUntil(this.cfg, db, outage) });
-          result.deferred = (result.deferred ?? 0) + refunded;
-          this.log.warn("[objective steward] model outage; check deferred", { objectives: objectiveIds.length, failure: outage.message });
-          return;
+        // A model outage before any effect is not a Steward check: refund it, held until routes may recover. After a
+        // possible mutation (or any other failure) the claim stays spent, so a fresh turn can never repeat an effect.
+        const outage = isEffectBarrierTripped(err) ? undefined : retryableOutage(err);
+        if (!outage) throw err;
+        const holdUntil = outageHoldUntil(this.cfg, db, outage);
+        for (const objective of group.objectives) {
+          try {
+            if (db.refundObjectiveCheck({ objectiveId: objective.objectiveId, claimedVersion: objective.version,
+              previous: objective.previousCheck, holdUntil, now: Date.now() })) result.deferred = (result.deferred ?? 0) + 1;
+          } catch (refundError) {
+            this.log.warn("[objective steward] could not refund check", { objectiveId: objective.objectiveId, error: errorMessage(refundError) });
+          }
         }
-        if (barrier) this.settleChecks(objectiveIds, { kind: "spent" });
-        else if (isDrainOrAbort(err, this.abort.signal)) this.settleChecks(objectiveIds, { kind: "released" });
-        throw err;
+        this.log.warn("[objective steward] model outage; check deferred", { objectives: group.objectives.length, failure: outage.message });
+        return;
       }
       result.dispatched++;
-      this.settleChecks(objectiveIds, { kind: "spent" });
       if (turn.aborted || turn.noReply || !turn.text.trim() || policy === "none" || this.abort.signal.aborted) return;
       const stewardConversationId = db.getSessionById(turn.sessionId)?.conversationId ?? null;
       if (await this.deliverReply(group, turn, scope, stewardConversationId)) result.delivered++;

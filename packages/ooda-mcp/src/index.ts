@@ -499,20 +499,17 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
   return { content, isError: response.isError === true };
 }
 
-function digest(value: string): string {
-  return createHash("sha256").update(value).digest("hex").slice(0, 28);
-}
+const sanitize = (part: string) => part.replace(/[^A-Za-z0-9_-]/g, "_");
 
 function toolPrefix(namespace: string): string {
-  const literal = /^[A-Za-z0-9_-]{1,31}$/.test(namespace) && !namespace.includes("__")
-    && !namespace.endsWith("_") && !namespace.startsWith("m-");
-  return (literal ? namespace : "m-" + digest(namespace)) + "__";
+  return sanitize(namespace).slice(0, 31) + "__";
 }
 
-function wireName(namespace: string, remote: string): string {
-  const prefix = toolPrefix(namespace);
-  return prefix + (/^[A-Za-z0-9_-]+$/.test(remote) && !remote.startsWith("t-") && prefix.length + remote.length <= 64
-    ? remote : "t-" + digest(remote));
+/** Natural wire name; on a real collision with an already-published tool, a deterministic `_<12 hex>` suffix. */
+function wireName(namespace: string, remote: string, occupied: ReadonlySet<string>): string {
+  const natural = (toolPrefix(namespace) + (sanitize(remote) || "_")).slice(0, 64);
+  if (!occupied.has(natural)) return natural;
+  return `${natural.slice(0, 51)}_${createHash("sha256").update(`${namespace}\0${remote}`).digest("hex").slice(0, 12)}`;
 }
 
 function configuredServers(raw: unknown): Record<string, unknown> {
@@ -593,7 +590,7 @@ class McpManager {
   private rediscoveryEpoch = new AbortController();
   private readonly degraded = new Map<string, string>();
   private readonly registrationErrors = new Map<string, string>();
-  private readonly published = new Map<string, Set<string>>();
+  private readonly published = new Map<string, Map<string, string>>();
   private readonly connections = new Map<string, Connection>();
   private generation = 0;
   private readonly closing = new Set<Promise<void>>();
@@ -623,15 +620,15 @@ class McpManager {
   }
 
   private async discoverAndRegister(): Promise<void> {
-    const discovered = new Map<string, Catalog>();
-    await Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
+    // Publish in config order (not arrival order) so a boot-time collision always suffixes the same tool.
+    const discovered = await Promise.all(Object.entries(this.servers).map(async ([namespace, input]) => {
       try {
-        if (configObject(input).enabled === false) return;
-        discovered.set(namespace, await this.connect(namespace));
-      } catch (error) { this.markDegraded(namespace, error); }
+        if (configObject(input).enabled === false) return [];
+        return [[namespace, await this.connect(namespace)] as const];
+      } catch (error) { this.markDegraded(namespace, error); return []; }
     }));
     if (this.shutdown.signal.aborted) return;
-    this.publish(discovered);
+    this.publish(new Map(discovered.flat()));
     for (const namespace of this.degraded.keys()) void this.rediscover(namespace);
   }
 
@@ -730,24 +727,26 @@ class McpManager {
     const occupied = new Set(this.api.host.listTools().map(tool => tool.name));
     for (const [namespace, { generation, catalog }] of discovered) {
       this.degraded.delete(namespace); // Transport is reachable, even if registration fails.
-      const published = this.published.get(namespace) ?? new Set<string>();
+      const published = this.published.get(namespace) ?? new Map<string, string>();
       try {
-        const entries = [...catalog.values()].filter(remote => !published.has(remote.name))
-          .map(remote => ({ remote, name: wireName(namespace, remote.name) }));
+        const claimed = new Set(occupied);
+        const entries = [...catalog.values()].filter(remote => !published.has(remote.name)).map(remote => {
+          const name = wireName(namespace, remote.name, claimed);
+          if (claimed.has(name)) throw new Error(`MCP tool name conflict: ${name}`);
+          claimed.add(name);
+          return { remote, name };
+        });
         if (afterBoot) {
-          const toolNames = [...[...published].map(remote => wireName(namespace, remote)), ...entries.map(({ name }) => name)];
+          const toolNames = [...published.values(), ...entries.map(({ name }) => name)];
           this.api.host.validateToolNamespace?.({ namespace, toolPrefix: toolPrefix(namespace), toolNames });
         }
-        for (const { name } of entries) {
-          if (occupied.has(name)) throw new Error(`MCP tool name conflict: ${name}`);
-          occupied.add(name);
-        }
+        for (const { name } of entries) occupied.add(name);
         for (const { name, remote } of entries) {
           this.api.registerTool(wrapTool(() => {
             if (this.registrationErrors.has(namespace)) throw new Error(`MCP namespace ${namespace} failed registration`);
             return this.connect(namespace);
           }, generation, name, remote), { mcpServer: namespace });
-          published.add(remote.name);
+          published.set(remote.name, name);
           this.published.set(namespace, published);
         }
         this.published.set(namespace, published);

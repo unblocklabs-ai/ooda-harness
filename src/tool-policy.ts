@@ -6,7 +6,7 @@ import { matchesJobScope } from "./tools/scope.ts";
 import type { OodaConfig, SubagentProfileConfig, ToolPolicyConfig } from "./types.ts";
 
 export type ToolAuthority = { principal: Principal; lane: TurnLane; policyName?: string };
-export type EffectiveToolPolicy = RunToolGrant & { identityFingerprint?: string };
+export type EffectiveToolPolicy = RunToolGrant;
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
 const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
@@ -201,8 +201,7 @@ export class ToolPolicyResolver {
           : "none";
       }
     }
-    const grant: EffectiveToolPolicy = { allowed: new Set(denied ? [] : tools.map((tool) => tool.name)), guarded: new Set(),
-      isOwner, policyName: name, identityFingerprint: this.identities.identityFingerprint };
+    const grant: RunToolGrant = { allowed: new Set(denied ? [] : tools.map((tool) => tool.name)), guarded: new Set(), isOwner, policyName: name };
     if (name !== undefined) {
       // A removed named policy on a durable cron is a denial, never a fall back to full.
       const policy = findToolPolicy(cfg, name) ?? builtinPolicies.none;

@@ -18,14 +18,10 @@ export type RunToolGrant = {
 };
 type RunPolicy = { grant: RunToolGrant; principal?: Principal; userPrompt?: string };
 /**
- * v0.0.22 effect fence for one run. `before` runs after authorization, immediately before a potentially
- * mutating (not `readOnly`) tool executes; a returned string denies the call without running it. `after`
- * settles the barrier: `confirmed` for a clean result, `uncertain` for an error result or a throw.
+ * Effect fence for one run, called after authorization immediately before a potentially mutating (not `readOnly`)
+ * tool executes. Returning a message denies the call without running it.
  */
-export type ToolEffectFence = {
-  before(name: string, ctx: ToolCallContext): { denied: string } | { token: unknown };
-  after(token: unknown, outcome: "confirmed" | "uncertain"): void;
-};
+export type ToolEffectFence = (name: string, ctx: ToolCallContext) => string | undefined;
 export type ActionObservation = Extract<ObservationSignal, { kind: "action" }>;
 type ActionBlock = { blockSource: "policy" } | { blockSource: "guard"; guardReason: string };
 type GuardDenial = { message: string; reason: "action not approved" | "no tool guard registered" };
@@ -396,11 +392,6 @@ export class ToolRegistry {
     if (prior) this.runPolicies.set(runId, { ...prior, grant, principal: principal ?? prior.principal });
   }
 
-  /** Whether a tool declared that it never mutates external state. Unknown and undeclared tools are potentially mutating. */
-  isReadOnly(name: string): boolean {
-    return this.tools.get(name)?.readOnly === true;
-  }
-
   /** Fence every potentially mutating tool this run executes (see ToolEffectFence). */
   scopeRunEffects(runId: string, fence: ToolEffectFence): () => void {
     this.effectFences.set(runId, fence);
@@ -459,20 +450,12 @@ export class ToolRegistry {
       }
       const call = policy?.principal ? { ...ctx, principal: { ...policy.principal, groups: policy.principal.groups?.slice() } } : ctx;
       if (policy) call.signal?.throwIfAborted();
-      const fence = tool.readOnly === true ? undefined : this.effectFences.get(ctx.runId);
-      const barrier = fence?.before(name, call);
-      if (barrier && "denied" in barrier) {
+      const denied = tool.readOnly === true ? undefined : this.effectFences.get(ctx.runId)?.(name, call);
+      if (denied) {
         block = { blockSource: "policy" };
-        return failure(barrier.denied);
+        return failure(denied);
       }
-      let result: ToolExecutionResult;
-      try {
-        result = await tool.execute(args, call);
-      } catch (err) {
-        if (fence && barrier) fence.after(barrier.token, "uncertain");
-        throw err;
-      }
-      if (fence && barrier) fence.after(barrier.token, result.isError ? "uncertain" : "confirmed");
+      let result = await tool.execute(args, call);
       for (const transform of this.resultTransforms) {
         try {
           const isError = result.isError;

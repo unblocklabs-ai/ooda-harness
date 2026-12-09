@@ -15,7 +15,6 @@ import { isDuration, startTimer } from "../core/timer.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { bindCronWakeClaim } from "../objectives/wake.ts";
 import type { StateDb } from "../store/db.ts";
-import type { CronFailureObjectiveInput } from "../store/objectives.ts";
 import { rawAuthority, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { requireToolPolicy, type EffectiveToolPolicy, type ToolAuthority } from "../tool-policy.ts";
 import { deadline, runShell } from "../tools/shell.ts";
@@ -68,21 +67,6 @@ type RunResult = CronRunRecord & {
   triggerStateUpdated?: boolean;
 };
 type ClaimedSlot = { run: RunResult; nextRunAt: number | null };
-
-/** Durable provenance of a claimed slot, persisted on the run (`cron_runs.claim_context_json`). */
-export type CronClaimContext = {
-  v: 1;
-  jobId: string;
-  instanceId: string;
-  scheduleKind: CronJob["scheduleKind"];
-  /** The slot this run consumed. */
-  slotAt: number | null;
-  /** A one-shot `at` job: the slot is spent (`next_run_at = NULL`) while operator intent (`enabled`) is unchanged. */
-  oneShot: boolean;
-  claimedAt: number;
-  /** Prepared before consuming a tracked one-shot. Removed atomically when its obligation is discharged. */
-  pendingFailure?: CronFailureObjectiveInput;
-};
 
 export type HeartbeatStatus = {
   enabled: boolean;
@@ -169,7 +153,6 @@ export class CronScheduler {
   private pollTimer?: ReturnType<typeof setInterval>;
   private cancelHeartbeat?: () => void;
   private lastHeartbeatMissedSlots: number | null = null;
-  private readonly unpaidFailures = new Map<string, { job: CronJobInstance; run: RunResult }>();
   private readonly bus?: HarnessEventBus;
   private readonly isQuiescing: () => boolean;
   /** Notified for each objective closed because its cron job was deleted, disabled, opted out, or recovered. */
@@ -510,35 +493,12 @@ export class CronScheduler {
   private poll(): void {
     if (this.isQuiescing()) return;
     const now = Date.now();
-    for (const [id, { job, run }] of this.unpaidFailures) {
-      try {
-        const claim = this.db.getCronRunClaimContext(id) as CronClaimContext | null;
-        const current = this.getJob(job.id);
-        if (claim?.pendingFailure && current?.instanceId === job.instanceId && current.enabled && this.cfg.objectives.enabled &&
-          (current.objectiveMode ?? this.cfg.objectives.cron.mode) !== "off" && (run.status === "error" || (run.status === "ok" && run.error))) {
-          this.db.upsertCronFailureObjective({ ...claim.pendingFailure, error: run.error, now });
-        }
-        this.unpaidFailures.delete(id);
-      } catch (err) { console.error("[cron objective] settlement retry:", errorMessage(err)); }
-    }
     for (const job of this.listJobs(false)) {
       if (job.nextRunAt !== null && job.nextRunAt <= now && !this.runningJobs.has(job.instanceId)) {
         try {
           const run = newRun(job.id, now);
           const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
-          const claimContext: CronClaimContext = {
-            v: 1, jobId: job.id, instanceId: job.instanceId, scheduleKind: job.scheduleKind, slotAt: job.nextRunAt,
-            oneShot: job.scheduleKind === "at", claimedAt: now,
-          };
-          if (claimContext.oneShot && this.cfg.objectives.enabled && (job.objectiveMode ?? this.cfg.objectives.cron.mode) !== "off") {
-            // If preparation itself is unavailable, leave the unexecuted slot due. Never spend it without provenance.
-            let policy: ReturnType<CronScheduler["jobPolicy"]>;
-            let resolved = false;
-            try { policy = this.liveJobPolicy(job); resolved = true; } catch { /* Capture a zero-tool ceiling on denial. */ }
-            const plan = this.objectiveSettlement(job, { ...run, status: "error" }, now, policy, resolved);
-            if (plan?.kind === "failure") claimContext.pendingFailure = plan.input;
-          }
-          if (this.db.claimCronSlot(job, run, nextRunAt, claimContext)) {
+          if (this.db.claimCronSlot(job, run, nextRunAt)) {
             void this.track(job, { run, nextRunAt })
               .catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));
           }
@@ -659,7 +619,7 @@ export class CronScheduler {
       chatType: sameDestination ? originPrincipal.chatType : "channel",
     } : originPrincipal;
     const origin = this.db.ensureSession({
-      sessionKey: `${cronSessionKey(job)}:objective-origin`, principal: route,
+      sessionKey: `cron:${job.id}:${job.instanceId}:objective-origin`, principal: route,
       lane: route.medium === "cli" ? "cli" : route.channelId ? "user" : "cron",
     });
     return { kind: "failure", defaultMode: config.cron.mode, input: {
@@ -754,19 +714,8 @@ export class CronScheduler {
               guarded: new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []]),
             } };
             objectivePolicy = dispatchPolicy;
-            const named = !isScopedCronSession(job.sessionTarget)
-              ? this.db.getSessionById(job.sessionTarget) ?? this.db.getSessionByKey(job.sessionTarget) : null;
-            const target = named && this.db.getConversation(named.conversationId);
-            const grant: EffectiveToolPolicy = dispatchPolicy?.grant ?? this.engine.resolveToolPolicy(source, lane, { jobId: job.id });
-            const sessionKey = isolatedKey ?? cronSessionKey(job, [named?.sessionId, this.engine.resolvePrincipalIdentity(source),
-              caller?.originPrincipal, dispatchPolicy?.authority, dispatchPolicy?.constraints, grant.isOwner, grant.policyName,
-              [...grant.allowed].sort(), [...grant.guarded].sort(), grant.allowUnenforcedRunners, grant.identityFingerprint,
-              this.cfg.identities, this.cfg.permissions, this.cfg.objectives.wake]);
-            // Keep the named conversation, not its unpartitioned transcript or native runner handle.
-            // Bare internal heartbeats execute privately; the announcement is an independent disclosure check.
-            const audience = target ? { medium: target.medium, chatType: target.chatType, accountId: target.accountId ?? undefined,
-              channelId: target.nativeChannelId ?? undefined, threadId: target.threadId ?? undefined, userId: target.nativePeerId ?? undefined } : source;
-            this.db.ensureSession({ sessionKey, lane, principal: audience });
+            const sessionKey = isolatedKey ?? (job.sessionTarget === "main" ? cronSessionKey(job)
+              : this.db.getSessionById(job.sessionTarget)?.sessionKey ?? cronSessionKey(job));
             let unbind: (() => void) | undefined;
             const turn = await this.engine.runTurn({
               onRunStart: runId => { unbind = bindCronWakeClaim(runId, job, sessionKey); },
@@ -813,10 +762,7 @@ export class CronScheduler {
         ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
       let objective: ReturnType<CronScheduler["objectiveSettlement"]>;
       try { objective = this.objectiveSettlement(job, run, run.endedAt, objectivePolicy, policyResolved); }
-      catch (err) {
-        if (slot && job.scheduleKind === "at") this.unpaidFailures.set(run.id, { job, run });
-        console.error(`[cron objective] ${job.id}:`, errorMessage(err));
-      }
+      catch (err) { console.error(`[cron objective] ${job.id}:`, errorMessage(err)); }
       try {
         // One transaction: the terminal run, the job's last_* fields, and its failure/recovery objective.
         const settled = this.db.settleCronRun(run, job, { skip, objective });
@@ -825,7 +771,6 @@ export class CronScheduler {
         if (objective === undefined) throw err;
         // Never lose the terminal run because the objective write failed: settle the run alone, then report.
         console.error(`[cron objective] ${job.id}:`, errorMessage(err));
-        if (slot && job.scheduleKind === "at") this.unpaidFailures.set(run.id, { job, run });
         this.db.settleCronRun(run, job, { skip });
       }
       if (isolatedKey && run.sessionId) {

@@ -570,11 +570,7 @@ export class StateDb {
     // Older v1 writers omit the commit clock. updated_at can be a metadata write.
   }
 
-  commitIngress(input: IngestMessageInput & {
-    internalWake?: WakeContext["internalWake"];
-    /** Non-human origin of a user-kind event (e.g. `sessions_send`): never a newer human message for supersession. */
-    provenance?: string;
-  },
+  commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"] },
     parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
     if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
     return this.write((committed) => {
@@ -609,7 +605,7 @@ export class StateDb {
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
         visibility: { display, attachments: input.attachments, isBot },
         payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane,
-          internalWake: input.internalWake, ...(input.provenance !== undefined && { provenance: input.provenance }) },
+          internalWake: input.internalWake },
       }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
       this.db.prepare(`INSERT INTO ingress_dispatches
@@ -627,19 +623,6 @@ export class StateDb {
   }
 
   /**
-   * Claim a queued ingress and (when given) admit its durable `turn_recovery` row in ONE IMMEDIATE transaction:
-   * either both commit or neither does, so a crash can never leave a claimed (later `interrupted`) ingress with no
-   * recovery row. Nothing is admitted when the ingress was already claimed.
-   */
-  claimIngressDispatchWithRecovery(eventId: string, runId: string, recovery?: resilience.UpsertTurnRecoveryInput):
-    { claimed: boolean; recovery: resilience.TurnRecoveryRecord | null } {
-    return this.write(() => {
-      if (!this.claimIngressDispatch(eventId, runId)) return { claimed: false, recovery: null };
-      return { claimed: true, recovery: recovery ? resilience.upsertTurnRecovery(this.db, recovery) : null };
-    });
-  }
-
-  /**
    * Durable turn retry (v0.0.22): return an interrupted ingress to `queued` so exactly one recovery replay can
    * claim it. Never touches a settled ingress, so a turn that did answer is never answered twice.
    */
@@ -651,24 +634,6 @@ export class StateDb {
   settleDeniedIngress(eventId: string): boolean {
     return this.db.prepare("UPDATE ingress_dispatches SET status = 'settled', updated_at = ? WHERE event_id = ? AND status = 'queued'")
       .run(Date.now(), eventId).changes > 0;
-  }
-
-  /**
-   * The answer a settled ingress already committed (v0.0.22 recovery): the claiming run's latest assistant event.
-   * Null when the ingress is not settled, has no claiming run, or that run committed no assistant text.
-   */
-  getCommittedIngressAnswer(eventId: string): { sessionId: string; runId: string; text: string; noReply: boolean;
-    runner: string | null; model: string | null } | null {
-    const dispatch = this.db.prepare("SELECT session_id, run_id, status FROM ingress_dispatches WHERE event_id = ?").get(eventId);
-    if (dispatch?.status !== "settled" || typeof dispatch.run_id !== "string") return null;
-    const row = this.db.prepare(`SELECT payload_json, visibility_json FROM events WHERE session_id = ? AND run_id = ? AND kind = 'assistant'
-      ORDER BY seq DESC LIMIT 1`).get(dispatch.session_id, dispatch.run_id);
-    if (!row) return null;
-    const payload = JSON.parse(String(row.payload_json)) as { text?: unknown; runner?: unknown; model?: unknown; aborted?: unknown };
-    const visibility = JSON.parse(String(row.visibility_json ?? "{}")) as { isHidden?: unknown };
-    if (typeof payload.text !== "string" || !payload.text.trim() || payload.aborted === true) return null;
-    return { sessionId: String(dispatch.session_id), runId: dispatch.run_id, text: payload.text, noReply: visibility.isHidden === true,
-      runner: typeof payload.runner === "string" ? payload.runner : null, model: typeof payload.model === "string" ? payload.model : null };
   }
 
   settleIngressDispatch(eventId: string, status: "settled" | "interrupted"): void {
@@ -1113,25 +1078,6 @@ export class StateDb {
     if (!updated.changes) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
   }
 
-  /**
-   * Atomically reserve an outbound operation as `in_flight` only if no live record exists. Never overwrites a
-   * committed, unknown, or in-flight intent; a definitively `failed` intent may be re-reserved.
-   */
-  reserveOutboundIntentIfAbsent(intent: Omit<OutboundIntent, "status" | "platformReceipt">,
-    opts: { idempotentSend?: boolean } = {}): "reserved" | "already_committed" | "unknown" | "in_flight" {
-    return this.write(() => {
-      const existing = this.db.prepare("SELECT status FROM outbound_intents WHERE operation_id = ?").get(intent.operationId);
-      if (existing?.status === "committed") return "already_committed";
-      if (existing?.status === "in_flight") return "in_flight";
-      if (existing && existing.status !== "failed") return "unknown";
-      // Whether this send can be deduplicated by the platform is kept with the intent (receipt metadata, no schema
-      // change), so a later retry decides from the *original* send, never only from whichever adapter is loaded now.
-      this.recordOutboundIntent({ ...intent, status: "in_flight",
-        ...(opts.idempotentSend !== undefined && { platformReceipt: { idempotentSend: opts.idempotentSend } }) });
-      return "reserved";
-    });
-  }
-
   getOutboundIntent(operationId: string): {
     operationId: string;
     sessionId: string;
@@ -1142,12 +1088,8 @@ export class StateDb {
     createdAt: number;
     updatedAt: number;
     committedAt: number | null;
-    /** The original send was recorded as deduplicable (`supportsIdempotentDelivery`); absent on older intents. */
-    idempotentSend?: boolean;
   } | null {
-    const row = this.db.prepare("SELECT *, CASE WHEN json_valid(platform_receipt_json)"
-      + " THEN json_extract(platform_receipt_json, '$.idempotentSend') END AS idempotent_send"
-      + " FROM outbound_intents WHERE operation_id = ?").get(operationId);
+    const row = this.db.prepare("SELECT * FROM outbound_intents WHERE operation_id = ?").get(operationId);
     if (!row) return null;
     return {
       operationId: String(row.operation_id),
@@ -1159,7 +1101,6 @@ export class StateDb {
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       committedAt: row.committed_at == null ? null : Number(row.committed_at),
-      ...(row.idempotent_send != null && { idempotentSend: Number(row.idempotent_send) === 1 }),
     };
   }
 
@@ -1303,10 +1244,9 @@ export class StateDb {
 
   /**
    * CAS-claim a due slot. A one-shot `at` job keeps `enabled = 1` (operator intent) and consumes its slot by
-   * setting `next_run_at = NULL`, so a failed one-shot still captures a failure objective. `claimContext` is
-   * persisted on the run as claim provenance for atomic settlement.
+   * setting `next_run_at = NULL`, so a failed one-shot still captures a failure objective.
    */
-  claimCronSlot(job: CronJobInstance, run: CronRunRecord, nextRunAt: number | null, claimContext?: unknown): boolean {
+  claimCronSlot(job: CronJobInstance, run: CronRunRecord, nextRunAt: number | null): boolean {
     return this.write(() => {
       const claimed = this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?, updated_at = ?
         WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND next_run_at <= ?
@@ -1315,41 +1255,19 @@ export class StateDb {
           job.scheduleKind, job.scheduleExpr, job.timezone);
       if (!claimed.changes) return false;
       this.recordCronRun(run, job.instanceId);
-      if (claimContext !== undefined) {
-        this.db.prepare("UPDATE cron_runs SET claim_context_json = ? WHERE id = ?").run(JSON.stringify(claimContext), run.id);
-      }
       return true;
-    });
-  }
-
-  getCronRunClaimContext(runId: string): unknown {
-    const row = this.db.prepare("SELECT claim_context_json FROM cron_runs WHERE id = ?").get(runId);
-    return typeof row?.claim_context_json === "string" ? JSON.parse(row.claim_context_json) : null;
-  }
-
-  finishCronRun(run: CronRunRecord, job: CronJobInstance, skip?: { from: number; to: number | null }): void {
-    this.write(() => {
-      this.recordCronRun(run, job.instanceId);
-      this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND instance_id = ?")
-        .run(run.startedAt, run.status, run.error, job.id, job.instanceId);
-      // One-shots never reschedule here: a spent `at` slot stays NULL.
-      if (skip && job.scheduleKind !== "at") this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?
-        WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND schedule_kind <> 'at'
-          AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
-        .run(skip.to, job.id, job.instanceId, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
     });
   }
 
   /**
    * Settle a terminal cron run and its failure/recovery objective in one transaction. The objective follows the
-   * live job row (same incarnation, operator `enabled`, objective mode) at settle time, plus the claim provenance
-   * captured in `cron_runs.claim_context_json`; a fired one-shot (`enabled = 1`, `next_run_at = NULL`) still captures
-   * its failure.
+   * live job row (same incarnation, operator `enabled`, objective mode) at settle time; a fired one-shot
+   * (`enabled = 1`, `next_run_at = NULL`) still captures its failure.
    */
   settleCronRun(run: CronRunRecord, job: CronJobInstance, opts: {
     skip?: { from: number; to: number | null };
     objective?: { kind: "success" } | { kind: "failure"; input: objectives.CronFailureObjectiveInput; defaultMode: CronObjectiveMode };
-  } = {}): { closed: ObjectiveRecord | null; upserted: { objective: ObjectiveRecord; created: boolean } | null; claimContext: unknown } {
+  } = {}): { closed: ObjectiveRecord | null; upserted: { objective: ObjectiveRecord; created: boolean } | null } {
     return this.write(() => {
       this.recordCronRun(run, job.instanceId);
       this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND instance_id = ?")
@@ -1359,12 +1277,7 @@ export class StateDb {
         WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND schedule_kind <> 'at'
           AND schedule_kind = ? AND schedule_expr = ? AND timezone = ?`)
         .run(skip.to, job.id, job.instanceId, skip.from, job.scheduleKind, job.scheduleExpr, job.timezone);
-      const contextRow = this.db.prepare("SELECT claim_context_json FROM cron_runs WHERE id = ?").get(run.id);
-      let claimContext: unknown = null;
-      if (typeof contextRow?.claim_context_json === "string") {
-        try { claimContext = JSON.parse(contextRow.claim_context_json); } catch { claimContext = null; }
-      }
-      const result = { closed: null as ObjectiveRecord | null, upserted: null as { objective: ObjectiveRecord; created: boolean } | null, claimContext };
+      const result = { closed: null as ObjectiveRecord | null, upserted: null as { objective: ObjectiveRecord; created: boolean } | null };
       const objective = opts.objective;
       if (!objective) return result;
       if (objective.kind === "success") {
@@ -1377,10 +1290,7 @@ export class StateDb {
       if (!live || Number(live.enabled) !== 1) return result;
       const mode = typeof live.objective_mode === "string" ? live.objective_mode : objective.defaultMode;
       if (mode === "off") return result;
-      result.upserted = objectives.upsertCronFailureObjective(this.db, {
-        ...objective.input,
-        ...(claimContext !== null && { claimContext }),
-      });
+      result.upserted = objectives.upsertCronFailureObjective(this.db, objective.input);
       return result;
     });
   }
@@ -1474,15 +1384,8 @@ export class StateDb {
   claimOrchestratorReminders(opts: ledger.ReminderClaim) {
     return ledger.claimOrchestratorReminders(this.db, (query) => this.write(query), opts);
   }
-  reserveOrchestratorReminders(opts: ledger.ReminderClaim & { daemonId: string }) {
-    return ledger.reserveOrchestratorReminders(this.db, (query) => this.write(query), opts);
-  }
-  /** Commit a delivered reminder; on budget exhaustion the ledger hands its objective to the Steward atomically. */
-  commitOrchestratorReminderDelivered(runId: string, now: number, maxRemindersPerRun: number, claimToken?: string) {
-    return this.write(() => {
-      const { objectiveId, ...result } = ledger.commitOrchestratorReminderDelivered(this.db, runId, now, maxRemindersPerRun, claimToken);
-      return { ...result, objective: objectiveId === null ? null : objectives.getObjective(this.db, objectiveId) };
-    });
+  refundOrchestratorReminder(claimed: Parameters<typeof ledger.refundOrchestratorReminder>[1], lastRemindedAt: number | null) {
+    return this.write(() => ledger.refundOrchestratorReminder(this.db, claimed, lastRemindedAt));
   }
   listUnlinkedUnresolvedOrchestrators(limit = 0) { return ledger.listUnlinkedUnresolvedOrchestrators(this.db, limit); }
   adoptLegacyOrchestrator(runId: string, input: objectives.AdoptLegacyOrchestratorInput) {
@@ -1543,9 +1446,6 @@ export class StateDb {
   }
 
   claimDueObjectives(opts: objectives.ClaimDueObjectivesOptions) { return this.write(() => objectives.claimDueObjectives(this.db, opts)); }
-  reserveDueObjectives(opts: objectives.ClaimDueObjectivesOptions & { daemonId: string }) {
-    return this.write(() => objectives.reserveDueObjectives(this.db, opts));
-  }
   refundObjectiveCheck(input: Parameters<typeof objectives.refundObjectiveCheck>[1]) {
     return this.write(() => objectives.refundObjectiveCheck(this.db, input));
   }
@@ -1562,97 +1462,24 @@ export class StateDb {
     return this.write(() => objectives.autoParkObjectiveCas(this.db, input));
   }
 
-  // --- Resilience (see ./resilience.ts; every write runs in one IMMEDIATE transaction) ---
+  // --- Resilience (see ./resilience.ts) ---
   getRouteHealth(scopeKey: string) { return resilience.getRouteHealth(this.db, scopeKey); }
   listRouteHealth(opts?: { unhealthyOnly?: boolean }) { return resilience.listRouteHealth(this.db, opts); }
   recordRouteFailure(input: resilience.RouteFailureInput) { return this.write(() => resilience.recordRouteFailure(this.db, input)); }
-  recordRouteSuccess(scopeKey: string, now = Date.now(), opts?: resilience.RouteSuccessOptions) {
-    return this.write(() => resilience.recordRouteSuccess(this.db, scopeKey, now, opts));
-  }
-  tryAcquireRouteProbe(scopeKey: string, daemonId: string, now = Date.now(), probeTtlMs?: number) {
-    return this.write(() => resilience.tryAcquireRouteProbe(this.db, scopeKey, daemonId, now, probeTtlMs));
-  }
-  earliestRouteRetryAt(scopeKeys: readonly string[], now = Date.now(), probeTtlMs?: number, busyRetryMs?: number) {
-    return resilience.earliestRouteRetryAt(this.db, scopeKeys, now, probeTtlMs, busyRetryMs);
-  }
-  releaseRouteProbe(scopeKey: string, probeToken: string) { return this.write(() => resilience.releaseRouteProbe(this.db, scopeKey, probeToken)); }
-  reclaimStaleRouteProbes(activeDaemonId: string, now?: number, probeTtlMs?: number) {
-    return this.write(() => resilience.reclaimStaleRouteProbes(this.db, activeDaemonId, now, probeTtlMs));
-  }
+  recordRouteSuccess(scopeKey: string, now = Date.now()) { return this.write(() => resilience.recordRouteSuccess(this.db, scopeKey, now)); }
 
-  upsertTurnRecovery(input: resilience.UpsertTurnRecoveryInput) { return this.write(() => resilience.upsertTurnRecovery(this.db, input)); }
+  scheduleTurnRecovery(input: resilience.ScheduleTurnRecoveryInput) { return this.write(() => resilience.scheduleTurnRecovery(this.db, input)); }
   getTurnRecovery(eventId: string) { return resilience.getTurnRecovery(this.db, eventId); }
   listTurnRecoveries(opts?: Parameters<typeof resilience.listTurnRecoveries>[1]) { return resilience.listTurnRecoveries(this.db, opts); }
   countTurnRecoveries(states: readonly resilience.TurnRecoveryState[]) { return resilience.countTurnRecoveries(this.db, states); }
-  /** Earliest claimable durable retry (skips sessions blocked by a running row); null when none. */
   nextClaimableTurnRecoveryAt() { return resilience.nextClaimableTurnRecoveryAt(this.db); }
-  hasTurnMutationBarrier(eventId: string) { return resilience.hasTurnMutationBarrier(this.db, eventId); }
-  /** Settle a durable turn and enqueue its reply in one IMMEDIATE transaction (both or neither). */
-  settleTurnRecoveryAndEnqueueDelivery(eventId: string, settle: resilience.SettleTurnRecoveryInput,
-    delivery: resilience.EnqueuePendingDeliveryInput) {
-    return this.write(() => resilience.settleTurnRecoveryAndEnqueueDelivery(this.db, eventId, settle, delivery));
-  }
-  claimDueTurnRecovery(now: number, daemonId: string, limit = 0) {
-    return this.write(() => resilience.claimDueTurnRecovery(this.db, now, daemonId, limit));
-  }
-  recordTurnAttempt(input: resilience.RecordTurnAttemptInput) { return this.write(() => resilience.recordTurnAttempt(this.db, input)); }
-  getTurnAttempt(attemptId: string) { return resilience.getTurnAttempt(this.db, attemptId); }
-  listTurnAttempts(eventId: string) { return resilience.listTurnAttempts(this.db, eventId); }
-  finishTurnAttempt(attemptId: string, input: resilience.FinishTurnAttemptInput) {
-    return this.write(() => resilience.finishTurnAttempt(this.db, attemptId, input));
-  }
-  isCurrentTurnAttempt(eventId: string, attemptId: string) { return resilience.isCurrentTurnAttempt(this.db, eventId, attemptId); }
-  reserveTurnEffect(input: resilience.ReserveTurnEffectInput) { return this.write(() => resilience.reserveTurnEffect(this.db, input)); }
-  settleTurnEffect(input: Parameters<typeof resilience.settleTurnEffect>[1]) { return this.write(() => resilience.settleTurnEffect(this.db, input)); }
-  listTurnEffects(eventId: string) { return resilience.listTurnEffects(this.db, eventId); }
-  settleTurnRecovery(eventId: string, input: resilience.SettleTurnRecoveryInput) {
+  claimDueTurnRecovery(now: number, limit = 0) { return this.write(() => resilience.claimDueTurnRecovery(this.db, now, limit)); }
+  settleTurnRecovery(eventId: string, input: Parameters<typeof resilience.settleTurnRecovery>[2]) {
     return this.write(() => resilience.settleTurnRecovery(this.db, eventId, input));
   }
-  recoverActiveTurnAttemptsOnBoot(now = Date.now()) { return this.write(() => resilience.recoverActiveTurnAttemptsOnBoot(this.db, now)); }
-
-  reserveRecoveryWork(input: resilience.ReserveRecoveryWorkInput) { return this.write(() => resilience.reserveRecoveryWork(this.db, input)); }
-  settleRecoveryWork(kind: string, subjectId: string, claimToken: string, now = Date.now()) {
-    return this.write(() => resilience.settleRecoveryWork(this.db, kind, subjectId, claimToken, now));
-  }
-  deferRecoveryWorkOnOutage(kind: string, subjectId: string, claimToken: string, notBefore: number, now = Date.now()) {
-    return this.write(() => resilience.deferRecoveryWorkOnOutage(this.db, kind, subjectId, claimToken, notBefore, now));
-  }
-  /** Ledger→Steward handoff without spending a reminder (e.g. operator release). */
-  releaseLedgerOwnership(runId: string, now = Date.now()) {
-    return this.write(() => {
-      const { released, objectiveId } = resilience.releaseLedgerOwnership(this.db, runId, now);
-      return { released, objective: objectiveId === null ? null : objectives.getObjective(this.db, objectiveId) };
-    });
-  }
-  getRecoveryWork(kind: string, subjectId: string) { return resilience.getRecoveryWork(this.db, kind, subjectId); }
-  /**
-   * Boot reclamation of claims held by a dead daemon. A claim whose launched turn passed an effect barrier (parked
-   * at needs_review, or any non-failed effect) is consumed instead of released: a Ledger reminder is spent (its
-   * budget and cooldown advance) and a Steward check is spent with its next check held `stewardReviewHoldMs` out.
-   * Everything else is released back as due. Run recoverActiveTurnAttemptsOnBoot first. Returns the released count.
-   */
-  reclaimStaleRecoveryWork(activeDaemonId: string, opts: { now?: number; maxRemindersPerRun?: number; stewardReviewHoldMs?: number } = {}) {
-    return this.write(() => {
-      const now = opts.now ?? Date.now();
-      for (const claim of resilience.listBarrierRecoveryWork(this.db, activeDaemonId)) {
-        if (claim.kind === resilience.LEDGER_REMINDER_WORK) {
-          ledger.commitOrchestratorReminderDelivered(this.db, claim.subjectId, now, opts.maxRemindersPerRun ?? 0, claim.claimToken);
-        } else if (claim.kind === resilience.STEWARD_CHECK_WORK) {
-          resilience.holdStewardCheckForReview(this.db, claim, now, opts.stewardReviewHoldMs ?? 3_600_000);
-        } else {
-          resilience.settleRecoveryWork(this.db, claim.kind, claim.subjectId, claim.claimToken, now);
-        }
-      }
-      return resilience.reclaimStaleRecoveryWork(this.db, activeDaemonId);
-    });
-  }
+  recoverTurnRecoveriesOnBoot(now = Date.now()) { return this.write(() => resilience.recoverTurnRecoveriesOnBoot(this.db, now)); }
 
   recordHealthObservation(input: resilience.HealthObservationInput) { return this.write(() => resilience.recordHealthObservation(this.db, input)); }
-  /** Incident transition + deterministic alert outbox rows in one IMMEDIATE transaction; `planAlert` must not call StateDb. */
-  recordHealthObservationWithAlert(input: resilience.HealthObservationInput,
-    planAlert: Parameters<typeof resilience.recordHealthObservationWithAlert>[2]) {
-    return this.write(() => resilience.recordHealthObservationWithAlert(this.db, input, planAlert));
-  }
   listHealthIncidents(opts?: Parameters<typeof resilience.listHealthIncidents>[1]) { return resilience.listHealthIncidents(this.db, opts); }
 
   enqueuePendingDelivery(input: resilience.EnqueuePendingDeliveryInput) { return this.write(() => resilience.enqueuePendingDelivery(this.db, input)); }
@@ -1675,9 +1502,4 @@ export class StateDb {
   updateBuiltinScheduleInterval(id: string, intervalMs: number, now = Date.now()) {
     return this.write(() => resilience.updateBuiltinScheduleInterval(this.db, id, intervalMs, now));
   }
-
-  getDaemonHealth() { return resilience.getDaemonHealth(this.db); }
-  recordDaemonBoot(daemonId: string, now = Date.now()) { return this.write(() => resilience.recordDaemonBoot(this.db, daemonId, now)); }
-  recordDaemonTick(daemonId: string, now = Date.now()) { return this.write(() => resilience.recordDaemonTick(this.db, daemonId, now)); }
-  recordDaemonCleanStop(daemonId: string, now = Date.now()) { return this.write(() => resilience.recordDaemonCleanStop(this.db, daemonId, now)); }
 }

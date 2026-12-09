@@ -16,7 +16,6 @@ import { createObjectiveTools } from "../src/objectives/tools.ts";
 import { createObjectivesWakeContributor } from "../src/objectives/wake.ts";
 import { ToolPolicyResolver } from "../src/tool-policy.ts";
 import { StateDb } from "../src/store/db.ts";
-import { LEDGER_REMINDER_WORK } from "../src/store/resilience.ts";
 import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
@@ -667,17 +666,7 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
   assert.deepEqual(await f.subagents.sweepLedger(), empty);
   assert.equal(f.db.getChildRun(failed)?.remindCount, 2);
 
-  // v0.0.22 Ledger→Steward handoff: the last meaningful reminder released each run to the Steward, atomically.
-  for (const runId of [undelivered, stale, failed]) {
-    assert.equal(f.db.getRecoveryWork(LEDGER_REMINDER_WORK, runId)?.ownershipState, "released", runId);
-  }
-  // The handoff is one-way: a later budget change (0 = unlimited) never has the ledger re-own a Steward-owned run.
-  f.cfg.subagents.ledger.maxRemindersPerRun = 0;
-  dismiss = true;
-  t.mock.timers.tick(10000);
-  assert.deepEqual(await f.subagents.sweepLedger(), empty);
-  assert.equal(ledgerTurns.length, 2);
-  // The Steward owns them now (their objectives became due); unlimited budgets are covered in resilience-e2e.
+  // Ledger→Steward handoff: the last meaningful reminder made each run's objective due for the Steward.
   for (const runId of [undelivered, stale, failed]) {
     const objectiveId = f.db.getChildRun(runId)?.objectiveId;
     assert.ok(objectiveId && f.db.getObjective(objectiveId)?.nextCheckAt !== null, runId);
@@ -1087,43 +1076,6 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   assert.equal(f.scheduler.listRuns(job.id).length, 1);
 });
 
-test("spent one-shot recovers its objective after a failed write or a mid-run restart without replay", { timeout: 5000 }, async t => {
-  const f = await fixture(t);
-  f.cfg.cron.pollIntervalMs = 60_000;
-  const snapshot = join(f.cfg.agent.workspace, "mid-run.db");
-  const sql = new DatabaseSync(f.db.dbPath);
-  t.after(() => sql.close());
-  const job = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(Date.now() - 1).toISOString(),
-    name: "renew", payloadKind: "agentTurn", payloadText: "Renew once" });
-  f.setResponse(async () => {
-    sql.prepare("VACUUM INTO ?").run(snapshot);
-    sql.exec("CREATE TRIGGER reject_objective BEFORE INSERT ON objectives BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
-    throw new Error("renewal failed");
-  });
-  f.scheduler.start();
-  while (f.scheduler.runningCount()) await nextTick();
-  f.scheduler.stop();
-  assert.equal(f.scheduler.listRuns(job.id)[0]?.status, "error");
-  assert.deepEqual(f.db.listObjectives({ cronJobId: job.id }), []);
-  sql.exec("DROP TRIGGER reject_objective");
-  f.scheduler.start();
-  assert.equal(f.requests.length, 1);
-  assert.equal(f.db.listObjectives({ cronJobId: job.id }).length, 1);
-
-  const restarted = new StateDb(snapshot);
-  try {
-    restarted.sweepInterruptedOnBoot();
-    for (let i = 0; i < 2; i++) restarted.reconcileObjectivesOnStartup(Date.now(), 900);
-    const [run] = restarted.listCronRuns(job.id);
-    assert.equal(run.status, "interrupted");
-    assert.equal(restarted.getCronJob(job.id)?.nextRunAt, null);
-    const [goal] = restarted.listObjectives({ cronJobId: job.id });
-    const failures = restarted.listObjectiveNotes(goal.objectiveId).filter(note => note.kind === "cron_failure");
-    assert.equal(failures.length, 1);
-    assert.match(JSON.stringify(failures[0].detail), /Interrupted by daemon restart/);
-  } finally { restarted.close(); }
-});
-
 test("cron wake honors the claim's creator, execution venue and exact announcement, even across an edit", async t => {
   const f = await fixture(t);
   const identities = loadIdentities(f.cfg);
@@ -1154,7 +1106,7 @@ test("cron wake honors the claim's creator, execution venue and exact announceme
   assert.doesNotMatch(first.wakeContextBlocks.join(""), /OTHER_THREAD|OTHER_ACCOUNT/);
   assert.equal(f.deliveries[0]?.[2], "1");
   await f.scheduler.runNow(job.id);
-  assert.notEqual(f.requests[1].sessionId, first.sessionId);
+  assert.equal(f.requests[1].sessionId, first.sessionId, "an edit keeps the cron session and its history");
   assert.doesNotMatch(f.requests[1].wakeContextBlocks.join(""), /MATCH|OTHER_THREAD|OTHER_ACCOUNT/,
     "delivery thread 2 alone cannot authorize execution in shared thread 1");
 
@@ -1566,8 +1518,8 @@ test("an interval cron skips missed ticks without shifting cadence and can targe
   assert.equal(f.scheduler.getJob(job.id)?.lastStatus, "ok");
   assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, now + 3000);
   assert.equal(f.requests.length, 1);
-  assert.notEqual(f.requests[0].sessionId, f.parent.sessionId);
-  assert.equal(f.db.getSessionById(f.requests[0].sessionId)?.conversationId, f.parent.conversationId);
+  assert.equal(f.requests[0].sessionId, f.parent.sessionId, "a named sessionTarget runs in that session");
+  assert.equal(f.requests[0].sessionKey, f.parent.sessionKey);
   const main = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(now + 100).toISOString(),
     payloadKind: "agentTurn", payloadText: "Reuse the cron session", sessionTarget: "main" });
   assert.ok((await f.scheduler.runNow(main.id)).sessionId);

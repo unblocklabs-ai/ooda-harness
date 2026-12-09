@@ -3,7 +3,6 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -19,11 +18,9 @@ import {
   canFailoverToNextCandidate, classifyRunnerFailure, isRetryableTurnFailure, parseRetryAfterMs, resolveFallbackChain, routeScopeKey,
 } from "../src/core/failover.ts";
 import {
-  FALLBACK_STATUS_TEXT, isEffectBarrierTripped, routeCooldownRetryAt, TURN_COMMIT_FAILED, turnRecoveryFromError, turnRetryDelayMs,
+  FALLBACK_STATUS_TEXT, isEffectBarrierTripped, TURN_COMMIT_FAILED, turnRecoveryFromError, turnRetryDelayMs,
   type RouteHealthEvent, type TurnRecoveryDelivery,
 } from "../src/core/engine.ts";
-import { loadIdentities } from "../src/identities.ts";
-import { ToolPolicyResolver } from "../src/tool-policy.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { piProviderFailure } from "../src/runners/pi-runner.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -304,18 +301,14 @@ test("Pi fails over to a backup Pi provider and fails back to the recovered prim
   assert.match(backupWire, /from primary/);
   assert.equal(backupWire.split("Second question").length - 1, 1);
   assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId, "the Pi handle survives the failed attempt");
-  // One durable turn, two fenced attempts, one canonical reply.
-  const ingress = db.listTurnRecoveries({ sessionId }).at(-1);
-  assert.equal(ingress?.state, "settled");
-  const attempts = db.listTurnAttempts(ingress!.eventId);
-  assert.deepEqual(attempts.map(({ provider, status }) => [provider, status]), [["primary", "failed"], ["backup", "succeeded"]]);
-  assert.equal(attempts[0].failure?.kind, "pool_unavailable");
+  // One turn, two attempts, one canonical reply; an answered turn never writes a retry row.
+  assert.deepEqual(db.listTurnRecoveries({ sessionId }), []);
   assert.deepEqual(replies(transcripts, sessionId), ["from primary", "from backup"]);
   const primaryScope = `endpoint:${new URL(primary.baseUrl).host}`;
   assert.equal(db.getRouteHealth(primaryScope)?.failureCount, 1);
   assert.ok(healthEvents.some((event) => event.scopeKey === primaryScope && !event.ok));
 
-  // Primary recovers: the breaker's half-open probe routes the next turn back to it, with the backup's exchange.
+  // Primary recovers: the next turn goes back to it (failback is just the cooldown passing), with the backup's exchange.
   primaryDown = false;
   const third = await engine.runTurn({ sessionKey, principal: owner, prompt: "Third question" });
   assert.equal(third.text, "from primary");
@@ -409,11 +402,7 @@ test("the effect fence blocks replay after a mutating tool but lets read-only wo
   assert.equal(isEffectBarrierTripped(mutated), true, "background work must never refund and relaunch this turn");
   assert.deepEqual(executed, ["send_email:ceo@example.com"], "the mutating tool ran exactly once");
   assert.equal(backup.requests.length, 0, "no fallback attempt replayed the turn");
-  const blocked = db.listTurnRecoveries({ sessionId: db.getSessionByKey("fence:mutate")!.sessionId })[0];
-  assert.deepEqual(db.listTurnEffects(blocked.eventId).map(({ kind, target, state }) => [kind, target, state]),
-    [["tool", "send_email", "confirmed"]]);
-  assert.equal(db.listTurnAttempts(blocked.eventId).length, 1);
-  assert.notEqual(blocked.state, "pending");
+  assert.deepEqual(db.listTurnRecoveries({ sessionId: db.getSessionByKey("fence:mutate")!.sessionId }), [], "never queued for retry");
 
   script = "read";
   executed.length = 0;
@@ -441,12 +430,10 @@ test("durable turn retry waits out a pool outage, skips request-shaped failures,
   assert.ok(recovery, "the outage scheduled a durable retry");
   assert.equal(isEffectBarrierTripped(failure), false, "an effect-free outage may be refunded");
   const waiting = db.getTurnRecovery(recovery.eventId)!;
-  assert.equal(waiting.state, "pending");
-  assert.equal(waiting.round, 1);
+  assert.deepEqual([waiting.state, waiting.round, waiting.reason], ["pending", 0, "pool_unavailable"]);
   assert.ok(waiting.nextAt !== null && waiting.nextAt > Date.now() - 1000);
   assert.equal(engine.pendingTurnRecoveryCount, 1);
-  assert.deepEqual(db.listTurnAttempts(recovery.eventId).map(({ status, failure }) => [status, failure?.kind]),
-    [["failed", "pool_unavailable"], ["failed", "pool_unavailable"]]);
+  assert.equal(primary.requests.length + backup.requests.length, 2, "both routes were tried before queueing");
 
   // A request-shaped failure never burns a retry, and never fails over.
   malformed = true;
@@ -455,8 +442,7 @@ test("durable turn retry waits out a pool outage, skips request-shaped failures,
     .then(() => undefined, (error: unknown) => error);
   assert.ok(bad instanceof Error);
   assert.equal(turnRecoveryFromError(bad), undefined);
-  const badRow = db.listTurnRecoveries({ sessionId: db.getSessionByKey("retry:bad")!.sessionId })[0];
-  assert.deepEqual([badRow.state, badRow.round], ["exhausted", 0]);
+  assert.deepEqual(db.listTurnRecoveries({ sessionId: db.getSessionByKey("retry:bad")!.sessionId }), [], "only a retry gets a row");
   assert.equal(backup.requests.length, backupBefore);
   malformed = false;
 
@@ -466,7 +452,7 @@ test("durable turn retry waits out a pool outage, skips request-shaped failures,
   const stillDown = await engine.processDueTurnRecoveries(waiting.nextAt! + 1);
   assert.deepEqual(stillDown.map(({ status }) => status), ["rescheduled"]);
   const second = db.getTurnRecovery(recovery.eventId)!;
-  assert.deepEqual([second.state, second.round], ["pending", 2]);
+  assert.deepEqual([second.state, second.round], ["pending", 1]);
 
   down = false;
   const delivered: TurnRecoveryDelivery[] = [];
@@ -513,57 +499,6 @@ const cliAborted = (req: RunnerTurnRequest, failure: TypedRunnerFailure): Runner
 const timeoutAt = (stage: TypedRunnerFailure["stage"]): TypedRunnerFailure =>
   ({ kind: "timeout", stage, scope: "runner", retryable: true, message: "timeout [idle_timeout]", code: "idle_timeout" });
 
-test("P0 #1: a recorded mutation (even confirmed) blocks every durable replay", { timeout: 30_000 }, async (t) => {
-  let down = true;
-  const primary = await provider(t, () => down ? poolDown : "replayed answer");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const failure = await engine.runTurn({ sessionKey: "barrier:replay", principal: human, lane: "user", prompt: "Pay the invoice",
-    durableRetry: true }).then(() => undefined, (error: unknown) => error);
-  const recovery = turnRecoveryFromError(failure);
-  assert.equal(recovery?.state, "pending");
-  // A fenced attempt recorded a confirmed mutation for this turn (e.g. a payment that succeeded before a crash).
-  const attempt = db.recordTurnAttempt({ eventId: recovery!.eventId, sessionId: recovery!.sessionId, runner: "pi", now: Date.now() });
-  assert.equal(db.reserveTurnEffect({ eventId: recovery!.eventId, operationId: "pay:1", attemptId: attempt.attemptId, kind: "tool",
-    now: Date.now() }).status, "reserved");
-  db.settleTurnEffect({ eventId: recovery!.eventId, operationId: "pay:1", attemptId: attempt.attemptId, state: "confirmed", now: Date.now() });
-  db.finishTurnAttempt(attempt.attemptId, { status: "failed", now: Date.now() });
-  db.upsertTurnRecovery({ eventId: recovery!.eventId, sessionId: recovery!.sessionId, state: "pending", nextAt: Date.now(), now: Date.now() });
-  down = false;
-  const before = primary.requests.length;
-  const outcomes = await engine.processDueTurnRecoveries(Date.now() + 1);
-  assert.deepEqual(outcomes.map(({ status, reason }) => [status, reason]), [["needs_review", "effect_barrier"]]);
-  assert.equal(primary.requests.length, before, "the write-capable prompt was never replayed");
-});
-
-test("P0 #3: a reload that revokes opaque-runner permission blocks the fallback before submission", { timeout: 30_000 }, async (t) => {
-  let revoke: (() => void) | undefined;
-  const primary = await provider(t, () => { revoke?.(); return poolDown; });
-  const cli = new MockCli();
-  const { cfg, engine, daemon, start } = await fixture(t, (config) => {
-    config.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-    config.runtime.fallbacks = [{ runner: "claude-cli" }];
-    config.toolPolicies = { narrow: { allow: ["lookup"], allowUnenforcedRunners: true } };
-  });
-  engine.registerRunner(cli);
-  await start();
-  const stranger = { medium: "slack", chatType: "channel", accountId: "T1", channelId: "C1", userId: "U-stranger" } satisfies Principal;
-  // Control: the narrow policy explicitly allows unenforced runners, so the CLI fallback runs.
-  const allowed = await engine.runTurn({ sessionKey: "reload:before", principal: stranger, prompt: "Hi", policyName: "narrow" });
-  assert.equal(allowed.runner, "claude-cli");
-  // The config reload lands while the primary attempt is in flight: the very next submission re-checks live policy.
-  revoke = () => {
-    revoke = undefined;
-    const reloaded = { ...cfg, toolPolicies: { narrow: { allow: ["lookup"] } } };
-    engine.updateToolPolicy(new ToolPolicyResolver(reloaded, loadIdentities(reloaded), () => daemon.tools.catalog()));
-  };
-  await assert.rejects(engine.runTurn({ sessionKey: "reload:during", principal: stranger, prompt: "Hi", policyName: "narrow" }),
-    /No account available|503/);
-  assert.equal(cli.requests.length, 1, "the revoked unenforced CLI never received the second turn");
-});
-
 test("P0 #4: a pre-submit CLI outage on the last candidate is promoted; a post-submit one keeps the opaque barrier", { timeout: 30_000 }, async (t) => {
   const cli = new MockCli();
   const { engine, db, start } = await fixture(t);
@@ -575,17 +510,13 @@ test("P0 #4: a pre-submit CLI outage on the last candidate is promoted; a post-s
   assert.ok(isOodaRunnerError(preSubmit), "the typed outage is thrown, not returned as a silent abort");
   assert.equal(turnRecoveryFromError(preSubmit)?.state, "pending", "the last candidate's outage schedules a durable retry");
   assert.equal(isEffectBarrierTripped(preSubmit), false);
-  const pre = turnRecoveryFromError(preSubmit)!;
-  assert.deepEqual(db.listTurnEffects(pre.eventId).map(({ kind, state }) => [kind, state]), [["opaque_submit", "failed"]]);
 
   cli.script = (req) => cliAborted(req, timeoutAt("stream"));
   const postSubmit = await engine.runTurn({ sessionKey: "cli:post", principal: human, lane: "user", prompt: "Hello", runner: "claude-cli",
     durableRetry: true });
   assert.equal(postSubmit.aborted, true);
   assert.equal(isEffectBarrierTripped(postSubmit), true, "the CLI received the prompt: its outcome is unknowable");
-  const post = db.listTurnRecoveries({ sessionId: postSubmit.sessionId })[0];
-  assert.equal(post.state, "needs_review");
-  assert.deepEqual(db.listTurnEffects(post.eventId).map(({ kind, state }) => [kind, state]), [["opaque_submit", "uncertain"]]);
+  assert.deepEqual(db.listTurnRecoveries({ sessionId: postSubmit.sessionId }), [], "never queued for replay");
 });
 
 test("P0 #4: Claude marks submission at prompt write; a Codex init timeout is a typed connect timeout", { timeout: 20_000 }, async (t) => {
@@ -629,55 +560,36 @@ test("P0 #4: Claude marks submission at prompt write; a Codex init timeout is a 
   assert.deepEqual([initTimeout.failure.kind, initTimeout.failure.stage, initTimeout.failure.retryable], ["timeout", "connect", true]);
 });
 
-test("P0 #5: single-route turns are durable; setup failures never leak a running row or a half-open probe", { timeout: 30_000 }, async (t) => {
-  const primary = await provider(t, () => "single answer");
-  const cli = new MockCli();
+test("a cooling route is skipped while a backup exists and attempted when it is the only route; Retry-After is clamped", { timeout: 30_000 }, async (t) => {
+  let primaryDown = true;
+  const primary = await provider(t, () => primaryDown ? { error: { status: 429, body: { error: { code: "rate_limit_exceeded" } },
+    headers: { "retry-after": "86400" } } } : "primary answer");
+  const backup = await provider(t, () => "backup answer");
   const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-    cfg.runtime.fallbacks = [];
-  });
-  engine.registerRunner(cli);
-  await start();
-  const answered = await engine.runTurn({ sessionKey: "single:ok", principal: human, lane: "user", prompt: "Hi", durableRetry: true });
-  const row = db.listTurnRecoveries({ sessionId: answered.sessionId })[0];
-  assert.equal(row?.state, "settled", "the shipped single-route default still records a durable turn");
-  assert.deepEqual(db.listTurnAttempts(row.eventId).map(({ status }) => status), ["succeeded"]);
-
-  // A half-open window is open on the CLI route; the attempt's own setup then fails (the barrier write throws).
-  const scopeKey = "runner:claude-cli";
-  db.recordRouteFailure({ scopeKey, reason: "timeout", now: Date.now() - 10_000, baseSec: 1, maxSec: 0 });
-  t.mock.method(db, "reserveTurnEffect", () => { throw new Error("disk full"); });
-  await assert.rejects(engine.runTurn({ sessionKey: "single:setup", principal: human, lane: "user", prompt: "Hi", runner: "claude-cli",
-    durableRetry: true }), /disk full/);
-  const leaked = db.listTurnRecoveries({ sessionId: db.getSessionByKey("single:setup")!.sessionId })[0];
-  assert.equal(leaked.state, "exhausted", "never left running");
-  assert.deepEqual(db.listTurnAttempts(leaked.eventId).map(({ status, reason }) => [status, reason]), [["failed", "setup_failed"]]);
-  assert.equal(db.getRouteHealth(scopeKey)?.probeToken, null, "the half-open probe was released");
-  assert.equal(db.getRouteHealth(scopeKey)?.failureCount, 1, "a setup failure is not a route failure");
-  assert.equal(cli.requests.length, 0);
-});
-
-test("P1: cooling routes are never bypassed; durable retry waits for the earliest eligible time; Retry-After is clamped", { timeout: 30_000 }, async (t) => {
-  const primary = await provider(t, () => ({ error: { status: 429, body: { error: { code: "rate_limit_exceeded" } },
-    headers: { "retry-after": "86400" } } }));
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    usePiProviders(cfg, primary.baseUrl, backup.baseUrl);
     cfg.runtime.failover = { cooldownBaseSec: 60, cooldownMaxSec: 120 };
   });
   await start();
-  await engine.runTurn({ sessionKey: "cool:first", principal: human, lane: "user", prompt: "One", durableRetry: true }).catch(() => {});
   const scopeKey = `endpoint:${new URL(primary.baseUrl).host}`;
+  // The shipped single-route default (`fallbacks: []`): one transient failure cools the route...
+  const failed = await engine.runTurn({ sessionKey: "cool:single", principal: owner, prompt: "One" }).then(() => undefined, (err: unknown) => err);
+  assert.ok(isOodaRunnerError(failed) && failed.failure.retryable);
   const health = db.getRouteHealth(scopeKey)!;
   assert.ok(health.notBefore! <= Date.now() + 120_000, "a one-day Retry-After is clamped to cooldownMaxSec");
   assert.ok(health.notBefore! > Date.now() + 60_000);
+  // ...but never locks the next turn out: the only route is attempted anyway, and its success resets it.
+  primaryDown = false;
+  const next = await engine.runTurn({ sessionKey: "cool:single", principal: owner, prompt: "Two" });
+  assert.equal(next.text, "primary answer");
+  assert.equal(db.getRouteHealth(scopeKey)?.failureCount, 0);
+
+  // With a backup, a cooling primary is skipped (no request reaches it) until its cooldown passes.
+  primaryDown = true;
+  const fallbacks = [{ runner: "pi" as const, provider: "backup", model: "m" }];
+  assert.equal((await engine.runTurn({ sessionKey: "cool:backup", principal: owner, prompt: "Three", fallbacks })).text, "backup answer");
   const sent = primary.requests.length;
-  const cooling = await engine.runTurn({ sessionKey: "cool:second", principal: human, lane: "user", prompt: "Two", durableRetry: true })
-    .then(() => undefined, (error: unknown) => error);
-  assert.equal(primary.requests.length, sent, "the cooling route was not dispatched");
-  assert.ok(isOodaRunnerError(cooling) && cooling.failure.retryable);
-  assert.equal(routeCooldownRetryAt(cooling), health.notBefore);
-  assert.equal(turnRecoveryFromError(cooling)?.nextAt, health.notBefore, "the retry is due exactly when the route reopens");
-  assert.equal(isEffectBarrierTripped(cooling), false);
+  assert.equal((await engine.runTurn({ sessionKey: "cool:backup", principal: owner, prompt: "Four", fallbacks })).text, "backup answer");
+  assert.equal(primary.requests.length, sent, "the cooling primary was skipped");
 });
 
 test("P1: an unknown model fails over to another model on the same endpoint without an incident or a leaky status", { timeout: 30_000 }, async (t) => {
@@ -714,12 +626,10 @@ test("P1: a persistence failure is distinct from a provider failure and never fa
   assert.equal(primary.requests.length, 0, "never failed over after the CLI answered");
   assert.deepEqual(committed, []);
   assert.ok(healthEvents.every(({ ok }) => ok), "the route answered: no route failure");
-  assert.equal(isEffectBarrierTripped(error), true, "the opaque CLI ran the prompt");
-  const row = db.listTurnRecoveries({ sessionId: db.getSessionByKey("commit:fail")!.sessionId })[0];
-  assert.equal(row.state, "needs_review");
+  assert.deepEqual(db.listTurnRecoveries({ sessionId: db.getSessionByKey("commit:fail")!.sessionId }), [], "never retried");
 });
 
-test("P1: sessions_send never supersedes a durable retry; a drain requeues effect-free work while a user abort cancels", { timeout: 30_000 }, async (t) => {
+test("P1: sessions_send never supersedes a durable retry; a user abort never queues one", { timeout: 30_000 }, async (t) => {
   let down = true;
   const primary = await provider(t, () => down ? poolDown : "recovered");
   const { engine, db, start } = await fixture(t, (cfg) => {
@@ -747,19 +657,14 @@ test("P1: sessions_send never supersedes a durable retry; a drain requeues effec
   const outcomes = await engine.processDueTurnRecoveries(db.getTurnRecovery(recovery.eventId)!.nextAt! + 1);
   assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
 
-  const run = async (key: string, stop: (sessionId: string) => Promise<boolean>) => {
-    const pending = engine.runTurn({ sessionKey: key, principal: human, lane: "user", prompt: "Long task", runner: "codex-cli",
-      durableRetry: true }).then(() => undefined, (error: unknown) => error);
-    while (!hanging.requests.some(({ sessionKey: k }) => k === key)) await new Promise((resolve) => setImmediate(resolve));
-    const { sessionId } = db.getSessionByKey(key)!;
-    assert.equal(await stop(sessionId), true);
-    return { error: await pending, row: db.listTurnRecoveries({ sessionId })[0] };
-  };
-  const drained = await run("drain:me", (id) => engine.abortForDrain(id));
-  assert.deepEqual([drained.row.state, drained.row.reason], ["pending", "daemon_drain"], "effect-free work returns to the queue");
-  assert.equal(turnRecoveryFromError(drained.error)?.state, "pending");
-  const cancelled = await run("abort:me", (id) => engine.abort(id));
-  assert.equal(cancelled.row.state, "cancelled", "a user abort stays an abort");
+  const key = "abort:me";
+  const pending = engine.runTurn({ sessionKey: key, principal: human, lane: "user", prompt: "Long task", runner: "codex-cli",
+    durableRetry: true }).then(() => undefined, (error: unknown) => error);
+  while (!hanging.requests.some(({ sessionKey: k }) => k === key)) await new Promise((resolve) => setImmediate(resolve));
+  const { sessionId } = db.getSessionByKey(key)!;
+  assert.equal(await engine.abort(sessionId), true);
+  assert.equal(turnRecoveryFromError(await pending), undefined, "a user abort stays an abort");
+  assert.deepEqual(db.listTurnRecoveries({ sessionId }), []);
 });
 
 // ---------------------------------------------------------------------------
@@ -803,144 +708,6 @@ test("R2 P0 #3: a raw ENOENT thrown by an opaque CLI after submission keeps the 
   assert.equal(primary.requests.length, 0, "never replayed on the Pi fallback");
 });
 
-test("R2 P0 #2: a permissions.deny reload while the primary is in flight blocks every backup submission (legacy mode)", { timeout: 30_000 }, async (t) => {
-  let deny: (() => void) | undefined;
-  const primary = await provider(t, () => { deny?.(); return poolDown; });
-  const cli = new MockCli();
-  const { daemon, engine, db, start } = await fixture(t, (config) => {
-    config.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-    config.runtime.fallbacks = [{ runner: "claude-cli" }];
-  });
-  engine.registerRunner(cli);
-  await start();
-  // Control: unscoped (legacy) authority, so the CLI fallback runs.
-  assert.equal((await engine.runTurn({ sessionKey: "deny:before", principal: owner, prompt: "Hi" })).runner, "claude-cli");
-  // The reload lands while the primary attempt is in flight: the next submission re-checks the live deny list.
-  deny = () => { deny = undefined; daemon.cfg.permissions.deny = [...daemon.cfg.permissions.deny, "owner"]; };
-  const error = await engine.runTurn({ sessionKey: "deny:during", principal: owner, lane: "user", prompt: "Hi", durableRetry: true })
-    .then(() => undefined, (err: unknown) => err);
-  assert.match(String((error as Error | undefined)?.message), /permissions\.deny/);
-  assert.equal(cli.requests.length, 1, "the backup runner never received the denied turn");
-  const { sessionId } = db.getSessionByKey("deny:during")!;
-  assert.deepEqual(db.listTurnRecoveries({ sessionId }).map(({ state, reason }) => [state, reason]), [["exhausted", "policy_denied"]],
-    "never scheduled for a durable retry");
-});
-
-test("R2 Astra P1 #6: an older attempt's success never clears a failure recorded since its snapshot, nor reports recovery", { timeout: 30_000 }, async (t) => {
-  let sabotage: (() => void) | undefined;
-  const primary = await provider(t, () => { sabotage?.(); return "answer"; });
-  const { engine, db, healthEvents, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const scopeKey = `endpoint:${new URL(primary.baseUrl).host}`;
-  // While this attempt runs, another session records a failure with a clock that is not after our start (same
-  // millisecond, or a skewed peer): the timestamp fence cannot see it, the observed-generation fence does.
-  sabotage = () => {
-    sabotage = undefined;
-    db.recordRouteFailure({ scopeKey, reason: "overload", now: Date.now() - 60_000, baseSec: 0, maxSec: 0 });
-  };
-  await engine.runTurn({ sessionKey: "fence:stale", principal: owner, prompt: "Hi" });
-  assert.equal(db.getRouteHealth(scopeKey)?.failureCount, 1, "the concurrent failure stands");
-  assert.deepEqual(healthEvents.filter(({ scopeKey: key, ok }) => key === scopeKey && ok), [], "a rejected success is not a recovery");
-  // The next attempt observes the current generation (and probes): its success is accepted and reports recovery.
-  await engine.runTurn({ sessionKey: "fence:fresh", principal: owner, prompt: "Hi" });
-  assert.equal(db.getRouteHealth(scopeKey)?.failureCount, 0);
-  assert.deepEqual(healthEvents.filter(({ scopeKey: key, ok }) => key === scopeKey && ok).map(({ recovered }) => recovered), [true]);
-});
-
-test("R2 Fable P1-B: a live foreign probe defers a durable retry by baseDelaySec, and the probe's success wakes it", { timeout: 30_000 }, async (t) => {
-  const primary = await provider(t, () => "answer");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const scopeKey = `endpoint:${new URL(primary.baseUrl).host}`;
-  db.recordRouteFailure({ scopeKey, reason: "pool_unavailable", now: Date.now(), baseSec: 0, maxSec: 0 });
-  const probe = db.tryAcquireRouteProbe(scopeKey, "other-daemon", Date.now());
-  assert.equal(probe.status, "acquired");
-  const before = Date.now();
-  const busy = await engine.runTurn({ sessionKey: "probe:busy", principal: human, lane: "user", prompt: "Hi", durableRetry: true })
-    .then(() => undefined, (err: unknown) => err);
-  const after = Date.now();
-  const recovery = turnRecoveryFromError(busy)!;
-  assert.equal(recovery.state, "pending");
-  assert.ok(recovery.nextAt! >= before + 1000 && recovery.nextAt! <= after + 1000, "one retry step (baseDelaySec = 1), not the 15 min probe TTL");
-  assert.equal(primary.requests.length, 0, "a live probe is never bypassed");
-  // The other session's probe succeeds: the route recovers and the waiting retry is due at once.
-  const recoveredAt = Date.now();
-  const success = db.recordRouteSuccess(scopeKey, recoveredAt, { probeToken: probe.status === "acquired" ? probe.probeToken : null });
-  assert.deepEqual([success.recovered, success.woken], [true, 1]);
-  assert.equal(db.getTurnRecovery(recovery.eventId)?.nextAt, recoveredAt);
-  const outcomes = await engine.processDueTurnRecoveries(recoveredAt);
-  assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
-});
-
-test("R2 Astra P1 #1: a recovered answer committed before a crash is delivered without running inference again", { timeout: 30_000 }, async (t) => {
-  let down = true;
-  const primary = await provider(t, () => down ? poolDown : "recovered answer");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const failed = await engine.runTurn({ sessionKey: "commit:crash", principal: human, lane: "user", prompt: "Status?", durableRetry: true })
-    .then(() => undefined, (err: unknown) => err);
-  const { eventId, sessionId, nextAt } = turnRecoveryFromError(failed)!;
-  down = false;
-  // The replay commits its answer (ingress settled), then the process dies before the delivery plan is enqueued.
-  void engine.processDueTurnRecoveries(nextAt! + 1, () => new Promise<never>(() => {}));
-  while (!db.getCommittedIngressAnswer(eventId)) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.equal(db.getTurnRecovery(eventId)?.state, "running");
-  // Boot: the running row is rescheduled; its ingress is settled and there is no final outbox row.
-  db.recoverActiveTurnAttemptsOnBoot(Date.now());
-  assert.equal(db.getTurnRecovery(eventId)?.state, "pending");
-  assert.equal(db.getPendingDelivery(`turn:${eventId}:final`), null);
-  const inferences = primary.requests.length;
-  const plans: TurnRecoveryDelivery[] = [];
-  const outcomes = await engine.processDueTurnRecoveries(Date.now() + 1, (delivery) => {
-    plans.push(delivery);
-    return { operationId: `turn:${eventId}:final`, sessionId, eventId, medium: "slack", target: { channelId: "D1" },
-      payload: { kind: "turn_final", text: delivery.result.text }, now: Date.now() };
-  });
-  assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
-  assert.equal(primary.requests.length, inferences, "zero additional inference");
-  assert.equal(plans.length, 1);
-  assert.equal(plans[0].result.text, "recovered answer");
-  assert.equal((db.getPendingDelivery(`turn:${eventId}:final`)?.payload as { text?: string } | null)?.text, "recovered answer");
-  assert.equal(db.getTurnRecovery(eventId)?.state, "settled");
-});
-
-test("R2 Astra P1 #2: a drain during turn setup requeues the effect-free turn; its durable row exists before setup", { timeout: 30_000 }, async (t) => {
-  const primary = await provider(t, () => "answer after drain");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  let hang = true;
-  let invoked = false;
-  engine.registerWakeContributor({ id: "slow-setup", deadlineMs: 0, async contribute() {
-    if (!hang) return null;
-    invoked = true;
-    return new Promise<never>(() => {});
-  } });
-  await start();
-  const sessionKey = "setup:drain";
-  const pending = engine.runTurn({ sessionKey, principal: human, lane: "user", prompt: "Hi", durableRetry: true })
-    .then(() => undefined, (err: unknown) => err);
-  while (!invoked) await new Promise((resolve) => setImmediate(resolve));
-  const { sessionId } = db.getSessionByKey(sessionKey)!;
-  // A crash right now would find the turn durably recorded (boot requeues `running` rows), not lost.
-  assert.deepEqual(db.listTurnRecoveries({ sessionId }).map(({ state }) => state), ["running"]);
-  assert.equal(await engine.abortForDrain(sessionId), true);
-  const error = await pending;
-  const [row] = db.listTurnRecoveries({ sessionId });
-  assert.deepEqual([row.state, row.reason], ["pending", "daemon_drain"], "requeued, not interrupted with no recovery row");
-  assert.equal(turnRecoveryFromError(error)?.state, "pending");
-  assert.equal(primary.requests.length, 0);
-  hang = false;
-  const outcomes = await engine.processDueTurnRecoveries(Date.now() + 1);
-  assert.deepEqual(outcomes.map(({ status, result }) => [status, result?.text]), [["settled", "answer after drain"]]);
-});
-
 test("R2 Astra P1 #5: an automatic replay never records human ingress a second time", { timeout: 30_000 }, async (t) => {
   let down = true;
   const primary = await provider(t, () => down ? poolDown : "recovered");
@@ -956,131 +723,4 @@ test("R2 Astra P1 #5: an automatic replay never records human ingress a second t
   const outcomes = await engine.processDueTurnRecoveries(turnRecoveryFromError(failed)!.nextAt! + 1);
   assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
   assert.equal(recorded.mock.callCount(), 1, "the replay does not advance progress or clear a check-in again");
-});
-
-// ---------------------------------------------------------------------------
-// v0.0.22 Round 3 regressions
-// ---------------------------------------------------------------------------
-
-test("R3 Fable P1: waiting behind a live busy probe never burns maxRetries rounds; the retry settles on route recovery", { timeout: 30_000 }, async (t) => {
-  let down = true;
-  const primary = await provider(t, () => down ? poolDown : "answer after probe");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-    cfg.runtime.turnRetry = { enabled: true, baseDelaySec: 1, maxDelaySec: 4, maxRetries: 2, maxAgeSec: 3600 };
-  });
-  await start();
-  const scopeKey = `endpoint:${new URL(primary.baseUrl).host}`;
-  // One real failed attempt: retry round 1 of 2.
-  const failed = await engine.runTurn({ sessionKey: "probe:wait", principal: human, lane: "user", prompt: "Hi", durableRetry: true })
-    .then(() => undefined, (err: unknown) => err);
-  const { eventId } = turnRecoveryFromError(failed)!;
-  assert.equal(db.getTurnRecovery(eventId)?.round, 1);
-  // Another daemon holds a live half-open probe on the only route.
-  const probe = db.tryAcquireRouteProbe(scopeKey, "other-daemon", Date.now());
-  assert.equal(probe.status, "acquired");
-  const sent = primary.requests.length;
-  // Poll the busy probe well past maxRetries: every wait reschedules, none is a retry round, none exhausts.
-  for (let poll = 1; poll <= 5; poll++) {
-    const outcomes = await engine.processDueTurnRecoveries(db.getTurnRecovery(eventId)!.nextAt! + 1);
-    assert.deepEqual(outcomes.map(({ status }) => status), ["rescheduled"], `poll ${poll}`);
-    assert.deepEqual([db.getTurnRecovery(eventId)?.state, db.getTurnRecovery(eventId)?.round], ["pending", 1], `poll ${poll}`);
-  }
-  assert.equal(primary.requests.length, sent, "the live probe was never bypassed");
-  // The probe succeeds: the route recovers, the waiting retry is due at once and settles cleanly.
-  down = false;
-  const recovered = db.recordRouteSuccess(scopeKey, Date.now(), { probeToken: probe.status === "acquired" ? probe.probeToken : null });
-  assert.deepEqual([recovered.recovered, recovered.woken], [true, 1]);
-  const outcomes = await engine.processDueTurnRecoveries(Date.now() + 1);
-  assert.deepEqual(outcomes.map(({ status, result }) => [status, result?.text]), [["settled", "answer after probe"]]);
-  assert.equal(db.getTurnRecovery(eventId)?.round, 1, "settled within the original retry budget");
-});
-
-test("R3 Astra P1 #2: a permissions.deny landing during a resume blocks the missing-native-handle fresh resubmission", { timeout: 30_000 }, async (t) => {
-  const cli = new MockCli();
-  const { daemon, engine, db, start } = await fixture(t, (cfg) => { cfg.runtime.fallbacks = []; });
-  engine.registerRunner(cli);
-  await start();
-  const sessionKey = "resume:deny";
-  const turn = () => engine.runTurn({ sessionKey, principal: owner, prompt: "Hi", runner: "claude-cli", contextStrategy: "append" });
-  // Control: the first turn records a native handle; a stale handle normally falls back to one fresh submission.
-  await turn();
-  cli.script = (req) => {
-    if (!req.nativeHandleId) {
-      return { runId: req.runId, sessionId: req.sessionId, runner: cli.id, model: "cli-default", text: "fresh", nativeHandleId: "cli-thread-2",
-        durationMs: 1 };
-    }
-    throw Object.assign(new Error("native session is gone"), { code: "MISSING_NATIVE_HANDLE" });
-  };
-  assert.equal((await turn()).text, "fresh");
-  assert.deepEqual(cli.requests.slice(1).map(({ nativeHandleId }) => !!nativeHandleId), [true, false]);
-  // Now the deny reload lands while the resume is in flight: the fresh resubmission is never sent.
-  assert.equal(db.getBackendHandle(db.getSessionByKey(sessionKey)!.sessionId, "claude-cli")?.nativeHandleId, "cli-thread-2");
-  cli.script = () => {
-    daemon.cfg.permissions.deny = [...daemon.cfg.permissions.deny, "owner"];
-    throw Object.assign(new Error("native session is gone"), { code: "MISSING_NATIVE_HANDLE" });
-  };
-  const requests = cli.requests.length;
-  const error = await turn().then(() => undefined, (err: unknown) => err);
-  assert.match(String((error as Error | undefined)?.message), /permissions\.deny/);
-  assert.equal(cli.requests.length, requests + 1, "only the in-flight resume ran; the fresh submission was blocked");
-  assert.ok(isOodaRunnerError(error) && error.failure.kind === "policy_denied" && !error.failure.retryable);
-  assert.equal(db.getRouteHealth("runner:claude-cli")?.failureCount ?? 0, 0, "a policy denial is never a route failure");
-});
-
-test("R3 Astra P1 #8: a mutating replay that committed its answer before a crash is delivered from the transcript, not parked", { timeout: 30_000 }, async (t) => {
-  let down = true;
-  const primary = await provider(t, (body) => down ? poolDown
-    : JSON.stringify(body.input).includes("function_call_output") ? "Invoice paid." : { call: { name: "send_email", args: { to: "ap@example.com" } } });
-  const { engine, db, executed, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const failed = await engine.runTurn({ sessionKey: "commit:mutate", principal: human, lane: "user", prompt: "Pay the invoice",
-    durableRetry: true }).then(() => undefined, (err: unknown) => err);
-  const { eventId, sessionId, nextAt } = turnRecoveryFromError(failed)!;
-  down = false;
-  // The replay mutates, commits its answer (ingress settled), and the process dies before the outbox row is enqueued.
-  void engine.processDueTurnRecoveries(nextAt! + 1, () => new Promise<never>(() => {}));
-  while (!db.getCommittedIngressAnswer(eventId)) await new Promise((resolve) => setTimeout(resolve, 5));
-  assert.deepEqual(executed, ["send_email:ap@example.com"]);
-  assert.deepEqual(db.listTurnEffects(eventId).map(({ target, state }) => [target, state]), [["send_email", "confirmed"]]);
-  assert.equal(db.getTurnRecovery(eventId)?.state, "running");
-  // Boot: the saved answer takes precedence over the effect barrier, so it is queued for delivery, not parked.
-  db.sweepInterruptedOnBoot();
-  const boot = db.recoverActiveTurnAttemptsOnBoot(Date.now());
-  assert.deepEqual([boot.needsReview.length, boot.rescheduled.map(({ eventId: id }) => id)], [0, [eventId]]);
-  const inferences = primary.requests.length;
-  const outcomes = await engine.processDueTurnRecoveries(Date.now() + 1, (delivery) => ({
-    operationId: `turn:${eventId}:final`, sessionId, eventId, medium: "slack", target: { channelId: "D1" },
-    payload: { kind: "turn_final", text: delivery.result.text }, now: Date.now(),
-  }));
-  assert.deepEqual(outcomes.map(({ status, result }) => [status, result?.text]), [["settled", "Invoice paid."]]);
-  assert.equal(primary.requests.length, inferences, "zero additional inference");
-  assert.deepEqual(executed, ["send_email:ap@example.com"], "the mutation never repeats");
-  assert.equal((db.getPendingDelivery(`turn:${eventId}:final`)?.payload as { text?: string } | null)?.text, "Invoice paid.");
-  assert.equal(db.getTurnRecovery(eventId)?.state, "settled");
-});
-
-test("R3 Astra P1 #9: a turn whose recovery admission cannot commit never leaves a claimed ingress behind", { timeout: 30_000 }, async (t) => {
-  const primary = await provider(t, () => "answer");
-  const { engine, db, start } = await fixture(t, (cfg) => {
-    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
-  });
-  await start();
-  const raw = new DatabaseSync(db.dbPath);
-  raw.exec("PRAGMA busy_timeout = 2000");
-  t.after(() => raw.close());
-  raw.exec(`CREATE TRIGGER r3_crash_admission BEFORE INSERT ON turn_recovery
-    BEGIN SELECT RAISE(ABORT, 'crash between claim and admission'); END`);
-  await assert.rejects(engine.runTurn({ sessionKey: "atomic:claim", principal: human, lane: "user", prompt: "Hi", durableRetry: true }),
-    /crash between claim and admission/);
-  const { sessionId } = db.getSessionByKey("atomic:claim")!;
-  const rows = raw.prepare("SELECT status, run_id FROM ingress_dispatches WHERE session_id = ?").all(sessionId);
-  assert.deepEqual(rows.map(({ status, run_id: runId }) => [status, runId]), [["queued", null]], "neither the claim nor the admission committed");
-  assert.equal(primary.requests.length, 0);
-  raw.exec("DROP TRIGGER r3_crash_admission");
-  const answered = await engine.runTurn({ sessionKey: "atomic:ok", principal: human, lane: "user", prompt: "Hi", durableRetry: true });
-  assert.equal(answered.text, "answer");
-  assert.deepEqual(db.listTurnRecoveries({ sessionId: answered.sessionId }).map(({ state }) => state), ["settled"]);
 });

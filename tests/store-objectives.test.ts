@@ -17,25 +17,10 @@ import { createObjectivesWakeContributor, OBJECTIVES_WAKE_TOMBSTONE } from "../s
 import type { ToolPolicyResolver } from "../src/tool-policy.ts";
 import type { RunToolGrant } from "../src/tools/registry.ts";
 import { RETRY_LIMIT_BLOCKER } from "../src/store/objectives.ts";
-import { STEWARD_CHECK_WORK } from "../src/store/resilience.ts";
 import { schema } from "../src/store/schema.ts";
 import type { ChildRunRecord, ChildRunTelemetry, ObjectiveOutcomeDeclaration, ObjectiveRecord } from "../src/types.ts";
 
 const MIN = 60_000;
-
-test("a reclaimed ledger delivery token cannot consume the successor's last reminder", t => {
-  const { db, spawn, finish } = fixture(t);
-  const { child } = spawn({});
-  const now = Date.now();
-  finish(child, "interrupted", null, { now });
-  const opts = { now, maxRemindersPerRun: 1, remindCooldownSec: 60, staleRunningSec: 0 };
-  const [old] = db.reserveOrchestratorReminders({ ...opts, daemonId: "old" });
-  db.reclaimStaleRecoveryWork("new");
-  const [fresh] = db.reserveOrchestratorReminders({ ...opts, daemonId: "new" });
-  assert.equal(db.commitOrchestratorReminderDelivered(child.runId, now, 1, old.claimToken).released, false);
-  assert.equal(db.listOrchestratorLedger()[0].remindCount, 0);
-  assert.equal(db.commitOrchestratorReminderDelivered(child.runId, now, 1, fresh.claimToken).released, true);
-});
 
 test("an interrupted objective with no reminder path is due without a payload retry", t => {
   const { db, spawn, finish } = fixture(t);
@@ -45,39 +30,6 @@ test("an interrupted objective with no reminder path is due without a payload re
   const opts = { now, maxItems: 0, minRecheckSec: 60, maxBackoffSec: 0, ledgerEnabled: false };
   assert.deepEqual(db.claimDueObjectives(opts).map(o => o.objectiveId), [objective!.objectiveId]);
   assert.equal(db.getChildRun(child.runId)?.status, "interrupted");
-});
-
-test("crashing after Steward reservation does not spend a check", t => {
-  const { db, origin } = fixture(t);
-  const now = Date.now();
-  db.createObjective({ ...origin, title: "Check", objective: "Check it", now, nextCheckAt: now });
-  const opts = { now, maxItems: 1, minRecheckSec: 900, maxBackoffSec: 0 };
-  const [first] = db.reserveDueObjectives({ ...opts, daemonId: "old" });
-  db.reclaimStaleRecoveryWork("new");
-  const [again] = db.reserveDueObjectives({ ...opts, daemonId: "new" });
-  assert.equal(again?.objective.objectiveId, first.objective.objectiveId);
-  assert.notEqual(again.claimToken, first.claimToken);
-  assert.equal(db.getObjective(first.objective.objectiveId)?.lastCheckedAt, null);
-  assert.ok(db.settleRecoveryWork(STEWARD_CHECK_WORK, first.objective.objectiveId, again.claimToken, now));
-  assert.equal(db.getObjective(first.objective.objectiveId)?.nextCheckAt, now + 900_000);
-});
-
-test("an outage does not age an objective, and the recovery check precedes auto-park", t => {
-  const { db, origin } = fixture(t);
-  const day = 86_400_000, now = Date.now(), recovered = now + 15 * day;
-  const o = db.createObjective({ ...origin, title: "Recover", objective: "Recover", now, nextCheckAt: now });
-  const reserve = (at: number) => db.reserveDueObjectives({ daemonId: "daemon", maxItems: 1,
-    now: at, minRecheckSec: 60, maxBackoffSec: 0 })[0];
-  const park = (at: number) => db.listStaleObjectivesForCheckinOrPark({ now: at, autoParkAfterDays: 2,
-    parkGraceHours: 0, checkinEnabled: false }).park;
-  const first = reserve(now + day);
-  db.refundObjectiveCheck({ objectiveId: o.objectiveId, claimedVersion: first.objective.version,
-    claimToken: first.claimToken, previous: first.previous, now: now + day, notBefore: recovered });
-  assert.deepEqual(park(recovered + day), [], "expired hold still owes a recovery check");
-  const retry = reserve(recovered);
-  assert.ok(db.settleRecoveryWork(STEWARD_CHECK_WORK, o.objectiveId, retry.claimToken, recovered));
-  assert.deepEqual(park(recovered + day - 1), []);
-  assert.deepEqual(park(recovered + day).map(r => r.objectiveId), [o.objectiveId]);
 });
 
 function fixture(t: TestContext) {

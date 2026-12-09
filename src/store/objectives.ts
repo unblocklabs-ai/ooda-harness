@@ -9,9 +9,6 @@ import {
 } from "../types.ts";
 import { LEDGER_SCOPE_SQL } from "./ledger.ts";
 import { sqlLimit, textOrNull, type Row } from "./records.ts";
-import {
-  deferRecoveryWorkOnOutage, LEDGER_REMINDER_WORK, releaseLedgerOwnership, reserveRecoveryWork, settleRecoveryWork, STEWARD_CHECK_WORK,
-} from "./resilience.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
 
 // Every function here assumes the caller already holds a write transaction (StateDb.write).
@@ -113,8 +110,6 @@ export type CronFailureObjectiveInput = Origin & {
   cronRunId: string;
   error: string | null;
   now: number;
-  /** Claim provenance captured when the run's slot was claimed (`cron_runs.claim_context_json`). */
-  claimContext?: unknown;
 };
 
 export type ClaimDueObjectivesOptions = {
@@ -126,12 +121,17 @@ export type ClaimDueObjectivesOptions = {
   backoffFactor?: number;
   maxItems: number; // 0 = unlimited
   activeConversationIds?: readonly string[];
-  /**
-   * Ledger reminder budget (`subagents.ledger.maxRemindersPerRun`). Once a run's reminders are exhausted the
-   * ledger no longer owns its objective. 0/absent = unlimited (the ledger owns it until resolved or released).
-   */
-  maxRemindersPerRun?: number;
+} & LedgerOwnership;
+
+/**
+ * The ledger settings that decide whether it (not the Steward) still owns an orchestrator objective. Absent fields
+ * keep the v0.0.21 rule: the ledger owns every unresolved, undelivered run.
+ */
+export type LedgerOwnership = {
   ledgerEnabled?: boolean;
+  /** `subagents.ledger.maxRemindersPerRun`; 0/absent = unlimited. */
+  maxRemindersPerRun?: number;
+  /** `subagents.ledger.remindCooldownSec`; 0 = one reminder only. */
   remindCooldownSec?: number;
 };
 
@@ -183,22 +183,24 @@ const blockerSet = new Set<string>(objectiveBlockerKinds);
 const runningChild = (alias: string) =>
   `EXISTS (SELECT 1 FROM child_runs c WHERE c.objective_id = ${alias}.objective_id AND c.status = 'running')`;
 /**
- * The ledger owns an objective while its latest run is an unresolved, undelivered orchestrator run whose ownership
- * was not released (Ledger→Steward handoff) and whose reminder budget is not exhausted.
+ * The ledger owns an objective while its latest run is an unresolved, undelivered orchestrator run that it can
+ * still remind about: running, or with the ledger enabled, reminder budget left, a live parent and wakes allowed.
+ * Otherwise the Steward does (the Ledger→Steward handoff). Binds :ledgerEnabled, :budget and :once (see
+ * ledgerParams). A v0.0.22 release row in `recovery_work` is honoured read-only.
  */
-const ledgerOwned = (alias: string) => {
-  return `EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = ${alias}.latest_run_id
+const ledgerOwned = (alias: string) => `EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = ${alias}.latest_run_id
   AND c.wake_delivered = 0 AND c.resolution IS NULL AND ${LEDGER_SCOPE_SQL}
-  AND NOT EXISTS (SELECT 1 FROM recovery_work w WHERE w.kind = '${LEDGER_REMINDER_WORK}' AND w.subject_id = c.run_id
+  AND (c.status = 'running' OR (:ledgerEnabled = 1 AND NOT (:budget > 0 AND c.remind_count >= :budget)
+    AND NOT (:once = 1 AND c.last_reminded_at IS NOT NULL)
+    AND COALESCE(json_extract(c.telemetry_json, '$.suppressOriginWake'), 0) NOT IN (1, 'true')
+    AND EXISTS (SELECT 1 FROM sessions s JOIN conversations p USING (conversation_id)
+      WHERE s.session_id = c.parent_session_id AND s.status <> 'archived' AND (c.medium IS NULL OR c.medium = p.medium))))
+  AND NOT EXISTS (SELECT 1 FROM recovery_work w WHERE w.kind = 'ledger_reminder' AND w.subject_id = c.run_id
     AND w.ownership_state = 'released'))`;
-};
+const ledgerParams = (opts: LedgerOwnership) => ({
+  ledgerEnabled: Number(opts.ledgerEnabled !== false), budget: opts.maxRemindersPerRun ?? 0, once: Number(opts.remindCooldownSec === 0),
+});
 const afterSec = (now: number, sec: number) => now + Math.round(sec * 1000);
-
-// A due check may claim an expired hold. Staleness must wait for the recovery work to actually settle.
-const awaitingRecovery = (alias: string, nowParam?: string) => `EXISTS (SELECT 1 FROM recovery_work w
-  WHERE w.ownership_state = 'owned' AND w.infra_not_before ${nowParam ? "> " + nowParam : "IS NOT NULL"}
-    AND ((w.kind = '${STEWARD_CHECK_WORK}' AND w.subject_id = ${alias}.objective_id)
-      OR (w.kind = '${LEDGER_REMINDER_WORK}' AND w.subject_id = ${alias}.latest_run_id)))`;
 
 function json(value: unknown): string | null {
   return value === undefined || value === null ? null : JSON.stringify(value);
@@ -380,7 +382,6 @@ function blockerPatch(blocker: Blocker | null | undefined, fallbackKind: Objecti
 // --- Creation & attempts ---
 
 export function createObjective(db: DatabaseSync, input: CreateObjectiveInput): ObjectiveRecord {
-  installOutageClock(db);
   const objectiveId = input.objectiveId ?? randomUUID();
   const title = requireText(input.title, "title", objectiveId);
   const objective = requireText(input.objective, "objective", objectiveId);
@@ -666,8 +667,6 @@ const terminalNoteKinds = "('attempt_ended', 'attempt_terminal', 'judge_verdict'
  * by this binary; leave a deliberately unscheduled objective alone.
  */
 export function reconcileObjectivesOnStartup(db: DatabaseSync, now: number, initialCheckDelaySec: number): ObjectiveRecord[] {
-  installOutageClock(db);
-  reconcileSpentCronFailures(db, now);
   const noTerminalNote = `NOT EXISTS (SELECT 1 FROM objective_notes n WHERE n.objective_id = o.objective_id
     AND n.run_id = o.latest_run_id AND n.kind IN ${terminalNoteKinds})`;
   const killed = db.prepare(`UPDATE objectives AS o SET parked_at = ?, next_check_at = NULL, version = version + 1, updated_at = ?
@@ -760,33 +759,10 @@ export function adoptLegacyOrchestrator(
 
 // --- Cron ---
 
-/** Run only the unpaid objective write, never the spent payload. Caller owns the write transaction. */
-export function reconcileSpentCronFailures(db: DatabaseSync, now: number): void {
-  const rows = db.prepare(`SELECT r.id, r.job_id, r.job_instance_id, r.status, r.error, r.claim_context_json,
-      j.enabled, j.objective_mode FROM cron_runs r LEFT JOIN cron_jobs j
-      ON j.id = r.job_id AND j.instance_id = r.job_instance_id
-    WHERE r.status <> 'running' AND json_valid(r.claim_context_json)
-      AND json_type(r.claim_context_json, '$.pendingFailure') = 'object'
-    ORDER BY r.started_at, r.rowid`).all();
-  for (const row of rows) {
-    const { pendingFailure, ...claim }: { pendingFailure: CronFailureObjectiveInput } = JSON.parse(String(row.claim_context_json));
-    if (row.enabled === 1 && row.objective_mode !== "off" && pendingFailure.cronRunId === row.id &&
-      pendingFailure.cronJobId === row.job_id && pendingFailure.cronJobInstanceId === row.job_instance_id &&
-      (row.status === "error" || row.status === "interrupted" || (row.status === "ok" && row.error !== null))) {
-      upsertCronFailureObjective(db, { ...pendingFailure, claimContext: claim, error: textOrNull(row.error), now });
-    } else {
-      db.prepare("UPDATE cron_runs SET claim_context_json = ? WHERE id = ?").run(JSON.stringify(claim), row.id);
-    }
-  }
-}
-
 export function upsertCronFailureObjective(
   db: DatabaseSync, input: CronFailureObjectiveInput,
 ): { objective: ObjectiveRecord; created: boolean } {
   const { now } = input;
-  const claim = db.prepare(`UPDATE cron_runs SET claim_context_json = json_remove(claim_context_json, '$.pendingFailure')
-    WHERE id = ? AND job_instance_id = ? AND json_type(claim_context_json, '$.pendingFailure') IS NOT NULL
-    RETURNING claim_context_json`).get(input.cronRunId, input.cronJobInstanceId);
   const row = db.prepare(`SELECT * FROM objectives WHERE cron_job_id = ? AND cron_job_instance_id = ?
     AND status IN ${objectiveActiveStatusSql}`).get(input.cronJobId, input.cronJobInstanceId);
   let objective: ObjectiveRecord;
@@ -813,18 +789,13 @@ export function upsertCronFailureObjective(
   addObjectiveNote(db, {
     objectiveId: objective.objectiveId, kind: "cron_failure", author: HARNESS_AUTHOR, conversationId: input.originConversationId,
     summary: "Cron job failed",
-    detail: {
-      cronJobId: input.cronJobId, cronJobInstanceId: input.cronJobInstanceId, cronRunId: input.cronRunId, error: input.error,
-      ...(claim ? { claim: JSON.parse(String(claim.claim_context_json)) } : input.claimContext !== undefined && { claim: input.claimContext }),
-    }, now,
+    detail: { cronJobId: input.cronJobId, cronJobInstanceId: input.cronJobInstanceId, cronRunId: input.cronRunId, error: input.error }, now,
   });
   return { objective, created };
 }
 
 /** Cancel active objectives for a cron job that was deleted, disabled, or opted out of objective tracking. */
 export function closeCronObjectivesForJob(db: DatabaseSync, cronJobId: string, reason: string, now: number): ObjectiveRecord[] {
-  db.prepare(`UPDATE cron_runs SET claim_context_json = json_remove(claim_context_json, '$.pendingFailure')
-    WHERE job_id = ? AND json_type(claim_context_json, '$.pendingFailure') IS NOT NULL`).run(cronJobId);
   const rows = db.prepare(`UPDATE objectives SET status = 'cancelled', closed_at = :now, next_check_at = NULL,
       blocker_kind = NULL, blocker_summary = NULL, unblock_hint = NULL, waiting_on = NULL,
       version = version + 1, updated_at = :now
@@ -842,10 +813,6 @@ export function closeCronObjectivesForJob(db: DatabaseSync, cronJobId: string, r
 export function resolveCronObjectiveOnSuccess(
   db: DatabaseSync, cronJobId: string, cronJobInstanceId: string, runId: string, now: number,
 ): ObjectiveRecord | null {
-  // A later green run also discharges an earlier unpaid failure of this incarnation.
-  db.prepare(`UPDATE cron_runs SET claim_context_json = json_remove(claim_context_json, '$.pendingFailure')
-    WHERE job_id = ? AND job_instance_id = ? AND json_type(claim_context_json, '$.pendingFailure') IS NOT NULL
-      AND rowid <= (SELECT rowid FROM cron_runs WHERE id = ?)`).run(cronJobId, cronJobInstanceId, runId);
   const row = db.prepare(`SELECT * FROM objectives WHERE cron_job_id = ? AND cron_job_instance_id = ?
     AND status IN ${objectiveActiveStatusSql}`).get(cronJobId, cronJobInstanceId);
   if (!row) return null;
@@ -861,151 +828,62 @@ export function resolveCronObjectiveOnSuccess(
 
 // --- Steward ---
 
-type LedgerReconciliation = Pick<ClaimDueObjectivesOptions, "now" | "ledgerEnabled" | "maxRemindersPerRun" | "remindCooldownSec">;
+/**
+ * Selects due objectives and commits the claim (last_checked_at + backed-off next_check_at) before any model
+ * call, so a crashed or forgetful Steward cannot spin on the same row. Objectives the ledger just stopped owning
+ * (see ledgerOwned) with no schedule become due first.
+ */
+export type ClaimedObjective = ObjectiveRecord & {
+  /** The schedule before this claim, so a proven-clean outage can refund it (refundObjectiveCheck). */
+  previousCheck: Pick<ObjectiveRecord, "lastCheckedAt" | "nextCheckAt">;
+};
 
-export function reconcileUnremindableLedgerObjectives(db: DatabaseSync, opts: LedgerReconciliation): number {
-  const rows = db.prepare(`SELECT c.run_id FROM objectives o JOIN child_runs c ON c.run_id = o.latest_run_id
-    WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND c.objective_id = o.objective_id
-      AND c.status <> 'running' AND ${ledgerOwned("o")}
-      AND (:disabled OR (:budget > 0 AND c.remind_count >= :budget) OR (:once AND c.last_reminded_at IS NOT NULL)
-        OR COALESCE(json_extract(c.telemetry_json, '$.suppressOriginWake'), 0) IN (1, 'true')
-        OR NOT EXISTS (SELECT 1 FROM sessions s JOIN conversations p USING (conversation_id)
-          WHERE s.session_id = c.parent_session_id AND s.status <> 'archived' AND (c.medium IS NULL OR c.medium = p.medium)))`)
-    .all({ disabled: Number(opts.ledgerEnabled === false), budget: opts.maxRemindersPerRun ?? 0, once: Number(opts.remindCooldownSec === 0) });
-  for (const { run_id } of rows) {
-    releaseLedgerOwnership(db, String(run_id), opts.now);
-    db.prepare("UPDATE recovery_work SET infra_not_before = NULL WHERE kind = ? AND subject_id = ?").run(LEDGER_REMINDER_WORK, run_id);
-  }
-  return rows.length;
-}
-
-/** Due, unparked, unowned objectives that are not held by an infra outage. */
-function selectDueObjectives(db: DatabaseSync, opts: ClaimDueObjectivesOptions): ObjectiveRecord[] {
-  const { now, maxItems, activeConversationIds = [] } = opts;
-  reconcileUnremindableLedgerObjectives(db, opts);
-  // Outage-held objectives wait for infra_not_before instead of advancing the Steward's backoff.
-  return db.prepare(`SELECT o.* FROM objectives o
+export function claimDueObjectives(db: DatabaseSync, opts: ClaimDueObjectivesOptions): ClaimedObjective[] {
+  const { now, minRecheckSec, maxBackoffSec, maxItems, activeConversationIds = [], backoffFactor = 4 } = opts;
+  const ledger = ledgerParams(opts);
+  db.prepare(`UPDATE objectives AS o SET next_check_at = :now, version = version + 1, updated_at = :now
+    WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.next_check_at IS NULL
+      AND EXISTS (SELECT 1 FROM child_runs c WHERE c.run_id = o.latest_run_id AND c.objective_id = o.objective_id
+        AND c.status <> 'running' AND c.wake_delivered = 0 AND c.resolution IS NULL AND ${LEDGER_SCOPE_SQL})
+      AND NOT ${runningChild("o")} AND NOT ${ledgerOwned("o")}`).run({ now, ...ledger });
+  const due = db.prepare(`SELECT o.* FROM objectives o
     WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL
       AND o.next_check_at IS NOT NULL AND o.next_check_at <= :now
       AND NOT ${runningChild("o")} AND NOT ${ledgerOwned("o")}
-      AND NOT EXISTS (SELECT 1 FROM recovery_work w WHERE w.kind = '${STEWARD_CHECK_WORK}'
-        AND w.subject_id = o.objective_id AND w.claim_token IS NOT NULL)
-      AND NOT ${awaitingRecovery("o", ":now")}
       AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(:active))
     ORDER BY o.next_check_at, o.objective_id LIMIT :limit`)
-    .all({ now, active: JSON.stringify(activeConversationIds), limit: sqlLimit(maxItems) }).map(mapObjective);
-}
-
-/** The next Steward check delay: grows geometrically across consecutive claims with no intervening progress. */
-function nextCheckDelayMs(objective: ObjectiveRecord, opts: ClaimDueObjectivesOptions): number {
-  const { now, minRecheckSec, maxBackoffSec, backoffFactor = 4 } = opts;
+    .all({ now, active: JSON.stringify(activeConversationIds), limit: sqlLimit(maxItems), ...ledger }).map(mapObjective);
   const initialMs = Math.max(0, (opts.initialBackoffSec ?? minRecheckSec) * 1000);
-  const previous = objective.lastCheckedAt !== null && objective.lastCheckedAt >= objective.lastProgressAt
-    ? (objective.nextCheckAt ?? now) - objective.lastCheckedAt : 0;
-  let delayMs = previous > 0 ? Math.max(previous * backoffFactor, initialMs) : initialMs;
-  delayMs = Math.max(delayMs, minRecheckSec * 1000);
-  if (maxBackoffSec > 0) delayMs = Math.min(delayMs, maxBackoffSec * 1000);
-  return Math.max(1, Math.round(delayMs));
-}
-
-/**
- * Synchronous legacy acknowledgement. Model-backed checks use reserveDueObjectives and settle separately.
- */
-export function claimDueObjectives(db: DatabaseSync, opts: ClaimDueObjectivesOptions): ObjectiveRecord[] {
-  return reserveDueObjectives(db, { ...opts, daemonId: "synchronous" }).map(({ objective, claimToken }) => {
-    settleRecoveryWork(db, STEWARD_CHECK_WORK, objective.objectiveId, claimToken, opts.now);
-    return requireObjective(db, objective.objectiveId);
-  });
-}
-
-export type ReservedObjectiveCheck = {
-  objective: ObjectiveRecord;
-  claimToken: string;
-  /** Kept for existing callers; reservation leaves these timestamps untouched. */
-  previous: { lastCheckedAt: number | null; nextCheckAt: number | null };
-};
-
-/**
- * Reserve-then-settle Steward claim (v0.0.22): each due objective gets a `recovery_work` claim before its
- * backoff advances. Objectives whose work is already claimed (another sweep or daemon) are skipped.
- * Settle with settleRecoveryWork once the check ran, or refundObjectiveCheckOnOutage on a retryable outage.
- */
-export function reserveDueObjectives(db: DatabaseSync, opts: ClaimDueObjectivesOptions & { daemonId: string }): ReservedObjectiveCheck[] {
-  const { now } = opts;
-  const reserved: ReservedObjectiveCheck[] = [];
-  // Only a successful token settlement charges a check. Proposals can disappear with this connection:
-  // the durable due time is unchanged and another daemon can reclaim the reservation.
-  // The backoff applies whenever the check's *schedule* is untouched (next_check_at still the claimed value), not
-  // only when nothing changed: a check that edits blockerSummary or status bumps the version (a blocked transition
-  // also the episode) but must still back off. A close, park, unpark, reopen, or explicit re-schedule rewrites
-  // next_check_at and wins.
-  db.exec(`CREATE TEMP TABLE IF NOT EXISTS steward_check_proposals_v2(token TEXT PRIMARY KEY, delay_ms INTEGER NOT NULL,
-      claimed_next_check_at INTEGER);
-    CREATE TEMP TRIGGER IF NOT EXISTS settle_steward_check_v2 AFTER UPDATE OF settled_at ON main.recovery_work
-    WHEN NEW.kind = '${STEWARD_CHECK_WORK}' AND OLD.claim_token IS NOT NULL AND NEW.claim_token IS NULL
-    BEGIN
-      UPDATE objectives SET last_checked_at = NEW.settled_at,
-        next_check_at = NEW.settled_at + (SELECT delay_ms FROM steward_check_proposals_v2 WHERE token = OLD.claim_token),
-        updated_at = NEW.settled_at
-      WHERE objective_id = NEW.subject_id AND status IN ${objectiveActiveStatusSql}
-        AND EXISTS (SELECT 1 FROM steward_check_proposals_v2 p WHERE p.token = OLD.claim_token
-          AND objectives.next_check_at IS p.claimed_next_check_at);
-    END;`);
-  db.prepare(`DELETE FROM steward_check_proposals_v2 WHERE NOT EXISTS
-    (SELECT 1 FROM recovery_work WHERE kind = ? AND claim_token = token)`).run(STEWARD_CHECK_WORK);
-  for (const objective of selectDueObjectives(db, opts)) {
-    const claimToken = reserveRecoveryWork(db, {
-      kind: STEWARD_CHECK_WORK, subjectId: objective.objectiveId, daemonId: opts.daemonId,
-      version: objective.version + 1, episode: objective.episode, now,
-    });
-    if (!claimToken) continue;
-    // Fence older actors now; completing this same check must not invalidate its own outreach CAS.
-    const claimed = mustPatch(db, objective, {}, now);
-    db.prepare("INSERT INTO steward_check_proposals_v2 VALUES (?, ?, ?)").run(claimToken, nextCheckDelayMs(objective, opts), claimed.nextCheckAt);
-    reserved.push({ objective: claimed, claimToken, previous: { lastCheckedAt: objective.lastCheckedAt, nextCheckAt: objective.nextCheckAt } });
+  const claimed: ClaimedObjective[] = [];
+  for (const objective of due) {
+    // Grow geometrically across consecutive claims with no intervening progress.
+    const previous = objective.lastCheckedAt !== null && objective.lastCheckedAt >= objective.lastProgressAt
+      ? (objective.nextCheckAt ?? now) - objective.lastCheckedAt : 0;
+    let delayMs = previous > 0 ? Math.max(previous * backoffFactor, initialMs) : initialMs;
+    delayMs = Math.max(delayMs, minRecheckSec * 1000);
+    if (maxBackoffSec > 0) delayMs = Math.min(delayMs, maxBackoffSec * 1000);
+    const next = patchObjective(db, objective, { last_checked_at: now, next_check_at: now + Math.max(1, Math.round(delayMs)) }, now);
+    if (next) claimed.push({ ...next, previousCheck: { lastCheckedAt: objective.lastCheckedAt, nextCheckAt: objective.nextCheckAt } });
   }
-  return reserved;
+  return claimed;
 }
 
 /**
- * A Steward check hit a retryable infra outage (or was aborted before it could act): release the claim without
- * advancing anything. With `notBefore` the objective is held until then; no timestamp rollback is necessary.
+ * A claimed Steward check hit a proven-clean model outage: refund it. One version-guarded UPDATE restores the
+ * pre-claim backoff interval, shifted so the next check is no earlier than `holdUntil`. Returns false when the
+ * objective changed since the claim (the claim then stays spent, the safe default).
  */
 export function refundObjectiveCheck(db: DatabaseSync, input: {
-  objectiveId: string; claimToken: string; claimedVersion: number;
-  previous: ReservedObjectiveCheck["previous"]; notBefore: number | null; now: number;
-}): { refunded: boolean; restored: boolean } {
-  const { objectiveId, claimToken, now } = input;
-  const refunded = input.notBefore === null
-    // Aborting the recovery check is not evidence of recovery. Preserve any previous outage hold.
-    ? db.prepare("UPDATE recovery_work SET claim_token = NULL, updated_at = ? WHERE kind = ? AND subject_id = ? AND claim_token = ?")
-      .run(now, STEWARD_CHECK_WORK, objectiveId, claimToken).changes > 0
-    : deferRecoveryWorkOnOutage(db, STEWARD_CHECK_WORK, objectiveId, claimToken, input.notBefore, now);
-  if (!refunded) return { refunded: false, restored: false };
-  const restored = !!db.prepare("SELECT 1 FROM objectives WHERE objective_id = ? AND version = ?").get(objectiveId, input.claimedVersion);
-  return { refunded, restored };
-}
-
-// Preserve the intervals themselves: progress or a final check-in may land partway through a hold.
-// Recording at the shared SQLite transition covers both Ledger and Steward, including restart.
-function installOutageClock(db: DatabaseSync): void {
-  if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'record_objective_outage'").get()) return;
-  db.exec(`CREATE TABLE IF NOT EXISTS objective_outage_intervals (
-      objective_id TEXT NOT NULL REFERENCES objectives(objective_id) ON DELETE CASCADE, started_at INTEGER NOT NULL, until_at INTEGER NOT NULL,
-      PRIMARY KEY(objective_id, started_at));
-    CREATE TRIGGER IF NOT EXISTS record_objective_outage AFTER UPDATE OF infra_not_before ON recovery_work
-    WHEN NEW.infra_not_before > NEW.updated_at AND NEW.kind IN ('${STEWARD_CHECK_WORK}', '${LEDGER_REMINDER_WORK}')
-    BEGIN
-      INSERT INTO objective_outage_intervals SELECT objective_id, NEW.updated_at, NEW.infra_not_before FROM objectives
-        WHERE (NEW.kind = '${STEWARD_CHECK_WORK}' AND objective_id = NEW.subject_id)
-           OR (NEW.kind = '${LEDGER_REMINDER_WORK}' AND latest_run_id = NEW.subject_id)
-        ON CONFLICT(objective_id, started_at) DO UPDATE SET until_at = MAX(until_at, excluded.until_at);
-    END;
-    INSERT OR IGNORE INTO objective_outage_intervals
-      SELECT o.objective_id, w.updated_at, w.infra_not_before FROM recovery_work w JOIN objectives o
-        ON (w.kind = '${STEWARD_CHECK_WORK}' AND w.subject_id = o.objective_id)
-        OR (w.kind = '${LEDGER_REMINDER_WORK}' AND w.subject_id = o.latest_run_id)
-      WHERE w.infra_not_before > w.updated_at;`);
+  objectiveId: string; claimedVersion: number; previous: ClaimedObjective["previousCheck"];
+  holdUntil: number; now: number;
+}): boolean {
+  const { previous, now } = input;
+  const nextCheckAt = Math.max(input.holdUntil, previous.nextCheckAt ?? input.holdUntil);
+  const lastCheckedAt = previous.lastCheckedAt === null ? null
+    : previous.lastCheckedAt + (nextCheckAt - (previous.nextCheckAt ?? nextCheckAt));
+  return db.prepare(`UPDATE objectives SET last_checked_at = ?, next_check_at = ?, version = version + 1, updated_at = ?
+    WHERE objective_id = ? AND version = ? AND status IN ${objectiveActiveStatusSql}`)
+    .run(lastCheckedAt, nextCheckAt, now, input.objectiveId, input.claimedVersion).changes > 0;
 }
 
 export function listStaleObjectivesForCheckinOrPark(
@@ -1013,33 +891,16 @@ export function listStaleObjectivesForCheckinOrPark(
 ): { checkin: ObjectiveRecord[]; park: ObjectiveRecord[] } {
   const { now, autoParkAfterDays, parkGraceHours, activeConversationIds = [], checkinEnabled = true } = opts;
   if (!(autoParkAfterDays > 0)) return { checkin: [], park: [] };
-  // An infra outage is not a lack of progress: held objectives never age toward check-in or auto-park.
   const rows = db.prepare(`SELECT o.* FROM objectives o
-    WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.last_progress_at <= :cutoff
-      AND NOT ${runningChild("o")} AND NOT ${awaitingRecovery("o")}
-      AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(:active))
+    WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.last_progress_at <= ?
+      AND NOT ${runningChild("o")} AND o.origin_conversation_id NOT IN (SELECT value FROM json_each(?))
     ORDER BY o.last_progress_at, o.objective_id`)
-    .all({ cutoff: now - Math.round(autoParkAfterDays * 86_400_000), active: JSON.stringify(activeConversationIds) })
-    .map(mapObjective);
+    .all(now - Math.round(autoParkAfterDays * 86_400_000), JSON.stringify(activeConversationIds)).map(mapObjective);
   const checkin: ObjectiveRecord[] = [];
   const park: ObjectiveRecord[] = [];
-  const intervals = rows.length && db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'objective_outage_intervals'").get()
-    ? db.prepare(`SELECT started_at, until_at FROM objective_outage_intervals
-        WHERE objective_id = ? AND until_at > ? AND started_at < ? ORDER BY started_at`) : undefined;
   for (const objective of rows) {
-    const holds = intervals?.all(objective.objectiveId, objective.lastProgressAt, now) ?? [];
-    const elapsed = (since: number) => {
-      let cursor = since, held = 0;
-      for (const row of holds) {
-        const end = Math.min(now, Number(row.until_at));
-        held += Math.max(0, end - Math.max(cursor, Number(row.started_at)));
-        cursor = Math.max(cursor, end);
-      }
-      return now - since - held;
-    };
-    if (elapsed(objective.lastProgressAt) < autoParkAfterDays * 86_400_000) continue;
     if (objective.finalCheckinSentAt === null) (checkinEnabled ? checkin : park).push(objective);
-    else if (graceElapsed(objective, now, parkGraceHours) && elapsed(objective.finalCheckinSentAt) >= parkGraceHours * 3_600_000) park.push(objective);
+    else if (graceElapsed(objective, now, parkGraceHours)) park.push(objective);
   }
   return { checkin, park };
 }
@@ -1106,7 +967,6 @@ export function autoParkObjectiveCas(db: DatabaseSync, input: {
   if (!current || current.parkedAt !== null || (current.status !== "open" && current.status !== "blocked")
     || (input.expectedVersion !== undefined && current.version !== input.expectedVersion)
     || (requireCheckin && !graceElapsed(current, now, input.parkGraceHours))
-    || db.prepare(`SELECT 1 FROM objectives o WHERE o.objective_id = ? AND ${awaitingRecovery("o")}`).get(current.objectiveId)
     || hasRunningAttempt(db, current.objectiveId)) return null;
   const next = patchObjective(db, current, { parked_at: now, next_check_at: null }, now);
   if (next) {
