@@ -1,5 +1,5 @@
 import type { Principal, TurnLane } from "@unblocklabs/ooda-sdk";
-import { stateDbPath } from "../../config.ts";
+import { directToolNames, stateDbPath } from "../../config.ts";
 import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, readCronJobs } from "../../cron/read.ts";
 import { principalFromHandle } from "../../identities.ts";
@@ -59,7 +59,7 @@ export async function tools(args: string[], { configPath, json }: CommandContext
   const effective = profileName && profileName !== "orchestrator" ? resolver.resolveProfile(profileName, grant) : grant;
   const mode = profile?.codemode?.mode ?? config.runtime.codemode.mode;
   const runner = cron?.runner ?? profile?.runner ?? (profileName ? config.subagents.defaultBackend : undefined) ?? config.runtime.backend;
-  const direct = new Set(profileDirectTools(profile, (tool) => effective.allowed.has(tool)) ?? config.runtime.codemode.directTools);
+  const direct = new Set(profileDirectTools(profile, (tool) => effective.allowed.has(tool)) ?? directToolNames(config.runtime.codemode));
   if (profileName && config.subagents.enabled && effective.allowed.has("subagents")) direct.add("subagents");
   if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycleTools) direct.add(name);
   const rows = catalog.tools.toSorted((a, b) => a.name.localeCompare(b.name)).map(({ name: tool, pluginId, mcpServer }) => {

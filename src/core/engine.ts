@@ -669,7 +669,8 @@ export class OodaEngine {
         if (!orchestratorLifecycleTools.has(name)) return true;
         if (!cfg.subagents.enabled) return false;
         if (lane === "subagent") return name !== orchestratorTools.resolve && !!input.allowedToolNames?.includes(name);
-        if (name === orchestratorTools.spawn && principal.medium === "cli") return completionSink;
+        // CLI turns act directly (sessions_spawn/subagents stay) unless Mouth → Orchestrator is opted into.
+        if (name === orchestratorTools.spawn && principal.medium === "cli") return completionSink && cfg.subagents.cliOrchestration === true;
         return true;
       };
       const explicitlyAllowed = input.allowedToolNames?.includes("*") ? undefined : input.allowedToolNames;

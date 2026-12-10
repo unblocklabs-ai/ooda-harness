@@ -24,7 +24,7 @@
       "maxResultChars": 0,
       "spillRetentionSec": 86400,
       "models": false,
-      "directTools": ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"]
+      "directTools": ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"]
     }
   },
   "prompt": {
@@ -36,6 +36,7 @@
   "update": { "healthTimeoutSec": 90, "keepReleases": 3 },
   "cron": { "commandMaxOutputChars": 0 },
   "subagents": {
+    "cliOrchestration": false,
     "historyDefaultLimit": 50,
     "maxDepth": 2,
     "defaultWaitCheckInSec": 120,

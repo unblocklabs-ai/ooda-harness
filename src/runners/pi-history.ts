@@ -3,7 +3,7 @@ import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import type { CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
-import { defaultCodemodeMaxResultChars } from "../config.ts";
+import { defaultCodemodeMaxResultChars, directToolNames } from "../config.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { startTimer } from "../core/timer.ts";
 import { omitImageBlocks, type CanonicalEventInput } from "../store/db.ts";
@@ -244,8 +244,10 @@ export function codemodeExtension(
   source?: (name: string) => string | undefined,
   /** Images returned by tools called inside the script, keyed by the outer codemode call ID. */
   nestedImages?: (toolCallId: string) => readonly ImageContent[] | undefined,
+  /** Host tool-result transforms for the outer codemode call, applied before output compaction. */
+  transformResult?: <T>(toolCallId: string, code: string, output: AgentToolResult<T>) => Promise<AgentToolResult<T>>,
 ): ExtensionFactory {
-  const directTools = new Set(config.directTools);
+  const directTools = new Set(directToolNames(config));
   const load = createCodemodeExtension({
     mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
   });
@@ -325,7 +327,8 @@ export function codemodeExtension(
             const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
             const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
               directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
-            return await compactCodemodeOutput(withSyntaxErrorHint(output, script, shift, fileTools ?? []),
+            const hinted = withSyntaxErrorHint(output, script, shift, fileTools ?? []);
+            return await compactCodemodeOutput(transformResult ? await transformResult(id, code, hinted) : hinted,
               config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();

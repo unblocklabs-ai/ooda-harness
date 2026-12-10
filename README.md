@@ -92,6 +92,8 @@ that database before starting `0.0.3` and migrating it.
   Override with `OODA_CODEMODE_MODE`, `OODA_CODEMODE_INLINE_BUDGET`, `OODA_CODEMODE_MAX_WORKERS`,
   `OODA_CODEMODE_MAX_OUTPUT_TOKENS`, `OODA_CODEMODE_MODELS`, and `OODA_CODEMODE_DIRECT_TOOLS`.
   `OODA_CODEMODE_DIRECT_TOOLS` accepts comma-separated tool names or an empty value to clear the list.
+  `runtime.codemode.extraDirectTools` (or `OODA_CODEMODE_EXTRA_DIRECT_TOOLS`) adds node-specific direct
+  tools without replacing the defaults.
   Zero means unlimited for the inline and output budgets; zero runtime workers uses Pi's default.
   `runtime.codemode.maxResultChars` defaults to `0` (disabled — Pi's `maxOutputTokens` remains the
   output bound). Set a positive integer (or `OODA_CODEMODE_MAX_RESULT_CHARS`) to compact script text
@@ -103,6 +105,8 @@ that database before starting `0.0.3` and migrating it.
   When subagents are enabled, orchestrator tools are always direct, even in codemode-only mode.
   Use `spawn_orchestrator` for background user work. It forks the current Pi conversation by default;
   pass `focus` to narrow the handoff or `fork: false` with an objective for a fresh session.
+  CLI turns skip that hop and work directly (with `sessions_spawn`/`subagents`) unless
+  `subagents.cliOrchestration` is `true`.
 - `prompt.style` replaces the built-in reply style; `""` turns it off.
   `OODA_PROMPT_STYLE`, even when empty, overrides the file.
   `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off.

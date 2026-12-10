@@ -624,9 +624,12 @@ test("denied ingress cannot write into an existing shared session before dispatc
   assert.deepEqual(events?.map(({ payload }) => payload.text), ["A permitted message", "The next permitted message"]);
 });
 
-test("standalone ask stays alive through its child completion reply", { timeout: 12_000 }, async (t) => {
-  const { configPath } = await fixture(t);
+test("standalone ask answers inline by default and, with cliOrchestration, stays alive through its child completion reply", { timeout: 12_000 }, async (t) => {
+  const { cfg, configPath } = await fixture(t);
   const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
+  assert.equal((await exec(process.execPath, input)).stdout, "Verified the receipt inline.\n");
+  cfg.subagents.cliOrchestration = true;
+  await writeFile(configPath, JSON.stringify(cfg));
   const { stdout, stderr } = await exec(process.execPath, input);
   assert.equal(stdout, "Checking.\nVerified the receipt.\n");
   const timings = stderr.split("\n").filter((line) => line.startsWith('{"kind":"wake_contributor"')).map((line) => JSON.parse(line));
@@ -662,7 +665,8 @@ test("daemon-connected chat returns the inline answer without a completion sink"
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
   for (const name of ["OODA_CODEMODE_MODE", "OODA_CODEMODE_INLINE_BUDGET", "OODA_CODEMODE_MAX_WORKERS",
     "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS", "OODA_CODEMODE_MAX_RESULT_CHARS", "OODA_MAX_RETAINED_IMAGES",
-    "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "OODA_CODEMODE_SPILL_RETENTION_SEC", "PI_CODEMODE_MAX_WORKERS"]) {
+    "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "OODA_CODEMODE_SPILL_RETENTION_SEC", "PI_CODEMODE_MAX_WORKERS",
+    "OODA_CODEMODE_EXTRA_DIRECT_TOOLS"]) {
     const saved = process.env[name];
     t.after(() => { if (saved === undefined) delete process.env[name]; else process.env[name] = saved; });
     delete process.env[name];
@@ -671,7 +675,7 @@ test("codemode config merges partial JSON and environment overrides without drop
   t.after(() => rm(root, { recursive: true, force: true }));
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
-  const directTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"];
+  const directTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"];
   assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
     defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 0, spillRetentionSec: 86_400, models: false, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
@@ -692,6 +696,8 @@ test("codemode config merges partial JSON and environment overrides without drop
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 0);
   process.env.PI_CODEMODE_MAX_WORKERS = "0";
   assert.equal(read().maxWorkers, 0);
+  process.env.OODA_CODEMODE_EXTRA_DIRECT_TOOLS = "macos_desktop, macos_exec";
+  assert.deepEqual([read().directTools, read().extraDirectTools], [directTools, ["macos_desktop", "macos_exec"]]);
   process.env.OODA_CODEMODE_MODELS = "maybe";
   assert.throws(read, /Invalid ooda config section: runtime/);
 });

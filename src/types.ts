@@ -16,6 +16,8 @@ export interface CodemodeConfig {
   maxTimeoutMs?: number; // 0 = unlimited
   models: boolean;
   directTools?: string[];
+  /** Added to `directTools` (never replaces it), e.g. node-specific tools. */
+  extraDirectTools?: string[];
 }
 
 export interface ToolWhispererConfig {
@@ -372,6 +374,8 @@ export interface SubagentsConfig {
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited
   wakePrompt?: string;
+  /** CLI main turns may delegate via spawn_orchestrator (Mouth → Orchestrator). Default false: act directly. */
+  cliOrchestration?: boolean;
   ledger: {
     enabled: boolean;
     sweepIntervalSec: number; // 0 = no periodic timer

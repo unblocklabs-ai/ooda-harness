@@ -122,7 +122,7 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
     (cfg) => {
       Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", directTools: ["read_file"], extraDirectTools: ["cron"] };
       cfg.runtime.toolWhisperer = { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 40 };
       cfg.toolPolicies = {
         scoped: { allow: ["read_file", "process", "cron", "automations", "stripe_invoices", "slack_search"] },
@@ -158,8 +158,9 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
 
   assert.equal(seenInputs.length, 1);
   const candidateNames = seenInputs[0]!.candidates.map((c) => c.name).sort();
-  assert.deepEqual(candidateNames, ["cron", "slack_search", "stripe_invoices"]);
+  assert.deepEqual(candidateNames, ["slack_search", "stripe_invoices"]);
   assert.ok(!candidateNames.includes("read_file"), "directTools excluded");
+  assert.ok(!candidateNames.includes("cron"), "extraDirectTools excluded");
   assert.ok(!candidateNames.includes("process"), "pinned codemode tools excluded");
   assert.ok(!candidateNames.includes("automations"), "deferred cron alias excluded");
   assert.ok(!candidateNames.includes("admin_nuke"), "unauthorized tool excluded");
@@ -170,7 +171,7 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
 
   assert.equal(wireRequests.length, 1);
   const wire = wireRequests[0]!;
-  assert.deepEqual((wire.tools ?? []).map((tool) => tool.name).sort(), ["codemode", "read_file"]);
+  assert.deepEqual((wire.tools ?? []).map((tool) => tool.name).sort(), ["codemode", "cron", "read_file"], "extraDirectTools add to directTools");
   assert.ok(!(wire.instructions ?? "").includes("<relevant_tools>"), "static system prompt prefix stays untouched");
 
   const inputTexts = wireTexts(wire);

@@ -9,7 +9,7 @@ import type { KnownProvider } from "@earendil-works/pi-ai";
 import type { TurnLane } from "@unblocklabs/ooda-sdk";
 import {
   cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
-  type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
+  type CodemodeConfig, type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
 } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
 import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
@@ -26,9 +26,12 @@ export function literals<const T extends readonly string[]>(values: T, options?:
   return Type.Union(values.map((value) => Type.Literal(value)), options) as never;
 }
 
-const codemodeDirectTools = ["sessions_spawn", "subagents", "report_progress", "read_file", "write_file", "edit_file", "skills_read"] as const;
+const codemodeDirectTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 0;
+/** Effective direct tools: `extraDirectTools` adds to `directTools`, never replaces it. */
+export const directToolNames = ({ directTools, extraDirectTools }: Partial<CodemodeConfig>): string[] =>
+  [...directTools ?? [], ...extraDirectTools ?? []];
 
 export function expandHome(input: string): string {
   if (!input) return input;
@@ -217,6 +220,7 @@ export function defaultConfig(): OodaConfig {
       statusPreviewChars: 400,
       labelMaxWords: 8,
       labelMaxChars: 60,
+      cliOrchestration: false,
       ledger: { enabled: true, sweepIntervalSec: 3600, staleRunningSec: 1800, remindCooldownSec: 3600, maxRemindersPerRun: 3 },
       profiles: {},
     },
@@ -395,7 +399,7 @@ const codemodeSchema = Type.Object({
   inlineBudget: nonnegativeInt, maxWorkers: nonnegativeInt, maxOutputTokens: nonnegativeInt,
   defaultTimeoutMs: Type.Optional(nonnegativeInt), maxTimeoutMs: Type.Optional(nonnegativeInt),
   maxResultChars: Type.Optional(nonnegativeInt),
-  models: Type.Boolean(), directTools: Type.Optional(strings),
+  models: Type.Boolean(), directTools: Type.Optional(strings), extraDirectTools: Type.Optional(strings),
 }, { additionalProperties: false });
 /** Pi requires provider + model; CLI runners forbid provider and may pin a model. */
 const fallbackTargetSchema = Type.Union([
@@ -532,6 +536,7 @@ const reloadableSchemas = {
     defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt,
     listLimit: Type.Optional(nonnegativeInt), statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
+    cliOrchestration: Type.Optional(Type.Boolean()),
     ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
       remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
     profiles: Type.Record(nonempty, subagentProfileSchema) }),
@@ -659,6 +664,7 @@ function applyEnv(config: OodaConfig): void {
         defaultTimeoutMs: numberEnv(env.OODA_CODEMODE_DEFAULT_TIMEOUT_MS),
         maxTimeoutMs: numberEnv(env.OODA_CODEMODE_MAX_TIMEOUT_MS),
         directTools: toolListEnv(env.OODA_CODEMODE_DIRECT_TOOLS),
+        extraDirectTools: toolListEnv(env.OODA_CODEMODE_EXTRA_DIRECT_TOOLS),
         models: boolEnv(env.OODA_CODEMODE_MODELS),
       },
     },

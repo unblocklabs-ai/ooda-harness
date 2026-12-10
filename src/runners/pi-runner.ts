@@ -6,7 +6,8 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
-import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
+import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, ToolCallContext,
+  ToolExecutionResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -396,6 +397,12 @@ export class PiRunner implements OodaRunner {
           throw new Error("Tool deferred for pending steering. Reassess the action after reading the correction.");
         }
       };
+      const callContext = (toolCallId: string, toolSignal?: AbortSignal): ToolCallContext => ({
+        agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
+        runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
+        ...(req.originPrincipal && { originPrincipal: { ...req.originPrincipal } }),
+        signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
+      });
       const profileWorkers = req.codemodeOverride?.maxWorkers;
       const codemodeFactory = codemode.mode === "off" || !hasCodemodeTools() ? undefined : codemodeExtension(codemode.mode, codemode,
         agent.stateDir, req.sessionId, () => {
@@ -406,7 +413,14 @@ export class PiRunner implements OodaRunner {
           req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
         ) : undefined,
         (name) => this.tools.runAllows(req.runId, name) ? this.tools.source(name) : undefined,
-        (toolCallId) => originalToolImages.get(toolCallId)?.slice());
+        (toolCallId) => originalToolImages.get(toolCallId)?.slice(),
+        // The outer script result passes the same host transforms (e.g. an output shield) as a direct tool call.
+        async (toolCallId, code, output) => {
+          const result = await this.tools.applyResultTransforms("codemode", { code },
+            output as ToolExecutionResult, { ...callContext(toolCallId), isCodemodeNested: false });
+          // Pi's details (e.g. its own fullOutputPath spill) stay authoritative for compaction.
+          return result === output ? output : { ...output, content: result.content, isError: result.isError };
+        });
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -584,11 +598,8 @@ export class PiRunner implements OodaRunner {
               const wait = parentToolCallId === undefined && tool.name === "subagents" && args.action === "wait";
               beforeTool(wait);
               const output = await this.tools.execute(tool.name, args, {
-                agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
-                runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
-                ...(req.originPrincipal && { originPrincipal: { ...req.originPrincipal } }),
+                ...callContext(toolCallId, toolSignal),
                 ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
-                signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
               });
               if (output.isError && output.structuredContent === undefined) {
                 // A failed action may still return a recovery screenshot; the model needs to see it.

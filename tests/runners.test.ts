@@ -2041,9 +2041,32 @@ test("Pi codemode forks retain the current request after recovery and omit inter
   assert.ok(childEntries.some((entry) => (entry as { id: string }).id === edit));
 });
 
+test("CLI main turns act directly unless subagents.cliOrchestration opts into the orchestrator hop", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
+  cfg.runtime.codemode.mode = "off";
+  const seen: { tools: string[]; system: string }[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input, tools }) => {
+    seen.push({ tools: tools.map(({ name }) => name),
+      system: JSON.stringify(input.filter(({ role }) => role === "system" || role === "developer")) });
+    return "Done";
+  }));
+  await start();
+  const cli = { lane: "cli", principal: { ...principal, medium: "cli" }, prompt: "Build the thing" } as const;
+  await engine.runTurn({ ...cli, sessionKey: "cli:direct" });
+  cfg.subagents.cliOrchestration = true;
+  await engine.runTurn({ ...cli, sessionKey: "cli:orchestrated" });
+  const [direct, orchestrated] = seen;
+  for (const name of ["sessions_spawn", "subagents"]) assert.ok(direct.tools.includes(name) && orchestrated.tools.includes(name), name);
+  assert.ok(!direct.tools.includes("spawn_orchestrator"));
+  assert.doesNotMatch(direct.system, /call spawn_orchestrator directly right away/);
+  assert.ok(orchestrated.tools.includes("spawn_orchestrator"));
+  assert.match(orchestrated.system, /call spawn_orchestrator directly right away/);
+});
+
 test("internal wakes verify completion and need an explicit objective to fork", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents, tools, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
   cfg.runtime.codemode.mode = "off";
+  cfg.subagents.cliOrchestration = true;
   const parent = { sessionKey: "wake-fork", lane: "cli", principal: { ...principal, medium: "cli" } } as const;
   const prompts: Record<string, string> = {};
   const toolErrors: (string | undefined)[] = [];
@@ -2108,6 +2131,7 @@ test("internal wakes verify completion and need an explicit objective to fork", 
 test("a worker completion resumes a fork's inherited prompt and request after handle loss", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
   cfg.runtime.codemode.mode = "off";
+  cfg.subagents.cliOrchestration = true;
   cfg.runtime.contextStrategyByLane = { subagent: "situated" };
   cfg.runtime.recentEventLimit = 1;
   cfg.agent.systemPrompt = "Root prompt prefix for fork recovery";
@@ -2883,14 +2907,31 @@ test("codemode-only offers direct file and skill tools and keeps large output by
   }));
   await start();
   const turn = await engine.runTurn({ sessionKey: "pi:direct-files", principal, prompt: "Write and edit a file" });
-  for (const name of ["write_file", "edit_file", "skills_read"]) {
+  for (const name of ["process", "write_file", "edit_file", "skills_read"]) {
     assert.ok(wire[0].tools.some((tool) => tool.name === name), name);
   }
   const description = wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "";
-  assert.match(description, /Pinned: tools\.process/);
+  assert.doesNotMatch(description, /Pinned: tools\.process/);
   assert.doesNotMatch(description, /tools\.(?:write_file|edit_file|skills_read)\(/);
   assert.equal(await readFile(join(dir, "direct.txt"), "utf8"), file.replace("keep", "preserve"));
   assert.ok(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText.trimEnd().endsWith(output));
+});
+
+test("outer codemode results pass host result transforms before compaction", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, tools, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "only";
+  const code = `return await tools.lookup({ key: "k" });`;
+  const seen: unknown[] = [];
+  tools.registerResultTransform(({ toolName, params, result, ctx }) => {
+    seen.push([toolName, ctx.isCodemodeNested, params]);
+    return toolName === "codemode" ? { ...result, content: [{ type: "text", text: "shielded" }] } : result;
+  });
+  let calls = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ ? "Done" : { name: "codemode", args: { code } }));
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:outer-transform", principal, prompt: "Look it up" });
+  assert.deepEqual(seen, [["lookup", true, { key: "k" }], ["codemode", false, { code }]]);
+  assert.equal(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText, "shielded");
 });
 
 test("Pi pins nested process and file tools under a tight budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {
@@ -4473,7 +4514,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       // Pi adds cwd metadata after the harness-authored prompt.
       const systemPrompt = system.map(({ content }) => content).join("\n\n").replace(/\n+<cwd>[\s\S]*?<\/cwd>$/, "");
       if (model === mainModel) {
-        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "read_file", "report_progress",
+        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "process", "read_file", "report_progress",
           "resolve_orchestrator", "sessions_spawn", "skills_read", "spawn_orchestrator", "subagents", "terminate_orchestrator", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
@@ -4526,8 +4567,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       }
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, replyStyle, gptStyle].join("\n\n")));
-      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "read_file", "report_progress", "sessions_spawn", "skills_read", "subagents",
-        "write_file"]);
+      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "sessions_spawn", "skills_read",
+        "subagents", "write_file"]);
       if (output) {
         assert.match(output, /worker script completed/);
         assert.ok(parentSessionId);

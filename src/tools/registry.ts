@@ -308,6 +308,21 @@ export class ToolRegistry {
     };
   }
 
+  /** Runs registered result transforms in order; a failing transform is skipped, and an error stays an error. */
+  async applyResultTransforms(toolName: string, params: Record<string, unknown>, result: ToolExecutionResult,
+    ctx: ToolCallContext): Promise<ToolExecutionResult> {
+    for (const transform of this.resultTransforms) {
+      try {
+        const isError = result.isError;
+        result = await transform({ toolName, params, result, ctx });
+        if (isError && !result.isError) result = { ...result, isError: true };
+      } catch (err) {
+        console.warn(`[tool result transform] ${toolName}:`, err);
+      }
+    }
+    return result;
+  }
+
   list(allowedNames?: string[]): OodaTool[] {
     return [...this.tools.values()].filter((tool) => !allowedNames || allowedNames.includes(tool.name));
   }
@@ -460,16 +475,7 @@ export class ToolRegistry {
         block = { blockSource: "policy" };
         return failure(denied);
       }
-      let result = await tool.execute(args, call);
-      for (const transform of this.resultTransforms) {
-        try {
-          const isError = result.isError;
-          result = await transform({ toolName: name, params: args, result, ctx: call });
-          if (isError && !result.isError) result = { ...result, isError: true };
-        } catch (err) {
-          console.warn(`[tool result transform] ${name}:`, err);
-        }
-      }
+      const result = await this.applyResultTransforms(name, args, await tool.execute(args, call), call);
       isError = result.isError ?? false;
       return result;
     } catch (err) {

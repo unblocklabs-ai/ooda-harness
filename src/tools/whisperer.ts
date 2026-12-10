@@ -1,7 +1,7 @@
 import { renderDeclarations } from "@earendil-works/pi-codemode/declarations";
 import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { OodaTool, ToolRelevanceCandidate, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
-import { isSharedAudience } from "../config.ts";
+import { directToolNames, isSharedAudience } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import { pinnedToolNames } from "../runners/pi-history.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
@@ -65,7 +65,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const authorized = deps.tools.list(allowedNames).filter((tool) => deps.tools.runAllows(ctx.runId, tool.name));
         if (!authorized.length) return null;
 
-        const direct = new Set(codemode.directTools ?? []);
+        const direct = new Set(directToolNames(codemode));
         const deferred = redundantCronAliases(authorized.map((tool) => tool.name));
         const hiddenByName = new Map<string, OodaTool>();
         const candidates: ToolRelevanceCandidate[] = [];
