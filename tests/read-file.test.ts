@@ -586,10 +586,12 @@ test("process wait awaits completion or times out cleanly without killing, and s
   assert.equal(immediate.structuredContent?.exitCode, 7);
   assert.equal(immediate.structuredContent?.timedOut, false);
 
-  // Duplicate custom id after exit is still rejected.
-  const dupExited = await call("process", { action: "start", id: "my-build", command: "true" });
-  assert.equal(dupExited.isError, true);
-  assert.match((dupExited.content[0] as { text: string }).text, /Process id already in use: my-build/);
+  // Custom id can be reused cleanly once the prior process has exited.
+  const reused = await call("process", { action: "start", id: "my-build", command: "printf reused" });
+  assert.equal(reused.isError, undefined);
+  assert.equal(reused.structuredContent?.id, "my-build");
+  const reusedWait = await call("process", { action: "wait", id: "my-build" });
+  assert.equal(reusedWait.structuredContent?.output, "reused");
 
   // Blank id falls back to generated proc_... id.
   const blankId = await call("process", { action: "start", id: "   ", command: "printf ok" });

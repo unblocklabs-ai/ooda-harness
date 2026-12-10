@@ -122,9 +122,9 @@ test("shared-thread callers cannot steer an owner run or steer, kill, or message
       assert.match(JSON.stringify((await call("sessions_history", { sessionId: other.sessionId })).content), /outside the caller/);
       const safe = await call("sessions_history", { sessionId: target.sessionId });
       assert.equal(safe.isError, undefined);
-      const queued = await call("sessions_send", { sessionId: target.childSessionId, text: "queued guest prompt" });
-      assert.equal(field(queued, "status"), "queued");
-      assert.match(field(queued, "note"), /mid-run.*dropped.*mode=steer/);
+      const midRun = await call("sessions_send", { sessionId: target.childSessionId, text: "queued guest prompt" });
+      assert.equal(midRun.isError, true);
+      assert.match(JSON.stringify(midRun.content), /Subagent is mid-run; use mode=steer/);
     }
     return "";
   }, true, (text) => corrections.push(text)));

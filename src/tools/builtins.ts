@@ -173,7 +173,8 @@ export class ProcessManager {
             }
           }
           const requestedId = typeof params.id === "string" ? params.id.trim() : "";
-          if (requestedId && processes.has(requestedId)) {
+          const existing = requestedId ? processes.get(requestedId) : undefined;
+          if (existing && existing.exitedAt === null) {
             return failure(`Process id already in use: ${requestedId}`);
           }
           const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;

@@ -156,6 +156,16 @@ const stringField = (value: unknown): string | undefined => typeof value === "st
 const recordField = (value: unknown): Record<string, unknown> | undefined =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 
+const messageTextParts = (value: unknown): string | undefined => {
+  if (typeof value === "string") return value || undefined;
+  if (!Array.isArray(value)) return undefined;
+  const parts = value.flatMap((part) => {
+    const obj = recordField(part);
+    return obj?.type === "text" && typeof obj.text === "string" && obj.text ? [obj.text] : [];
+  });
+  return parts.length ? parts.join("\n") : undefined;
+};
+
 /**
  * The compact view of a canonical event. Raw rows repeat the same text up to three times (`visibility.display`,
  * `payload.text`, and `payload.prompt` or the native message); this keeps one: what the agent saw for a user turn,
@@ -169,9 +179,13 @@ export function compactHistoryEntry(event: CanonicalEvent): CompactHistoryEntry 
     ?? (event.kind === "tool_call" || event.kind === "tool_result" ? stringField(visibility.sourceTool) : undefined);
   const flag = (name: string) => payload[name] === true || details?.[name] === true;
   const signal = stringField(payload.signal) ?? stringField(details?.signal);
+  const rawText = stringField(payload.text);
   const text = event.kind === "tool_call" ? JSON.stringify(payload.args ?? {})
-    : (event.kind === "user" ? stringField(payload.prompt) : undefined) ?? stringField(payload.text) ?? stringField(visibility.display)
-      ?? JSON.stringify(payload);
+    : (event.kind === "user" ? stringField(payload.prompt) : undefined)
+      ?? (rawText || undefined)
+      ?? messageTextParts(message?.content)
+      ?? (stringField(visibility.display) || undefined)
+      ?? (rawText ?? JSON.stringify(payload));
   return {
     seq: event.seq, role: event.kind, ts: event.occurredAt,
     ...(toolName && { toolName }), ...(flag("isError") && { isError: true as const }),
@@ -386,9 +400,12 @@ export function createSubagentAndSessionTools(
       const conversation = db.getConversation(session.conversationId);
       const channelId = conversation && !internalIdentityMedia.has(conversation.medium) ? conversation.nativeChannelId : null;
       const deliver = channelId && subagents.canDiscoverSession(ctx, session) ? subagents.deliver : undefined;
-      // A subagent runs one turn: a prompt still queued when that turn ends is dropped, never run as a zombie turn.
+      // A subagent runs one turn: reject mid-run prompt sends up front (pointing to mode=steer), and keep `admit`
+      // as the race backstop if the child starts/ends between this check and dequeue.
+      if (child && engine.isRunning(session.sessionId)) {
+        return fail("Subagent is mid-run; use mode=steer to reach its active turn");
+      }
       const admit = child ? () => subagents.acceptsQueuedPrompt(session.sessionId) : undefined;
-      const midRun = child && engine.isRunning(session.sessionId);
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
@@ -400,9 +417,7 @@ export function createSubagentAndSessionTools(
         if (err instanceof TurnNotAdmittedError) return;
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
-      const note = midRun
-        ? "The target subagent is mid-run: this prompt is dropped if that run ends first. Use mode=steer to reach its active turn."
-        : !deliver ? "The target's reply will not be delivered to any human channel." : undefined;
+      const note = !deliver ? "The target's reply will not be delivered to any human channel." : undefined;
       return result({ sessionId: session.sessionId, status: "queued", ...(note && { note }) });
     }), isAvailable: (ctx) => subagents.hasSendTargets({ ...ctx, runId: "" }) },
     tool(names.search, "Search session metadata and active transcript text.", Type.Object({

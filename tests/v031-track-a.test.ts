@@ -197,17 +197,17 @@ test("liveStatusDelta reports running and uncollected children, and nothing for 
 
 // --- 4. Zombie wakes ----------------------------------------------------------------------------------------------
 
-test("a prompt queued behind a running subagent is dropped when it finishes, and finished subagents reject prompts", async (t) => {
+test("mid-run subagents reject queued prompts pointing to steer, and finished subagents reject prompts", async (t) => {
   const f = await fixture(t);
   const hold = gate();
   f.setResponse(async ({ lane }) => { if (lane === "subagent") await hold.done; return "worker done"; });
   const target = f.spawnWorker("long job");
   const sibling = f.spawnWorker("sibling job");
   while (!f.daemon.engine.isRunning(target.childSessionId)) await new Promise((resolve) => setImmediate(resolve));
-  const queued = await f.daemon.tools.execute("sessions_send", { sessionId: target.childSessionId, text: "late sibling note" },
+  const midRun = await f.daemon.tools.execute("sessions_send", { sessionId: target.childSessionId, text: "late sibling note" },
     f.ctx(sibling.childSessionId, "subagent"));
-  assert.equal((queued.details as Record<string, unknown>)?.status, "queued", JSON.stringify(queued.content));
-  assert.match(String((queued.details as Record<string, unknown>)?.note), /mid-run.*dropped.*mode=steer/);
+  assert.equal(midRun.isError, true, JSON.stringify(midRun.content));
+  assert.match(JSON.stringify(midRun.content), /Subagent is mid-run; use mode=steer/);
   hold.release();
   await Promise.all([target, sibling].map(({ runId }) => waitForChild(f.daemon.subagents, runId)));
   await f.daemon.subagents.settleSession(f.parent.sessionId);
