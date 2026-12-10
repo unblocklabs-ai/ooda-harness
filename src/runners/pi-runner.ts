@@ -412,8 +412,10 @@ export class PiRunner implements OodaRunner {
     try {
       const provider = req.provider ?? settings.provider;
       const sessionHeader = settings.providers[provider]?.sessionHeader ?? (provider === "codex-lb" ? "session_id" : false);
-      // A forked child replays its parent's exact prefix: route it to the upstream that holds that warm cache.
-      const cacheAffinity = sessionHeader ? req.cacheAffinitySessionId ?? this.db.piForkRoot(req.sessionId) : req.sessionId;
+      // A forked child replays its parent's exact prefix: route it to the upstream that holds that warm cache,
+      // and inherit its sticky pruning/eviction decisions so the projected prefix stays byte-identical.
+      const forkRoot = req.cacheAffinitySessionId ?? this.db.piForkRoot(req.sessionId);
+      const cacheAffinity = sessionHeader ? forkRoot : req.sessionId;
       const model = new ModelRegistry(runtime).find(provider, modelId);
       if (!model) {
         throw piRunnerError({ kind: "candidate_unavailable", stage: "preflight", scope: "model", retryable: false,
@@ -603,10 +605,19 @@ export class PiRunner implements OodaRunner {
           // Stall-retry triggers only start a run; the model continues from the committed branch.
           // Error echoes already on the branch (e.g. from before maxToolErrorChars was set) are bounded too,
           // and a persisted wake context is replayed only to the principal and tool grant it was stamped for.
+          const forkParent = forkRoot !== req.sessionId ? record.parentSessionId : undefined;
           let pruned = this.prunedToolResults.get(req.sessionId);
-          if (!pruned) this.prunedToolResults.set(req.sessionId, pruned = new Set());
+          if (!pruned) {
+            const seed = forkRoot !== req.sessionId
+              ? (forkParent && this.prunedToolResults.get(forkParent)) ?? this.prunedToolResults.get(forkRoot) : undefined;
+            this.prunedToolResults.set(req.sessionId, pruned = new Set(seed));
+          }
           let evicted = this.evictedImages.get(req.sessionId);
-          if (!evicted) this.evictedImages.set(req.sessionId, evicted = new Set());
+          if (!evicted) {
+            const seed = forkRoot !== req.sessionId
+              ? (forkParent && this.evictedImages.get(forkParent)) ?? this.evictedImages.get(forkRoot) : undefined;
+            this.evictedImages.set(req.sessionId, evicted = new Set(seed));
+          }
           const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
             if (message.role === "custom" && message.customType === STALL_RETRY) return [];
             if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {

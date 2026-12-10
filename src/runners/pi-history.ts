@@ -518,9 +518,10 @@ export function projectImages(messages: AgentMessage[], retention: ImageRetentio
     previous = new Map();
     if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return;
     if (typeof message.content === "string" || !message.content.some(({ type }) => type === "image")) return;
-    return message.content.map((part, i): { group: ImageGroup; key: string } | undefined => {
+    let imageOrdinal = 0;
+    return message.content.map((part): { group: ImageGroup; key: string } | undefined => {
       if (part.type !== "image") return;
-      const key = imageKey(message, i)!;
+      const key = imageKey(message, imageOrdinal++)!;
       let group: ImageGroup = { keys: [] };
       if (message.role === "toolResult") {
         const dedupe = `${part.mimeType}:${part.data}`;

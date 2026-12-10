@@ -1,7 +1,7 @@
 {
   "id": "ooda-runner-codex",
   "name": "OODA Codex runner",
-  "version": "0.0.28",
+  "version": "0.0.29",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {
