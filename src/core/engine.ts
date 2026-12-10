@@ -17,7 +17,7 @@ import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } f
 import { matchesJobScope } from "../tools/scope.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
-import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
+import { bootstrapForLane, mainDelegation, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import {
   canFailoverToNextCandidate, classifyRunnerFailure, countsAgainstRouteHealth, independentRouteFailureKinds,
@@ -132,6 +132,7 @@ type TurnOverrides = {
   originPrincipal?: Principal;
   codemodeOverride?: RunnerTurnRequest["codemodeOverride"];
   codemodeScope?: string;
+  cacheAffinitySessionId?: string;
   signal?: AbortSignal;
   timeoutSec?: number;
   parentMailbox?: TurnCommitRequest["parentMailbox"];
@@ -271,6 +272,7 @@ export class OodaEngine {
   private readonly transcripts: OodaTranscriptReader;
   private readonly tools: ToolRegistry;
   private readonly detachToolObserver: () => void;
+  private readonly promptSnapshots = new SessionPromptSnapshots();
   private policy: ToolPolicyResolver;
   readonly hasCompletionSink: (principal: Principal) => boolean;
   /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
@@ -415,6 +417,20 @@ export class OodaEngine {
   getActiveAppendRunner(sessionId: string, runId: string): OodaRunner | undefined {
     const active = this.active.get(sessionId);
     if (active?.context.runId === runId && active.contextStrategy === "append") return active.runner;
+  }
+
+  /** Drop a session's static prompt snapshot (archive, ephemeral end, compaction): its next turn re-reads bootstrap. */
+  forgetPromptSnapshot(sessionId: string): void {
+    this.promptSnapshots.forget(sessionId);
+  }
+
+  /** Drop every static prompt snapshot (config reload): each session's next turn picks up bootstrap/fleet edits. */
+  clearPromptSnapshots(): void {
+    this.promptSnapshots.clear();
+  }
+
+  hasPromptSnapshot(sessionId: string): boolean {
+    return this.promptSnapshots.has(sessionId);
   }
 
   captureSystemPrompt(sessionId: string): AssembledPrompt | undefined {
@@ -769,7 +785,7 @@ export class OodaEngine {
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
-        : buildSystemPrompt(cfg, bootstrapPrincipal, undefined, lane, setupSignal, input.bootstrapFiles);
+        : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles);
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
@@ -870,6 +886,7 @@ export class OodaEngine {
             systemPrompt: systemPrompt.text, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
+            ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
             ...(failoverAware && { deferTerminalCommit: true }),
           };

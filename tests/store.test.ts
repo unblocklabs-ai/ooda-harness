@@ -476,6 +476,16 @@ test("Pi fork copies only the selected ancestry, preserving image bytes and comp
   assert.deepEqual(entries[2], { type: "custom", id: wake, parentId: compacted, timestamp: parentEntries[2].timestamp, customType: "ooda-context" });
   assert.deepEqual(entries[3], native.getEntry(prompt));
   assert.deepEqual(db.getBackendHandle(child.sessionId, "pi"), { nativeHandleId: child.sessionId, coveredThroughSeq: 0, rewriteGeneration: "0" });
+  // The fork replays the parent's prefix, so its upstream cache affinity is the parent; a non-fork is its own root.
+  assert.equal(db.piForkRoot(child.sessionId), sessionId);
+  assert.equal(db.piForkRoot(sessionId), sessionId);
+  const { session: grandchild } = db.createChildRun({ sessionKey: "subagent:fork-of-fork", lane: "subagent", principal: ingress.principal },
+    childRun("fork-grandchild", child.sessionId), false, { leafId: prompt });
+  assert.equal(db.piForkRoot(grandchild.sessionId), sessionId);
+  const { session: fresh, forked: freshForked } = db.createChildRun({ sessionKey: "subagent:fresh", lane: "subagent", principal: ingress.principal },
+    childRun("fresh-child", sessionId), true);
+  assert.equal(freshForked, false);
+  assert.equal(db.piForkRoot(fresh.sessionId), fresh.sessionId);
 
   const followUp = { id: "child-turn", parentId: prompt, type: "custom", customType: "test", timestamp: new Date(timestamp).toISOString() };
   const childReq = { ...request, sessionId: child.sessionId, conversationId: child.conversationId, sessionKey: child.sessionKey, runId: "child" };

@@ -244,8 +244,12 @@ export class PiRunner implements OodaRunner {
    * resume), so wake-block dedupe re-emits full blocks on the next turn instead of assuming they are still visible.
    */
   onWakeContextReset?: (sessionId: string) => void;
+  /** Called after a session's native context was compacted (its cached prefix is rebuilt anyway). */
+  onCompaction?: (sessionId: string) => void;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
+  /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
+  private readonly evictedImages = new Map<string, Set<string>>();
 
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
@@ -258,6 +262,12 @@ export class PiRunner implements OodaRunner {
   }
 
   get defaultModel(): string { return this.cfg.runtime.model; }
+
+  /** Drop per-session projection state when the session archives, ends, or compacts. */
+  forgetSession(sessionId: string): void {
+    this.prunedToolResults.delete(sessionId);
+    this.evictedImages.delete(sessionId);
+  }
 
   private resetWakeContext(sessionId: string): void {
     try { this.onWakeContextReset?.(sessionId); }
@@ -402,6 +412,8 @@ export class PiRunner implements OodaRunner {
     try {
       const provider = req.provider ?? settings.provider;
       const sessionHeader = settings.providers[provider]?.sessionHeader ?? (provider === "codex-lb" ? "session_id" : false);
+      // A forked child replays its parent's exact prefix: route it to the upstream that holds that warm cache.
+      const cacheAffinity = sessionHeader ? req.cacheAffinitySessionId ?? this.db.piForkRoot(req.sessionId) : req.sessionId;
       const model = new ModelRegistry(runtime).find(provider, modelId);
       if (!model) {
         throw piRunnerError({ kind: "candidate_unavailable", stage: "preflight", scope: "model", retryable: false,
@@ -555,7 +567,7 @@ export class PiRunner implements OodaRunner {
           if (recoveredContext && promptEntryId === undefined) return { message: { customType: RECOVERED_TOOLS, content: recoveredContext, display: false } };
         });
         if (sessionHeader) pi.on("before_provider_headers", ({ headers }) => {
-          if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = req.sessionId;
+          if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = cacheAffinity;
         });
         pi.on("tool_result", ({ toolCallId, parentToolCallId, content, structuredContent, isError, details }) => {
           const originals = content.filter((part) => part.type === "image");
@@ -593,14 +605,20 @@ export class PiRunner implements OodaRunner {
           // and a persisted wake context is replayed only to the principal and tool grant it was stamped for.
           let pruned = this.prunedToolResults.get(req.sessionId);
           if (!pruned) this.prunedToolResults.set(req.sessionId, pruned = new Set());
+          let evicted = this.evictedImages.get(req.sessionId);
+          if (!evicted) this.evictedImages.set(req.sessionId, evicted = new Set());
           const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
             if (message.role === "custom" && message.customType === STALL_RETRY) return [];
             if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {
               return [];
             }
             return [collapseToolErrors(message, maxToolErrorChars) ?? message];
-          }), settings.toolResultPruning, pruned), settings.maxRetainedImages);
+          }), settings.toolResultPruning, pruned), {
+            maxRetainedImages: settings.maxRetainedImages, maxWarmImages: settings.maxWarmImages,
+            cacheTtlSec: settings.toolResultPruning?.cacheTtlSec ?? 300,
+          }, evicted);
           if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
+          if (!evicted.size) this.evictedImages.delete(req.sessionId);
           if (!context) return { messages: projected };
           // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
           // (and with it every cached token after the prompt).
@@ -816,6 +834,10 @@ export class PiRunner implements OodaRunner {
               compacting = false;
               // Compaction drops wake context from the summary: dedupe must re-emit full blocks next turn.
               this.resetWakeContext(req.sessionId);
+              // The compacted prefix is new: sticky pruning/eviction state no longer protects any cached bytes.
+              this.forgetSession(req.sessionId);
+              try { this.onCompaction?.(req.sessionId); }
+              catch (err) { console.warn("[pi] compaction callback failed", { sessionId: req.sessionId, error: errorMessage(err) }); }
               if (agentStarted) idle?.touch();
               // Pre-prompt compaction can finish before image/input prep.
               else idle?.pause();

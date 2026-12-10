@@ -591,6 +591,8 @@ test("Claude CLI streams, calls the MCP bridge, resumes, and terminates on abort
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
+  // Live sessions keep their static prompt snapshot; a config reload is what publishes bootstrap edits.
+  engine.clearPromptSnapshots();
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal(resumed.text, "resumed");
   assert.equal(resumed.nativeHandleId, first.nativeHandleId);
@@ -1124,6 +1126,8 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   assert.equal(calls[0]?.runId, first.runId);
   assert.equal(calls[0]?.toolCallId, "c1");
   await writeFile(join(dir, "SOUL.md"), "Updated persona");
+  // Live sessions keep their static prompt snapshot; a config reload is what publishes bootstrap edits.
+  engine.clearPromptSnapshots();
   const resumed = await engine.runTurn({ ...input, prompt: "next" });
   assert.equal((await runTurn.mock.calls[1].result)?.noReply, true);
   assert.equal(resumed.noReply, true);
@@ -1677,6 +1681,8 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.deepEqual(transcripts.readActiveBranch(first.sessionId)?.events.map((event) => event.kind),
     ["user", "tool_call", "tool_result", "assistant"]);
   await writeFile(join(dir, "SOUL.md"), "Updated Pi persona");
+  // Live sessions keep their static prompt snapshot; a config reload is what publishes bootstrap edits.
+  engine.clearPromptSnapshots();
   cfg.runtime = { ...cfg.runtime, providers: {
     ...cfg.runtime.providers, "codex-lb": { ...cfg.runtime.providers["codex-lb"], apiKey: "updated-key" },
   } };
@@ -1743,7 +1749,8 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   assert.doesNotMatch(JSON.stringify(transcripts.readActiveBranch(aborted.sessionId)), /discard this undelivered steering|reject steering after abort/);
   await engine.runTurn({ ...input, sessionKey: "abort", prompt: "clean next turn" });
   assert.doesNotMatch(wire.at(-1)?.body ?? "", /discard this undelivered steering|reject steering after abort/);
-  assert.equal(fleetFetches, 3, "a zero TTL fetches the fleet prompt each turn");
+  // A zero TTL refetches for the new "abort" session; its second turn reuses that session's prompt snapshot.
+  assert.equal(fleetFetches, 2, "a zero TTL fetches the fleet prompt once per new session snapshot");
 });
 
 test("Pi codemode runs permitted structured tools without replaying nested calls", async (t) => {
@@ -2788,6 +2795,8 @@ test("Pi projects recent screenshots, suppresses consecutive duplicates and reta
     }));
     cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
     cfg.runtime.maxRetainedImages = maxRetainedImages;
+    // Hysteresis at the retained count: evict as soon as the warm window overflows.
+    cfg.runtime.maxWarmImages = maxRetainedImages;
     await start();
     const { sessionId } = await engine.runTurn({ sessionKey: "pi:images", principal, prompt: "Compare frames" });
     const payload = JSON.stringify(wire.at(-1));
@@ -2799,7 +2808,7 @@ test("Pi projects recent screenshots, suppresses consecutive duplicates and reta
       assert.ok(firstCopy);
       assert.deepEqual(wire[3].slice(0, wire[2].length), wire[2], "new duplicates may not rewrite the transmitted prefix");
     }
-    if (maxRetainedImages) assert.match(payload, /Image omitted from model context from tool call/);
+    if (maxRetainedImages) assert.match(payload, /Earlier image omitted from context from tool call/);
     const sql = new DatabaseSync(db.dbPath, { readOnly: true });
     try {
       assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[0].data') AS data FROM pi_entries
@@ -2832,6 +2841,8 @@ test("codemode forwards nested tool screenshots to the model, deduplicated and w
     }));
     cfg.runtime.codemode.mode = "only";
     cfg.runtime.maxRetainedImages = maxRetainedImages;
+    // Hysteresis at the retained count: evict as soon as the warm window overflows.
+    cfg.runtime.maxWarmImages = maxRetainedImages;
     cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
     await start();
     const { sessionId } = await engine.runTurn({ sessionKey: "pi:nested-screenshot", principal, prompt: "Capture an image" });
@@ -2840,7 +2851,7 @@ test("codemode forwards nested tool screenshots to the model, deduplicated and w
     // The script's own image() and both nested captures of that frame collapse to one copy.
     assert.deepEqual(sent(wire[1]), maxRetainedImages ? [frames.second] : [frames.first, frames.second]);
     assert.deepEqual(sent(wire[2]), maxRetainedImages ? [frames.later] : [frames.first, frames.second, frames.later]);
-    if (maxRetainedImages) assert.match(JSON.stringify(wire[2].input), /Image omitted from model context/);
+    if (maxRetainedImages) assert.match(JSON.stringify(wire[2].input), /Earlier image omitted from context/);
     const entries = db.loadPiSession(sessionId)?.entries as { oodaOriginalImages?: { data: string }[];
       message?: { toolName?: string; content?: { type: string; data?: string }[] } }[];
     const codemode = entries.filter(({ message }) => message?.toolName === "codemode");
@@ -4154,6 +4165,7 @@ test("codemode ranks nested screenshots by their last capture, so maxRetainedIma
     }));
     cfg.runtime.codemode.mode = "only";
     cfg.runtime.maxRetainedImages = 1;
+    cfg.runtime.maxWarmImages = 1;
     cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
     await start();
     await engine.runTurn({ sessionKey: `pi:image-recency-${name}`, principal, prompt: "Capture" });

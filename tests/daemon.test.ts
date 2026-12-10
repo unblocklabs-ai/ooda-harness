@@ -664,7 +664,7 @@ test("daemon-connected chat returns the inline answer without a completion sink"
 
 test("codemode config merges partial JSON and environment overrides without dropping zero", async (t) => {
   for (const name of ["OODA_CODEMODE_MODE", "OODA_CODEMODE_INLINE_BUDGET", "OODA_CODEMODE_MAX_WORKERS",
-    "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS", "OODA_CODEMODE_MAX_RESULT_CHARS", "OODA_MAX_RETAINED_IMAGES",
+    "OODA_CODEMODE_DEFAULT_TIMEOUT_MS", "OODA_CODEMODE_MAX_TIMEOUT_MS", "OODA_CODEMODE_MAX_RESULT_CHARS", "OODA_MAX_RETAINED_IMAGES", "OODA_MAX_WARM_IMAGES",
     "OODA_CODEMODE_MAX_OUTPUT_TOKENS", "OODA_CODEMODE_MODELS", "OODA_CODEMODE_SPILL_RETENTION_SEC", "PI_CODEMODE_MAX_WORKERS",
     "OODA_CODEMODE_EXTRA_DIRECT_TOOLS"]) {
     const saved = process.env[name];
@@ -678,22 +678,25 @@ test("codemode config merges partial JSON and environment overrides without drop
   const directTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"];
   assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 0,
     defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 0, spillRetentionSec: 86_400, models: false, directTools });
-  assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
-  await writeFile(configPath, JSON.stringify({ runtime: { maxRetainedImages: 3,
+  assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 8);
+  assert.equal(loadConfig(configPath).config.runtime.maxWarmImages, 40);
+  await writeFile(configPath, JSON.stringify({ runtime: { maxRetainedImages: 3, maxWarmImages: 12,
     codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, defaultTimeoutMs: 250, maxTimeoutMs: 500,
       maxResultChars: 900, spillRetentionSec: 60 } } }));
   assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000,
     defaultTimeoutMs: 250, maxTimeoutMs: 500, maxResultChars: 900, spillRetentionSec: 60, models: false, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 3);
+  assert.equal(loadConfig(configPath).config.runtime.maxWarmImages, 12);
   Object.assign(process.env, {
     OODA_CODEMODE_MODE: "only", OODA_CODEMODE_INLINE_BUDGET: "160", OODA_CODEMODE_MAX_WORKERS: "8",
     OODA_CODEMODE_MAX_OUTPUT_TOKENS: "0", OODA_CODEMODE_MODELS: "true",
     OODA_CODEMODE_DEFAULT_TIMEOUT_MS: "0", OODA_CODEMODE_MAX_RESULT_CHARS: "0", OODA_MAX_RETAINED_IMAGES: "0",
-    OODA_CODEMODE_SPILL_RETENTION_SEC: "0",
+    OODA_MAX_WARM_IMAGES: "0", OODA_CODEMODE_SPILL_RETENTION_SEC: "0",
   });
   assert.deepEqual(read(), { mode: "only", inlineBudget: 160, maxWorkers: 8, maxOutputTokens: 0,
     defaultTimeoutMs: 0, maxTimeoutMs: 500, maxResultChars: 0, spillRetentionSec: 0, models: true, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 0);
+  assert.equal(loadConfig(configPath).config.runtime.maxWarmImages, 0);
   process.env.PI_CODEMODE_MAX_WORKERS = "0";
   assert.equal(read().maxWorkers, 0);
   process.env.OODA_CODEMODE_EXTRA_DIRECT_TOOLS = "macos_desktop, macos_exec";

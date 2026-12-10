@@ -102,6 +102,48 @@ export async function buildSystemPrompt(
   return { text: [override ?? systemPrompt, bootstrap.text, fleetText].filter(Boolean).join("\n\n"), bootstrapPaths: bootstrap.bootstrapPaths };
 }
 
+function fleetPromptSettled(cfg: OodaConfig): boolean {
+  const url = cfg.agent.fleetPromptUrl;
+  if (!url) return true;
+  const cache = fleetCache.get(cfg);
+  return cache?.url === url && cache.lastAttempt?.failed === false;
+}
+
+type BuiltPrompt = Awaited<ReturnType<typeof buildSystemPrompt>>;
+
+/**
+ * Per-session snapshot of the assembled static prompt prefix (base prompt, bootstrap files, fleet prompt). Built on a
+ * session's first turn and reused after, so a mid-session bootstrap edit or fleet refetch never rewrites the cached
+ * prefix of a live conversation. Callers forget a session on archive, ephemeral end, or compaction, and clear all
+ * snapshots on config reload, so new sessions and intentional reloads pick up edits. A failed fleet fetch is never
+ * frozen into a snapshot.
+ */
+export class SessionPromptSnapshots {
+  private readonly sessions = new Map<string, Map<string, BuiltPrompt>>();
+
+  async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
+    extraBootstrapFiles?: readonly ProfileBootstrapFile[]): Promise<BuiltPrompt> {
+    const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
+    const key = JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null, isSharedAudience(principal.chatType), lane,
+      bootstrapForLane(cfg, lane), extraBootstrapFiles ?? []]);
+    const hit = this.sessions.get(sessionId)?.get(key);
+    if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths] };
+    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles);
+    if (fleetPromptSettled(cfg)) {
+      let snapshots = this.sessions.get(sessionId);
+      if (!snapshots) this.sessions.set(sessionId, snapshots = new Map());
+      snapshots.set(key, { text: built.text, bootstrapPaths: [...built.bootstrapPaths] });
+    }
+    return built;
+  }
+
+  forget(sessionId: string): void { this.sessions.delete(sessionId); }
+
+  clear(): void { this.sessions.clear(); }
+
+  has(sessionId: string): boolean { return this.sessions.has(sessionId); }
+}
+
 export function bootstrapForLane(cfg: OodaConfig, lane: TurnLane) {
   return cfg.agent.bootstrapFiles.filter((file) => (file.lanes ?? defaultBootstrapLanes).includes(lane));
 }

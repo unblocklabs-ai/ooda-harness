@@ -83,9 +83,12 @@ that database before starting `0.0.3` and migrating it.
   row (default `2`; `0` disables it). Retry `n` waits
   `runtime.streamStallRetryDelayMs * n` (default `2000`; `0` retries immediately).
   Override with `OODA_STREAM_STALL_MAX_RETRIES` and `OODA_STREAM_STALL_RETRY_DELAY_MS`.
-- `runtime.maxRetainedImages` keeps the newest two images in Pi model requests by default
-  (`0` removes the limit; consecutive duplicate screenshots are still projected once).
-  Original images stay in SQLite. Override with `OODA_MAX_RETAINED_IMAGES`.
+- Pi image eviction is cache-safe and sticky: once an image is omitted it stays omitted for the session, and new
+  evictions run in one batch down to `runtime.maxRetainedImages` (default `8`; `0` never evicts). A batch runs only
+  when the prompt cache is already cold (`runtime.toolResultPruning.cacheTtlSec`) or, while warm, once more than
+  `runtime.maxWarmImages` images are live (default `40`; `0` never evicts while warm). Consecutive duplicate
+  screenshots are still projected once. Original images stay in SQLite. Override with `OODA_MAX_RETAINED_IMAGES`
+  and `OODA_MAX_WARM_IMAGES`.
 - `runtime.codemode.mode` enables Pi QuickJS: `off` (default), `on` (alongside direct tools), or
   `only` (codemode and the tools in `runtime.codemode.directTools` are declared).
   Call `subagents` waits directly; they do not use a QuickJS worker.
@@ -130,8 +133,10 @@ that database before starting `0.0.3` and migrating it.
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.
-- Workspace bootstrap files are read each turn. `privateOnly` files are skipped
-  in channels and group chats.
+- Workspace bootstrap files and the fleet prompt are read on a session's first turn and snapshotted for that
+  session, so a mid-session edit or fleet refetch never rewrites a live conversation's cached prompt prefix. New
+  sessions read the current files; a config reload, compaction, archive, or ephemeral session end refreshes the
+  snapshot. `privateOnly` files are skipped in channels and group chats.
 - `ooda.json` can reload by file watch, `SIGHUP`, or authenticated
   `POST /v1/reload`. Changes to plugin packages, plugin enablement, storage,
   scheduler settings, or listeners require a restart. Plugin options reload only

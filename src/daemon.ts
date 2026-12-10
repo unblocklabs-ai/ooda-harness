@@ -154,6 +154,8 @@ export class OodaDaemon {
   private cancelLeaseExpiry?: () => void;
   private readonly configWatchers = new Map<string, { watcher: FSWatcher; names: Set<string> }>();
   private reloadTimer?: ReturnType<typeof setTimeout>;
+  /** Drops per-session cache-shaping state (sticky prune/evict sets, static prompt snapshot). */
+  private forgetSessionCaches: (sessionId: string) => void = () => {};
   private pendingWatchReload = false;
   private piSpillCleanup?: ReturnType<typeof startPiSpillCleanup>;
   // Resilience workers: durable turn retry, the delivery outbox, and the MCP health tick.
@@ -190,6 +192,12 @@ export class OodaDaemon {
       this.observe.situation.forget(sessionId);
       this.toolWhisperer.forget(sessionId);
     };
+    // A compacted prefix is rebuilt anyway: let the next turn re-read the static prompt too.
+    piRunner.onCompaction = (sessionId) => this.engine.forgetPromptSnapshot(sessionId);
+    this.forgetSessionCaches = (sessionId) => {
+      piRunner.forgetSession(sessionId);
+      this.engine.forgetPromptSnapshot(sessionId);
+    };
     this.engine.registerRunner(piRunner);
     this.tools.registerMany(createBuiltinTools(cfg, this.processes, this.pluginSkillDirs));
     const l2 = createEventTools(this.db.dbPath);
@@ -212,7 +220,10 @@ export class OodaDaemon {
       getActiveConversationIds: () => this.engine.activeConversationIds(),
       getJudgeCapability: () => this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl as ObjectiveOutcomeJudge | undefined,
       deliverToTarget: (req) => this.deliverObjective(req),
-      onSessionArchived: (sessionId) => { this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); this.toolWhisperer.forget(sessionId); },
+      onSessionArchived: (sessionId) => {
+        this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); this.toolWhisperer.forget(sessionId);
+        this.forgetSessionCaches(sessionId);
+      },
       armProposedWatches: (objective, proposals) => this.observe.watches.armProposed(objective, proposals),
     });
     const objectiveDeps: ObjectiveRuntimeDeps = {
@@ -250,6 +261,7 @@ export class OodaDaemon {
       this.objectivesWake.forget(sessionId);
       this.observe.situation.forget(sessionId);
       this.toolWhisperer.forget(sessionId);
+      this.forgetSessionCaches(sessionId);
     });
     // A human message is a check-in reply only for objectives in that conversation the speaker may control.
     this.engine.canControlObjectiveForIngress = (ctx, objective) =>
@@ -885,6 +897,8 @@ export class OodaDaemon {
     const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
       || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
     Object.assign(cfg, applied);
+    // An intentional reload is the one point where live sessions pick up bootstrap and fleet prompt edits.
+    this.engine.clearPromptSnapshots();
     this.identities = identities;
     this.controlBundle = bundle;
     this.configFingerprint = configFingerprint;

@@ -446,6 +446,15 @@ async function compactCodemodeOutput<T>(output: AgentToolResult<T>, maxChars: nu
 }
 
 /**
+ * Whether the provider prompt cache has expired: the last assistant reply is older than `cacheTtlSec`. With no
+ * assistant reply yet there is nothing cached to protect, but nothing to gain either, so the cache counts as warm.
+ */
+export function isCacheCold(messages: readonly AgentMessage[], now: number, cacheTtlSec: number): boolean {
+  const lastAssistant = messages.findLast(({ role }) => role === "assistant");
+  return lastAssistant !== undefined && now - lastAssistant.timestamp > cacheTtlSec * 1000;
+}
+
+/**
  * Cache-cold dead-tool-result pruning for one model-call projection. Old, large, successful tool results become a
  * compact pointer, but only while the provider prompt cache is already cold (the last assistant reply is older than
  * `cacheTtlSec`), so a hot cached prefix is never rewritten. `pruned` is sticky per session: once a result is pruned,
@@ -454,8 +463,7 @@ async function compactCodemodeOutput<T>(output: AgentToolResult<T>, maxChars: nu
 export function pruneColdToolResults(messages: AgentMessage[], settings: ToolResultPruningConfig | undefined,
   pruned: Set<string>, now = Date.now()): AgentMessage[] {
   if (!settings?.enabled || !(settings.minChars > 0)) return messages;
-  const lastAssistant = messages.findLast(({ role }) => role === "assistant");
-  const cold = lastAssistant !== undefined && now - lastAssistant.timestamp > settings.cacheTtlSec * 1000;
+  const cold = isCacheCold(messages, now, settings.cacheTtlSec);
   if (!cold && !pruned.size) return messages;
   let turnsAfter = 0;
   const out = messages.slice();
@@ -476,9 +484,32 @@ export function pruneColdToolResults(messages: AgentMessage[], settings: ToolRes
   return out;
 }
 
-/** Rank adjacent duplicate groups by their last occurrence, but show the first copy. */
-export function projectImages(messages: AgentMessage[], limit: number): AgentMessage[] {
-  type ImageGroup = { firstToolCallId?: string; shown?: boolean };
+export interface ImageRetention {
+  /** Images kept after an eviction batch. 0 = unlimited (never evict). */
+  maxRetainedImages: number;
+  /** While the cache is warm, evict only once more than this many images are live. 0 = never while warm. */
+  maxWarmImages: number;
+  /** Same cold-cache threshold as tool-result pruning. */
+  cacheTtlSec: number;
+}
+
+/** Stable identity for one image part: never an array index, which shifts as messages are filtered or compacted. */
+function imageKey(message: AgentMessage, part: number): string | undefined {
+  if (message.role === "toolResult") return `tool:${message.toolCallId}#${part}`;
+  if (message.role === "user") return `user@${message.timestamp}#${part}`;
+  if (message.role === "custom") return `custom:${message.customType}@${message.timestamp}#${part}`;
+}
+
+/**
+ * Cache-safe, sticky image projection. Adjacent duplicate captures share one group, shown once and ranked by their
+ * last occurrence. `evicted` holds image identities per session: once an image is omitted it stays omitted, so the
+ * projected prefix stays byte-identical. New evictions run in one batch down to `maxRetainedImages`, and only when
+ * the cache is already cold, or while warm once more than `maxWarmImages` images are live (hysteresis): every warm
+ * image turn below that ceiling evicts nothing and keeps the whole cached prefix.
+ */
+export function projectImages(messages: AgentMessage[], retention: ImageRetention, evicted: Set<string>,
+  now = Date.now()): AgentMessage[] {
+  type ImageGroup = { keys: string[]; shownKey?: string; shownToolCallId?: string };
   let previous = new Map<string, ImageGroup>();
   const recent = new Set<ImageGroup>();
   const groups = messages.map((message) => {
@@ -487,35 +518,45 @@ export function projectImages(messages: AgentMessage[], limit: number): AgentMes
     previous = new Map();
     if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return;
     if (typeof message.content === "string" || !message.content.some(({ type }) => type === "image")) return;
-    return message.content.map((part): ImageGroup | undefined => {
+    return message.content.map((part, i): { group: ImageGroup; key: string } | undefined => {
       if (part.type !== "image") return;
-      let group: ImageGroup = {};
+      const key = imageKey(message, i)!;
+      let group: ImageGroup = { keys: [] };
       if (message.role === "toolResult") {
-        const key = `${part.mimeType}:${part.data}`;
-        group = previous.get(key) ?? adjacent.get(key) ?? { firstToolCallId: message.toolCallId };
-        previous.set(key, group);
+        const dedupe = `${part.mimeType}:${part.data}`;
+        group = previous.get(dedupe) ?? adjacent.get(dedupe) ?? group;
+        previous.set(dedupe, group);
       }
+      group.keys.push(key);
       recent.delete(group);
       recent.add(group);
-      return group;
+      return { group, key };
     });
   });
-  const retained = limit && limit < recent.size ? new Set([...recent].slice(-limit)) : recent;
+  const live = [...recent].filter((group) => group.keys.some((key) => !evicted.has(key)));
+  const { maxRetainedImages: keep, maxWarmImages: warmCeiling } = retention;
+  if (keep > 0 && live.length > keep && (isCacheCold(messages, now, retention.cacheTtlSec)
+    || (warmCeiling > 0 && live.length > Math.max(warmCeiling, keep)))) {
+    for (const group of live.slice(0, live.length - keep)) for (const key of group.keys) evicted.add(key);
+  }
+  if (!recent.size) return messages;
   return messages.map((message, index): AgentMessage => {
     if (message.role !== "toolResult" && message.role !== "user" && message.role !== "custom") return message;
     const assigned = groups[index];
     if (!assigned || typeof message.content === "string") return message;
     const content = message.content.map((part, i) => {
-      const group = assigned[i];
-      if (!group) return part;
-      if (!retained.has(group)) {
+      const slot = assigned[i];
+      if (!slot) return part;
+      const { group, key } = slot;
+      if (evicted.has(key)) {
         const source = message.role === "toolResult" ? ` from tool call ${message.toolCallId}` : "";
-        return { type: "text" as const, text: `[Image omitted from model context${source}]` };
+        return { type: "text" as const, text: `[Earlier image omitted from context${source}]` };
       }
-      if (group.shown) {
-        return { type: "text" as const, text: `[Duplicate image; first shown in tool call ${group.firstToolCallId}]` };
+      if (group.shownKey !== undefined && group.shownKey !== key) {
+        return { type: "text" as const, text: `[Duplicate image; first shown in tool call ${group.shownToolCallId}]` };
       }
-      group.shown = true;
+      group.shownKey = key;
+      if (message.role === "toolResult") group.shownToolCallId = message.toolCallId;
       return part;
     });
     return { ...message, content };

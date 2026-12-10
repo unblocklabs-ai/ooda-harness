@@ -837,6 +837,25 @@ export class StateDb {
     return session;
   }
 
+  /**
+   * The session whose exact prompt prefix a Pi fork replays: walk up through forked children (copyPiFork) to the
+   * first non-forked ancestor. A non-forked session is its own root.
+   */
+  piForkRoot(sessionId: string): string {
+    const step = this.db.prepare(`SELECT s.parent_session_id AS parent FROM sessions s
+      JOIN pi_session_meta m ON m.session_id = s.session_id
+      WHERE s.session_id = ? AND json_extract(m.header_json, '$.forked') = 1`);
+    const seen = new Set<string>();
+    let current = sessionId;
+    while (!seen.has(current)) {
+      seen.add(current);
+      const parent = textOrNull(step.get(current)?.parent);
+      if (!parent) break;
+      current = parent;
+    }
+    return current;
+  }
+
   getPiForkPrompt(sessionId: string): PiForkPrompt | undefined {
     const row = this.db.prepare("SELECT json_extract(header_json, '$.oodaForkPrompt') AS prompt FROM pi_session_meta WHERE session_id = ?")
       .get(sessionId);

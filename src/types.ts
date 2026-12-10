@@ -46,6 +46,8 @@ export interface ToolResultPruningConfig {
 export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   codemodeOverride?: Partial<CodemodeConfig>;
   codemodeScope?: string;
+  /** Upstream session-affinity id (e.g. a forked child's root), so a shared prefix routes to its warm cache. */
+  cacheAffinitySessionId?: string;
 };
 
 export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
@@ -467,7 +469,8 @@ export interface OodaConfig {
     contextStrategy: ContextStrategy;
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
-    maxRetainedImages: number; // 0 = unlimited
+    maxRetainedImages: number; // Images kept after an eviction batch; 0 = unlimited
+    maxWarmImages: number; // Live images tolerated while the prompt cache is warm before one batch eviction; 0 = unlimited
     /** Per-lane thinking override; unset heartbeat/cron lanes default to "low". */
     thinkingLevelByLane?: Partial<Record<TurnLane, ThinkingLevel>>;
     timeoutSec: number; // 0 = unlimited

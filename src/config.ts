@@ -134,7 +134,8 @@ export function defaultConfig(): OodaConfig {
       responder: null,
       contextStrategy: "append",
       recentEventLimit: 40,
-      maxRetainedImages: 2,
+      maxRetainedImages: 8,
+      maxWarmImages: 40,
       timeoutSec: 0,
       streamIdleTimeoutSec: 180,
       streamStallMaxRetries: 2,
@@ -474,6 +475,7 @@ const reloadableSchemas = {
     }, { additionalProperties: false })),
     recentEventLimit: Type.Integer({ minimum: 0 }),
     maxRetainedImages: nonnegativeInt,
+    maxWarmImages: nonnegativeInt,
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
     thinkingLevelByLane: Type.Optional(Type.Object({
@@ -679,6 +681,7 @@ function applyEnv(config: OodaConfig): void {
       maxToolErrorChars: numberEnv(env.OODA_MAX_TOOL_ERROR_CHARS),
       persistWakeContext: boolEnv(env.OODA_PERSIST_WAKE_CONTEXT),
       maxRetainedImages: numberEnv(env.OODA_MAX_RETAINED_IMAGES),
+      maxWarmImages: numberEnv(env.OODA_MAX_WARM_IMAGES),
       shutdownTimeoutMs: numberEnv(env.OODA_SHUTDOWN_TIMEOUT_MS),
       foreignContext: {
         maxChars: numberEnv(env.OODA_FOREIGN_CONTEXT_MAX_CHARS),
