@@ -64,6 +64,8 @@ const summaryFields = {
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
   unconsumedParentMessageCount: count,
+  /** A preview was clipped to `subagents.statusPreviewChars`; `status` returns the full text. */
+  truncated: Type.Optional(Type.Literal(true)),
 };
 const childSummary = Type.Object(summaryFields);
 const delivery = {
@@ -206,11 +208,11 @@ export function createSubagentAndSessionTools(
       const child = subagents.get(runId);
       if (!child || child.parentSessionId !== ctx.sessionId) return fail(`Child run not found: ${runId}`);
       switch (action) {
-        case "status": return result({ child });
+        case "status": return result({ child: subagents.statusSummary(child) });
         case "kill": return subagents.kill(runId, ctx) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({
-      child: Type.Optional(childRecord), children: Type.Optional(Type.Array(childSummary)), totalCount: Type.Optional(count),
+      child: Type.Optional(Type.Union([childRecord, childSummary])), children: Type.Optional(Type.Array(childSummary)), totalCount: Type.Optional(count),
       steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
       accepted: Type.Optional(delivery.accepted), delivery: Type.Optional(delivery.delivery),
       delivered: Type.Optional(delivery.delivered), mode: Type.Optional(delivery.mode),

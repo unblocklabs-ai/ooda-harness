@@ -15,13 +15,14 @@ import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
 import { classifyRunnerFailure } from "../core/failover.ts";
+import { errorMessage } from "../core/errors.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext, messageText,
-  mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
@@ -214,6 +215,19 @@ function enqueueTextSteer(turn: ActiveTurn, session: AgentSession, text: string)
   session.agent.steer(message);
 }
 
+/**
+ * Pi session settings: compact near `runtime.compaction.thresholdTokens` instead of at the window edge
+ * (Pi reserve = contextWindow - threshold, floor 16,384; 0 = Pi default), and never spend requests on idle cache warming.
+ */
+export function piSessionSettings(runtime: Pick<OodaConfig["runtime"], "compaction" | "cacheWarming">, contextWindow: number) {
+  const { thresholdTokens = 0, keepRecentTokens = 0 } = runtime.compaction ?? {};
+  const compaction = {
+    ...(thresholdTokens > 0 && contextWindow > thresholdTokens && { reserveTokens: Math.max(16_384, contextWindow - thresholdTokens) }),
+    ...(keepRecentTokens > 0 && { keepRecentTokens }),
+  };
+  return { ...(Object.keys(compaction).length > 0 && { compaction }), cacheWarming: runtime.cacheWarming ?? "off" };
+}
+
 export class PiRunner implements OodaRunner {
   readonly id = "pi";
   readonly capabilities = {
@@ -225,6 +239,13 @@ export class PiRunner implements OodaRunner {
   private readonly codemodeScopes = new Map<string, { active: number; waiting: Set<() => void> }>();
   private runtime?: { providers: OodaConfig["runtime"]["providers"]; value: Promise<ModelRuntime> };
   private disposed = false;
+  /**
+   * Called when a session's persisted wake context was stripped (compaction, or a principal/grant mismatch on
+   * resume), so wake-block dedupe re-emits full blocks on the next turn instead of assuming they are still visible.
+   */
+  onWakeContextReset?: (sessionId: string) => void;
+  /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
+  private readonly prunedToolResults = new Map<string, Set<string>>();
 
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
@@ -237,6 +258,11 @@ export class PiRunner implements OodaRunner {
   }
 
   get defaultModel(): string { return this.cfg.runtime.model; }
+
+  private resetWakeContext(sessionId: string): void {
+    try { this.onWakeContextReset?.(sessionId); }
+    catch (err) { console.warn("[pi] wake context reset failed", { sessionId, error: errorMessage(err) }); }
+  }
 
   forkPoint(sessionId: string, toolCallId: string): string | undefined {
     return this.active.get(sessionId)?.forkPoint?.(toolCallId);
@@ -282,15 +308,20 @@ export class PiRunner implements OodaRunner {
         ...provider,
         // OpenAI-compatible local servers may not require authentication, but the client needs a key.
         apiKey: provider.apiKey || (!runtime.getProvider(id) && !provider.authHeader ? "unused" : undefined),
-        models: provider.models.map((model) => ({
-          id: model.id,
-          name: model.name ?? model.id,
-          reasoning: model.reasoning ?? false,
-          input: model.input ?? ["text"],
-          contextWindow: model.contextWindow ?? 128_000,
-          maxTokens: model.maxTokens ?? 16_384,
-          cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-        })),
+        models: provider.models.map((model) => {
+          const contextWindow = model.contextWindow ?? 128_000;
+          return {
+            id: model.id,
+            name: model.name ?? model.id,
+            reasoning: model.reasoning ?? false,
+            input: model.input ?? ["text"],
+            contextWindow,
+            // Configured output limits are honored as-is; unspecified means the context window (Pi clamps each
+            // request to the room left in context), never a hidden 16k clip.
+            maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : contextWindow,
+            cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          };
+        }),
       });
     }
     return runtime;
@@ -378,7 +409,7 @@ export class PiRunner implements OodaRunner {
       }
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
-      const settingsManager = SettingsManager.inMemory();
+      const settingsManager = SettingsManager.inMemory(piSessionSettings(settings, model.contextWindow));
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
       const availableTools = this.tools.list(req.allowedToolNames);
       // Registered and callable, but never declared to the model or listed in codemode.
@@ -440,15 +471,18 @@ export class PiRunner implements OodaRunner {
       const principalKey = wakeContextPrincipalKey(req.principal, req.allowedToolNames, objectiveScope);
       const replayWakeContext = settings.persistWakeContext && !sharedAudience;
       const keepWakeContext = resume && replayWakeContext;
+      let strippedWakeContext = false;
       const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {
         if (entry.type !== "custom_message" || (entry.customType === WAKE_CONTEXT
           ? keepWakeContext && wakePrincipalKey(entry.details) === principalKey : entry.customType !== STALL_RETRY)) {
           return entry;
         }
+        if (entry.customType === WAKE_CONTEXT) strippedWakeContext = true;
         // Keep graph and compaction anchors intact, without replaying old wake content or retry triggers.
         const { id, parentId, timestamp, customType } = entry;
         return { type: "custom", id, parentId, timestamp, customType };
       }) : undefined;
+      if (strippedWakeContext) this.resetWakeContext(req.sessionId);
       const sessionManager = SessionManager.inMemory(workspace, { id: req.sessionId }, files);
       if (resume && saved?.activeLeafId) sessionManager.branch(saved.activeLeafId);
       else if (saved?.forkBaseLeafId) sessionManager.branch(saved.forkBaseLeafId);
@@ -557,13 +591,16 @@ export class PiRunner implements OodaRunner {
           // Stall-retry triggers only start a run; the model continues from the committed branch.
           // Error echoes already on the branch (e.g. from before maxToolErrorChars was set) are bounded too,
           // and a persisted wake context is replayed only to the principal and tool grant it was stamped for.
-          const projected = projectImages(messages.flatMap((message) => {
+          let pruned = this.prunedToolResults.get(req.sessionId);
+          if (!pruned) this.prunedToolResults.set(req.sessionId, pruned = new Set());
+          const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
             if (message.role === "custom" && message.customType === STALL_RETRY) return [];
             if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {
               return [];
             }
             return [collapseToolErrors(message, maxToolErrorChars) ?? message];
-          }), settings.maxRetainedImages);
+          }), settings.toolResultPruning, pruned), settings.maxRetainedImages);
+          if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
           if (!context) return { messages: projected };
           // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
           // (and with it every cached token after the prompt).
@@ -777,6 +814,8 @@ export class PiRunner implements OodaRunner {
               break;
             case "compaction_end":
               compacting = false;
+              // Compaction drops wake context from the summary: dedupe must re-emit full blocks next turn.
+              this.resetWakeContext(req.sessionId);
               if (agentStarted) idle?.touch();
               // Pre-prompt compaction can finish before image/input prep.
               else idle?.pause();

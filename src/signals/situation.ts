@@ -1,6 +1,7 @@
 import type { WakeContributor } from "@unblocklabs/ooda-sdk";
+import { isSharedAudience } from "../config.ts";
 import {
-  canDiscloseObjectiveToConversation, canReadObjective, isPrivateChat, live, objectiveCallerFromContext, type ObjectiveCaller,
+  canDiscloseObjectiveToConversation, canReadObjective, live, objectiveCallerFromContext, type ObjectiveCaller,
   type ObjectiveRuntimeDeps,
 } from "../objectives/access.ts";
 import { compact, createWakeBlockDedupe, iso } from "../objectives/wake.ts";
@@ -68,6 +69,8 @@ export function createSituationContributor(deps: ObjectiveRuntimeDeps): Situatio
 
   return {
     id: SITUATION_WAKE_ID,
+    // Workers are briefed by their spawner; the situation block is for user-facing and background lanes.
+    lanes: ["user", "cli", "heartbeat", "cron"],
     confirm: dedupe.confirm,
     forget: dedupe.forget,
     async contribute(ctx) {
@@ -77,7 +80,7 @@ export function createSituationContributor(deps: ObjectiveRuntimeDeps): Situatio
       if (deps.stewardScope?.(ctx.sessionKey) !== undefined) return null;
       const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
       const block = render(caller);
-      const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext && isPrivateChat(caller.chatType);
+      const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext && !isSharedAudience(caller.chatType);
       if (!replayed) return block === null ? null : { contextBlocks: [block] };
       // Unchanged, or empty with nothing (known) to clear: contribute nothing.
       const next = dedupe.next(ctx, block);

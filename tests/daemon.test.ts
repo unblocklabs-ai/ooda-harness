@@ -676,11 +676,11 @@ test("codemode config merges partial JSON and environment overrides without drop
   const configPath = join(root, "ooda.json");
   const read = () => loadConfig(configPath).config.runtime.codemode;
   const directTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"];
-  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000,
+  assert.deepEqual(read(), { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 0,
     defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: 0, spillRetentionSec: 86_400, models: false, directTools });
   assert.equal(loadConfig(configPath).config.runtime.maxRetainedImages, 2);
   await writeFile(configPath, JSON.stringify({ runtime: { maxRetainedImages: 3,
-    codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, defaultTimeoutMs: 250, maxTimeoutMs: 500,
+    codemode: { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000, defaultTimeoutMs: 250, maxTimeoutMs: 500,
       maxResultChars: 900, spillRetentionSec: 60 } } }));
   assert.deepEqual(read(), { mode: "on", inlineBudget: 0, maxWorkers: 0, maxOutputTokens: 10000,
     defaultTimeoutMs: 250, maxTimeoutMs: 500, maxResultChars: 900, spillRetentionSec: 60, models: false, directTools });

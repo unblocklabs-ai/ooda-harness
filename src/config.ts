@@ -20,6 +20,17 @@ type ConfigPreset = typeof configPresets[number];
 export const thinkingLevels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const satisfies readonly ThinkingLevel[];
 export const thinkingLevelSchema = literals(thinkingLevels);
 
+/** Built-in lane defaults when `runtime.thinkingLevelByLane` leaves a lane unset (never above `runtime.thinkingLevel`). */
+const defaultThinkingByLane: Partial<Record<TurnLane, ThinkingLevel>> = { heartbeat: "low", cron: "low" };
+
+/** Thinking level for a turn with no explicit override: the configured lane level, else the lane default, else runtime. */
+export function laneThinkingLevel(runtime: Pick<OodaConfig["runtime"], "thinkingLevel" | "thinkingLevelByLane">, lane: TurnLane): ThinkingLevel {
+  const configured = runtime.thinkingLevelByLane?.[lane];
+  if (configured) return configured;
+  const fallback = defaultThinkingByLane[lane];
+  return fallback && thinkingLevels.indexOf(fallback) < thinkingLevels.indexOf(runtime.thinkingLevel) ? fallback : runtime.thinkingLevel;
+}
+
 /** A string-enum schema: one `Type.Literal` per value (typed as a tuple, so `Static` stays the literal union). */
 export function literals<const T extends readonly string[]>(values: T, options?: { description?: string }):
   TUnion<{ -readonly [K in keyof T]: TLiteral<T[K]> }> {
@@ -133,11 +144,14 @@ export function defaultConfig(): OodaConfig {
       persistWakeContext: true,
       shutdownTimeoutMs: 15_000,
       foreignContext: { maxChars: 4096, maxExcerptChars: 1024, maxLabelChars: 96 },
-      codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 10000, models: false,
+      codemode: { mode: "off", inlineBudget: 3000, maxWorkers: 4, maxOutputTokens: 0, models: false,
         defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: defaultCodemodeMaxResultChars,
         spillRetentionSec: defaultCodemodeSpillRetentionSec,
         directTools: [...codemodeDirectTools] },
       toolWhisperer: { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 200 },
+      compaction: { thresholdTokens: 150_000, keepRecentTokens: 20_000 },
+      cacheWarming: "off",
+      toolResultPruning: { enabled: true, minAgeTurns: 6, minChars: 2000, cacheTtlSec: 300 },
       providers: {
         "codex-lb": {
           baseUrl: process.env.CODEX_LB_BASE_URL || "http://127.0.0.1:2455/backend-api/codex",
@@ -204,6 +218,7 @@ export function defaultConfig(): OodaConfig {
         file: "HEARTBEAT.md",
         targetChannel: null,
         targetMedium: null,
+        skipUnchanged: true,
       },
     },
     subagents: {
@@ -213,7 +228,8 @@ export function defaultConfig(): OodaConfig {
       defaultBackend: null,
       defaultModel: null,
       maxDepth: 2,
-      defaultWaitCheckInSec: 120,
+      defaultWaitCheckInSec: 900,
+      completionDebounceMs: 2000,
       maxStatusHistory: 10,
       historyDefaultLimit: 50,
       listLimit: 20,
@@ -236,12 +252,13 @@ export function defaultConfig(): OodaConfig {
     objectives: {
       enabled: true,
       cron: { mode: "on_failure" },
-      wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10 },
+      wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10, maxObjectiveChars: 0 },
       judge: { enabled: true, minConfidence: 0.7, timeoutMs: 3000 },
       steward: {
         enabled: true, intervalSec: 900, minRecheckSec: 300, initialCheckDelaySec: 900, maxBackoffSec: 43_200,
         profile: "orchestrator", thinkingLevel: "high", maxAutoAttempts: 3, maxNotesPerObjective: 8,
         outreachPolicy: "agentic", outreachCooldownSec: 0, autoParkAfterDays: 5, parkGraceHours: 24,
+        watchPokeDebounceMs: 2000, judgeMaxTextChars: 0, maxFieldChars: 0,
       },
     },
     signals: { enabled: true, storeText: false, retentionDays: 30, maxPayloadBytes: 65_536 },
@@ -459,6 +476,11 @@ const reloadableSchemas = {
     maxRetainedImages: nonnegativeInt,
     provider: Type.String(), model: Type.String(),
     thinkingLevel: thinkingLevelSchema,
+    thinkingLevelByLane: Type.Optional(Type.Object({
+      user: Type.Optional(thinkingLevelSchema), cron: Type.Optional(thinkingLevelSchema),
+      heartbeat: Type.Optional(thinkingLevelSchema), subagent: Type.Optional(thinkingLevelSchema),
+      api: Type.Optional(thinkingLevelSchema), cli: Type.Optional(thinkingLevelSchema),
+    }, { additionalProperties: false })),
     timeoutSec: seconds, streamIdleTimeoutSec: seconds,
     streamStallMaxRetries: nonnegativeInt, streamStallRetryDelayMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
     streamDegeneracyMaxWhitespaceChars: nonnegativeInt, maxToolErrorChars: nonnegativeInt, persistWakeContext: Type.Boolean(),
@@ -471,6 +493,11 @@ const reloadableSchemas = {
       enabled: Type.Boolean(), minScore: Type.Number({ minimum: 0, maximum: 1 }), maxTools: nonnegativeInt,
       timeoutMs: nonnegativeInt, maxDescriptionChars: nonnegativeInt, lanes: Type.Optional(Type.Array(turnLane)),
     }, { additionalProperties: false }),
+    compaction: Type.Optional(Type.Object({ thresholdTokens: nonnegativeInt, keepRecentTokens: nonnegativeInt }, { additionalProperties: false })),
+    cacheWarming: Type.Optional(literals(["off", "streaming", "idle"])),
+    toolResultPruning: Type.Optional(Type.Object({
+      enabled: Type.Boolean(), minAgeTurns: nonnegativeInt, minChars: nonnegativeInt, cacheTtlSec: seconds,
+    }, { additionalProperties: false })),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: literals(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"]),
@@ -530,10 +557,12 @@ const reloadableSchemas = {
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
     triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, policyName: Type.Optional(nonempty),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
-      targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty) }) }),
+      targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty),
+      skipUnchanged: Type.Optional(Type.Boolean()) }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
-    defaultWaitCheckInSec: seconds, maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt,
+    defaultWaitCheckInSec: seconds, completionDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
+    maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt,
     listLimit: Type.Optional(nonnegativeInt), statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
     cliOrchestration: Type.Optional(Type.Boolean()),
@@ -544,7 +573,7 @@ const reloadableSchemas = {
     enabled: Type.Boolean(),
     cron: Type.Object({ mode: literals(cronObjectiveModes) }),
     wake: Type.Object({ crossThreadScope: literals(objectiveCrossThreadScopes),
-      maxThreadItems: nonnegativeInt, maxCrossThreadItems: nonnegativeInt }),
+      maxThreadItems: nonnegativeInt, maxCrossThreadItems: nonnegativeInt, maxObjectiveChars: Type.Optional(nonnegativeInt) }),
     judge: Type.Object({ enabled: Type.Boolean(), minConfidence: Type.Number({ minimum: 0, maximum: 1 }),
       timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }) }),
     steward: Type.Object({
@@ -553,6 +582,8 @@ const reloadableSchemas = {
       outreachPolicy: literals(objectiveOutreachPolicies), outreachCooldownSec: seconds,
       autoParkAfterDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
       parkGraceHours: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 3_600_000 }),
+      watchPokeDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
+      judgeMaxTextChars: Type.Optional(nonnegativeInt), maxFieldChars: Type.Optional(nonnegativeInt),
     }),
   }),
   signals: Type.Object({ enabled: Type.Boolean(), storeText: Type.Boolean(),

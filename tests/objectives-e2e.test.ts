@@ -1232,3 +1232,28 @@ test("review: sessions_search and sessions_list never reveal steward briefings o
   assert.ok(keys(await toolAs(owner, "sessions_search", { query: "OWNERSECRET" })).includes(sessionKeyOf(owner)));
   assert.ok(keys(await toolAs(owner, "sessions_search", { query: "objective steward" })).some((key) => key.startsWith("objective-steward:")));
 });
+
+test("a blocked needs_user/needs_third_party objective with nothing new since its last check costs zero model turns", async (t) => {
+  const { daemon, harness, createObjective, objective, setObjective, due } = await fixture(t);
+  const id = await createObjective(owner, "Waiting on the landlord");
+  const checkedAt = Date.now(); // After the creation note: nothing is newer than the last check.
+  const dueAt = checkedAt - 1;
+  setObjective(id, { status: "blocked", blocker_kind: "needs_third_party", last_checked_at: checkedAt,
+    last_progress_at: checkedAt - 1, next_check_at: dueAt });
+  harness.turns.length = 0;
+  const quiet = await daemon.steward.sweep();
+  assert.equal(quiet.claimed, 1);
+  assert.equal(quiet.awaiting, 1);
+  assert.equal(quiet.dispatched, 0);
+  assert.equal(harness.turnsFor("objective-steward:").length, 0, "no frontier turn while nothing changed");
+  assert.ok((objective(id).nextCheckAt ?? 0) > dueAt, "the claim still advanced nextCheckAt");
+
+  // Any non-harness note since the last check is new information: the Steward checks again.
+  daemon.db.addObjectiveNote({ objectiveId: id, kind: "note", author: "fx:U-owner", authorAuthority: null,
+    conversationId: null, summary: "Landlord replied by email", now: Date.now() });
+  due(id);
+  const woke = await daemon.steward.sweep();
+  assert.equal(woke.awaiting, undefined);
+  assert.equal(woke.dispatched, 1);
+  assert.equal(harness.turnsFor("objective-steward:").length, 1);
+});

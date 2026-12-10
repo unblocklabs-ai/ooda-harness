@@ -29,6 +29,20 @@ export interface ToolWhispererConfig {
   lanes?: TurnLane[]; // absent = all active lanes
 }
 
+export interface CompactionConfig {
+  /** Compact once context passes this many tokens (Pi reserve = contextWindow - threshold, floor 16,384). 0 = Pi default. */
+  thresholdTokens: number;
+  keepRecentTokens: number; // 0 = Pi default
+}
+
+export interface ToolResultPruningConfig {
+  enabled: boolean;
+  minAgeTurns: number; // Only results at least this many assistant turns old
+  minChars: number; // 0 = off
+  /** Prune only once the provider prompt cache is cold (last assistant reply older than this). */
+  cacheTtlSec: number;
+}
+
 export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   codemodeOverride?: Partial<CodemodeConfig>;
   codemodeScope?: string;
@@ -213,6 +227,7 @@ export interface ObjectivesConfig {
     crossThreadScope: ObjectiveCrossThreadScope;
     maxThreadItems: number; // 0 = unlimited
     maxCrossThreadItems: number; // 0 = unlimited
+    maxObjectiveChars?: number; // 0 = unlimited
   };
   judge: {
     enabled: boolean;
@@ -233,6 +248,9 @@ export interface ObjectivesConfig {
     outreachCooldownSec: number; // 0 = model decides
     autoParkAfterDays: number; // 0 = never auto-park
     parkGraceHours: number;
+    watchPokeDebounceMs?: number; // 0 = immediate
+    judgeMaxTextChars?: number; // 0 = unlimited
+    maxFieldChars?: number; // 0 = unlimited
   };
 }
 
@@ -356,6 +374,8 @@ export interface CronConfig {
     file: string;
     targetChannel: string | null;
     targetMedium: string | null;
+    /** Skip the model turn when HEARTBEAT.md and open work are unchanged since the last successful heartbeat. */
+    skipUnchanged?: boolean;
   };
 }
 
@@ -367,6 +387,8 @@ export interface SubagentsConfig {
   defaultModel: string | null;
   maxDepth: number; // 0 = unlimited
   defaultWaitCheckInSec: number; // 0 = no timer
+  /** Batch sibling completions into one parent wake within this window; 0 = same event-loop burst. */
+  completionDebounceMs?: number;
   maxStatusHistory: number; // 0 = all
   historyDefaultLimit?: number; // 0 = all
   listLimit?: number; // 0 = all
@@ -446,6 +468,8 @@ export interface OodaConfig {
     contextStrategyByLane?: Partial<Record<TurnLane, ContextStrategy>>;
     recentEventLimit: number;
     maxRetainedImages: number; // 0 = unlimited
+    /** Per-lane thinking override; unset heartbeat/cron lanes default to "low". */
+    thinkingLevelByLane?: Partial<Record<TurnLane, ThinkingLevel>>;
     timeoutSec: number; // 0 = unlimited
     streamIdleTimeoutSec: number; // 0 = off
     streamStallMaxRetries: number; // Fresh-session retries after a stream idle stall; 0 = off
@@ -456,6 +480,10 @@ export interface OodaConfig {
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely
+    compaction?: CompactionConfig;
+    /** Pi provider cache warming; "off" never spends a request just to keep a cache warm. */
+    cacheWarming?: "off" | "streaming" | "idle";
+    toolResultPruning?: ToolResultPruningConfig;
     toolWhisperer: ToolWhispererConfig;
     providers: Record<string, CustomProviderConfig>;
     /** Ordered global fallback routes tried after the primary; `[]` = no fallback. */

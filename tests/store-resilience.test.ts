@@ -258,6 +258,21 @@ test("ledger reminders claim first, refund a clean outage, and hand off to the S
   assert.deepEqual(due(handoffAt).map(({ objectiveId }) => objectiveId), [objective!.objectiveId]);
 });
 
+test("a failed run whose wake was already delivered is never re-claimed as a reminder", (t) => {
+  const { db, spawn } = fixture(t);
+  const delivered = spawn({}).child;
+  const pending = spawn({}).child;
+  const now = Date.now() + 10 * DAY;
+  for (const child of [delivered, pending]) {
+    db.finishChildRun({ ...child, status: "failed", endedAt: now - HOUR, resultText: null, error: "boom" }, {
+      now: now - HOUR, judgeEnabled: false, initialCheckDelaySec: 900, maxAutoAttempts: 3,
+    });
+  }
+  db.markChildWakeDelivered(delivered.runId);
+  const claimed = db.claimOrchestratorReminders({ now, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 0 });
+  assert.deepEqual(claimed.map(({ runId }) => runId), [pending.runId]);
+});
+
 test("ledger ownership is derived from live ledger settings, and a v0.0.22 release row is honoured", (t) => {
   const { db, spawn } = fixture(t);
   const { child, objective } = spawn({});

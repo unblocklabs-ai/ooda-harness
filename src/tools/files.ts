@@ -112,7 +112,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
       label: "Read File",
       readOnly: true,
       description:
-        "Read a UTF-8 text file (optionally sliced by 1-based startLine/endLine and maxChars, with 0 = unlimited) or a local image file (PNG, JPEG, WebP, GIF detected by magic bytes) directly as an image content block. Relative paths use the workspace.",
+        "Read a UTF-8 text file (optionally sliced by 1-based startLine/endLine and maxChars, with 0 = unlimited) or a local image file (PNG, JPEG, WebP, GIF detected by magic bytes) directly as an image content block. Text is returned raw; partial reads start with a one-line `[path lines a-b/total]` header (with nextStartLine when truncated). Relative paths use the workspace.",
       parameters: {
         type: "object",
         required: ["path"],
@@ -140,6 +140,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
           endLine: { type: "integer" },
           totalLines: { type: "integer" },
           truncated: { type: "boolean" },
+          nextStartLine: { type: "integer" },
           content: { type: "string" },
           error: { type: "string" },
         },
@@ -191,7 +192,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
               bytes: 0,
               content: "",
             };
-            return jsonResult(emptyResult, { structuredContent: emptyResult });
+            return { content: [{ type: "text", text: `[${file} lines 0-0/0]\n` }], details: emptyResult, structuredContent: emptyResult };
           }
 
           const header = headerBuf.subarray(0, headerBytes);
@@ -288,6 +289,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
           let collectedLen = 0;
           let lastIncludedLine = 0;
           let truncated = false;
+          let partialLine = false;
           let doneCollecting = false;
 
           const appendText = (str: string, line?: number): boolean => {
@@ -298,6 +300,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             const remaining = maxChars === 0 ? Infinity : maxChars - collectedLen;
             if (remaining > 0) {
               const included = str.length <= remaining ? str : str.slice(0, remaining);
+              if (included.length < str.length && !/^[\r\n]+$/.test(str)) partialLine = true;
               collected.push(included);
               collectedLen += included.length;
               if (line !== undefined) lastIncludedLine = line;
@@ -390,6 +393,8 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             endLine = totalLines ?? 0;
           }
 
+          // A clipped line restarts at itself; a fully included line continues on the next one.
+          const nextStartLine = truncated ? Math.max(1, partialLine ? endLine : endLine + 1) : undefined;
           const result = {
             path: file,
             kind: "text" as const,
@@ -397,10 +402,16 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             endLine,
             ...(totalLines !== undefined && { totalLines }),
             truncated,
+            ...(nextStartLine !== undefined && { nextStartLine }),
             bytes: info.size,
             content,
           };
-          return jsonResult(result, { structuredContent: result });
+          // Raw text for the model (no JSON escaping of the whole body); scripts get `structuredContent`.
+          const partial = truncated || startLine > 1 || totalLines === undefined || endLine < totalLines;
+          const rangeHeader = partial || !content
+            ? `[${file} lines ${startLine}-${endLine}/${totalLines ?? "?"}${truncated ? ` (truncated; nextStartLine=${nextStartLine})` : ""}]\n`
+            : "";
+          return { content: [{ type: "text", text: rangeHeader + content }], details: result, structuredContent: result };
         } finally {
           await fh.close();
         }

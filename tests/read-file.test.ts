@@ -70,7 +70,8 @@ test("read_file reads full UTF-8 files, empty files, symlinks, and ~/ paths", as
     content: body,
   });
   assert.equal(full.content[0]?.type, "text");
-  assert.deepEqual(JSON.parse(full.content[0].text), full.structuredContent);
+  // Full reads return the raw file text (no JSON escaping, no header).
+  assert.equal(full.content[0].text, body);
 
   // Symlink to a regular file resolves and reads cleanly.
   const linkPath = join(workspace, "notes-link.txt");
@@ -119,6 +120,7 @@ test("read_file slices startLine/endLine ranges accurately and validates bounds"
     bytes: Buffer.byteLength(content),
     content: "two\nthree\nfour",
   });
+  assert.equal((middle.content[0] as { text: string }).text, `[${filePath} lines 2-4/5]\ntwo\nthree\nfour`);
 
   const tailOnly = await call("read_file", { path: "lines.txt", startLine: 4 });
   assert.equal(tailOnly.structuredContent?.startLine, 4);
@@ -159,6 +161,19 @@ test("read_file applies maxChars truncation and supports maxChars: 0 unlimited r
   const smallCap = await call("read_file", { path: "big.txt", maxChars: 15 });
   assert.equal(smallCap.structuredContent?.truncated, true);
   assert.equal(smallCap.structuredContent?.content, bigText.slice(0, 15));
+  // The single line was clipped mid-line, so the continuation restarts at it.
+  assert.equal(smallCap.structuredContent?.nextStartLine, 1);
+  assert.equal((smallCap.content[0] as { text: string }).text,
+    `[${join(workspace, "big.txt")} lines 1-1/? (truncated; nextStartLine=1)]\n${bigText.slice(0, 15)}`);
+
+  // Clipped on a line boundary: the continuation starts at the next line.
+  await writeFile(join(workspace, "rows.txt"), "aaaa\nbbbb\ncccc\n", "utf8");
+  const rows = await call("read_file", { path: "rows.txt", maxChars: 10 });
+  assert.equal(rows.structuredContent?.content, "aaaa\nbbbb\n");
+  assert.equal(rows.structuredContent?.endLine, 2);
+  assert.equal(rows.structuredContent?.nextStartLine, 3);
+  const next = await call("read_file", { path: "rows.txt", startLine: 3 });
+  assert.equal(next.structuredContent?.content, "cccc");
 
   // maxChars: 0 disables truncation completely.
   const unlimited = await call("read_file", { path: "big.txt", maxChars: 0 });

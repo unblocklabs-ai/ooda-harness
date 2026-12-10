@@ -183,7 +183,14 @@ export class OodaDaemon {
       ({ medium, channelId }) => medium === "cli" ? cliWake !== undefined
         : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium), this.policyResolver());
     this.engine.onRouteHealthEvent = (event) => this.observeRouteHealth(event);
-    this.engine.registerRunner(new PiRunner(cfg, this.db, this.tools));
+    const piRunner = new PiRunner(cfg, this.db, this.tools);
+    // Compaction or a principal/grant change stripped persisted wake blocks: re-emit them on the next turn.
+    piRunner.onWakeContextReset = (sessionId) => {
+      this.objectivesWake.forget(sessionId);
+      this.observe.situation.forget(sessionId);
+      this.toolWhisperer.forget(sessionId);
+    };
+    this.engine.registerRunner(piRunner);
     this.tools.registerMany(createBuiltinTools(cfg, this.processes, this.pluginSkillDirs));
     const l2 = createEventTools(this.db.dbPath);
     this.closeEventTools = l2.close;
@@ -1354,10 +1361,13 @@ export class OodaDaemon {
       }
       settle("delivered");
     } catch (err) {
-      const error = errorMessage(err).slice(0, 200);
+      // Classify on the full message: a long prefix must not push the conflict marker past the stored slice.
+      const message = errorMessage(err);
+      const conflict = OUTBOUND_INTENT_CONFLICT.test(message);
+      const error = message.slice(0, 200);
       console.warn("[delivery]", { operationId, error });
       // A conflicting outbound intent is permanent: retrying can never succeed.
-      try { if (OUTBOUND_INTENT_CONFLICT.test(error)) settle("failed", error); else retry(error); }
+      try { if (conflict) settle("failed", error); else retry(error); }
       catch { /* best effort; boot recovery requeues */ }
     }
   }

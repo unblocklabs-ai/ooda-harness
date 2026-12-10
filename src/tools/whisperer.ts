@@ -52,6 +52,8 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const cfg = deps.cfg();
         const settings = cfg.runtime.toolWhisperer;
         if (!settings.enabled || ctx.signal?.aborted) return null;
+        // Child-completion and reminder wakes carry their own instructions; no tool hints for them.
+        if (ctx.internalWake) return null;
         if (settings.lanes && !settings.lanes.includes(ctx.lane)) return null;
         const scorer = deps.getScorer();
         if (!scorer) return null;
