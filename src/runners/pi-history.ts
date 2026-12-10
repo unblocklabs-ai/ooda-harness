@@ -328,7 +328,9 @@ export function codemodeExtension(
             const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
               directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
             const hinted = withSyntaxErrorHint(output, script, shift, fileTools ?? []);
-            return await compactCodemodeOutput(transformResult ? await transformResult(id, code, hinted) : hinted,
+            const shielded = transformResult && !hinted.isError && !fullOutputPath(hinted.details)
+              ? await transformResult(id, code, hinted) : hinted;
+            return await compactCodemodeOutput(shielded,
               config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();

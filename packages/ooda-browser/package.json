@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-browser",
-  "version": "0.0.26",
+  "version": "0.0.27",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,7 +20,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "0.0.26",
+    "@unblocklabs/ooda-sdk": "0.0.27",
     "playwright-core": "^1.65.0",
     "ws": "^8.23.1"
   },

@@ -59,7 +59,10 @@ export async function tools(args: string[], { configPath, json }: CommandContext
   const effective = profileName && profileName !== "orchestrator" ? resolver.resolveProfile(profileName, grant) : grant;
   const mode = profile?.codemode?.mode ?? config.runtime.codemode.mode;
   const runner = cron?.runner ?? profile?.runner ?? (profileName ? config.subagents.defaultBackend : undefined) ?? config.runtime.backend;
-  const direct = new Set(profileDirectTools(profile, (tool) => effective.allowed.has(tool)) ?? directToolNames(config.runtime.codemode));
+  const profileDirect = profileDirectTools(profile, (tool) => effective.allowed.has(tool));
+  const direct = new Set(directToolNames({
+    ...config.runtime.codemode, ...profile?.codemode, ...(profileDirect && { directTools: profileDirect }),
+  }));
   if (profileName && config.subagents.enabled && effective.allowed.has("subagents")) direct.add("subagents");
   if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycleTools) direct.add(name);
   const rows = catalog.tools.toSorted((a, b) => a.name.localeCompare(b.name)).map(({ name: tool, pluginId, mcpServer }) => {
