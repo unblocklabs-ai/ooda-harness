@@ -72,24 +72,29 @@ test("the registry scrubs direct tool text after transforms, never a codemode sc
 
 test("codemode unwraps only multi-line read_file and process result lines", () => {
   const log = { action: "log", id: "proc_1", running: false, exitCode: 0, output: "a\nb \"c\"", truncated: true, droppedChars: 9, status: "exited" };
+  const waitDone = { action: "wait", id: "build", running: false, exitCode: 0, timedOut: false, output: "head\ntail\n", truncated: false, status: "exited" };
+  const waitTimedOut = { action: "wait", id: "build", running: true, exitCode: null, timedOut: true, output: "step 1\nstep 2\n", truncated: false, status: "running" };
   const run = { action: "run", exitCode: 0, signal: null, timedOut: false, output: "ok\nfine\n", truncated: false };
   const read = { path: "src/a.ts", kind: "text", startLine: 3, endLine: 4, totalLines: 9, truncated: false, bytes: 40, content: "x\ny\n" };
   const lines = [
     "Script completed\nWall time 0.1 seconds\nOutput:\n",
-    ["==> text 1/5 <==", JSON.stringify(log), "==> text 2/5 <==", JSON.stringify(run), "==> text 3/5 <==", JSON.stringify(read),
-      "==> text 4/5 <==", JSON.stringify({ ...run, output: "single line" }), "==> text 5/5 <==", JSON.stringify({ action: "run", output: "user\ndata" })].join("\n"),
+    ["==> text 1/7 <==", JSON.stringify(log), "==> text 2/7 <==", JSON.stringify(run), "==> text 3/7 <==", JSON.stringify(read),
+      "==> text 4/7 <==", JSON.stringify({ ...run, output: "single line" }), "==> text 5/7 <==", JSON.stringify({ action: "run", output: "user\ndata" }),
+      "==> text 6/7 <==", JSON.stringify(waitDone), "==> text 7/7 <==", JSON.stringify(waitTimedOut)].join("\n"),
   ];
   const output = { content: lines.map(text), details: { kept: true } };
   const unwrapped = unwrapToolEnvelopes(output);
   assert.equal(unwrapped.content[0], output.content[0]);
   assert.deepEqual(unwrapped.details, { kept: true });
   assert.equal((unwrapped.content[1] as { text: string }).text, [
-    "==> text 1/5 <==", "[process proc_1 exit 0, truncated 9 chars]", "a", "b \"c\"",
-    "==> text 2/5 <==", "ok", "fine", "",
-    "==> text 3/5 <==", "[src/a.ts lines 3-4/9]", "x", "y", "",
+    "==> text 1/7 <==", "[process proc_1 exit 0, truncated 9 chars]", "a", "b \"c\"",
+    "==> text 2/7 <==", "ok", "fine", "",
+    "==> text 3/7 <==", "[src/a.ts lines 3-4/9]", "x", "y", "",
     // Single-line output gains nothing; arbitrary JSON that is not a full tool result is never altered.
-    "==> text 4/5 <==", JSON.stringify({ ...run, output: "single line" }),
-    "==> text 5/5 <==", JSON.stringify({ action: "run", output: "user\ndata" }),
+    "==> text 4/7 <==", JSON.stringify({ ...run, output: "single line" }),
+    "==> text 5/7 <==", JSON.stringify({ action: "run", output: "user\ndata" }),
+    "==> text 6/7 <==", "[process build exit 0]", "head", "tail", "",
+    "==> text 7/7 <==", "[process build running, timedOut]", "step 1", "step 2", "",
   ].join("\n"));
   const plain = { content: [text('{"rows":["a\\nb"]}')], details: {} };
   assert.equal(unwrapToolEnvelopes(plain), plain);

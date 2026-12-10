@@ -2973,9 +2973,9 @@ test("Pi pins nested process and file tools under a tight budget and spills over
   const run = (sessionKey: string) => engine.runTurn({ sessionKey, principal, prompt: "Inspect the result" });
   const compact = await run("pi:compact");
   const description = wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "";
-  assert.match(description, /Pinned: tools\.process\(\{ action:/);
+  assert.match(description, /Pinned: tools\.process\(\{ action: "run" \| "start" \| "wait" \|/);
   assert.match(description, /tools\.write_file\(\{ path: string, content: string, createDirs\?: boolean \}\)/);
-  assert.match(description, /tools\.edit_file\(\{ path: string, oldText: string, newText: string, replaceAll\?: boolean \}\)/);
+  assert.match(description, /tools\.edit_file\(\{ path: string, oldText\?: string, newText\?: string, replaceAll\?: boolean, edits\?: Array<\{ oldText: string, newText: string, replaceAll\?: boolean \}> \}\)/);
   assert.equal(await readFile(join(dir, "fixture.txt"), "utf8"), "After");
   const summary = compact.toolCalls?.[0]?.resultText ?? "";
   const spill = /\[Full codemode output: (.+) \(\d+ chars\)\]/.exec(summary)?.[1];

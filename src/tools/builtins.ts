@@ -10,7 +10,7 @@ import { trackPending } from "../core/queue.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
 import { jsonResult, PROCESS_ACTIONS, processResultText, toolFailure as failure } from "./params.ts";
-import { appendProcessOutput, deadline, runShell, terminateProcessGroup } from "./shell.ts";
+import { appendProcessOutput, deadline, runShell, sliceProcessOutput, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
 interface ManagedProcess {
@@ -30,6 +30,12 @@ interface ManagedProcess {
 
 function stopProcess(rec: ManagedProcess, graceMs: number, completed = false): Promise<void> {
   return rec.termination ??= terminateProcessGroup(rec.child, graceMs, completed);
+}
+
+function parseOptionalTailChars(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return null;
+  return value;
 }
 
 function* walkSkillFiles(dirs: readonly { dir: string; packageRoot?: string }[]) {
@@ -110,13 +116,15 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Run a shell command and wait for its result (run), or start, inspect, write to, list, or kill background processes.",
+        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Omit tailChars on \"run\" or \"wait\" for full output and Shield extraction; when tailChars is set (or on \"log\"), oversized output keeps head + tail.",
       parameters: {
         type: "object", required: ["action"], properties: {
           action: { type: "string", enum: [...PROCESS_ACTIONS] },
-          id: { type: "string" }, command: { type: "string" }, cwd: { type: "string" },
-          input: { type: "string" }, tailChars: { type: "number" },
-          timeoutSec: { type: "number", minimum: 0, description: "Run timeout in seconds (0 = unlimited)." },
+          id: { type: "string", description: "Process ID (optional custom ID on start; required on wait, log, write, kill)." },
+          command: { type: "string" }, cwd: { type: "string" },
+          input: { type: "string" },
+          tailChars: { type: "number", description: "Max output characters (0 = unlimited). When exceeded, keeps head + tail. Omit on run/wait for full output." },
+          timeoutSec: { type: "number", minimum: 0, description: "Timeout in seconds for run/wait (0 = unlimited)." },
         },
       },
       outputSchema: {
@@ -138,8 +146,8 @@ export class ProcessManager {
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
           const cwd = givenCwd ? path.resolve(ctx.workspace, expandHome(givenCwd)) : ctx.workspace;
           if (action === "run") {
-            const tailChars = params.tailChars;
-            if (tailChars !== undefined && (typeof tailChars !== "number" || !Number.isSafeInteger(tailChars) || tailChars < 0)) {
+            const tailChars = parseOptionalTailChars(params.tailChars);
+            if (tailChars === null) {
               return failure("tailChars must be a non-negative integer");
             }
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
@@ -148,12 +156,13 @@ export class ProcessManager {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
                 { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs }));
               const { exitCode, signal, output: retained, truncated: clipped, droppedChars: retainedDropped } = await running;
-              // tailChars keeps the end of the retained output (0 = all of it), as for log.
-              const tailDropped = tailChars && retained.length > tailChars ? retained.length - tailChars : 0;
-              const output = tailDropped ? retained.slice(-tailChars!) : retained;
-              const droppedChars = retainedDropped + tailDropped;
+              // Omit tailChars (or pass 0) for full retained output so d1 Shield can inspect it; when set, keep head + tail.
+              const { output, droppedChars: sliceDropped } = tailChars
+                ? sliceProcessOutput(retained, tailChars)
+                : { output: retained, droppedChars: 0 };
+              const droppedChars = retainedDropped + sliceDropped;
               const details = {
-                exitCode, signal, timedOut: timer.timedOut(), output, truncated: clipped || tailDropped > 0,
+                exitCode, signal, timedOut: timer.timedOut(), output, truncated: clipped || sliceDropped > 0,
                 ...(droppedChars > 0 && { droppedChars }),
               };
               // Raw text for the model (no JSON escaping of the output); scripts get `structuredContent`.
@@ -163,7 +172,11 @@ export class ProcessManager {
               timer.clear();
             }
           }
-          const id = `proc_${++this.seq}_${Date.now().toString(36)}`;
+          const requestedId = typeof params.id === "string" ? params.id.trim() : "";
+          if (requestedId && processes.has(requestedId)) {
+            return failure(`Process id already in use: ${requestedId}`);
+          }
+          const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;
           const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
           let close!: () => void;
           const closed = new Promise<void>((resolve) => { close = resolve; });
@@ -226,11 +239,69 @@ export class ProcessManager {
         if (!rec) {
           return failure(`Process not found: ${id}`);
         }
+        if (action === "wait") {
+          const tailChars = parseOptionalTailChars(params.tailChars);
+          if (tailChars === null) {
+            return failure("tailChars must be a non-negative integer");
+          }
+          const timeoutSec = typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec;
+          if (!Number.isFinite(timeoutSec) || timeoutSec < 0) {
+            return failure("timeoutSec must be a non-negative number");
+          }
+          let timedOut = false;
+          if (rec.exitedAt === null) {
+            const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
+            const timer = deadline(timeoutSec, "Process wait", ...parents);
+            try {
+              if (timer.signal.aborted) {
+                if (timer.timedOut()) timedOut = true;
+                else timer.signal.throwIfAborted();
+              } else {
+                await new Promise<void>((resolve, reject) => {
+                  const onAbort = () => {
+                    if (timer.timedOut()) {
+                      timedOut = true;
+                      resolve();
+                    } else {
+                      reject(timer.signal.reason ?? new Error("Aborted"));
+                    }
+                  };
+                  timer.signal.addEventListener("abort", onAbort, { once: true });
+                  void rec.closed.then(() => {
+                    timer.signal.removeEventListener("abort", onAbort);
+                    resolve();
+                  });
+                });
+              }
+            } finally {
+              timer.clear();
+            }
+          }
+          const running = rec.exitedAt === null;
+          timedOut = running && timedOut;
+          const { output: snippet, droppedChars: sliceDropped } = tailChars
+            ? sliceProcessOutput(rec.output, tailChars)
+            : { output: rec.output, droppedChars: 0 };
+          const droppedChars = rec.droppedChars + sliceDropped;
+          const truncated = droppedChars > 0;
+          const details = {
+            id: rec.id, running, exitCode: rec.exitCode, timedOut, output: snippet, truncated,
+            ...(droppedChars > 0 && { droppedChars }),
+          };
+          return {
+            content: [{ type: "text", text: processResultText({ action, ...details }) }],
+            details,
+            structuredContent: { action, ...details, status: running ? "running" : "exited" },
+          };
+        }
         if (action === "log") {
-          const tail = nonnegativeInteger(params.tailChars, cfg.tools.processLogTailChars);
-          const tailDropped = tail > 0 && rec.output.length > tail ? rec.output.length - tail : 0;
-          const snippet = tail ? rec.output.slice(-tail) : rec.output;
-          const droppedChars = rec.droppedChars + tailDropped;
+          const tailChars = parseOptionalTailChars(params.tailChars);
+          if (tailChars === null) {
+            return failure("tailChars must be a non-negative integer");
+          }
+          const limit = tailChars ?? nonnegativeInteger(cfg.tools.processLogTailChars, 0);
+          const { output: snippet, droppedChars: sliceDropped } = sliceProcessOutput(rec.output, limit);
+          const droppedChars = rec.droppedChars + sliceDropped;
           const truncated = droppedChars > 0;
           const details = {
             id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,

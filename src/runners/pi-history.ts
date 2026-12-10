@@ -45,9 +45,9 @@ export function terminalAssistantText({ content, stopReason }: AssistantMessage)
 type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
 
 const pinnedTools = [
-  ["process", 'tools.process({ action: "run" | "start" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, tailChars?, timeoutSec? })'],
+  ["process", 'tools.process({ action: "run" | "start" | "wait" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, tailChars?, timeoutSec? })'],
   ["write_file", "tools.write_file({ path: string, content: string, createDirs?: boolean })"],
-  ["edit_file", "tools.edit_file({ path: string, oldText: string, newText: string, replaceAll?: boolean })"],
+  ["edit_file", "tools.edit_file({ path: string, oldText?: string, newText?: string, replaceAll?: boolean, edits?: Array<{ oldText: string, newText: string, replaceAll?: boolean }> })"],
 ] as const;
 export const pinnedToolNames: ReadonlySet<string> = new Set(pinnedTools.map(([name]) => name));
 
@@ -370,12 +370,12 @@ function unwrapToolEnvelope(line: string): string | undefined {
     return readFileRangeHeader({ path, startLine, endLine, totalLines, truncated, nextStartLine }) + content;
   }
   const { action, id, running, exitCode, signal, timedOut, output, droppedChars } = value;
-  if ((action === "run" || action === "log") && typeof output === "string" && output.includes("\n") &&
+  if ((action === "run" || action === "log" || action === "wait") && typeof output === "string" && output.includes("\n") &&
     (exitCode === null || typeof exitCode === "number") && typeof truncated === "boolean" &&
     (droppedChars === undefined || typeof droppedChars === "number") &&
     (action === "run"
       ? (signal === null || typeof signal === "string") && typeof timedOut === "boolean"
-      : typeof id === "string" && typeof running === "boolean")) {
+      : typeof id === "string" && typeof running === "boolean" && (action !== "wait" || typeof timedOut === "boolean"))) {
     return processResultText({ action, id: id as string | undefined, running: running as boolean | undefined, exitCode,
       signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, output, truncated, droppedChars });
   }

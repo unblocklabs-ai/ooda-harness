@@ -2,7 +2,7 @@ import type { JsonSchemaObject, ToolExecutionResult } from "@unblocklabs/ooda-sd
 import type { TObject } from "typebox";
 
 /** The `process` tool's fixed operation names (its schema enum and the action-summary allowlist). */
-export const PROCESS_ACTIONS = ["run", "start", "list", "log", "write", "kill"] as const;
+export const PROCESS_ACTIONS = ["run", "start", "wait", "list", "log", "write", "kill"] as const;
 
 export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
   structuredContent?: Record<string, unknown>;
@@ -15,16 +15,17 @@ export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
     ...(opts?.isError !== undefined && { isError: opts.isError }) };
 }
 
-/** The model-facing text of `process` run/log results: raw output under at most one compact status line. */
+/** The model-facing text of `process` run/log/wait results: raw output under at most one compact status line. */
 export function processResultText(details: {
   action: string; id?: string; running?: boolean; exitCode: number | null; signal?: string | null;
   timedOut?: boolean; output: string; truncated?: boolean; droppedChars?: number;
 }): string {
   const { action, exitCode, signal, timedOut, output, truncated, droppedChars } = details;
   const clipped = truncated ? `truncated ${droppedChars ?? 0} chars` : "";
-  if (action === "log") {
+  if (action === "log" || action === "wait") {
     const state = details.running ? "running" : `exit ${exitCode}`;
-    return `[process ${details.id} ${state}${clipped && `, ${clipped}`}]\n${output}`;
+    const status = [state, timedOut && "timedOut", clipped].filter(Boolean).join(", ");
+    return `[process ${details.id} ${status}]\n${output}`;
   }
   if (exitCode === 0 && !signal && !timedOut && !truncated) return output || "(no output)";
   const status = [timedOut ? "timedOut" : `exit ${exitCode}`, signal && `signal ${signal}`, clipped]

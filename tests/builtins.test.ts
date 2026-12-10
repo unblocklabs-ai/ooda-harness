@@ -91,12 +91,86 @@ test("edit_file matches and replaces text literally without changing an ambiguou
   const old = join(workspace, "old.txt");
   await link(target, old);
   assert.deepEqual((await edit("unique", "")).structuredContent,
-    { ok: true, path: target, replacements: 1, bytes: Buffer.byteLength("☃\r\n[a]\r\n[a]\r\n") });
+    { ok: true, path: target, replacements: 1, editsApplied: 1, bytes: Buffer.byteLength("☃\r\n[a]\r\n[a]\r\n") });
   assert.equal(await readFile(old, "utf8"), original);
   const next = "☃\r\n$&\r\n$&\r\n";
   assert.deepEqual((await edit("[a]", "$&", true)).structuredContent,
-    { ok: true, path: target, replacements: 2, bytes: Buffer.byteLength(next) });
+    { ok: true, path: target, replacements: 2, editsApplied: 1, bytes: Buffer.byteLength(next) });
   assert.equal(await readFile(target, "utf8"), next);
+});
+
+test("edit_file applies multi-hunk edits atomically and rejects missing, overlapping, or invalid batch inputs", async (t) => {
+  const { workspace, call } = await fixture(t);
+  const path = "batch.txt";
+  const target = join(workspace, path);
+  const original = "header: v1\nfoo\nbar\ntag\ntag\nabcd\n";
+  await writeFile(target, original);
+
+  // Validation errors (empty edits, both forms, neither form, missing newText, empty edit oldText).
+  for (const [args, pattern] of [
+    [{ path, edits: [] }, /edits must not be empty/i],
+    [{ path, oldText: "foo", newText: "FOO", edits: [{ oldText: "bar", newText: "BAR" }] }, /not both/i],
+    [{ path }, /oldText.*edits/i],
+    [{ path, oldText: "foo" }, /oldText and newText are required/i],
+    [{ path, edits: [{ oldText: "", newText: "x" }] }, /edits\[0\]\.oldText must not be empty/i],
+  ] as const) {
+    const res = await call("edit_file", args as Record<string, unknown>);
+    assert.equal(res.isError, true, JSON.stringify(args));
+    assert.match(JSON.stringify(res.content), pattern);
+    assert.equal(await readFile(target, "utf8"), original);
+  }
+
+  // Missing targets report all failures and leave the file untouched.
+  const missing = await call("edit_file", {
+    path,
+    edits: [
+      { oldText: "foo", newText: "FOO" },
+      { oldText: "absent-1", newText: "x" },
+      { oldText: "tag", newText: "ambiguous" },
+      { oldText: "absent-2", newText: "y" },
+    ],
+  });
+  assert.equal(missing.isError, true);
+  const missingText = (missing.content[0] as { text: string }).text;
+  assert.match(missingText, /edits\[1\]\.oldText not found/);
+  assert.match(missingText, /edits\[2\]\.oldText matches multiple times/);
+  assert.match(missingText, /edits\[3\]\.oldText not found/);
+  assert.equal(await readFile(target, "utf8"), original);
+
+  // Overlapping targets (including identical targets) fail atomically without modifying disk.
+  const overlap = await call("edit_file", {
+    path,
+    edits: [
+      { oldText: "abc", newText: "ABC" },
+      { oldText: "bcd", newText: "BCD" },
+    ],
+  });
+  assert.equal(overlap.isError, true);
+  assert.match((overlap.content[0] as { text: string }).text, /overlap/i);
+  assert.equal(await readFile(target, "utf8"), original);
+
+  // Valid multi-hunk batch: non-overlapping against original (including adjacent hunks, replaceAll, and literal $&).
+  // Edit 0 turns "foo" -> "bar" while Edit 1 replaces original "bar" -> "baz"; no chaining into Edit 0's output.
+  const applied = await call("edit_file", {
+    path,
+    edits: [
+      { oldText: "foo", newText: "bar" },
+      { oldText: "bar", newText: "baz" },
+      { oldText: "tag", newText: "$&", replaceAll: true },
+      { oldText: "ab", newText: "AB" },
+      { oldText: "cd", newText: "CD" },
+    ],
+  });
+  assert.equal(applied.isError, undefined, JSON.stringify(applied.content));
+  const expected = "header: v1\nbar\nbaz\n$&\n$&\nABCD\n";
+  assert.deepEqual(applied.structuredContent, {
+    ok: true,
+    path: target,
+    replacements: 6,
+    editsApplied: 5,
+    bytes: Buffer.byteLength(expected),
+  });
+  assert.equal(await readFile(target, "utf8"), expected);
 });
 
 test("parallel edit_file calls retain every edit through canonical path aliases", async (t) => {
