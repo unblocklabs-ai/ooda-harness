@@ -81,6 +81,8 @@ export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
       contextStrategy: choice<ContextStrategy>(meetings, "contextStrategy", "situated", ["situated", "append"]),
       timeoutMs: ms(meetings, "timeoutMs", timeoutMs),
       maxDetailBytes: number(meetings, "maxDetailBytes", number(raw, "maxDetailBytes", 16 * 1024 * 1024, 0), 0),
+      transcriptSpillChars: number(meetings, "transcriptSpillChars", 12_000, 0),
+      transcriptSpillDir: path(meetings, "transcriptSpillDir"),
     },
     controlBundle: {
       enabled: bool(control, "enabled", false),

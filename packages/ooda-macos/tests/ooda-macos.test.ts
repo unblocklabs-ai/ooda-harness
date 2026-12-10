@@ -400,9 +400,17 @@ describe("inspectDesktop fleet diagnostics", () => {
     const snap = await inspectDesktop(driver, config);
     assert.equal(snap.totalUniqueApps, 2);
     assert.equal(snap.totalAppInstances, 4);
-    assert.equal(snap.multiInstanceApps.length, 1);
-    assert.equal(snap.multiInstanceApps[0].name, "Palmier Pro");
-    assert.deepEqual(snap.multiInstanceApps[0].pids, [1001, 1002, 1003]);
+    assert.equal("multiInstanceApps" in snap, false);
+    const palmier = snap.apps.find((a) => a.name === "Palmier Pro");
+    const finder = snap.apps.find((a) => a.name === "Finder");
+    assert.ok(palmier && finder);
+    assert.equal(palmier.instances, 3);
+    assert.equal("pids" in palmier, false);
+    assert.deepEqual(palmier.processes?.map((p) => p.pid), [1001, 1002, 1003]);
+    assert.equal(finder.instances, 1);
+    assert.equal(finder.pid, 500);
+    assert.equal(finder.processes, undefined);
+    assert.equal("pids" in finder, false);
     assert.equal(snap.osPopups.length, 1);
     assert.equal(snap.osPopups[0].protectedAuth, true);
     assert.equal(snap.protectedAuth, true);
@@ -1519,7 +1527,9 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.match(viaDesktop.payload.error, /No input was sent/);
     assert.equal(driver.calls.filter((c) => c.method === "typeText").length, 0);
     assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["peekaboo", "vnc"]);
-    assert.deepEqual(viaDesktop.payload.frames.map((f: { source?: string }) => f.source ?? "peekaboo"), ["peekaboo", "vnc"]);
+    assert.equal(viaDesktop.payload.frames, undefined);
+    assert.equal(viaDesktop.payload.frameIds.length, 2);
+    assert.doesNotMatch(viaDesktop.headers[0], /source=vnc/);
     assert.match(viaDesktop.headers[1], /source=vnc \| protectedAuth=true/);
     assert.equal(viaDesktop.images.length, 2);
 
@@ -1554,7 +1564,8 @@ describe("macos_exec persistent code-CUA REPL", () => {
     assert.equal(driver.calls.filter((c) => ["clickGlobal", "typeText", "pasteText", "pressKeys"].includes(c.method)).length, 0);
     assert.deepEqual(driver.calls.filter((c) => c.method === "captureFrame").map((c) => c.via), ["vnc", "vnc"]);
     assert.ok(blind.headers.every((h) => /source=vnc \| protectedAuth=true/.test(h)));
-    const guardFrame = blind.payload.frames.at(-1).frameId as string;
+    assert.equal(blind.payload.frames, undefined);
+    const guardFrame = blind.payload.frameIds.at(-1) as string;
 
     // Explicit via:'vnc' does not waive the window check; the observed screen frame still works.
     driver.calls = [];
@@ -1623,6 +1634,23 @@ describe("macos_exec persistent code-CUA REPL", () => {
     }, makeCtx("/tmp", "sess-quit"));
     assert.equal(res.isError, true);
     assert.match(parseToolPayload(res).payload.error, /belongs to "Palmier Pro"/);
+    await lease.dispose();
+  });
+
+  it("macos_read_ui declares optional focus parameter for output shielding", async () => {
+    const config = resolveMacosConfig(undefined);
+    const driver = new FakeDriver();
+    const frameRegistry = new SessionFrameRegistry(config.maxFrames);
+    const lease = new DesktopLease();
+    const tools = createMacosTools({ driver, config, getFrames: (id) => frameRegistry.forSession(id), getLease: () => lease });
+    const readUi = tools.find((t) => t.name === "macos_read_ui");
+    assert.ok(readUi);
+    const props = readUi.parameters.properties as Record<string, { type?: string }>;
+    assert.equal(props.focus?.type, "string");
+    const res = await readUi.execute({ focus: "find the NPV value" }, makeCtx());
+    assert.equal(res.isError, undefined);
+    const parsed = JSON.parse(res.content[0]?.type === "text" ? res.content[0].text : "{}");
+    assert.equal(parsed.returnedElements, 2);
     await lease.dispose();
   });
 });

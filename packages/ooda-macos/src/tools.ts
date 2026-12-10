@@ -661,6 +661,7 @@ export function createMacosTools(deps: MacosToolDeps): OodaTool[] {
         pid: { type: "number", description: "Optional target process ID." },
         windowId: { type: "number", description: "Optional CoreGraphics window ID." },
         query: { type: "string", description: "Optional case-insensitive substring filter over role/label/value/identifier." },
+        focus: { type: "string", description: "Optional extraction intent (used by output shielding when large accessibility trees are condensed)." },
         maxElements: { type: "number", description: "Optional element cap (0 = unlimited; defaults to plugin config)." },
       },
     },

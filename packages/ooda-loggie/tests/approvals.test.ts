@@ -223,3 +223,36 @@ test("pending approval rejects a changed action and exits on abort during a hung
     });
   }
 });
+
+test("approval previewMetadata sheds largest low-priority fields iteratively while keeping core tool/action metadata", async t => {
+  let seenPreview: Record<string, unknown> | undefined;
+  const { approvals } = await fixture(t, async (req, res) => {
+    const body = await posted(req);
+    seenPreview = body.previewMetadata as Record<string, unknown>;
+    json(res, { id: "approval-trim", actionDigest: body.actionDigest, status: "APPROVED", expiresAt: expiresSoon() });
+  }, { maxPreviewBytes: 180 });
+
+  const params = {
+    action: "send",
+    command: "/usr/bin/mailer",
+    url: "https://mail.example.test/api/v1/send",
+    path: "/very/long/directory/structure/for/the/attachment/report-2026-q4.pdf",
+    recipients: [
+      "alice.smith@example.test",
+      "bob.johnson@example.test",
+      "carol.williams@example.test",
+      "dave.brown@example.test",
+    ],
+  };
+  const decision = await approvals.guard(guardedCall(params));
+  assert.deepEqual(decision, { allow: true });
+  assert.ok(seenPreview);
+  assert.ok(Buffer.byteLength(JSON.stringify(seenPreview)) <= 180, `preview exceeded 180 bytes: ${JSON.stringify(seenPreview)}`);
+  assert.equal(seenPreview.truncated, true);
+  assert.equal(seenPreview.toolName, "notify");
+  assert.equal(seenPreview.action, "send");
+  assert.equal(seenPreview.policyName, "external");
+  assert.equal(seenPreview.command, "mailer");
+  assert.equal(seenPreview.medium, "slack");
+  assert.equal(seenPreview.recipients, undefined, "largest non-core field should be dropped first");
+});

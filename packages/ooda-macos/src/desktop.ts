@@ -40,8 +40,8 @@ export interface DesktopAppGroup {
   name: string;
   bundleId?: string;
   instances: number;
-  pids: number[];
-  processes: DesktopAppInstance[];
+  pid?: number;
+  processes?: DesktopAppInstance[];
   active: boolean;
   hidden: boolean;
 }
@@ -79,7 +79,6 @@ export interface DesktopSnapshot {
   displays: DisplayInfo[];
   frontmost: FrontmostInfo | null;
   apps: DesktopAppGroup[];
-  multiInstanceApps: DesktopAppGroup[];
   frontmostDialog: DesktopDialog | null;
   osPopups: DesktopPopup[];
   protectedAuth: boolean;
@@ -100,7 +99,14 @@ export function parseRunningApps(
 ): { apps: DesktopAppGroup[]; totalInstances: number; frontmost: FrontmostInfo | null; pidMap: Map<number, DesktopAppInstance & { name: string }> } {
   const rec = asRecord(raw);
   const list = Array.isArray(rec?.apps) ? rec.apps : Array.isArray(raw) ? raw : [];
-  const grouped = new Map<string, DesktopAppGroup>();
+  const grouped = new Map<string, {
+    name: string;
+    bundleId?: string;
+    instances: number;
+    processes: DesktopAppInstance[];
+    active: boolean;
+    hidden: boolean;
+  }>();
   const pidMap = new Map<number, DesktopAppInstance & { name: string }>();
   let totalInstances = 0;
   let frontmost: FrontmostInfo | null = null;
@@ -137,10 +143,7 @@ export function parseRunningApps(
     const existing = grouped.get(key);
     if (existing) {
       existing.instances += 1;
-      if (proc) {
-        existing.pids.push(proc.pid);
-        existing.processes.push(proc);
-      }
+      if (proc) existing.processes.push(proc);
       existing.active ||= active;
       existing.hidden &&= hidden;
     } else {
@@ -148,7 +151,6 @@ export function parseRunningApps(
         name,
         ...(bundleId ? { bundleId } : {}),
         instances: 1,
-        pids: proc ? [proc.pid] : [],
         processes: proc ? [proc] : [],
         active,
         hidden,
@@ -156,9 +158,22 @@ export function parseRunningApps(
     }
   }
 
-  const apps = [...grouped.values()].sort((a, b) =>
-    b.instances - a.instances || Number(b.active) - Number(a.active) || a.name.localeCompare(b.name),
-  );
+  const apps: DesktopAppGroup[] = [...grouped.values()]
+    .map(({ name, bundleId, instances, processes, active, hidden }): DesktopAppGroup => ({
+      name,
+      ...(bundleId ? { bundleId } : {}),
+      instances,
+      ...(instances > 1
+        ? { processes }
+        : processes[0] !== undefined
+          ? { pid: processes[0].pid }
+          : {}),
+      active,
+      hidden,
+    }))
+    .sort((a, b) =>
+      b.instances - a.instances || Number(b.active) - Number(a.active) || a.name.localeCompare(b.name),
+    );
   return { apps, totalInstances, frontmost, pidMap };
 }
 
@@ -373,7 +388,6 @@ export async function inspectDesktop(
     displays,
     frontmost,
     apps,
-    multiInstanceApps: apps.filter((a) => a.instances > 1),
     frontmostDialog,
     osPopups,
     protectedAuth,

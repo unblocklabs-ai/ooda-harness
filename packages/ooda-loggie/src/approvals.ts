@@ -64,6 +64,9 @@ function asDecision(approval: Approval, digest: string): ToolGuardDecision {
   return deny("Loggie approval has an invalid decision");
 }
 
+const CORE_PREVIEW_KEYS = ["toolName", "action", "policyName", "command", "medium"] as const;
+const CORE_PREVIEW_KEY_SET = new Set<string>(CORE_PREVIEW_KEYS);
+
 function previewMetadata(input: ToolGuardContext, maxBytes: number, credential?: string) {
   const safe = (value: unknown) => {
     const field = string(value);
@@ -92,12 +95,30 @@ function previewMetadata(input: ToolGuardContext, maxBytes: number, credential?:
       }
     } catch { /* Don't send unparsed URL input. */ }
   }
-  const preview = {
+  const rawPreview: Record<string, string | string[] | undefined> = {
     toolName: safe(input.toolName), policyName: safe(input.policyName),
     medium: safe(ctx.principal.medium), channelId: safe(ctx.principal.channelId), ...target,
   };
-  if (maxBytes > 0 && Buffer.byteLength(JSON.stringify(preview)) > maxBytes) return { truncated: true };
-  return preview;
+  const preview: Record<string, string | string[]> = {};
+  for (const [key, value] of Object.entries(rawPreview)) {
+    if (value !== undefined) preview[key] = value;
+  }
+  if (maxBytes <= 0 || Buffer.byteLength(JSON.stringify(preview)) <= maxBytes) return preview;
+
+  const trimmed: Record<string, string | string[] | boolean> = { ...preview, truncated: true };
+  const fieldBytes = (key: string) => Buffer.byteLength(JSON.stringify({ [key]: trimmed[key] }));
+  while (Buffer.byteLength(JSON.stringify(trimmed)) > maxBytes) {
+    const nonCore = Object.keys(trimmed).filter(key => key !== "truncated" && !CORE_PREVIEW_KEY_SET.has(key));
+    if (nonCore.length) {
+      nonCore.sort((a, b) => fieldBytes(b) - fieldBytes(a) || a.localeCompare(b));
+      delete trimmed[nonCore[0]!];
+      continue;
+    }
+    const nextCore = [...CORE_PREVIEW_KEYS].reverse().find(key => key in trimmed);
+    if (!nextCore) break;
+    delete trimmed[nextCore];
+  }
+  return trimmed;
 }
 
 export class Approvals {

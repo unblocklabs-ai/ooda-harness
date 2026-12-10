@@ -46,6 +46,7 @@ function settings({ pluginConfig: config }: OodaHostContext) {
     rpcTimeoutMs: nonnegativeInteger(config.rpcTimeoutMs, 30_000, MAX_TIMER_MS),
     idleTimeoutSec: nonnegativeNumber(config.idleTimeoutSec) ?? 600,
     stderrMaxChars: nonnegativeInteger(config.stderrMaxChars, 4096),
+    toolSummaryMaxChars: nonnegativeInteger(config.toolSummaryMaxChars, 500),
     computerUseServers: Array.isArray(config.computerUseServers)
       ? config.computerUseServers.filter((server): server is string => typeof server === "string")
       : ["computer-use", "node_repl", "cua_repl"],
@@ -54,6 +55,11 @@ function settings({ pluginConfig: config }: OodaHostContext) {
 
 function object(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
+}
+
+function boundSummary(text: string, maxChars: number): string {
+  if (maxChars === 0 || text.length <= maxChars) return text;
+  return maxChars <= 1 ? text.slice(0, maxChars) : `${text.slice(0, maxChars - 1)}…`;
 }
 
 const inputText = (text: string) => ({ type: "text", text, text_elements: [] });
@@ -479,7 +485,7 @@ class CodexCliRunner implements OodaRunner {
         const resultText = typeof output === "string" ? output : JSON.stringify(output);
         tracker.toolCalls.push({ toolCallId: item.id, toolName: name, args: start?.args ?? args, resultText, isError, durationMs });
         req.onEvent?.({ type: "tool_end", toolCallId: item.id, toolName: name,
-          durationMs, isError, summary: resultText });
+          durationMs, isError, summary: boundSummary(resultText, cfg.toolSummaryMaxChars) });
       }
     };
     const completeTurn = (turn: Record<string, unknown>) => {

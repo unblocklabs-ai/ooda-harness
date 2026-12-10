@@ -18,6 +18,7 @@ const budgetDefaults = {
   actionTimeoutMs: 10_000,
   settleTimeoutMs: 1_500,
   maxConsoleMessages: 100,
+  maxNetworkFailures: 100,
   maxDownloads: 25,
   maxBaselines: 16,
   maxDiffCells: 100_000,
@@ -72,6 +73,7 @@ function parseConfig(input: Record<string, unknown>): BrowserConfig {
     }
     budgets[key] = value;
   }
+  if (input.maxNetworkFailures === undefined) budgets.maxNetworkFailures = budgets.maxConsoleMessages;
   return {
     ...budgets,
     mode,
@@ -365,10 +367,12 @@ async function stopChrome(launch: Launch): Promise<void> {
   await launch.exited;
 }
 
-type Diagnostic = { type: string; text: string; timestamp: number } | {
+export type ConsoleDiagnostic = { type: string; text: string; timestamp: number };
+export type NetworkDiagnostic = {
   type: "requestfailed" | "http-error"; url: string; method: string;
   status: number | null; failure: string | null; timestamp: number;
 };
+export type Diagnostic = ConsoleDiagnostic | NetworkDiagnostic;
 
 interface SavedDownload {
   filename: string;
@@ -392,8 +396,28 @@ export interface BrowserTab {
   dialog?: Dialog;
   interrupt?: AbortController;
   queuedWaiters: Set<AbortController>;
-  messages: Diagnostic[];
+  consoleMessages: ConsoleDiagnostic[];
+  networkFailures: NetworkDiagnostic[];
+  lastDiagnosticTimestamp: number;
+  consoleReadCursor: number;
   downloads: SavedDownload[];
+}
+
+export function readTabConsole(tab: BrowserTab, opts: { since?: number; all?: boolean } = {}): Diagnostic[] {
+  const merged: Diagnostic[] = [...tab.consoleMessages, ...tab.networkFailures]
+    .sort((a, b) => a.timestamp - b.timestamp);
+  if (opts.since !== undefined) {
+    return merged.filter(({ timestamp }) => timestamp > opts.since!);
+  }
+  if (opts.all === true) {
+    const latest = merged.at(-1)?.timestamp;
+    if (latest !== undefined && latest > tab.consoleReadCursor) tab.consoleReadCursor = latest;
+    return merged;
+  }
+  const unread = merged.filter(({ timestamp }) => timestamp > tab.consoleReadCursor);
+  const latest = unread.at(-1)?.timestamp;
+  if (latest !== undefined) tab.consoleReadCursor = latest;
+  return unread;
 }
 
 interface TabRecord { id: string; owner: string; active: boolean; close?: true }
@@ -847,13 +871,13 @@ export class BrowserManager {
   private track(profile: BrowserProfile, connection: Connection, id: string, page: Page, owner: string): BrowserTab {
     const tab: BrowserTab = {
       kind: "live", id, page, owner, revision: 0, revisionListeners: new Set(), queuedWaiters: new Set(), lifetime: new AbortController(), latestRefs: new Set(), snapshotBaselines: new Map(),
-      messages: [], downloads: [],
+      consoleMessages: [], networkFailures: [], lastDiagnosticTimestamp: 0, consoleReadCursor: 0, downloads: [],
       refKey: `t${this.refNamespace}.${connection.epoch}.${this.nextTab++}`,
     };
     connection.tabs.set(id, tab);
     // Keep ownership available to already-captured popups even after the parent is retired.
     connection.tabsByPage.set(page, tab);
-    const { actionTimeoutMs, maxConsoleMessages, maxDiagnosticTextChars, maxDiagnosticPreviewChars } = this.cfg;
+    const { actionTimeoutMs, maxConsoleMessages, maxNetworkFailures, maxDiagnosticTextChars, maxDiagnosticPreviewChars } = this.cfg;
     page.setDefaultTimeout(actionTimeoutMs);
     const invalidateRefs = () => {
       tab.revision++;
@@ -865,18 +889,29 @@ export class BrowserManager {
     };
     page.on("framenavigated", invalidateRefs);
     page.on("framedetached", invalidateRefs);
-    const timestamp = () => Math.max(Date.now(), (tab.messages.at(-1)?.timestamp ?? 0) + 1);
-    const recordMessage = (type: string, text: string) => {
-      boundedPush(tab.messages, { type, text: cappedText(text, maxDiagnosticTextChars), timestamp: timestamp() }, maxConsoleMessages);
+    const timestamp = () => {
+      const next = Math.max(Date.now(), tab.lastDiagnosticTimestamp + 1);
+      tab.lastDiagnosticTimestamp = next;
+      return next;
     };
-    page.on("console", (message) => recordMessage(message.type(), message.text()));
+    const recordMessage = (type: string, text: string) => {
+      boundedPush(tab.consoleMessages, { type, text: cappedText(text, maxDiagnosticTextChars), timestamp: timestamp() }, maxConsoleMessages);
+    };
+    const isNetworkConsoleEcho = (type: string, text: string) =>
+      type === "error" && /^Failed to load resource:/i.test(text);
+    page.on("console", (message) => {
+      const type = message.type();
+      const text = message.text();
+      if (isNetworkConsoleEcho(type, text)) return;
+      recordMessage(type, text);
+    });
     page.on("pageerror", (error) => recordMessage("error", error.message));
     const recordRequest = (type: "requestfailed" | "http-error", request: Request, status: number | null) => {
       const failure = request.failure()?.errorText;
-      boundedPush(tab.messages, {
+      boundedPush(tab.networkFailures, {
         type, url: diagnosticUrl(request.url()), method: request.method(), status,
         failure: failure === undefined ? null : cappedText(failure, maxDiagnosticPreviewChars), timestamp: timestamp(),
-      }, maxConsoleMessages);
+      }, maxNetworkFailures);
     };
     page.on("requestfailed", (request) => recordRequest("requestfailed", request, null));
     page.on("response", (response) => {
@@ -1363,7 +1398,7 @@ export class BrowserManager {
   }
 
   snapshot(owner: string, id: string | undefined, name: string | undefined,
-    selector: string | undefined, diff: boolean, signal?: AbortSignal) {
+    selector: string | undefined, diff = true, signal?: AbortSignal) {
     return this.withTab(owner, name, id, signal, async (tab, actionSignal) => {
       const { page, revision } = tab;
       const options = { mode: "ai", signal: actionSignal } as const;

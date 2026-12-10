@@ -18,6 +18,11 @@ function object(value: unknown): Record<string, unknown> {
   return isRecord(value) ? value : {};
 }
 
+function boundSummary(text: string, maxChars: number): string {
+  if (maxChars === 0 || text.length <= maxChars) return text;
+  return maxChars <= 1 ? text.slice(0, maxChars) : `${text.slice(0, maxChars - 1)}…`;
+}
+
 const mcpPrefix = `mcp__${HARNESS_MCP_NAME}__`;
 
 function typedFailure(kind: RunnerFailureKind, scope: RunnerFailureScope, retryable: boolean, stage: RunnerFailureStage,
@@ -134,6 +139,7 @@ class ClaudeCliRunner implements OodaRunner {
     const config = this.host.pluginConfig;
     const killGraceMs = nonnegativeInteger(config.killGraceMs, 1_250, MAX_TIMER_MS);
     const stderrMaxChars = nonnegativeInteger(config.stderrMaxChars, 4096);
+    const toolSummaryMaxChars = nonnegativeInteger(config.toolSummaryMaxChars, 500);
     const idleTimeoutSec = typeof config.idleTimeoutSec === "number" && Number.isFinite(config.idleTimeoutSec) && config.idleTimeoutSec >= 0
       ? config.idleTimeoutSec : req.idleTimeoutSec ?? this.host.defaults.claudeIdleTimeoutSec;
     const idle = new AbortController();
@@ -403,7 +409,7 @@ class ClaudeCliRunner implements OodaRunner {
                       ? part.content.flatMap((item) => { const value = object(item); return value.type === "text" && typeof value.text === "string" ? [value.text] : []; }).join("\n") : "";
                     toolCalls.push({ toolCallId: part.tool_use_id, toolName: tool.name, args: tool.args, resultText, isError, durationMs });
                     req.onEvent?.({ type: "tool_end", toolCallId: part.tool_use_id, toolName: tool.name,
-                      durationMs, isError, summary: resultText });
+                      durationMs, isError, summary: boundSummary(resultText, toolSummaryMaxChars) });
                   }
                 }
                 if (event.type === "assistant") streamedMessage = false;

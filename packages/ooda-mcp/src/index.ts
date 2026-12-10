@@ -489,7 +489,18 @@ export interface McpHealth {
 
 type Catalog = Pick<ReadyConnection, "generation" | "catalog">;
 
-function convertResult(response: RemoteResult): ToolExecutionResult {
+function matchesStructuredJson(text: string, structured: Record<string, unknown>, serialized: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed === serialized) return true;
+  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return false;
+  try {
+    return isDeepStrictEqual(JSON.parse(trimmed), structured);
+  } catch {
+    return false;
+  }
+}
+
+function convertResult(response: RemoteResult, hasOutputSchema = false): ToolExecutionResult {
   if (!Array.isArray(response.content)) {
     return { content: [{ type: "text", text: JSON.stringify(response.toolResult) ?? "null" }] };
   }
@@ -497,7 +508,15 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
     switch (item.type) {
       case "text": return { type: "text", text: item.text };
       case "image": return { type: "image", data: item.data, mimeType: item.mimeType };
-      case "resource": return { type: "text", text: "text" in item.resource ? item.resource.text : item.resource.uri };
+      case "resource": {
+        if ("text" in item.resource) return { type: "text", text: item.resource.text };
+        const mime = item.resource.mimeType ?? "application/octet-stream";
+        const bytes = "blob" in item.resource && typeof item.resource.blob === "string"
+          ? Buffer.byteLength(item.resource.blob, "base64")
+          : undefined;
+        const meta = bytes !== undefined ? `${mime}, ${bytes} bytes` : mime;
+        return { type: "text", text: `[resource ${item.resource.uri} (${meta})]` };
+      }
       case "resource_link": return { type: "text", text: item.uri };
       default: return { type: "text", text: `Unsupported MCP content: ${item.type}` };
     }
@@ -505,8 +524,21 @@ function convertResult(response: RemoteResult): ToolExecutionResult {
   const structuredContent = response.structuredContent;
   // The SDK's return type also allows a legacy result with unknown extension fields.
   if (isRecord(structuredContent)) {
-    if (!content.length) content.push({ type: "text", text: JSON.stringify(structuredContent) });
-    return { content, isError: response.isError === true, structuredContent };
+    const serialized = JSON.stringify(structuredContent);
+    if (!content.length) {
+      content.push({ type: "text", text: serialized });
+      return { content, isError: response.isError === true, structuredContent };
+    }
+    const nonDuplicate = content.filter(item =>
+      !(item.type === "text" && matchesStructuredJson(item.text, structuredContent, serialized)),
+    );
+    if (nonDuplicate.length > 0) {
+      return { content: nonDuplicate, isError: response.isError === true, structuredContent };
+    }
+    const compact: ToolContentItem[] = [{ type: "text", text: serialized }];
+    return hasOutputSchema
+      ? { content: compact, isError: response.isError === true, structuredContent }
+      : { content: compact, isError: response.isError === true };
   }
   return { content, isError: response.isError === true };
 }
@@ -588,7 +620,7 @@ function wrapTool(ready: () => Promise<ReadyConnection>, generation: number, nam
           );
         });
         validateToolOutput(remote.name, result, outputValidator);
-        return convertResult(result);
+        return convertResult(result, Boolean(remote.outputSchema));
       }
     },
   };

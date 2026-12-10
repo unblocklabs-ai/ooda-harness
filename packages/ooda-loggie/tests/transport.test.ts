@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer, type RequestListener } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer, type WebSocket } from "ws";
-import type { DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, OodaLogger, PendingIngressDispatch } from "@unblocklabs/ooda-sdk";
+import type { DispatchAcceptedTurnInput, IngestCommitReceipt, IngestMessageInput, OodaLogger, PendingIngressDispatch, SignalInput } from "@unblocklabs/ooda-sdk";
 import { resolveAuth } from "../src/auth.ts";
 import { parseConfig } from "../src/config.ts";
 import { loadCursor } from "../src/cursor-store.ts";
@@ -318,18 +318,93 @@ test("tenant changes isolate both session and event keys even with identical mee
   assert(commits.every(entry => entry.principal.senderVerified === true));
 });
 
-test("JSON byte limits detect oversized streamed replies and zero permits them", async t => {
+test("JSON byte limits emit an oversized-meeting notice and signal instead of silently dropping, while zero permits full download", async t => {
   const server = await fixture(t, (_req, res) => {
     res.setHeader("content-type", "application/json");
     res.write('{"title":"');
-    res.end('a long title"}');
+    res.end('a long title","transcript":{"text":"Full body"}}');
   });
-  const { host, commits } = core(async () => {});
-  const event = { ...meeting("1", "/detail"), eventId: "size", meetingId: "meeting" };
-  for (const maxResponseBytes of [12, 0]) {
-    const { config, client } = await server.configure({ maxResponseBytes, meetings: { maxDetailBytes: 0 } });
+  const { host, commits, turns } = core(async () => {});
+  const signals: SignalInput[] = [];
+  const warnings: string[] = [];
+  const hostWithSignals = {
+    ...host,
+    logger: logger(message => warnings.push(message)),
+    signals: { emit: async (input: SignalInput) => { signals.push(input); return {} as never; } },
+  };
+  {
+    const { config, client } = await server.configure({ maxResponseBytes: 12, meetings: { maxDetailBytes: 0 } });
+    const event = { ...meeting("1", "/detail"), eventId: "size-over", meetingId: "meeting-oversized" };
+    await ingestMeeting(event, config, client, hostWithSignals as never, t.signal);
+    assert.equal(commits.length, 1);
+    assert.equal(turns.length, 1);
+    assert.match(commits[0]!.prompt, /exceeded the configured size limit/i);
+    assert.match(commits[0]!.prompt, /Meeting ID: meeting-oversized/);
+    assert.match(commits[0]!.prompt, /exceeds the configured size limit/i);
+    const oversizedSignal = signals.find(s => s.kind === "meeting.transcript_oversized");
+    assert.ok(oversizedSignal, "expected meeting.transcript_oversized signal");
+    assert.equal(oversizedSignal.payload?.meetingId, "meeting-oversized");
+    assert.match(String(oversizedSignal.payload?.error), /exceeds the configured size limit/i);
+    assert.ok(warnings.some(w => w.includes("meeting-oversized")));
+  }
+  {
+    const { config, client } = await server.configure({ maxResponseBytes: 0, meetings: { maxDetailBytes: 0 } });
+    const event = { ...meeting("2", "/detail"), eventId: "size-ok", meetingId: "meeting-ok" };
+    await ingestMeeting(event, config, client, hostWithSignals as never, t.signal);
+    assert.equal(commits.length, 2);
+    assert.match(commits[1]!.prompt, /Full body/);
+    assert.doesNotMatch(commits[1]!.prompt, /exceeded the configured size limit/i);
+  }
+});
+
+test("oversized raw meeting transcripts spill to 0600 files with summary/notes/excerpt while transcriptSpillChars: 0 inlines", async t => {
+  const longBody = `OPENING_LINE ${"word ".repeat(3_500)}CLOSING_LINE`;
+  assert.ok(longBody.length > 15_000);
+  const server = await fixture(t, (_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({
+      title: "Two Hour All Hands",
+      transcript: {
+        summary: "Key quarterly targets agreed.",
+        outline: [["Action Items", ["Ship v0.28"]]],
+        text: longBody,
+      },
+    }));
+  });
+
+  // Default transcriptSpillChars (12_000) spills to disk with 0600 permissions.
+  {
+    const { host, commits } = core(async () => {});
+    const { config, client } = await server.configure();
+    assert.equal(config.meetings.transcriptSpillChars, 12_000);
+    const stateDir = join(server.home, "state-dir");
+    const event = { ...meeting("10", "/long"), eventId: "evt-spill", meetingId: "mtg-spill" };
+    await ingestMeeting(event, config, client, { ...host, stateDir }, t.signal);
+    assert.equal(commits.length, 1);
+    const prompt = commits[0]!.prompt;
+    assert.match(prompt, /Key quarterly targets agreed\./);
+    assert.match(prompt, /Ship v0\.28/);
+    assert.match(prompt, /spilled to disk/);
+    assert.match(prompt, /OPENING_LINE/);
+    assert.match(prompt, /CLOSING_LINE/);
+    assert.ok(prompt.length < 4_000, `expected concise prompt, got ${prompt.length} chars`);
+    const pathMatch = /Full transcript path: (.+)/.exec(prompt);
+    assert.ok(pathMatch?.[1], `missing spill path in:\n${prompt}`);
+    const spillPath = pathMatch[1].trim();
+    assert.ok(spillPath.startsWith(join(stateDir, "meeting-transcripts")));
+    assert.equal((await stat(spillPath)).mode & 0o777, 0o600);
+    assert.equal(await readFile(spillPath, "utf8"), longBody);
+  }
+
+  // transcriptSpillChars: 0 disables spilling and inlines verbatim.
+  {
+    const { host, commits } = core(async () => {});
+    const { config, client } = await server.configure({ meetings: { transcriptSpillChars: 0 } });
+    const event = { ...meeting("11", "/long"), eventId: "evt-inline", meetingId: "mtg-inline" };
     await ingestMeeting(event, config, client, host, t.signal);
-    assert.equal(commits.length, maxResponseBytes ? 0 : 1);
+    assert.equal(commits.length, 1);
+    assert.doesNotMatch(commits[0]!.prompt, /spilled to disk/);
+    assert.ok(commits[0]!.prompt.includes(longBody));
   }
 });
 
