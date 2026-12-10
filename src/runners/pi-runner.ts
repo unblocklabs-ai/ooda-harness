@@ -436,10 +436,13 @@ export class PiRunner implements OodaRunner {
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory(piSessionSettings(settings, model.contextWindow));
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
-      const availableTools = this.tools.list(req.allowedToolNames);
+      // A forked worker declares (and lists in codemode) its parent's exact tools; execute still checks its own grant.
+      const declared = req.declaredToolNames;
+      const availableTools = this.tools.list(declared ?? req.allowedToolNames);
+      const declares = (name: string) => declared ? declared.includes(name) : this.tools.runAllows(req.runId, name);
       // Registered and callable, but never declared to the model or listed in codemode.
       const deferredTools = redundantCronAliases(availableTools.map(({ name }) => name));
-      const hasCodemodeTools = () => availableTools.some(({ name }) => this.tools.runAllows(req.runId, name));
+      const hasCodemodeTools = () => availableTools.some(({ name }) => declares(name));
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
       // An ordinary steer never discards work the model already produced: it is delivered after the current step's
       // tools finish. Only an urgent (interrupt) steer skips a mutating call that has not started yet.
@@ -466,7 +469,7 @@ export class PiRunner implements OodaRunner {
         profileWorkers && profileWorkers > 0 ? (toolSignal) => this.reserveCodemodeSlot(
           req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
         ) : undefined,
-        (name) => this.tools.runAllows(req.runId, name) ? this.tools.source(name) : undefined,
+        (name) => declares(name) ? this.tools.source(name) : undefined,
         (toolCallId) => originalToolImages.get(toolCallId)?.slice(),
         // The outer script result passes the same host transforms (e.g. an output shield) as a direct tool call.
         async (toolCallId, code, output) => {
@@ -580,6 +583,12 @@ export class PiRunner implements OodaRunner {
         if (sessionHeader) pi.on("before_provider_headers", ({ headers }) => {
           if (!Object.keys(headers).some((key) => key.toLowerCase() === sessionHeader.toLowerCase())) headers[sessionHeader] = cacheAffinity;
         });
+        // Pi keys the body's prompt_cache_key to this session; a fork must route by its root's key, like the header.
+        if (forkRoot !== req.sessionId) pi.on("before_provider_request", ({ payload }) => {
+          if (payload && typeof payload === "object" && typeof (payload as { prompt_cache_key?: unknown }).prompt_cache_key === "string") {
+            return { ...payload, prompt_cache_key: forkRoot };
+          }
+        });
         pi.on("tool_result", ({ toolCallId, parentToolCallId, content, structuredContent, isError, details }) => {
           const originals = content.filter((part) => part.type === "image");
           if (originals.length) {
@@ -673,6 +682,10 @@ export class PiRunner implements OodaRunner {
               // NestedToolCallRunner emits start (including the exact caller id)
               // before invoking the same registered execute callback as a direct call.
               const parentToolCallId = toolStarts.get(toolCallId)?.parentToolCallId;
+              // Declared for prefix parity (or narrowed mid-run) but outside this run's grant: refuse, direct or nested.
+              if (req.allowedToolNames && !req.allowedToolNames.includes(tool.name)) {
+                throw new Error(`Tool ${tool.name} is not available in this run. Do the work with your other tools.`);
+              }
               const wait = parentToolCallId === undefined && tool.name === "subagents" && args.action === "wait";
               beforeTool(wait, tool.readOnly === true);
               const output = await this.tools.execute(tool.name, args, {

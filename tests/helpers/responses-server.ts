@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingHttpHeaders } from "node:http";
 import type { TestContext } from "node:test";
 
-/** One scripted answer: assistant text, a single tool call, or an HTTP error response. */
-export type ResponsesReply = string | { call: { name: string; args: Record<string, unknown> } } |
+type Call = { name: string; args: Record<string, unknown> };
+/** One scripted answer: assistant text, one tool call, a parallel batch of calls, or an HTTP error response. */
+export type ResponsesReply = string | { call: Call } | { calls: Call[] } |
   { error: { status: number; body: unknown; headers?: Record<string, string> } };
 
 /**
@@ -29,18 +30,20 @@ export async function responsesServer<Body = { input: unknown[] }>(
       res.end(JSON.stringify(response.error.body));
       return;
     }
-    const item = typeof response === "string"
-      ? { type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
-        content: [{ type: "output_text", text: response, annotations: [] }] }
-      : { type: "function_call", id: `fc_${id}`, call_id: `call_${id}`, name: response.call.name,
-        arguments: JSON.stringify(response.call.args), status: "completed" };
+    const output = typeof response === "string"
+      ? [{ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+        content: [{ type: "output_text", text: response, annotations: [] }] }]
+      : ("calls" in response ? response.calls : [response.call]).map(({ name, args }, i) => ({ type: "function_call",
+        id: `fc_${i ? `${id}_${i}` : id}`, call_id: `call_${i ? `${id}_${i}` : id}`, name, arguments: JSON.stringify(args), status: "completed" }));
     res.writeHead(200, { "content-type": "text/event-stream" });
     const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
-    emit("response.output_item.added", { output_index: 0, item: item.type === "message" ? { ...item, content: [] } : item });
+    for (const [output_index, item] of output.entries()) {
+      emit("response.output_item.added", { output_index, item: item.type === "message" ? { ...item, content: [] } : item });
+    }
     if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
-    emit("response.output_item.done", { output_index: 0, item });
-    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [item],
+    for (const [output_index, item] of output.entries()) emit("response.output_item.done", { output_index, item });
+    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output,
       usage: { input_tokens: 10, output_tokens: 5 } } });
     res.end();
   });

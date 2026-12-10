@@ -15,7 +15,7 @@ import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock 
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
-  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
+  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
   OrchestratorResolution, RunnerTurnRequest,
 } from "../types.ts";
 import * as ledger from "./ledger.ts";
@@ -184,7 +184,7 @@ export interface PiSessionDelta {
 }
 
 type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
-type PiFork = { leafId: string; prompt?: PiForkPrompt };
+type PiFork = { leafId: string; prompt?: PiForkPrompt; tools?: ForkToolSurface };
 
 function piAncestry(anchor: string): string {
   return `WITH RECURSIVE branch(id) AS (
@@ -808,7 +808,7 @@ export class StateDb {
     };
   }
 
-  private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt }: PiFork, onCommit?: (fn: () => void) => void) {
+  private copyPiFork(parentSessionId: string, child: SessionInput, { leafId, prompt, tools }: PiFork, onCommit?: (fn: () => void) => void) {
     const ancestry = piAncestry("VALUES (?)");
     const parent = this.db.prepare(`${ancestry}
       SELECT header_json FROM pi_session_meta WHERE session_id = ? AND EXISTS (SELECT 1 FROM branch WHERE id IS NULL)`)
@@ -818,8 +818,9 @@ export class StateDb {
     const session = this.getOrCreateSession(child, parentSessionId);
     const childSessionId = session.sessionId;
     this.db.prepare(`INSERT INTO pi_session_meta (session_id, header_json, active_leaf_id, updated_at)
-      VALUES (?, json_set(?, '$.id', ?, '$.forked', json('true'), '$.forkBaseLeafId', ?, '$.oodaForkPrompt', json(?)), NULL, ?)`)
-      .run(childSessionId, parent.header_json, childSessionId, leafId, JSON.stringify(prompt ?? null), Date.now());
+      VALUES (?, json_set(?, '$.id', ?, '$.forked', json('true'), '$.forkBaseLeafId', ?, '$.oodaForkPrompt', json(?),
+        '$.oodaForkTools', json(?)), NULL, ?)`)
+      .run(childSessionId, parent.header_json, childSessionId, leafId, JSON.stringify(prompt ?? null), JSON.stringify(tools ?? null), Date.now());
     onCommit?.(() => this.knownPiMeta.add(childSessionId));
     // Retain audit bytes and compaction anchors, stripping the parent wake payloads.
     this.db.prepare(`${ancestry}
@@ -860,6 +861,13 @@ export class StateDb {
     const row = this.db.prepare("SELECT json_extract(header_json, '$.oodaForkPrompt') AS prompt FROM pi_session_meta WHERE session_id = ?")
       .get(sessionId);
     return typeof row?.prompt === "string" ? JSON.parse(row.prompt) as PiForkPrompt : undefined;
+  }
+
+  /** A forked worker's re-declared parent tool surface (see `ForkToolSurface`), kept for its resumed turns. */
+  getPiForkTools(sessionId: string): ForkToolSurface | undefined {
+    const row = this.db.prepare("SELECT json_extract(header_json, '$.oodaForkTools') AS tools FROM pi_session_meta WHERE session_id = ?")
+      .get(sessionId);
+    return typeof row?.tools === "string" ? JSON.parse(row.tools) as ForkToolSurface : undefined;
   }
 
   createChildRun(input: SessionInput, run: Omit<ChildRunRecord, "childSessionId"> & { telemetry: ChildRunTelemetry },

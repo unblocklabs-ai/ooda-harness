@@ -123,6 +123,11 @@ that database before starting `0.0.3` and migrating it.
   Workers are leaves: a non-orchestrator child never gets `sessions_spawn` or `subagents` (and cannot spawn
   through the manager) unless `subagents.allowWorkerSpawns` is `true` (default `false`) or its profile lists
   `sessions_spawn` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
+  `sessions_spawn({ fork: true })` continues a Pi worker from the parent conversation: it replays the parent's exact
+  system prompt, `tools[]` (including codemode's menu), history, route, and `prompt_cache_key`, so the shared prefix
+  stays cached. Tools the worker is not granted stay declared for parity but are refused at execution. Explicit
+  `fork: true` fails loudly when the parent cannot be forked. `subagents.workerForkDefault` (default `false`) sets the
+  default when `fork` is omitted (non-forkable spawns then start fresh).
   `sessions_history` returns compact `{ seq, role, ts, toolName?, isError?, text }` entries (one deduplicated text per
   event; `includeRaw: true` returns full canonical rows) and clips long text head + tail so each entry stays near
   `subagents.historyMaxEntryChars` (default 4000; 0 = unlimited); pass `maxEntryChars: 0` for full entries.

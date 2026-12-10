@@ -16,7 +16,7 @@ import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-po
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
-import type { CodemodeConfig, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
+import type { CodemodeConfig, ForkToolSurface, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
 import { bootstrapForLane, mainDelegation, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import {
@@ -122,6 +122,8 @@ type TurnOverrides = {
   provider?: string;
   systemPromptAddition?: string;
   inheritedSystemPrompt?: AssembledPrompt;
+  /** A forked worker re-declares its parent's tools and codemode menu; its own grant still decides what runs. */
+  inheritedToolSurface?: ForkToolSurface;
   allowedToolNames?: string[];
   deniedToolNames?: string[];
   capToolNames?: string[];
@@ -206,7 +208,12 @@ type ActiveRun = {
   authorityOnly: string[];
   /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
   codemode: CodemodeConfig;
+  /** What the current attempt sent the model: a forked worker copies it to keep the cached prefix identical. */
+  forkSurface?: ForkSurface;
 };
+
+/** The tool surface and route of a run's latest model request. */
+export type ForkSurface = { tools: ForkToolSurface; provider?: string; model?: string; thinkingLevel?: ThinkingLevel };
 
 /**
  * Objective tools gated purely by lane: `objectives` never runs in a child, `report_outcome` only runs in one.
@@ -449,6 +456,10 @@ export class OodaEngine {
 
   captureSystemPrompt(sessionId: string): AssembledPrompt | undefined {
     return this.active.get(sessionId)?.systemPrompt;
+  }
+
+  captureForkSurface(sessionId: string): ForkSurface | undefined {
+    return this.active.get(sessionId)?.forkSurface;
   }
 
   /** The run, only while it is still the live turn of this session. */
@@ -758,7 +769,7 @@ export class OodaEngine {
         ...(mainTurn && cfg.subagents.enabled ? orchestratorLifecycleTools : []),
         ...(cfg.subagents.enabled && allowed.has("subagents") ? ["subagents"] : []),
       ];
-      const codemodeOverride = extraDirect.length ? {
+      const codemodeOverride = input.inheritedToolSurface ? input.inheritedToolSurface.codemodeOverride : extraDirect.length ? {
         ...input.codemodeOverride,
         directTools: [...new Set([
           ...(input.codemodeOverride?.directTools ?? cfg.runtime.codemode.directTools ?? []),
@@ -911,9 +922,14 @@ export class OodaEngine {
             systemPrompt: systemPrompt.text, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
+            ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
             ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
             ...(failoverAware && { deferTerminalCommit: true }),
+          };
+          active.forkSurface = {
+            tools: { toolNames: [...req.declaredToolNames ?? req.allowedToolNames ?? []], ...(codemodeOverride && { codemodeOverride }) },
+            provider: attemptProvider, model: attemptModel, thinkingLevel: req.thinkingLevel,
           };
           const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({
             ...request,

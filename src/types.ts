@@ -48,7 +48,18 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   codemodeScope?: string;
   /** Upstream session-affinity id (e.g. a forked child's root), so a shared prefix routes to its warm cache. */
   cacheAffinitySessionId?: string;
+  /**
+   * A forked worker re-declares its parent's exact tools (and codemode menu) so `tools[]` stays byte-identical to the
+   * cached prefix. Only `allowedToolNames` may actually run; the rest are refused at execution.
+   */
+  declaredToolNames?: string[];
 };
+
+/** The tool surface of a parent's last model request, re-declared by a forked worker for KV-cache parity. */
+export interface ForkToolSurface {
+  toolNames: string[];
+  codemodeOverride?: Partial<CodemodeConfig>;
+}
 
 export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
 
@@ -397,6 +408,8 @@ export interface SubagentsConfig {
    * a worker is a leaf unless its profile lists `sessions_spawn` in `toolsAllow`.
    */
   allowWorkerSpawns?: boolean;
+  /** `sessions_spawn` forks the parent conversation when `fork` is omitted (default false: workers start fresh). */
+  workerForkDefault?: boolean;
   defaultWaitCheckInSec: number; // 0 = no timer
   /** Batch sibling completions into one parent wake within this window; 0 = same event-loop burst. */
   completionDebounceMs?: number;

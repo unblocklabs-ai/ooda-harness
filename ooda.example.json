@@ -46,6 +46,7 @@
     "historyMaxEntryChars": 4000,
     "maxDepth": 2,
     "allowWorkerSpawns": false,
+    "workerForkDefault": false,
     "defaultWaitCheckInSec": 900,
     "completionDebounceMs": 2000,
     "monitor": { "pollStreakThreshold": 3, "consecErrThreshold": 3, "recentSteps": 12, "excerptChars": 300 },

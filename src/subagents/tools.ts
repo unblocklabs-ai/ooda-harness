@@ -266,21 +266,23 @@ export function createSubagentAndSessionTools(
       subagents.reportProgress(ctx.sessionId, phase, summary);
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })),
-    tool(names.worker, "Start an isolated background worker. It starts completely fresh and cannot see this conversation, so `task` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.", Type.Object({
-      task: Type.String({ description: "Self-contained brief (the worker sees nothing else from this conversation): the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it." }), label: Type.Optional(text), model: Type.Optional(text),
+    tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
+      task: Type.String({ description: "The worker's slice: the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it. Without fork: true it must be self-contained (the worker sees nothing else from this conversation)." }),
+      fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
+      label: Type.Optional(text), model: Type.Optional(text),
       backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {
       if (params.profile === "orchestrator") return fail("Use spawn_orchestrator to start an orchestrator");
       // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
-      const { task, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
-      const { runId, childSessionId, status } = subagents.spawn({
-        task, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
-        isOrchestrator: false, fork: false, parentSessionId: ctx.sessionId,
-        parentRunId: ctx.runId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
+      const { task, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
+      const { runId, childSessionId, status, telemetry } = subagents.spawn({
+        task, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
+        isOrchestrator: false, parentSessionId: ctx.sessionId, parentRunId: ctx.runId,
+        parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });
-      return result({ runId, childSessionId, status });
-    }, Type.Object(childRef)),
+      return result({ runId, childSessionId, status, forked: telemetry?.forked === true });
+    }, Type.Object({ ...childRef, forked: Type.Boolean() })),
     tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
       action: literals(["list", "status", "wait", "steer", "kill"]),
       runId: Type.Optional(text), text: Type.Optional(text),

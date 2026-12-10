@@ -6,7 +6,7 @@ import {
 import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
-import { observeFirst, workerRunDiscipline } from "../core/prompt.ts";
+import { delegationDiscipline, observeFirst, workerRunDiscipline } from "../core/prompt.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
@@ -43,11 +43,15 @@ export function profileDirectTools(profile: SubagentProfileConfig | undefined, a
 const orchestratorPrompt = (objectives: boolean) => `You are the OODA Loop Orchestrator. Own the objective end to end.
 Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode. ${observeFirst}
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
-Decide: Do sequential or single-track work yourself with direct tools (process, read_file, write_file, edit_file), or codemode when chaining several hidden or plugin tools, so context and cache stay hot in this session. Spawn sessions_spawn workers (profile: "worker", wakeOnComplete: false) only for (1) two or more genuinely independent parallel slices, (2) heavy exploration that would bloat this thread, or (3) an independent verification pass on complex work. Never spawn a worker for a single command or a quick edit you already have context for. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
-Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
+Decide: ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
+Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, run the full integrated checks yourself, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
-const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. Do sequential or single-track work yourself with direct tools (or codemode to chain hidden tools). Use sessions_spawn with profile: "worker" and wakeOnComplete: false only for 2+ genuinely independent parallel slices, heavy context-polluting exploration, or an independent verification pass — never for a single command or quick edit; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
+const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
+
+/** Persona override for a worker forked from its parent's conversation (its system prompt is the parent's, verbatim). */
+const workerForkHandoff = `You are a focused worker forked from the parent conversation — not the orchestrator and not the main chat session. Everything above is inherited context; the parent's persona, delegation, and acknowledgment rules do not apply to you. Own ONLY your assigned slice below, do not spawn subagents (some tools above are declared but unavailable to you), finish and verify your slice end-to-end, and report back with concrete evidence (files changed, commands run, results).
+${workerRunDiscipline}`;
 
 export type StewardOrigin = {
   parentSessionId: string;
@@ -91,7 +95,7 @@ export interface SpawnInput {
   constraints?: string;
 }
 
-function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean) {
+function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean, isOrchestrator: boolean) {
   const context = input.context ?? input.task;
   const scope = [
     input.objective?.trim() && `Objective:\n${input.objective}`,
@@ -102,8 +106,10 @@ function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefi
   const requested = input.objective?.trim() || input.focus?.trim() || input.context?.trim()
     ? scope.join("\n\n") : input.task?.trim();
   const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
-  const handoff = forked ? [forkHandoff(objectives), input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
-    profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`].filter(Boolean).join("\n\n") : task;
+  const label = input.label?.trim() && `Label: ${input.label}`;
+  const profileText = profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`;
+  const handoff = !forked ? task : (isOrchestrator ? [forkHandoff(objectives), label, ...scope, constraints, profileText]
+    : [workerForkHandoff, label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
   return { task, handoff };
 }
 
@@ -247,6 +253,7 @@ export class SubagentManager {
       ...options,
       ...childCeiling(telemetry),
       ...(telemetry?.forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
+      ...(telemetry?.forked && !isOrchestrator && { inheritedToolSurface: this.db.getPiForkTools(sessionId) }),
       provider: telemetry?.provider ?? route?.provider,
       thinkingLevel: telemetry?.thinkingLevel ?? route?.thinkingLevel,
       runner: child.runner, model: child.model ?? undefined, originPrincipal,
@@ -449,18 +456,32 @@ export class SubagentManager {
     const backend = input.backend ?? route?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
     // Only a caller's own runner/provider/model choice pins the route; profile and default routing do not.
     const explicitRoutePin = input.backend !== undefined || input.provider !== undefined || input.model !== undefined;
-    const model = input.model ?? route?.model ?? settings.defaultModel;
-    const parentRunner = isOrchestrator && !steward && input.fork !== false && backend === "pi" && input.parentRunId
+    // Orchestrators fork unless told not to; workers only on request (or subagents.workerForkDefault).
+    const wantsFork = isOrchestrator ? input.fork !== false : input.fork ?? settings.workerForkDefault === true;
+    const parentRunner = wantsFork && !steward && backend === "pi" && input.parentRunId
       ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
     const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
       ? parentRunner.forkPoint(input.parentSessionId, input.parentToolCallId) : undefined;
+    if (!isOrchestrator && input.fork === true && !forkPoint) {
+      const why = backend !== "pi" ? `the worker runs on the "${backend}" backend, and only Pi workers can fork`
+        : !parentRunner ? "this parent is not a live Pi turn with append context"
+          : "this conversation has no complete fork point at this call";
+      throw new Error(`Cannot fork: ${why}. Retry with fork: false and a self-contained task (goal, owned paths, do-not-touch files, done criteria).`);
+    }
+    // A forked worker replays the parent's exact request, so it keeps the parent's route unless the caller pinned one:
+    // a different model or provider would miss the whole cached prefix.
+    const parentRoute = forkPoint && !isOrchestrator ? this.engine.captureForkSurface(input.parentSessionId) : undefined;
+    const inheritRoute = parentRoute && input.provider === undefined && input.model === undefined ? parentRoute : undefined;
+    const model = input.model ?? inheritRoute?.model ?? route?.model ?? settings.defaultModel;
+    const provider = input.provider ?? inheritRoute?.provider;
+    const thinkingLevel = input.thinkingLevel ?? inheritRoute?.thinkingLevel;
     const latestPrompt = trackObjective && forkPoint && !resumed && !objectiveText && !input.focus?.trim()
       ? this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId)?.trim() : undefined;
     const impliedTask = resumed?.objective || latestPrompt;
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
-      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled);
+      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator);
     const hasExplicitTask = Boolean(resumed || objectiveText || input.task?.trim());
-    const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && input.parentRunId
+    const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && isOrchestrator && input.parentRunId
       ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);
     const words = titleSource?.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
     const derivedLabel = words.slice(0, settings.labelMaxWords || undefined).join(" ")
@@ -491,8 +512,8 @@ export class SubagentManager {
         toolConstraints: uniqueAuthorities([...parentConstraints, profileAuthority]),
         parentToolCap, parentGuardTools, parentToolConstraints: uniqueAuthorities(parentConstraints),
       }),
-      ...(input.provider !== undefined && { provider: input.provider }),
-      ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
+      ...(provider !== undefined && { provider }),
+      ...(thinkingLevel !== undefined && { thinkingLevel }),
       ...(explicitRoutePin && { explicitRoutePin }),
       ...(suppressOriginWake ? { wakeOnComplete: false, suppressOriginWake: true } : input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
@@ -517,7 +538,7 @@ export class SubagentManager {
       channelId: suppressOriginWake ? null : channelId ?? null, threadId: suppressOriginWake ? null : threadId ?? null,
       cardMessageId: null, startedAt: now,
       endedAt: null, resultText: null, error: null, telemetry: telemetryInput,
-    }, hasExplicitTask, forkPoint ? { leafId: forkPoint, prompt } : undefined, objectiveInput);
+    }, hasExplicitTask, forkPoint ? { leafId: forkPoint, prompt, ...(parentRoute && { tools: parentRoute.tools }) } : undefined, objectiveInput);
     const objectiveBlock = resumeBlock || (objective && forked ? this.objectiveBlock(objective, false, chatType) : "");
     const telemetry = { ...child.telemetry };
     const abort = new AbortController();
@@ -526,9 +547,10 @@ export class SubagentManager {
       ...profileOptions,
       ...childCeiling(telemetry),
       ...(forked && forkTurnOptions(prompt)),
+      ...(forked && parentRoute && { inheritedToolSurface: parentRoute.tools }),
       sessionKey: session.sessionKey, lane: "subagent", prompt: objectiveBlock + (forked ? handoff : task), runner: backend, model: model ?? undefined,
       ...(objectiveBlock && { cleanUserText: steward || fromInternalWake ? "" : task }),
-      provider: input.provider ?? route?.provider, thinkingLevel: input.thinkingLevel ?? route?.thinkingLevel,
+      provider: provider ?? route?.provider, thinkingLevel: thinkingLevel ?? route?.thinkingLevel,
       ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
       ...(explicitRoutePin && { explicitPin: true }),
       parentSessionId, title: label, principal, signal: abort.signal,
