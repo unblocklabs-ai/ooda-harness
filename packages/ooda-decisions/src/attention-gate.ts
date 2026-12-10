@@ -12,13 +12,13 @@ const actions = {
   } satisfies Record<AttentionGateAction, string>),
 };
 
-/** `ooda.attentionGate.v1` on `liquid/d1.2-ultra`: redacted inputs, validated candidates, fail-open to `note`. */
+/** `ooda.attentionGate.v1` on the configured decision model: redacted inputs, validated candidates, fail-open to `note`. */
 export function createAttentionGate(config: DecisionModelConfig): AttentionGateCapability {
   const clean = (value: unknown) => typeof value === "string" ? redactText(value, config.apiKey) : undefined;
   return async ({ signal: event, candidates, allowOpen }, ctx) => {
     try {
       return await withTimeoutSignal(config.timeoutMs ?? 0, ctx.signal, () => new DOMException("Gate timed out", "TimeoutError"), async (signal) => {
-        const client = scopedDecisionClient({ ...config, model: DEFAULT_DECISIONS_MODEL }, signal);
+        const client = scopedDecisionClient({ ...config, model: config.model ?? DEFAULT_DECISIONS_MODEL }, signal);
         const labels = candidates.map((_, index) => `candidate_${index + 1}`);
         const state = [{
           kind: clean(event.kind), source: clean(event.source), key: clean(event.key), summary: clean(event.summary), allowOpen,

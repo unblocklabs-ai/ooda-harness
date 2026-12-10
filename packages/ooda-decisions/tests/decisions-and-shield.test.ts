@@ -13,7 +13,7 @@ import {
   type ToolExecutionResult, type ToolResultTransform,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
-import { shieldToolOutput, type ShieldResult } from "../dist/shield.js";
+import { shieldToolOutput, type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldRunner } from "../dist/shield.js";
 import { defaultConfig } from "../../../src/config.ts";
 import { ToolRegistry } from "../../../src/tools/registry.ts";
 
@@ -299,142 +299,124 @@ test("extract rejects invalid decimals before dispatch and retries confirmed pre
 
 const filler = (count: number, start = 0) => Array.from({ length: count }, (_, i) =>
   `Item ${start + i}: standard service notes with no matching information for this inquiry.\r\n`).join("");
+const approve: ShieldRunner = { async extract() { return [[0, 10]]; }, async adequacy() { return 0.9; } };
 
-test("shield bypasses protected tools, nesting, structured formats, exact threshold, and disabled modes without IO", async t => {
+/** A d1 endpoint that echoes the requested model; `spans` sees the extraction state. */
+function d1Reply({ spans = (_: string) => [[0, 10]] as number[][], adequacy = 0.9, fail = "" } = {}) {
+  return ({ path, body }: Request): Reply => {
+    if (fail && path.endsWith(fail)) return { status: 500 };
+    return path.endsWith("/v1/extractions")
+      ? { body: { model: body.model, answers: { excerpts: { type: "list", value: [], spans: spans(String(body.state)) } } } }
+      : { body: { model: body.model, answers: { adequate: { type: "noul", noul: adequacy } } } };
+  };
+}
+
+test("shield bypasses protected tools, nesting, threshold, disabled modes, aborts, and a missing runner without IO", async t => {
   const stateDir = await testDir(t);
-  const server = await mockHttp(t, () => ({ status: 500 }));
+  let calls = 0;
+  const runner: ShieldRunner = { async extract() { calls++; return [[0, 10]]; }, async adequacy() { calls++; return 1; } };
   const base = { stateDir, sessionId: "s", toolName: "process", text: filler(200) };
-  for (const input of [
-    { ...base, toolName: "read" }, { ...base, toolName: "unknown" }, { ...base, isCodemodeNested: true },
-    { ...base, text: "█▀▄".repeat(5_000) }, { ...base, text: "Small" }, { ...base, text: "x".repeat(12_000) },
-    { ...base, text: JSON.stringify({ output: base.text }) },
-    { ...base, text: "a,b,c\nv,2,3\n".repeat(1_500) },
-    { ...base, text: "const word = 1;\n".repeat(1_000) },
-    { ...base, text: "+----+\n| hi |\n+----+\n".repeat(1_000) },
-  ]) {
-    const shield = createOutputShield(server.config);
-    assert.deepEqual(await shield(input), { text: input.text, strategy: "passthrough" });
+  const cases: [ShieldInput, Partial<OutputShieldConfig>, ShieldRunner?][] = [
+    [{ ...base, toolName: "read_file" }, {}, runner], [{ ...base, toolName: "decide" }, {}, runner],
+    [{ ...base, isCodemodeNested: true }, {}, runner], [{ ...base, text: "Small" }, {}, runner],
+    [{ ...base, text: "x".repeat(12_000) }, {}, runner], [{ ...base, signal: AbortSignal.abort() }, {}, runner],
+    [base, { enabled: false }, runner], [base, { thresholdChars: 0 }, runner], [base, { eligibleTools: ["web_fetch"] }, runner],
+    [base, {}],
+  ];
+  for (const [input, overrides, impl] of cases) {
+    assert.deepEqual(await shieldToolOutput(input, overrides, impl), { text: input.text, strategy: "passthrough" });
   }
-  for (const shield of [{ enabled: false }, { thresholdChars: 0 }, { eligibleTools: ["*"], bypassTools: ["process"] }]) {
-    assert.deepEqual(await createOutputShield({ ...server.config, shield })(base), { text: base.text, strategy: "passthrough" });
-  }
-  assert.equal(server.requests.length, 0);
+  assert.equal(calls, 0);
   assert.deepEqual(await readdir(stateDir), []);
 });
 
-test("shield keeps exact failure blocks and line numbers in a 50 KB log without RPCs", async t => {
+test("shield extracts verbatim line-expanded spans, gates adequacy, and spills the raw output", async t => {
   const stateDir = await testDir(t);
-  const server = await mockHttp(t, () => ({ status: 500 }));
   const failure = "FAIL render layout 🧪\r\nAssertionError: expected exact spacing\r\n    at layout.test.ts:21:4\r\n";
   const text = `Test run started\r\n${filler(320)}${failure}${filler(320)}Test run finished\r\n`;
-  assert(text.length > 50_000);
-  const result = await createOutputShield(server.config)({ stateDir, sessionId: "run-50", toolName: "process", text, focus: "Why did the test fail?" });
-  assert.equal(result.strategy, "deterministic");
-  assert(result.text.length < text.length * 0.2);
-  assert.match(result.text, /\[lines 321-325\]/);
-  for (const evidence of [failure, "Test run started", "Test run finished"]) assert(result.text.includes(evidence));
+  const server = await mockHttp(t, d1Reply({ spans: state => {
+    const at = state.indexOf("AssertionError");
+    return [[at, at + 14], [at + 2, at + 20], [state.length - 8, state.length]];
+  } }));
+  // Legacy heuristic keys are ignored, not rejected.
+  const shield = createOutputShield({ ...server.config, shield: { contextLines: 1, remoteScoring: true, targetChars: 6_000 } } as OodaDecisionsConfig);
+  const result = await shield({ stateDir, sessionId: "run-50", toolName: "process", text, focus: "Why did the test fail?" });
+  assert.equal(result.strategy, "d1");
+  assert.equal(result.adequacy, 0.9);
+  const [preview] = result.text.split("\n\n[Full raw output");
+  assert.equal(preview, `[lines 322-324]\n${failure.trimEnd()}\n…\n[lines 644-645]\n${filler(1, 319)}Test run finished`);
+  assert.match(result.text, /extracted \d+ chars \(adequacy 0\.90\)\]$/u);
   assert.equal(dirname(result.spillPath!), join(stateDir, "spills", "run-50"));
   await checkSpill(result, text);
-  assert.equal(server.requests.length, 0);
+  assert.deepEqual(server.requests.map(r => r.path), ["/v1/extractions", "/v1/decisions"]);
+  assert.match(JSON.stringify(server.requests[0]!.body.fields), /Why did the test fail\?/);
+  const [state, context] = server.requests[1]!.body.state as [string, Record<string, string>];
+  assert.equal(state, text);
+  assert.deepEqual(context, { toolName: "process", request: "Why did the test fail?", extracted: preview });
 });
 
-const answer = (n: number) => ({ model, answers: { relevance: {
-  type: "score", score: n, confidence: 1, probabilities: { 0: Number(n === 0), 1: 0, 2: 0, 3: Number(n === 3) },
-} } });
-const page = () => {
-  const relevant = "## Refunds\r\n\r\nExactly 27 days after delivery — keep the original slip. 📦\r\n";
-  const raw = `Catalog reference page\r\n${filler(249)}\r\n${relevant}\r\n${filler(249, 249)}End of catalog page\r\n`;
-  return { raw, relevant };
-};
-
-test("shield scores a 40 KB web page within concurrency and chunk limits, then returns verbatim evidence", async t => {
+test("decision and extraction models are configurable at the plugin and shield levels", async t => {
+  const server = await mockHttp(t, d1Reply());
   const stateDir = await testDir(t);
-  const { raw, relevant } = page();
-  assert(raw.length >= 39_000);
-  const focus = "What is the refund deadline?";
-  const server = await mockHttp(t, async ({ body, path }) => {
-    assert.equal(path, "/v1/decisions");
-    const state = body.state;
-    assert(Array.isArray(state) && typeof state[1] === "string");
-    assert.equal(state[0], focus);
-    assert(raw.includes(state[1]));
-    assert.equal(Reflect.get(Reflect.get(body.questions as object, "relevance"), "type"), "score");
-    await delay(20);
-    return { body: answer(state[1].includes("Exactly 27 days") ? 3 : 0) };
-  });
-  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, maxChunks: 12, maxConcurrency: 2 } })(
-    { stateDir, sessionId: "web", toolName: "web_fetch", text: raw, focus, hint: "Catalog query" },
-  );
-  assert.equal(result.strategy, "d1");
-  assert(result.text.includes(relevant));
-  assert(result.text.includes("Catalog reference page") && result.text.includes("End of catalog page"));
-  assert(result.text.length < 6_300);
-  assert.equal(server.peak(), 2);
-  assert(server.requests.length <= 12);
-  const chunks = server.requests.map(request => (request.body.state as string[])[1]!);
-  assert.equal(chunks.sort((a, b) => raw.indexOf(a) - raw.indexOf(b)).join(""), raw);
-  await checkSpill(result, raw);
+  const models = async (config: OodaDecisionsConfig) => {
+    const from = server.requests.length;
+    await createOutputShield({ ...server.config, ...config })({ stateDir, sessionId: "m", toolName: "web_fetch", text: filler(180) });
+    return server.requests.slice(from).map(r => `${r.path.split("/").at(-1)}=${r.body.model}`);
+  };
+  assert.deepEqual(await models({}), [`extractions=${model}`, `decisions=${model}`]);
+  assert.deepEqual(await models({ model: "liquid/d1.3-ultra" }), ["extractions=liquid/d1.3-ultra", "decisions=liquid/d1.3-ultra"]);
+  assert.deepEqual(await models({ model: "m", decisionModel: "d", extractionModel: "e" }), ["extractions=e", "decisions=d"]);
+  assert.deepEqual(await models({ extractionModel: "e", shield: { model: "s" } }), ["extractions=s", "decisions=s"]);
+  assert.deepEqual(await models({ model: "m", shield: { extractionModel: "se", decisionModel: "sd" } }), ["extractions=se", "decisions=sd"]);
+  const tools = await register({ ...server.config, model: "m", decisionModel: "d", extractionModel: "e" });
+  await tools.get("decide")!.execute({ state: "s", questions: { adequate: { type: "noul", instructions: "ok?" } } }, runContext);
+  await tools.get("extract")!.execute({ state: "s", fields: { excerpts: { type: "list" } } }, runContext);
+  assert.deepEqual(server.requests.slice(-2).map(r => r.body.model), ["d", "e"]);
 });
 
-test("shield fails open on HTTP error, low scores, and a collective scoring timeout", async t => {
+test("shield fails open to the raw output without a spill on errors, timeouts, low adequacy, bad spans, and large previews", async t => {
   const stateDir = await testDir(t);
-  const { raw, relevant } = page();
-  const input = { stateDir, sessionId: "fallback", toolName: "web_fetch", text: raw, focus: "Refund deadline" };
-  for (const mode of ["500", "low", "timeout"]) {
-    await t.test(mode, async t => {
-      const server = await mockHttp(t, async () => {
-        if (mode === "timeout") await delay(350);
-        return mode === "500" ? { status: 500 } : { body: answer(mode === "low" ? 0 : 3) };
-      });
-      const result = await createOutputShield({ ...server.config, timeoutMs: mode === "timeout" ? 150 : 5000, shield: { remoteScoring: true } })(input);
-      assert.equal(result.strategy, "deterministic");
-      assert(server.requests.length > 0);
-      assert(!result.text.includes(relevant));
-      assert(result.text.includes("Catalog reference page") && result.text.includes("End of catalog page"));
-      await checkSpill(result, raw);
+  const text = filler(180);
+  const cases: [string, Parameters<typeof d1Reply>[0], Partial<OutputShieldConfig>?, number?][] = [
+    ["extract 500", { fail: "/v1/extractions" }, {}, 1],
+    ["decide 500", { fail: "/v1/decisions" }, {}, 2],
+    ["low adequacy", { adequacy: 0.69 }, {}, 2],
+    ["no spans", { spans: () => [] }, {}, 1],
+    ["invalid spans", { spans: s => [[-1, 5], [5, 5], [10, s.length + 1]] }, {}, 1],
+    ["preview too large", { spans: s => [[0, s.length]] }, {}, 1],
+    ["timeout", {}, { timeoutMs: 100 }, 1],
+  ];
+  for (const [name, reply, shield = {}, requests] of cases) {
+    await t.test(name, async t => {
+      const handle = d1Reply(reply);
+      const server = await mockHttp(t, async req => { if (name === "timeout") await delay(400); return handle(req); });
+      const result = await createOutputShield({ ...server.config, shield })({ stateDir, sessionId: "fail", toolName: "web_fetch", text });
+      assert.deepEqual(result, { text, strategy: "passthrough" });
+      assert.equal(server.requests.length, requests);
     });
   }
+  // A 0 ratio disables the size check; missing credentials and a failed spill still fail open.
+  assert.equal((await shieldToolOutput({ stateDir, sessionId: "r", toolName: "x", text },
+    { maxExtractedRatio: 0 }, { ...approve, async extract() { return [[0, text.length]]; } })).strategy, "d1");
+  await rm(join(stateDir, "spills"), { recursive: true });
+  const noKey = createOutputShield({ endpoint: "http://127.0.0.1:9/v1/decisions" });
+  assert.deepEqual(await noKey({ stateDir, sessionId: "k", toolName: "web_fetch", text }), { text, strategy: "passthrough" });
   const blocked = join(stateDir, "not-a-directory");
   await writeFile(blocked, "sentinel");
-  let calls = 0;
-  assert.deepEqual(await shieldToolOutput(input, { spillDir: blocked, remoteScoring: true }, {
-    async scoreChunk() { calls++; return 3; },
-  }), { text: raw, strategy: "passthrough" });
-  assert.equal(calls, 0);
-  assert.equal(await readFile(blocked, "utf8"), "sentinel");
-});
-
-test("shield treats zero selection, concurrency, chunk, and preview limits as unlimited", async t => {
-  const stateDir = await testDir(t);
-  const text = filler(700);
-  let active = 0;
-  let peak = 0;
-  let scored = 0;
-  const result = await shieldToolOutput({ stateDir, sessionId: "unlimited", toolName: "custom", text },
-    { remoteScoring: true, eligibleTools: ["*"], targetChars: 0, maxChunks: 0, maxSelectedChunks: 0, maxConcurrency: 0 }, {
-      async scoreChunk() {
-        scored++;
-        peak = Math.max(peak, ++active);
-        await delay(5);
-        active--;
-        return 3;
-      },
-    });
-  assert.equal(result.strategy, "d1");
-  assert(scored > 16);
-  assert.equal(peak, scored);
-  assert(result.text.includes(text));
-  await checkSpill(result, text);
+  assert.deepEqual(await shieldToolOutput({ stateDir, sessionId: "b", toolName: "x", text }, { spillDir: blocked }, approve),
+    { text, strategy: "passthrough" });
+  assert.deepEqual(await readdir(stateDir), ["not-a-directory"]);
 });
 
 async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig,
   warn: (message: string) => void = assert.fail) {
+  const server = config.endpoint ? undefined : await mockHttp(t, d1Reply());
   let transform: ToolResultTransform | undefined;
   let ended: ((event: EphemeralSessionEndedEvent) => void | Promise<void>) | undefined;
   const services: OodaService[] = [];
   await plugin.register({
     host: {
-      pluginConfig: { ...config }, stateDir,
+      pluginConfig: { ...server?.config, ...config }, stateDir,
       logger: { warn },
       onEphemeralSessionEnded(listener) { ended = listener; return () => { ended = undefined; }; },
     } as OodaPluginApi["host"],
@@ -583,123 +565,99 @@ test("stop drains in-flight session cleanup with periodic retention disabled", {
   }
 });
 
-test("plugin rewrites process JSON in place and mirrors output through all result channels", async t => {
+test("plugin unwraps a codemode output envelope, mirrors one preview through all channels, and hints with the code", async t => {
   const stateDir = await testDir(t);
-  const server = await mockHttp(t, () => ({ status: 500 }));
-  const { transform } = await registerShield(t, stateDir, { ...server.config, shield: { remoteScoring: true } });
-
   const failure = "FAIL tests/billing/tax.test.ts\nAssertionError: expected 825 to equal 850\n    at src/billing/tax.ts:142:11\n";
   const rawLog = `Build start\n${filler(340)}${failure}${filler(340)}Build end\n`;
-  assert(rawLog.length > 50_000);
-  const envelope = { exitCode: 1, signal: null, timedOut: false, output: rawLog };
+  const server = await mockHttp(t, d1Reply({ spans: s => [[s.indexOf("AssertionError"), s.indexOf("AssertionError") + 10]] }));
+  const { transform } = await registerShield(t, stateDir, { ...server.config, shield: { contextLines: 1 } });
+  const code = `const run = await tools.process({ command: "npm test" }); // ${"x".repeat(600)}`;
+  const envelope = { exitCode: 1, timedOut: false, output: rawLog };
   const image = { type: "image", ...png } as const;
-  const caption = { type: "text", text: "See screenshot above." } as const;
   const transformed = await transform({
-    toolName: "process",
-    params: { action: "run", command: "npm test" },
-    result: {
-      content: [image, { type: "text", text: JSON.stringify(envelope) }, image, caption],
-      structuredContent: { action: "run", ...envelope },
-      details: { ...envelope },
-    },
+    toolName: "codemode", params: { code },
+    result: { content: [image, { type: "text", text: JSON.stringify(envelope) }], structuredContent: { ...envelope }, details: { ...envelope } },
     ctx: runContext,
   });
-  assert.deepEqual(transformed.content.map(item => item.type), ["image", "text", "image", "text"]);
-  assert.deepEqual([transformed.content[0], transformed.content[2], transformed.content[3]], [image, image, caption]);
+  assert.deepEqual(transformed.content[0], image);
   const parsed = JSON.parse(textOf(transformed.content[1]));
-  assert(parsed.output.length < rawLog.length * 0.2);
-  assert(parsed.output.includes("AssertionError: expected 825 to equal 850"));
+  assert.equal(parsed.output.split("\n\n[Full raw output")[0], `[lines 342-344]\n${failure.trimEnd()}`);
   const expected = { ...envelope, output: parsed.output };
   assert.deepEqual(parsed, expected);
-  assert.deepEqual(transformed.structuredContent, { action: "run", ...expected });
+  assert.deepEqual(transformed.structuredContent, expected);
   const { spillPath } = transformed.details ?? {};
   assert(typeof spillPath === "string");
-  assert.deepEqual(transformed.details, { ...expected, shieldStrategy: "deterministic", spillPath });
-  await checkSpill({ text: parsed.output, strategy: "deterministic", spillPath }, rawLog);
-  assert.equal(server.requests.length, 0);
+  assert.deepEqual(transformed.details, { ...expected, shieldStrategy: "d1", spillPath });
+  await checkSpill({ text: parsed.output, strategy: "d1", spillPath }, rawLog);
+  assert.equal(server.requests.length, 2, "one extract + one adequacy call per distinct payload");
+  assert.equal((server.requests[1]!.body.state as [string, { request: string }])[1].request, code.slice(0, 500));
 });
 
-test("default plugin shields a 76 KB web_fetch 404 locally and preserves the HTTP error", async t => {
+test("plugin shields an embedded web_fetch 404 body in place and preserves the HTTP error", async t => {
   const stateDir = await testDir(t);
-  const server = await mockHttp(t, () => ({ body: answer(3) }));
+  const server = await mockHttp(t, d1Reply());
   const { transform } = await registerShield(t, stateDir, server.config);
   const raw = filler(900);
   const url = "https://example.com/not-found";
   const header = "HTTP 404 (text/plain)\n\n";
-  const envelope = { url, status: 404, contentType: "text/plain", text: raw, truncated: true };
   const result = await transform({
     toolName: "web_fetch", params: { url },
     result: {
       content: [{ type: "text", text: header + raw + "\n...[truncated]" }],
-      structuredContent: envelope, details: { text: raw }, isError: true,
+      structuredContent: { url, status: 404, contentType: "text/plain", text: raw, truncated: true }, details: { text: raw }, isError: true,
     },
     ctx: runContext,
   });
-  assert.equal(server.requests.length, 0);
   const preview = result.structuredContent?.text;
-  assert(typeof preview === "string" && preview.length < 6_300);
+  assert(typeof preview === "string" && preview.startsWith("[lines 1-4]\nItem 0:"));
   assert.equal(textOf(result.content[0]), header + preview + "\n...[truncated]");
   assert.equal(result.details?.text, preview);
   assert.equal(result.structuredContent?.status, 404);
   assert.equal(result.isError, true);
   assert.equal(await readFile(String(result.details?.spillPath), "utf8"), raw);
+  assert.equal(server.requests.length, 2);
+  assert.equal((server.requests[1]!.body.state as [string, { request: string }])[1].request, url);
 });
 
-test("remote scoring of a 250 KB log with sparse box drawing uses preview-sized chunks", async t => {
-  const stateDir = await testDir(t);
-  const server = await mockHttp(t, ({ body }) => {
-    const [hint, chunk] = body.state as string[];
-    assert.equal(hint, "npm test");
-    assert(chunk && raw.includes(chunk) && chunk.length < 6_000);
-    return { body: answer(3) };
+test("plugin registers no shield transform without credentials", async () => {
+  let registered = false;
+  await plugin.register({
+    host: { pluginConfig: { endpoint: "http://127.0.0.1:9/v1/decisions" } } as OodaPluginApi["host"],
+    registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {}, registerService() {},
+    registerToolResultTransform() { registered = true; return () => {}; },
   });
-  const raw = `Build start\n${filler(1_600)}── FAIL ──\n${filler(1_600, 1_600)}Build end\n`;
-  assert(raw.length > 250_000);
-  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, deterministicFirst: false } })({
-    stateDir, sessionId: "wide", toolName: "process", text: raw, hint: "npm test",
+  assert.equal(registered, false);
+});
+
+test("shield skips secret-bearing, oversized, and single-line outputs without RPCs, and reconciles code-point spans", async t => {
+  const stateDir = await testDir(t);
+  const needle = "FAIL: billing mismatch";
+  const server = await mockHttp(t, ({ path, body }) => {
+    if (path === "/v1/extractions") {
+      const state = body.state as string;
+      const utf16Idx = state.indexOf(needle);
+      // Simulate Python code-point offset shifted earlier by astral emoji characters.
+      const shifted = utf16Idx - 3;
+      return { body: { model: body.model, answers: { excerpts: { type: "list", value: [needle], spans: [[shifted, shifted + needle.length]], confidences: [0.95] } } } };
+    }
+    return { body: { model: body.model, answers: { adequate: { type: "noul", noul: 0.91 } } } };
   });
-  assert.equal(result.strategy, "d1");
-  assert(server.requests.length > 0 && server.requests.length <= 16);
-  assert(result.text.split("\n\n[Full raw output")[0]!.length <= 6_000);
-  await checkSpill(result, raw);
-});
 
-test("remote scoring issues no calls when the preview cannot fit a labeled chunk", async t => {
-  const stateDir = await testDir(t);
-  const server = await mockHttp(t, () => ({ body: answer(3) }));
-  const raw = filler(180);
-  const result = await createOutputShield({ ...server.config, shield: { remoteScoring: true, targetChars: 1 } })({
-    stateDir, sessionId: "no-room", toolName: "web_fetch", text: raw,
-  });
-  assert.equal(result.strategy, "deterministic");
-  assert(result.text.startsWith("[Full raw output saved"));
-  assert.equal(server.requests.length, 0);
-  await checkSpill(result, raw);
-});
+  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } });
+  const secretRaw = `OPENAI_API_KEY=sk-proj-secret1234567890abcdef\n${filler(200)}`;
+  assert.deepEqual(await shield({ stateDir, sessionId: "sec", toolName: "process", text: secretRaw }), { text: secretRaw, strategy: "passthrough" });
+  const singleLine = "x".repeat(15_000);
+  assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }), { text: singleLine, strategy: "passthrough" });
+  const oversized = filler(600);
+  assert.deepEqual(await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized }), { text: oversized, strategy: "passthrough" });
+  assert.equal(server.requests.length, 0, "secret, single-line, and >maxChars outputs must never hit the network");
 
-test("local shield retains the first failure blocks when the full set exceeds the preview budget", async t => {
-  const stateDir = await testDir(t);
-  const failures = Array.from({ length: 30 }, (_, i) =>
-    `${filler(25, i * 25)}FAIL case-${String(i).padStart(2, "0")}\n    at test.ts:${i + 1}\n`).join("");
-  const raw = `Build start\n${failures}${filler(25)}Build end\n`;
-  const result = await shieldToolOutput({ stateDir, toolName: "process", sessionId: "failures", text: raw }, { targetChars: 900 });
-  assert.equal(result.strategy, "deterministic");
-  assert.match(result.text, /case-00[\s\S]*case-01/);
-  assert.doesNotMatch(result.text, /case-29/);
-  assert(result.text.split("\n\n[Full raw output")[0]!.length <= 900);
-  await checkSpill(result, raw);
-});
-
-test("structured passthrough ceiling spills multi-megabyte JSON, and zero preserves it", async t => {
-  const stateDir = await testDir(t);
-  const raw = JSON.stringify({ start: "hello", rows: "x".repeat(2_100_000), end: "goodbye" });
-  const input = { stateDir, sessionId: "json", toolName: "web_fetch", text: raw };
-  const result = await shieldToolOutput(input);
-  assert.equal(result.strategy, "deterministic");
-  assert.match(result.text, /hello[\s\S]*goodbye/);
-  assert(result.text.length < 6_300);
-  await checkSpill(result, raw);
-  assert.deepEqual(await shieldToolOutput(input, { maxPassthroughChars: 0 }), { text: raw, strategy: "passthrough" });
+  const emojiLog = `🚀🔥✨\n${filler(150)}${needle}\n${filler(150)}`;
+  const shielded = await shield({ stateDir, sessionId: "emoji", toolName: "process", text: emojiLog, hint: "run tests" });
+  assert.equal(shielded.strategy, "d1");
+  assert(shielded.text.includes(needle), "value relocation recovers exact line after astral emoji offset drift");
+  assert.equal(server.requests.length, 2);
+  assert.throws(() => createOutputShield({ ...server.config, model: "   " }));
 });
 
 test("custom envelope keys and spill root support targeted ephemeral cleanup even with retention disabled", async t => {
@@ -737,7 +695,7 @@ test("custom envelope keys and spill root support targeted ephemeral cleanup eve
 test("startup prunes expired spills and leaves fresh spills and unrelated files alone", async t => {
   const stateDir = await testDir(t);
   const raw = filler(180);
-  const makeSpill = (sessionId: string) => shieldToolOutput({ stateDir, sessionId, toolName: "process", text: raw });
+  const makeSpill = (sessionId: string) => shieldToolOutput({ stateDir, sessionId, toolName: "process", text: raw }, {}, approve);
   const old = (await makeSpill("expired")).spillPath!;
   const temp = `${old}.part`;
   const fresh = (await makeSpill("fresh")).spillPath!;
@@ -754,27 +712,33 @@ test("startup prunes expired spills and leaves fresh spills and unrelated files 
   assert.equal(await readFile(unrelated, "utf8"), "unrelated");
 });
 
-test("retention skips a spill whose preview is still being published", { timeout: 5_000 }, async t => {
+test("retention skips a spill that is still being written", { timeout: 5_000 }, async t => {
   const stateDir = await testDir(t);
-  const scoring = Promise.withResolvers<void>();
-  const finish = Promise.withResolvers<void>();
   const raw = filler(180);
-  const pending = shieldToolOutput({ stateDir, sessionId: "publishing", toolName: "web_fetch", text: raw },
-    { remoteScoring: true }, {
-      async scoreChunk() { scoring.resolve(); await finish.promise; return 2; },
-    });
+  const dir = join(stateDir, "spills", "publishing");
+  const opened = Promise.withResolvers<void>();
+  const write = Promise.withResolvers<void>();
+  const open = fs.open;
+  const mock = t.mock.method(fs, "open", async (...args: Parameters<typeof open>) => {
+    const handle = await open(...args);
+    if (dirname(String(args[0])) === dir) { opened.resolve(); await write.promise; }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  const pending = shieldToolOutput({ stateDir, sessionId: "publishing", toolName: "web_fetch", text: raw }, {}, approve);
   try {
-    await scoring.promise;
-    const dir = join(stateDir, "spills", "publishing");
-    const [file] = await readdir(dir);
-    assert(file);
-    await utimes(join(dir, file), new Date(0), new Date(0));
+    await opened.promise;
+    const [part] = await readdir(dir);
+    assert(part?.endsWith(".txt.part"));
+    await utimes(join(dir, part), new Date(0), new Date(0));
     await registerShield(t, stateDir, { shield: { spillRetentionSec: 60 } });
-    finish.resolve();
+    write.resolve();
     await checkSpill(await pending, raw);
   } finally {
-    finish.resolve();
+    write.resolve();
     await pending;
+    mock.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 

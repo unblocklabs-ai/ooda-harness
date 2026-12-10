@@ -112,6 +112,8 @@ const serviceUrls = (text: string) => (text.match(/\bhttps?:\/\/[^\s<>"']+/giu) 
 export function createObjectiveJudge(
   config: DecisionModelConfig,
   options: Partial<ObjectiveJudgeConfig> = {},
+  /** `/v1/extractions` config; defaults to the decision config. */
+  extractionConfig: DecisionModelConfig = config,
 ): ObjectiveOutcomeJudge {
   const resolved = objectiveJudgeOptions.parse(options);
   return async (input, ctx) => {
@@ -120,6 +122,7 @@ export function createObjectiveJudge(
       const { signal } = ctx;
       // Scope every fetch in both steps strictly to the caller's single shared abort signal.
       const client = scopedDecisionClient(config, signal);
+      const extractor = scopedDecisionClient(extractionConfig, signal);
       const evidence = prepareEvidence(input, resolved.maxResultChars);
       const step1 = await client.decide([evidence], outcomeQuestions, { signal });
       if (signal.aborted) return null;
@@ -131,8 +134,8 @@ export function createObjectiveJudge(
       }
 
       const kindPromise = client.decide([evidence], blockerKindQuestions, { signal });
-      const extractPromise = client.config.extractionsEndpoint
-        ? client.extract(formatExtractionState(evidence), blockerExtractionFields, { signal })
+      const extractPromise = extractor.config.extractionsEndpoint
+        ? extractor.extract(formatExtractionState(evidence), blockerExtractionFields, { signal })
         : Promise.resolve(null);
 
       const [kindSettled, extractSettled] = await Promise.allSettled([kindPromise, extractPromise]);

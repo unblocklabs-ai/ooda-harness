@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { ATTENTION_GATE_CAPABILITY, type AttentionGateCapability, type AttentionGateRequest, type OodaPluginApi } from "@unblocklabs/ooda-sdk";
+import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, type AttentionGateCapability, type AttentionGateRequest, type ObjectiveOutcomeJudge, type OodaPluginApi } from "@unblocklabs/ooda-sdk";
 import plugin, { createAttentionGate, createObjectiveJudge } from "../dist/index.js";
 
 const model = "liquid/d1.2-ultra";
@@ -92,4 +92,23 @@ test("objective judge proposes a zero-token watch only for an exact, credential-
   const secret = await mockHttp(t, answer("http://10.0.0.5:8100/status?token=abc"));
   assert.equal((await createObjectiveJudge(secret.config)({ ...input, resultText: "http://10.0.0.5:8100/status?token=abc down" }, ctx()))
     ?.proposedWatches, undefined);
+});
+
+test("attention gate and objective judge honor the configured decision and extraction models", async (t) => {
+  const server = await mockHttp(t, (body, path) => ({ body: { model: body.model, answers: path.endsWith("/v1/extractions")
+    ? { blockerSummary: { type: "text", value: "offline" }, waitingOn: { type: "text", value: null }, unblockHint: { type: "text", value: null } }
+    : "outcome" in body.questions ? choice(body, "outcome", "blocked", 0.9)
+    : "blockerKind" in body.questions ? choice(body, "blockerKind", "external_state", 0.9) : choice(body, "action", "ignore", 0.9) } }));
+  const capabilities = new Map<string, unknown>();
+  await plugin.register({ host: { pluginConfig: { ...server.config, model: "liquid/d1.3-ultra", extractionModel: "liquid/x1", exposeTools: false,
+    shield: { enabled: false }, toolWhisperer: { enabled: false } }, registerCapability: (name: string, impl: unknown) => capabilities.set(name, impl) } as unknown as OodaPluginApi["host"],
+    registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {}, registerService() {} });
+  const gate = capabilities.get(ATTENTION_GATE_CAPABILITY) as AttentionGateCapability;
+  assert.deepEqual(await gate(request(), ctx()), { action: "ignore", confidence: 0.9 });
+  const judge = capabilities.get(OBJECTIVE_JUDGE_CAPABILITY) as ObjectiveOutcomeJudge;
+  const verdict = await judge({ objectiveId: "o", title: "t", objective: "o", runId: "r", runStatus: "completed", error: null,
+    declaredOutcome: "blocked", resultText: "service offline" }, ctx());
+  assert.equal(verdict?.blockerSummary, "offline");
+  assert.deepEqual(server.bodies.filter(b => "fields" in b).map(b => b.model), ["liquid/x1"]);
+  assert(server.bodies.filter(b => "questions" in b).every(b => b.model === "liquid/d1.3-ultra"));
 });
