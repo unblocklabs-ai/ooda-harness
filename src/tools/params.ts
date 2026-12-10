@@ -15,6 +15,23 @@ export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
     ...(opts?.isError !== undefined && { isError: opts.isError }) };
 }
 
+/** The model-facing text of `process` run/log results: raw output under at most one compact status line. */
+export function processResultText(details: {
+  action: string; id?: string; running?: boolean; exitCode: number | null; signal?: string | null;
+  timedOut?: boolean; output: string; truncated?: boolean; droppedChars?: number;
+}): string {
+  const { action, exitCode, signal, timedOut, output, truncated, droppedChars } = details;
+  const clipped = truncated ? `truncated ${droppedChars ?? 0} chars` : "";
+  if (action === "log") {
+    const state = details.running ? "running" : `exit ${exitCode}`;
+    return `[process ${details.id} ${state}${clipped && `, ${clipped}`}]\n${output}`;
+  }
+  if (exitCode === 0 && !signal && !timedOut && !truncated) return output || "(no output)";
+  const status = [timedOut ? "timedOut" : `exit ${exitCode}`, signal && `signal ${signal}`, clipped]
+    .filter(Boolean).join(", ");
+  return `[${status}]\n${output}`;
+}
+
 export function toolFailure(text: string): ToolExecutionResult {
   return { content: [{ type: "text", text }], isError: true };
 }

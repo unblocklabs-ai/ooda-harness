@@ -630,6 +630,7 @@ test("a delivered completion resolves; failed delivery and stale work get groupe
 
 test("ledger resolution rejects workers and orchestrator tools reject nested orchestrators", async (t) => {
   const f = await fixture(t);
+  f.cfg.subagents.allowWorkerSpawns = true; // A worker parents the nested orchestrator.
   f.setResponse(() => new Promise(() => {}));
   const spawn = (parentSessionId: string, isOrchestrator: boolean) => f.subagents.spawn({
     parentSessionId, isOrchestrator, principal: f.ctx.principal, task: "Hold",
@@ -869,6 +870,7 @@ test("a nested controller resumes a check-in while its worker holds the only ord
   const f = await fixture(t);
   f.cfg.subagents.maxConcurrent = 1;
   f.cfg.subagents.maxDepth = 3;
+  f.cfg.subagents.allowWorkerSpawns = true; // The middle worker is itself a controller.
   const releaseWorker = gate();
   f.setResponse(async (req) => {
     if (req.prompt === "leaf") {
@@ -890,6 +892,52 @@ test("a nested controller resumes a check-in while its worker holds the only ord
   });
   const root = spawnedId(await f.call("spawn_orchestrator", { objective: "Resolve nested receipt", context: "" }));
   assert.equal((await waitForChild(f.subagents, root))?.resultText, "receipt");
+});
+
+test("leaf workers cannot spawn sub-workers unless allowWorkerSpawns or their profile opts in", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const spawnTools = ["sessions_spawn", "subagents"];
+  const workerTools = new Map<string, string[]>();
+  f.setResponse(async (req) => {
+    if (req.prompt.startsWith("Objective:")) {
+      // main -> orchestrator -> worker keeps working: the orchestrator still holds both spawn tools.
+      assert.ok(spawnTools.every((name) => req.allowedToolNames?.includes(name)));
+      const runId = spawnedId(await f.engine.executeTool("sessions_spawn", { task: "orchestrated worker" }, req));
+      return { text: (await waitForChild(f.subagents, runId))?.resultText ?? "missing" };
+    }
+    if (req.prompt === "grandchild") return { text: "grandchild ran" };
+    workerTools.set(req.prompt, req.allowedToolNames ?? []);
+    if (!req.allowedToolNames?.includes("sessions_spawn")) {
+      await assert.rejects(f.engine.executeTool("sessions_spawn", { task: "grandchild" }, req), /not available/);
+      assert.throws(() => f.subagents.spawn({ parentSessionId: req.sessionId, principal: req.principal, task: "grandchild" }),
+        /Leaf workers cannot spawn sub-workers/);
+      return { text: `${req.prompt} stayed a leaf` };
+    }
+    const nested = spawnedId(await f.engine.executeTool("sessions_spawn", { task: "grandchild" }, req));
+    return { text: (await waitForChild(f.subagents, nested))?.resultText ?? "missing" };
+  });
+
+  // Direct (CLI-style, unscoped) mode: the executor's own worker is a leaf by default.
+  const direct = await waitForChild(f.subagents, spawnedId(await f.call("sessions_spawn", { task: "direct worker" })));
+  assert.equal(direct?.resultText, "direct worker stayed a leaf");
+  assert.ok(!spawnTools.some((name) => workerTools.get("direct worker")?.includes(name)));
+  assert.ok(workerTools.get("direct worker")?.includes("report_progress"));
+
+  const orchestrator = await waitForChild(f.subagents, spawnedId(await f.call("spawn_orchestrator", { objective: "Delegate one slice", context: "" })));
+  assert.equal(orchestrator?.resultText, "orchestrated worker stayed a leaf");
+  assert.ok(!spawnTools.some((name) => workerTools.get("orchestrated worker")?.includes(name)));
+
+  // A profile that explicitly lists sessions_spawn opts its workers back in.
+  f.cfg.subagents.profiles.manager = { toolsAllow: ["sessions_spawn", "subagents", "report_progress"] };
+  const managed = await waitForChild(f.subagents, spawnedId(await f.call("sessions_spawn", { task: "profiled worker", profile: "manager" })));
+  assert.equal(managed?.resultText, "grandchild ran");
+
+  // The config switch restores nested worker spawning for every worker.
+  f.cfg.subagents.allowWorkerSpawns = true;
+  const nested = await waitForChild(f.subagents, spawnedId(await f.call("sessions_spawn", { task: "nesting worker" })));
+  assert.equal(nested?.resultText, "grandchild ran");
+  assert.ok(spawnTools.every((name) => workerTools.get("nesting worker")?.includes(name)));
+  await f.subagents.settleSession(f.parent.sessionId);
 });
 
 test("finished orchestrators retain depth and ownership of their live descendants", { timeout: 5000 }, async (t) => {
@@ -1089,6 +1137,7 @@ test("a Steward worker cannot pin its own route through sessions_spawn", { timeo
   await waitForChild(f.subagents, child.runId);
   // A later continuation has only the durable child as its parent; keep the worker's tool profile, not its route.
   f.cfg.subagents.profiles.worker = { toolsAllow: ["report_progress"], runner: "missing", model: "worker-default" };
+  f.cfg.subagents.allowWorkerSpawns = true;
   const nested = f.subagents.spawn({ parentSessionId: child.childSessionId, principal: turn.principal,
     isOrchestrator: false, task: "Nested check", profile: "worker", model: "wrong", thinkingLevel: "high" });
   await waitForChild(f.subagents, nested.runId);
@@ -1820,10 +1869,30 @@ test("session tools read the canonical branch, find old messages, and queue foll
   assert.ok(Array.isArray(history.details?.entries));
   assert.equal(history.details.entries.length, 60);
   assert.equal(history.details.entries.at(-1)?.payload.text, "Prompt 64");
+  // The envelope names the session once; entries carry no redundant session or conversation IDs.
+  assert.ok(history.details.entries.every((entry: Record<string, unknown>) => !("sessionId" in entry) && !("conversationId" in entry)));
+  assert.equal(history.details.sessionId, parent.sessionId);
   f.cfg.subagents.historyDefaultLimit = 0;
   const allEntries = (await f.call("sessions_history", {})).details?.entries;
   assert.ok(Array.isArray(allEntries));
   assert.equal(allEntries.length, 65);
+  // Oversized payload text is clipped head + tail per entry (subagents.historyMaxEntryChars, default 4000).
+  const huge = `HEAD ${"x".repeat(50_000)}\n"quoted" TAIL`;
+  f.db.commitIngress({ eventKey: "event:huge", sessionKey: parent.sessionKey, prompt: huge, principal: f.ctx.principal });
+  const latest = async (args: Record<string, unknown> = {}) => (await f.call("sessions_history", { limit: 1, ...args })).details?.entries as any[];
+  const [bounded] = await latest();
+  assert.ok(JSON.stringify(bounded).length <= 4000, String(JSON.stringify(bounded).length));
+  assert.match(bounded.payload.text, /^HEAD x+\n…\[truncated \d+ chars; pass maxEntryChars: 0 for full\]…\nx+\n"quoted" TAIL$/);
+  assert.match(bounded.visibility.display, /^HEAD x+\n…\[truncated \d+ chars/);
+  // Short leaves (identity, lane) and event metadata survive intact.
+  assert.deepEqual([bounded.payload.lane, bounded.payload.principal.userId, bounded.idempotencyKey], ["user", "alice", "event:huge"]);
+  const [tight] = await latest({ maxEntryChars: 1200 });
+  assert.ok(JSON.stringify(tight).length <= 1200);
+  const [full] = await latest({ maxEntryChars: 0 });
+  assert.equal(full.payload.text, huge);
+  f.cfg.subagents.historyMaxEntryChars = 0;
+  assert.equal((await latest())[0].payload.text, huge);
+  assert.equal((await f.call("sessions_history", { limit: 1, maxEntryChars: -1 })).isError, true);
   const search = await f.call("sessions_search", { query: "AUBERGINE", channel: " ", limit: 1 });
   assert.match(JSON.stringify(search.details?.results), /Find the aubergine rollout/);
   const metadata = await f.call("sessions_search", { query: "launch planning" });
@@ -1879,6 +1948,7 @@ test("sessions_send preserves managed overrides and the target audience for boot
 test("sessions_send blocks child-to-ancestor ghost turns, still reaches children, and delivers medium replies", { timeout: 5000 }, async (t) => {
   const posted: Array<[string, unknown, string]> = [];
   const f = await fixture(t, async (medium, target, text) => { posted.push([medium, target, text]); return { messageId: "m1" }; });
+  f.cfg.subagents.allowWorkerSpawns = true; // The child parents a grandchild.
   f.setResponse(async ({ prompt }) => ({ text: prompt === "Quiet" ? "NO_REPLY" : `Re: ${prompt}` }));
   const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check" });
   await waitForChild(f.subagents, child.runId);

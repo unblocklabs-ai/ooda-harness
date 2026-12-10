@@ -1,5 +1,5 @@
 import { Type, type Static, type TObject } from "typebox";
-import { isSharedAudience, literals, thinkingLevelSchema } from "../config.ts";
+import { defaultHistoryMaxEntryChars, isSharedAudience, literals, thinkingLevelSchema } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
@@ -88,6 +88,58 @@ const runningSummary = Type.Object({
 });
 const wakeOn = literals(["all", "any", "first_error"]);
 const wakeReason = literals(["completed", "any", "first_error", "parent_message", "check_in", "aborted"]);
+
+/** Maps every string leaf of a JSON-like value, in a stable walk order. */
+function mapStrings(value: unknown, fn: (text: string) => string): unknown {
+  if (typeof value === "string") return fn(value);
+  if (Array.isArray(value)) return value.map((item) => mapStrings(item, fn));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapStrings(item, fn)]));
+  }
+  return value;
+}
+
+/** Head + tail of `text` within about `allotted` chars, with a marker naming what was cut; never longer than `text`. */
+function clipHistoryText(text: string, allotted: number): string {
+  if (text.length <= allotted) return text;
+  const marker = (omitted: number) => `\n…[truncated ${omitted} chars; pass maxEntryChars: 0 for full]…\n`;
+  const room = Math.max(0, allotted - marker(text.length).length);
+  const head = Math.ceil(room / 2);
+  const tail = room - head;
+  const clipped = text.slice(0, head) + marker(text.length - room) + (tail ? text.slice(-tail) : "");
+  return clipped.length < text.length ? clipped : text;
+}
+
+/**
+ * Bounds one history entry to about `maxChars` serialized chars by clipping the string leaves of its free-text
+ * fields (`payload` and `visibility`). Short leaves keep their full length and long ones share the rest equally;
+ * event metadata is never changed.
+ */
+export function boundHistoryEntry<T extends { payload: Record<string, unknown>; visibility?: unknown }>(entry: T, maxChars: number): T {
+  if (!maxChars || JSON.stringify(entry).length <= maxChars) return entry;
+  const text = { payload: entry.payload, visibility: entry.visibility };
+  const lengths: number[] = [];
+  mapStrings(text, (leaf) => { lengths.push(leaf.length); return ""; });
+  const skeleton = JSON.stringify({ ...entry, ...mapStrings(text, () => "") as object }).length;
+  let budget = Math.max(0, maxChars - skeleton);
+  let bounded = entry;
+  // JSON escapes can push a clipped entry past its budget; shrink by the overshoot and clip again.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const allotted = lengths.map(() => 0);
+    let remaining = budget;
+    const order = lengths.map((length, index) => ({ length, index })).sort((a, b) => a.length - b.length);
+    for (const [rank, { length, index }] of order.entries()) {
+      allotted[index] = Math.min(length, Math.floor(remaining / (order.length - rank)));
+      remaining -= allotted[index];
+    }
+    let next = 0;
+    bounded = { ...entry, ...mapStrings(text, (leaf) => clipHistoryText(leaf, allotted[next++])) as object };
+    const overshoot = JSON.stringify(bounded).length - maxChars;
+    if (overshoot <= 0 || !budget) break;
+    budget = Math.max(0, budget - overshoot);
+  }
+  return bounded;
+}
 
 export function createSubagentAndSessionTools(
   subagents: SubagentManager, engine: OodaEngine, db: OodaTranscriptReader, cfg: OodaConfig,
@@ -234,15 +286,21 @@ export function createSubagentAndSessionTools(
       const page = limit !== undefined && limit > 0 ? visible.slice(0, limit) : visible;
       return result({ sessions: page.map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })) });
     }),
-    tool(names.history, "Read recent canonical events on the active session branch.", Type.Object({
+    tool(names.history, "Read recent canonical events on the active session branch. Long payload text is clipped per entry; pass maxEntryChars: 0 for full entries.", Type.Object({
       ...targetFields, limit,
+      maxEntryChars: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
+        description: "Approximate serialized size cap per entry (uses configured default; 0 = unlimited)." })),
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
       subagents.assertSessionAccess(ctx, session);
       if (!subagents.canDiscoverSession(ctx, session)) return fail("Session not found");
       const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? cfg.subagents.historyDefaultLimit ?? 50 })?.events ?? [];
-      return result({ sessionId: session.sessionId, entries: events });
+      const maxEntryChars = params.maxEntryChars ?? cfg.subagents.historyMaxEntryChars ?? defaultHistoryMaxEntryChars;
+      // The envelope names the session once; each entry drops its redundant session and conversation IDs.
+      const entries = events.map(({ sessionId: _sessionId, conversationId: _conversationId, ...entry }: typeof events[number] & { conversationId?: string }) =>
+        boundHistoryEntry(entry, maxEntryChars));
+      return result({ sessionId: session.sessionId, entries });
     }),
     tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),

@@ -597,6 +597,26 @@ test("plugin unwraps a codemode output envelope, mirrors one preview through all
   assert.equal(textOf(transformed.content[1]), JSON.stringify(expected), "rewritten envelopes stay compact JSON");
 });
 
+test("plugin shields raw process text in place under its status header, without a JSON envelope", async t => {
+  const stateDir = await testDir(t);
+  const server = await mockHttp(t, d1Reply());
+  const { transform } = await registerShield(t, stateDir, server.config);
+  const raw = filler(900);
+  const details = { exitCode: 1, signal: null, timedOut: false, output: raw, truncated: false };
+  const result = await transform({
+    toolName: "process", params: { action: "run", command: "npm test" },
+    result: { content: [{ type: "text", text: `[exit 1]\n${raw}` }], structuredContent: { action: "run", ...details }, details },
+    ctx: runContext,
+  });
+  const preview = result.structuredContent?.output;
+  assert(typeof preview === "string" && preview.startsWith("[lines 1-4]\nItem 0:"));
+  assert.equal(textOf(result.content[0]), `[exit 1]\n${preview}`);
+  assert.equal(result.details?.output, preview);
+  assert.equal(result.structuredContent?.exitCode, 1);
+  assert.equal(await readFile(String(result.details?.spillPath), "utf8"), raw);
+  assert.equal(server.requests.length, 2, "the mirrored payload is shielded once");
+});
+
 test("plugin shields an embedded web_fetch 404 body in place and preserves the HTTP error", async t => {
   const stateDir = await testDir(t);
   const server = await mockHttp(t, d1Reply());

@@ -388,11 +388,18 @@ export interface SubagentsConfig {
   defaultBackend: BackendKind | null;
   defaultModel: string | null;
   maxDepth: number; // 0 = unlimited
+  /**
+   * Non-orchestrator workers may spawn their own sub-workers (`sessions_spawn`/`subagents`). Default false:
+   * a worker is a leaf unless its profile lists `sessions_spawn` in `toolsAllow`.
+   */
+  allowWorkerSpawns?: boolean;
   defaultWaitCheckInSec: number; // 0 = no timer
   /** Batch sibling completions into one parent wake within this window; 0 = same event-loop burst. */
   completionDebounceMs?: number;
   maxStatusHistory: number; // 0 = all
   historyDefaultLimit?: number; // 0 = all
+  /** `sessions_history` bounds each entry's payload strings to this many serialized chars; 0 = unlimited. */
+  historyMaxEntryChars?: number;
   listLimit?: number; // 0 = all
   statusPreviewChars: number; // 0 = full
   labelMaxWords: number; // 0 = unlimited
@@ -518,6 +525,8 @@ export interface OodaConfig {
     readFileMaxChars?: number; // 0 = unlimited
     readFileMaxBytes?: number; // 0 = unlimited
     readFileMaxImageBytes?: number; // 0 = unlimited
+    /** Inline `data:<mime>;base64,` payloads at least this long are spilled out of tool text; 0 = unlimited. */
+    inlineBase64MaxChars?: number;
   };
   plugins: PluginConfig[];
   permissions: PermissionsConfig;

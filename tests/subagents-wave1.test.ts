@@ -282,6 +282,7 @@ test("codemode-only Pi presents direct wait for an authorized profile, never for
     cfg.toolAccess = [{ who: ["*"], policy: "lifecycle" }];
     const profile = { runner: "pi", codemode: { mode: "only" as const }, directTools: ["sessions_spawn"] };
     cfg.subagents.profiles = { allowed: profile, denied: { ...profile, toolsDeny: ["subagents", "report_progress"] } };
+    cfg.subagents.allowWorkerSpawns = true; // These workers wait on their own children.
     Object.assign(cfg.runtime, { provider: "wave1-pi", model: "test-model", thinkingLevel: "off" });
     cfg.runtime.providers["wave1-pi"] = { baseUrl, api: "openai-responses", models: [{ id: "test-model" }] };
   });
@@ -302,16 +303,21 @@ test("codemode-only Pi presents direct wait for an authorized profile, never for
 test("tools --profile reports direct lifecycle tools without overriding profile denials", async (t) => {
   const f = await fixture(t);
   const configPath = join(f.cfg.agent.workspace, "ooda.json");
-  await writeFile(configPath, JSON.stringify({ api: { enabled: false }, runtime: { backend: "pi", codemode: { mode: "only" } },
-    subagents: { profiles: { review: { directTools: [], toolsDeny: ["sessions_spawn"] } } } }));
   const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
-  const { tools } = JSON.parse(execFileSync(process.execPath, [cli, "--config", configPath, "--json", "tools", "--profile", "review"],
-    { encoding: "utf8" })) as { tools: { tool: string; access: string }[] };
-  const access = new Map(tools.map(({ tool, access }) => [tool, access]));
-  assert.equal(access.get("subagents"), "direct");
-  assert.equal(access.get("report_progress"), "direct");
-  assert.equal(access.get("sessions_spawn"), "denied");
-  assert.equal(access.get("read_file"), "codemode");
+  const report = async (allowWorkerSpawns: boolean) => {
+    await writeFile(configPath, JSON.stringify({ api: { enabled: false }, runtime: { backend: "pi", codemode: { mode: "only" } },
+      subagents: { allowWorkerSpawns, profiles: { review: { directTools: [], toolsDeny: ["sessions_spawn"] } } } }));
+    const { tools } = JSON.parse(execFileSync(process.execPath, [cli, "--config", configPath, "--json", "tools", "--profile", "review"],
+      { encoding: "utf8" })) as { tools: { tool: string; access: string; reason: string }[] };
+    return new Map(tools.map(({ tool, access, reason }) => [tool, { access, reason }]));
+  };
+  const access = await report(true);
+  assert.equal(access.get("subagents")?.access, "direct");
+  assert.equal(access.get("report_progress")?.access, "direct");
+  assert.equal(access.get("sessions_spawn")?.access, "denied");
+  assert.equal(access.get("read_file")?.access, "codemode");
+  // By default a worker profile is a leaf: it never gets the child-control tool either.
+  assert.deepEqual((await report(false)).get("subagents"), { access: "denied", reason: "leaf worker (subagents.allowWorkerSpawns)" });
 });
 
 function completionIds(prompt: string): string[] {

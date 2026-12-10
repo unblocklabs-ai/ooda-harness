@@ -10,7 +10,7 @@ import type { EnqueuePendingDeliveryInput, TurnRecoveryRecord } from "../store/r
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { projectToolCall } from "../store/turn-events.ts";
 import { orchestratorLifecycleTools, orchestratorTools } from "../subagents/tool-names.ts";
-import { childCeiling, childProfileCeiling, uniqueAuthorities } from "../subagents/tool-authority.ts";
+import { childCeiling, childProfileCeiling, isLeafWorker, uniqueAuthorities, workerSpawnTools } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
 import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
@@ -178,6 +178,7 @@ type ActiveRun = {
   rawPrincipal: Principal;
   authority: ToolAuthority;
   constraints: ToolAuthority[];
+  /** Tools the run's runner must be able to hide when they are withheld (policy reloads re-check it). */
   laneAllowsTool: (name: string) => boolean;
   jobId?: string;
   grant?: RunToolGrant;
@@ -705,11 +706,15 @@ export class OodaEngine {
       const effective: RunToolGrant = { ...current, allowed, guarded: intersectSet([
         ...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? [],
       ], allowed) };
+      // A leaf worker's spawn tools are withheld for efficiency, not authority (dispatch still refuses them), so they
+      // never disqualify a runner that cannot hide tools.
+      const leafTools: ReadonlySet<string> = new Set(isLeafWorker(cfg, telemetry) ? workerSpawnTools : []);
+      const runnerMustHide = leafTools.size ? (name: string) => !leafTools.has(name) && laneAllowsTool(name) : laneAllowsTool;
       // Per-candidate authority: a restricted run never falls back to a runner that cannot enforce its tool list.
       let policyError: unknown;
       const remaining = capable.filter((candidate) => {
         try {
-          this.assertToolPolicyRunner(candidate.runner.id, effective, { jobId, laneAllowsTool });
+          this.assertToolPolicyRunner(candidate.runner.id, effective, { jobId, laneAllowsTool: runnerMustHide });
           return true;
         } catch (err) {
           policyError ??= err;
@@ -749,8 +754,8 @@ export class OodaEngine {
         : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
       const codemode: CodemodeConfig = { ...cfg.runtime.codemode, ...codemodeOverride };
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
-        allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId, laneAllowsTool,
-        grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode };
+        allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId,
+        laneAllowsTool: runnerMustHide, grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
       this.activeByRunId.set(runId, active);

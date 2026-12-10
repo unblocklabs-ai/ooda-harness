@@ -2980,6 +2980,34 @@ test("Pi pins nested process and file tools under a tight budget and spills over
   assert.doesNotMatch(unlimited.toolCalls?.[0]?.resultText ?? "", /Full codemode output/);
 });
 
+test("codemode shows nested process and read_file results as raw text, keeps script JSON, and spills inline base64", { timeout: 10_000 }, async (t) => {
+  const { cfg, dir, engine, start } = await fixture(t, "pi");
+  await writeFile(join(dir, "notes.txt"), 'first "line"\nsecond line\n');
+  const image = "iVBORw0KGgo" + "A".repeat(5000);
+  const code = [
+    `const run = await tools.process({ action: "run", command: ${JSON.stringify(`printf 'one\\ntwo "q"\\n'; exit 2`)} });`,
+    // Scripts still get the structured result.
+    `if (run.exitCode !== 2 || run.timedOut || !run.output.includes('two "q"')) throw new Error("structured process result changed");`,
+    "text(run);",
+    `text(await tools.read_file({ path: "notes.txt" }));`,
+    `text(JSON.stringify({ rows: ["kept\\nas json"] }));`,
+    `text(${JSON.stringify(`data:image/png;base64,${image}`)});`,
+  ].join("\n");
+  let calls = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ ? "Done" : { name: "codemode", args: { code } }));
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", maxResultChars: 0 };
+  await start();
+  const turn = await engine.runTurn({ sessionKey: "pi:raw-envelopes", principal, prompt: "Inspect" });
+  const text = turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText ?? "";
+  assert.match(text, /==> text 1\/4 <==\n\[exit 2\]\none\ntwo "q"\n/);
+  assert.match(text, /==> text 2\/4 <==\n\[\S*notes\.txt lines 1-2\/2\]\nfirst "line"\nsecond line\n/);
+  assert.ok(text.includes('{"rows":["kept\\nas json"]}'), text);
+  const spill = /\[base64 image\/png omitted: 5011 chars; full output saved to (\S+)\]/.exec(text)?.[1];
+  assert.ok(spill, text);
+  assert.ok((await readFile(spill, "utf8")).includes(`data:image/png;base64,${image}`));
+  assert.ok(!text.includes(image.slice(0, 200)));
+});
+
 test("codemode returns valid JSON spill envelopes and keeps Pi's original file under session retention", { timeout: 10_000 }, async (t) => {
   const { cfg, daemon, engine, start, dir } = await fixture(t, "pi");
   const payload = { rows: ['quoted "data"\n'.repeat(200)], final: "unique full tail" };
@@ -4467,6 +4495,9 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
     cfg.runtime.codemode.maxWorkers = 1;
     cfg.runtime.codemode.directTools?.push("lookup");
     cfg.subagents.wakePrompt = "Continue from the earlier acknowledgment without repeating it.";
+    // CLI keeps the default leaf worker; the user lane opts workers into spawning (and so into nested waits).
+    const leaf = lane === "cli";
+    cfg.subagents.allowWorkerSpawns = !leaf;
     const mainModel = "gpt-6.2-sol";
     const orchestratorModel = "orchestrator-model";
     const workerModel = "gpt-5-worker";
@@ -4579,8 +4610,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       }
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, replyStyle, gptStyle].join("\n\n")));
-      assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "sessions_spawn", "skills_read",
-        "subagents", "write_file"]);
+      assert.deepEqual(declared, leaf ? ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "skills_read", "write_file"]
+        : ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "sessions_spawn", "skills_read", "subagents", "write_file"]);
       if (output) {
         assert.match(output, /worker script completed/);
         assert.ok(parentSessionId);
@@ -4591,8 +4622,10 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       return { name: "codemode", args: { code: `
         const progress = await tools.report_progress({ phase: "verify", summary: "receipt generated" });
         if (!progress.reported) throw new Error("Expected structured report_progress result");
-        const [wait] = await Promise.allSettled([tools.subagents({ action: "wait", checkInSec: 0 })]);
-        if (wait.status !== "rejected") throw new Error("Nested waits must not hold a codemode slot");
+        const canWait = (() => { try { return typeof tools.subagents === "function"; } catch { return false; } })();
+        if (${leaf} === canWait) throw new Error("A leaf worker must not see subagents in codemode");
+        const [wait] = canWait ? await Promise.allSettled([tools.subagents({ action: "wait", checkInSec: 0 })]) : [];
+        if (canWait && wait.status !== "rejected") throw new Error("Nested waits must not hold a codemode slot");
         return "worker script completed";
       ` } };
     });

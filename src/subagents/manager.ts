@@ -15,8 +15,8 @@ import type { BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveAuthority
 import { canDiscloseObjectiveToConversation, filterNotesForAudience, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
 import { LedgerCoordinator, objectiveSummaryForRun, type Deliver } from "./ledger-coordinator.ts";
 import {
-  authoritySnapshot, childCeiling, controlAuthority, dominatesToolAuthority, durableOrigin, intersectTools, rawAuthority,
-  readAuthoritySnapshot, resolveRunCaller, unionTools, uniqueAuthorities,
+  authoritySnapshot, childCeiling, controlAuthority, dominatesToolAuthority, durableOrigin, intersectTools, isLeafWorker, rawAuthority,
+  readAuthoritySnapshot, resolveRunCaller, unionTools, uniqueAuthorities, workerSpawnTools,
 } from "./tool-authority.ts";
 import { orchestratorLifecycleTools, orchestratorTools } from "./tool-names.ts";
 
@@ -244,7 +244,10 @@ export class SubagentManager {
     const expand = (selectors?: string[]) => selectors?.some((name) => /[:*]/.test(name))
       ? [...this.engine.expandToolSelectors(selectors)] : selectors;
     const allowedToolNames = toolCap === undefined ? expand(profile?.toolsAllow) : undefined;
-    const deniedToolNames = toolCap === undefined ? expand(profile?.toolsDeny) : undefined;
+    // An unscoped (e.g. CLI) leaf worker has no cap to strip its spawn tools from, so deny them by name.
+    const leaf = isLeafWorker(this.cfg, { isOrchestrator: isOrchestrator === true, profile: name ?? null });
+    const profileDenied = expand(profile?.toolsDeny);
+    const deniedToolNames = toolCap !== undefined ? undefined : leaf ? unionTools(profileDenied, workerSpawnTools) : profileDenied;
     const directTools = profileDirectTools(profile, (tool) => toolCap?.includes(tool) ?? (
       !deniedToolNames?.includes(tool) && (allowedToolNames?.includes(tool) ?? !orchestratorLifecycleTools.has(tool))
     ), isOrchestrator);
@@ -344,6 +347,9 @@ export class SubagentManager {
       && !this.engine.hasCompletionSink({ ...parentPrincipal, medium: "cli" })) {
       throw new Error("This CLI session has no completion sink. Spawn with wakeOnComplete: false and wait inline.");
     }
+    if (isLeafWorker(this.cfg, parentTelemetry)) {
+      throw new Error("Leaf workers cannot spawn sub-workers; set subagents.allowWorkerSpawns or list sessions_spawn in the worker profile's toolsAllow");
+    }
     const depth = (parentTelemetry?.depth ?? 0) + 1;
     if (settings.maxDepth > 0 && depth > settings.maxDepth) {
       throw new Error(`Subagent depth ${depth} exceeds maxDepth ${settings.maxDepth}`);
@@ -407,8 +413,9 @@ export class SubagentManager {
     const profileGrant = profileAuthority && this.engine.resolveToolAuthority(profileAuthority);
     const profileAllow = isOrchestrator || !profile?.toolsAllow ? undefined : this.engine.expandToolSelectors(profile.toolsAllow);
     const profileDeny = isOrchestrator || !profile?.toolsDeny ? undefined : this.engine.expandToolSelectors(profile.toolsDeny);
+    const leafWorker = isLeafWorker(this.cfg, { isOrchestrator, profile: input.profile ?? null });
     const toolCap = parentToolCap && intersectTools(intersectTools(parentToolCap, profileAllow), profileGrant?.allowed)
-      .filter((name) => !orchestratorLifecycleTools.has(name) && !profileDeny?.has(name));
+      .filter((name) => !orchestratorLifecycleTools.has(name) && !profileDeny?.has(name) && !(leafWorker && workerSpawnTools.includes(name)));
     const guardTools = parentGrant && unionTools(parentGuardTools, profileGrant?.guarded,
       !isOrchestrator && profile?.toolsGuard ? this.engine.expandToolSelectors(profile.toolsGuard) : undefined);
     const objectiveText = input.objective?.trim();

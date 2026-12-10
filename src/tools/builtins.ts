@@ -9,7 +9,7 @@ import { isPathInside } from "../core/paths.ts";
 import { trackPending } from "../core/queue.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
-import { jsonResult, PROCESS_ACTIONS, toolFailure as failure } from "./params.ts";
+import { jsonResult, PROCESS_ACTIONS, processResultText, toolFailure as failure } from "./params.ts";
 import { appendProcessOutput, deadline, runShell, terminateProcessGroup } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
@@ -138,17 +138,27 @@ export class ProcessManager {
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
           const cwd = givenCwd ? path.resolve(ctx.workspace, expandHome(givenCwd)) : ctx.workspace;
           if (action === "run") {
+            const tailChars = params.tailChars;
+            if (tailChars !== undefined && (typeof tailChars !== "number" || !Number.isSafeInteger(tailChars) || tailChars < 0)) {
+              return failure("tailChars must be a non-negative integer");
+            }
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
                 { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs }));
-              const { exitCode, signal, output, truncated, droppedChars } = await running;
+              const { exitCode, signal, output: retained, truncated: clipped, droppedChars: retainedDropped } = await running;
+              // tailChars keeps the end of the retained output (0 = all of it), as for log.
+              const tailDropped = tailChars && retained.length > tailChars ? retained.length - tailChars : 0;
+              const output = tailDropped ? retained.slice(-tailChars!) : retained;
+              const droppedChars = retainedDropped + tailDropped;
               const details = {
-                exitCode, signal, timedOut: timer.timedOut(), output, truncated,
+                exitCode, signal, timedOut: timer.timedOut(), output, truncated: clipped || tailDropped > 0,
                 ...(droppedChars > 0 && { droppedChars }),
               };
-              return jsonResult(details, { structuredContent: { action, ...details } });
+              // Raw text for the model (no JSON escaping of the output); scripts get `structuredContent`.
+              return { content: [{ type: "text", text: processResultText({ action, ...details }) }],
+                details, structuredContent: { action, ...details } };
             } finally {
               timer.clear();
             }
@@ -226,7 +236,8 @@ export class ProcessManager {
             id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,
             ...(droppedChars > 0 && { droppedChars }),
           };
-          return jsonResult(details, { structuredContent: { action, ...details, status: details.running ? "running" : "exited" }, pretty: true });
+          return { content: [{ type: "text", text: processResultText({ action, ...details }) }],
+            details, structuredContent: { action, ...details, status: details.running ? "running" : "exited" } };
         }
         if (action === "write") {
           const stdin = rec.child.stdin;

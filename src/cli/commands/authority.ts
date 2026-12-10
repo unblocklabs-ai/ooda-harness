@@ -4,6 +4,7 @@ import { loadAuthoritySnapshot } from "../../control-bundle.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, readCronJobs } from "../../cron/read.ts";
 import { principalFromHandle } from "../../identities.ts";
 import { profileDirectTools } from "../../subagents/manager.ts";
+import { isLeafWorker, workerSpawnTools } from "../../subagents/tool-authority.ts";
 import { orchestratorLifecycleTools, orchestratorTools } from "../../subagents/tool-names.ts";
 import { hostReachTools, ToolPolicyResolver } from "../../tool-policy.ts";
 import { loadCliConfig } from "../authored.ts";
@@ -59,21 +60,27 @@ export async function tools(args: string[], { configPath, json }: CommandContext
   const effective = profileName && profileName !== "orchestrator" ? resolver.resolveProfile(profileName, grant) : grant;
   const mode = profile?.codemode?.mode ?? config.runtime.codemode.mode;
   const runner = cron?.runner ?? profile?.runner ?? (profileName ? config.subagents.defaultBackend : undefined) ?? config.runtime.backend;
-  const profileDirect = profileDirectTools(profile, (tool) => effective.allowed.has(tool));
+  // A leaf worker profile never gets the spawn tools, whatever its policy grants.
+  const leafDenied = profileName && isLeafWorker(config, { isOrchestrator: profileName === "orchestrator", profile: profileName })
+    ? new Set(workerSpawnTools) : undefined;
+  const allows = (tool: string) => effective.allowed.has(tool) && !leafDenied?.has(tool);
+  const profileDirect = profileDirectTools(profile, allows);
   const direct = new Set(directToolNames({
     ...config.runtime.codemode, ...profile?.codemode, ...(profileDirect && { directTools: profileDirect }),
   }));
-  if (profileName && config.subagents.enabled && effective.allowed.has("subagents")) direct.add("subagents");
+  if (profileName && config.subagents.enabled && allows("subagents")) direct.add("subagents");
   if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycleTools) direct.add(name);
   const rows = catalog.tools.toSorted((a, b) => a.name.localeCompare(b.name)).map(({ name: tool, pluginId, mcpServer }) => {
     const source = mcpServer ? `mcp:${mcpServer}` : pluginId;
     const lifecycleDenied = orchestratorLifecycleTools.has(tool) && (!config.subagents.enabled ||
       (profileName !== undefined && (profileName !== "orchestrator" || tool === orchestratorTools.resolve)) ||
       (!values.handle && !values.person && !profileName && tool === orchestratorTools.spawn));
-    const access: Access = !effective.allowed.has(tool) || lifecycleDenied ? "denied"
+    const leaf = effective.allowed.has(tool) && leafDenied?.has(tool) === true;
+    const access: Access = !allows(tool) || lifecycleDenied ? "denied"
       : effective.guarded.has(tool) ? "guarded" : runner === "pi" && mode === "only" && !direct.has(tool) ? "codemode" : "direct";
     const policy = effective.policyName ?? "full";
-    const reason = lifecycleDenied ? "outside lane tool scope" : access === "denied" ? `outside ${policy} or inherited ceiling`
+    const reason = lifecycleDenied ? "outside lane tool scope" : leaf ? "leaf worker (subagents.allowWorkerSpawns)"
+      : access === "denied" ? `outside ${policy} or inherited ceiling`
       : access === "guarded" ? "pre-tool guard" : policy;
     return { tool, source, access, reason };
   });

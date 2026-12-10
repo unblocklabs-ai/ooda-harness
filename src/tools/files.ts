@@ -101,6 +101,13 @@ function countLines(content: string): number {
   return splitLines(content).length;
 }
 
+/** The one-line range header that precedes raw `read_file` text when the model sees less than the whole file. */
+export function readFileRangeHeader({ path, startLine, endLine, totalLines, truncated, nextStartLine }: {
+  path: string; startLine: number; endLine: number; totalLines?: number; truncated: boolean; nextStartLine?: number;
+}): string {
+  return `[${path} lines ${startLine}-${endLine}/${totalLines ?? "?"}${truncated ? ` (truncated; nextStartLine=${nextStartLine})` : ""}]\n`;
+}
+
 export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
   const defaultMaxChars = options?.readFileMaxChars ?? DEFAULT_READ_FILE_MAX_CHARS;
   const maxBytes = options?.readFileMaxBytes ?? DEFAULT_READ_FILE_MAX_BYTES;
@@ -408,9 +415,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
           };
           // Raw text for the model (no JSON escaping of the whole body); scripts get `structuredContent`.
           const partial = truncated || startLine > 1 || totalLines === undefined || endLine < totalLines;
-          const rangeHeader = partial || !content
-            ? `[${file} lines ${startLine}-${endLine}/${totalLines ?? "?"}${truncated ? ` (truncated; nextStartLine=${nextStartLine})` : ""}]\n`
-            : "";
+          const rangeHeader = partial || !content ? readFileRangeHeader(result) : "";
           return { content: [{ type: "text", text: rangeHeader + content }], details: result, structuredContent: result };
         } finally {
           await fh.close();

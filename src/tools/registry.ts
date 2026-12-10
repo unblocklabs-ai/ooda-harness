@@ -1,9 +1,10 @@
 import { isRecord, type ObservationSignal, type OodaTool, type Principal, type ToolCallContext, type ToolExecutionResult, type ToolGuard, type ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { Check, Errors } from "typebox/value";
-import { matchesPrincipalList } from "../config.ts";
+import { defaultInlineBase64MaxChars, matchesPrincipalList } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import type { OodaConfig } from "../types.ts";
+import { hasOversizedInlineBase64, scrubInlineBase64 } from "./inline-base64.ts";
 import { PROCESS_ACTIONS, toolFailure as failure } from "./params.ts";
 import { matchesJobScope } from "./scope.ts";
 
@@ -323,6 +324,16 @@ export class ToolRegistry {
     return result;
   }
 
+  /** Spills oversized inline base64 data URIs out of model-facing text (`tools.inlineBase64MaxChars`). */
+  async scrubInlineBase64(result: ToolExecutionResult, sessionId: string): Promise<ToolExecutionResult> {
+    const content = await scrubInlineBase64(result.content, this.inlineBase64MaxChars, this.cfg.agent.stateDir, sessionId);
+    return content ? { ...result, content } : result;
+  }
+
+  private get inlineBase64MaxChars(): number {
+    return this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars;
+  }
+
   list(allowedNames?: string[]): OodaTool[] {
     return [...this.tools.values()].filter((tool) => !allowedNames || allowedNames.includes(tool.name));
   }
@@ -477,7 +488,9 @@ export class ToolRegistry {
       }
       const result = await this.applyResultTransforms(name, args, await tool.execute(args, call), call);
       isError = result.isError ?? false;
-      return result;
+      // A codemode script keeps the data it asked for; its own output is scrubbed before the model sees it.
+      return ctx.isCodemodeNested || !hasOversizedInlineBase64(result.content, this.inlineBase64MaxChars) ? result
+        : await this.scrubInlineBase64(result, ctx.sessionId);
     } catch (err) {
       if (checkingGuard) block = { blockSource: "guard", guardReason: "tool guard failed" };
       return failure(`Tool "${name}" failed: ${errorMessage(err)}`);

@@ -40,6 +40,8 @@ export function literals<const T extends readonly string[]>(values: T, options?:
 const codemodeDirectTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 0;
+export const defaultInlineBase64MaxChars = 2048;
+export const defaultHistoryMaxEntryChars = 4000;
 /** Effective direct tools: `extraDirectTools` adds to `directTools`, never replaces it. */
 export const directToolNames = ({ directTools, extraDirectTools }: Partial<CodemodeConfig>): string[] =>
   [...directTools ?? [], ...extraDirectTools ?? []];
@@ -195,7 +197,7 @@ export function defaultConfig(): OodaConfig {
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
       webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, webFetchMaxDownloadBytes: 10_485_760,
       killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20, webSearchTimeoutSec: 15,
-      readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760 },
+      readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760, inlineBase64MaxChars: defaultInlineBase64MaxChars },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -229,10 +231,12 @@ export function defaultConfig(): OodaConfig {
       defaultBackend: null,
       defaultModel: null,
       maxDepth: 2,
+      allowWorkerSpawns: false,
       defaultWaitCheckInSec: 900,
       completionDebounceMs: 2000,
       maxStatusHistory: 10,
       historyDefaultLimit: 50,
+      historyMaxEntryChars: defaultHistoryMaxEntryChars,
       listLimit: 20,
       statusPreviewChars: 400,
       labelMaxWords: 8,
@@ -541,7 +545,7 @@ const reloadableSchemas = {
     webFetchTimeoutSec: seconds, webFetchMaxDownloadBytes: Type.Optional(nonnegativeInt),
     killGraceMs: nonnegativeInt, webSearchTimeoutSec: Type.Optional(seconds),
     readFileMaxChars: Type.Optional(nonnegativeInt), readFileMaxBytes: Type.Optional(nonnegativeInt),
-    readFileMaxImageBytes: Type.Optional(nonnegativeInt),
+    readFileMaxImageBytes: Type.Optional(nonnegativeInt), inlineBase64MaxChars: Type.Optional(nonnegativeInt),
   }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
@@ -564,7 +568,8 @@ const reloadableSchemas = {
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
     defaultWaitCheckInSec: seconds, completionDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
-    maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt,
+    maxStatusHistory: nonnegativeInt, historyDefaultLimit: nonnegativeInt, historyMaxEntryChars: Type.Optional(nonnegativeInt),
+    allowWorkerSpawns: Type.Optional(Type.Boolean()),
     listLimit: Type.Optional(nonnegativeInt), statusPreviewChars: nonnegativeInt,
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
     cliOrchestration: Type.Optional(Type.Boolean()),

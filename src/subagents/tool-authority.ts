@@ -38,16 +38,32 @@ export function childCeiling(
   };
 }
 
+/** Tools that let a child fan out its own children; a leaf worker never gets them. */
+export const workerSpawnTools: readonly string[] = ["sessions_spawn", "subagents"];
+
+/**
+ * A non-orchestrator child is a leaf worker unless `subagents.allowWorkerSpawns` is set or its profile
+ * explicitly lists `sessions_spawn` in `toolsAllow`. Orchestrators (and non-child sessions) are never leaves.
+ */
+export function isLeafWorker(cfg: Pick<OodaConfig, "subagents">,
+  child: Pick<ChildRunTelemetry, "isOrchestrator" | "profile"> | undefined): boolean {
+  if (!child || child.isOrchestrator || cfg.subagents.allowWorkerSpawns === true) return false;
+  const profile = child.profile ? findSubagentProfile(cfg, child.profile) : undefined;
+  return !profile?.toolsAllow?.includes("sessions_spawn");
+}
+
 // The spawn cap never grows. Current profile selectors can narrow it further.
 export function childProfileCeiling(cfg: OodaConfig, telemetry: ChildRunTelemetry | undefined,
   expand: (selectors: string[]) => ReadonlySet<string>) {
   const name = telemetry?.profile;
-  if (!name || telemetry.isOrchestrator) return {};
+  const leaf = isLeafWorker(cfg, telemetry) ? workerSpawnTools : undefined;
+  if (!name || telemetry.isOrchestrator) return leaf ? { deny: new Set(leaf) } : {};
   const profile = findSubagentProfile(cfg, name);
   if (!profile && name !== "worker") return { allow: new Set<string>() };
+  const deny = profile?.toolsDeny && expand(profile.toolsDeny);
   return {
     allow: profile?.toolsAllow && expand(profile.toolsAllow),
-    deny: profile?.toolsDeny && expand(profile.toolsDeny),
+    deny: leaf ? new Set(unionTools(deny, leaf)) : deny,
     guard: profile?.toolsGuard && expand(profile.toolsGuard),
   };
 }

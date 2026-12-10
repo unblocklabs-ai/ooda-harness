@@ -906,18 +906,19 @@ test("process run returns exit and output in one call and reports timeouts", { t
   const ctx = context("session-a");
   const run = async (args: Record<string, unknown>) => {
     const result = await daemon.tools.execute("process", { action: "run", ...args }, ctx);
-    const direct = JSON.parse(text(result));
-    assert.deepEqual(result.structuredContent, { action: "run", ...direct });
-    return direct;
+    const { action, ...direct } = result.structuredContent ?? {};
+    assert.equal(action, "run");
+    assert.deepEqual(result.details, direct);
+    return [text(result), direct];
   };
-  assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), {
+  assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), [`[exit 7]\n${path.basename(dir)}`, {
     exitCode: 7, signal: null, timedOut: false, output: path.basename(dir), truncated: false,
-  });
+  }]);
   cfg.tools.processRunTimeoutSec = 0.5;
   cfg.tools.killGraceMs = 25;
-  assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), {
+  assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), ["[timedOut, signal SIGKILL]\nstarted", {
     exitCode: null, signal: "SIGKILL", timedOut: true, output: "started", truncated: false,
-  });
+  }]);
 });
 
 test("web_fetch preserves article headers, transforms HTTP errors, and times out reading the body", { timeout: 5000 }, async (t) => {

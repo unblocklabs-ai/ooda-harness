@@ -7,6 +7,9 @@ import { defaultCodemodeMaxResultChars, directToolNames } from "../config.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { startTimer } from "../core/timer.ts";
 import { omitImageBlocks, type CanonicalEventInput } from "../store/db.ts";
+import { readFileRangeHeader } from "../tools/files.ts";
+import { hasOversizedInlineBase64, scrubInlineBase64 } from "../tools/inline-base64.ts";
+import { processResultText } from "../tools/params.ts";
 import type { CodemodeConfig, OodaConfig, ToolResultPruningConfig } from "../types.ts";
 import { savePiSpill } from "./pi-spills.ts";
 
@@ -246,6 +249,8 @@ export function codemodeExtension(
   nestedImages?: (toolCallId: string) => readonly ImageContent[] | undefined,
   /** Host tool-result transforms for the outer codemode call, applied before output compaction. */
   transformResult?: <T>(toolCallId: string, code: string, output: AgentToolResult<T>) => Promise<AgentToolResult<T>>,
+  /** Inline base64 data URIs at least this long are spilled out of the script output; 0 = unlimited. */
+  inlineBase64MaxChars = 0,
 ): ExtensionFactory {
   const directTools = new Set(directToolNames(config));
   const load = createCodemodeExtension({
@@ -327,10 +332,12 @@ export function codemodeExtension(
             const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
             const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
               directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
-            const hinted = withSyntaxErrorHint(output, script, shift, fileTools ?? []);
+            const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, fileTools ?? []));
             const shielded = transformResult && !hinted.isError && !fullOutputPath(hinted.details)
               ? await transformResult(id, code, hinted) : hinted;
-            return await compactCodemodeOutput(shielded,
+            const scrubbed = hasOversizedInlineBase64(shielded.content, inlineBase64MaxChars)
+              ? await scrubInlineBase64(shielded.content, inlineBase64MaxChars, stateDir, sessionId) : undefined;
+            return await compactCodemodeOutput(scrubbed ? { ...shielded, content: scrubbed } : shielded,
               config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
           } finally {
             stopTimer?.();
@@ -340,6 +347,58 @@ export function codemodeExtension(
       });
     },
   });
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Renders a `text(await tools.read_file(...))` or `text(await tools.process(...))` line as its raw text under a compact
+ * header, the way the direct tool shows it. Only those exact result shapes, with multi-line text, are unwrapped: any
+ * other JSON a script prints (e.g. `text(JSON.stringify(data))`) is left as it is.
+ */
+function unwrapToolEnvelope(line: string): string | undefined {
+  if (!line.startsWith("{") || !line.endsWith("}") || !line.includes("\\n")) return;
+  let value: unknown;
+  try { value = JSON.parse(line); } catch { return; }
+  if (!isRecord(value)) return;
+  const { path, kind, content, startLine, endLine, totalLines, truncated, nextStartLine, bytes } = value;
+  if (typeof path === "string" && kind === "text" && typeof content === "string" && content.includes("\n") &&
+    typeof startLine === "number" && typeof endLine === "number" && typeof truncated === "boolean" && typeof bytes === "number" &&
+    (totalLines === undefined || typeof totalLines === "number") && (nextStartLine === undefined || typeof nextStartLine === "number")) {
+    return readFileRangeHeader({ path, startLine, endLine, totalLines, truncated, nextStartLine }) + content;
+  }
+  const { action, id, running, exitCode, signal, timedOut, output, droppedChars } = value;
+  if ((action === "run" || action === "log") && typeof output === "string" && output.includes("\n") &&
+    (exitCode === null || typeof exitCode === "number") && typeof truncated === "boolean" &&
+    (droppedChars === undefined || typeof droppedChars === "number") &&
+    (action === "run"
+      ? (signal === null || typeof signal === "string") && typeof timedOut === "boolean"
+      : typeof id === "string" && typeof running === "boolean")) {
+    return processResultText({ action, id: id as string | undefined, running: running as boolean | undefined, exitCode,
+      signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, output, truncated, droppedChars });
+  }
+}
+
+/** Unwraps known `read_file`/`process` result envelopes printed one per line in a script's text output. */
+export function unwrapToolEnvelopes<T>(output: AgentToolResult<T>): AgentToolResult<T> {
+  let changed = false;
+  const content = output.content.map((part) => {
+    if (part.type !== "text" || !part.text.includes("{")) return part;
+    const lines = part.text.split("\n");
+    let unwrapped = false;
+    for (const [index, line] of lines.entries()) {
+      const text = unwrapToolEnvelope(line);
+      if (text === undefined) continue;
+      lines[index] = text;
+      unwrapped = true;
+    }
+    if (!unwrapped) return part;
+    changed = true;
+    return { ...part, text: lines.join("\n") };
+  });
+  return changed ? { ...output, content } : output;
 }
 
 const SCRIPT_ERROR = "Script error:\n";

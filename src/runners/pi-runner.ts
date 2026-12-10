@@ -12,7 +12,7 @@ import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { configurePiCodemodeWorkers, isSharedAudience } from "../config.ts";
+import { configurePiCodemodeWorkers, defaultInlineBase64MaxChars, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
 import { classifyRunnerFailure } from "../core/failover.ts";
 import { errorMessage } from "../core/errors.ts";
@@ -465,7 +465,7 @@ export class PiRunner implements OodaRunner {
             output as ToolExecutionResult, { ...callContext(toolCallId), isCodemodeNested: false });
           // Pi's details (e.g. its own fullOutputPath spill) stay authoritative for compaction.
           return result === output ? output : { ...output, content: result.content, isError: result.isError };
-        });
+        }, this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars);
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }

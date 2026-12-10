@@ -43,7 +43,9 @@
   "subagents": {
     "cliOrchestration": false,
     "historyDefaultLimit": 50,
+    "historyMaxEntryChars": 4000,
     "maxDepth": 2,
+    "allowWorkerSpawns": false,
     "defaultWaitCheckInSec": 900,
     "completionDebounceMs": 2000,
     "ledger": {

@@ -55,6 +55,7 @@ test("SDK 1.4 plugins compose through a real daemon turn and authenticated opera
   cfg.config.hotReload = false;
   cfg.runtime.backend = "fixture";
   cfg.subagents.profiles.scoped = { toolsDeny: ["web_search"] };
+  cfg.subagents.allowWorkerSpawns = true; // The scoped child spawns its own grandchild.
   cfg.cron.heartbeat.enabled = false;
 
   const provider = await plugin(root, "provider", `

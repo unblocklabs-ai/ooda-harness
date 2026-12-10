@@ -349,9 +349,9 @@ test("child caps and guards narrow through three descendants and a restart wake 
   await Promise.race([Promise.all([orchestratorReady.promise, grandchildFinished.promise]), failures.promise]);
   const orch = "Objective:\norchestrator";
   assert.deepEqual(new Set(childCaps.get(orch)), new Set(["sessions_spawn", "read_probe", "write_probe", "worker_probe"]));
-  for (const kind of ["worker", "grandchild"]) {
-    assert.deepEqual(new Set(childCaps.get(kind)), new Set(["sessions_spawn", "read_probe", "worker_probe"]));
-  }
+  // The worker profile opts into spawning; its profile-less grandchild is a leaf and loses the spawn tool.
+  assert.deepEqual(new Set(childCaps.get("worker")), new Set(["sessions_spawn", "read_probe", "worker_probe"]));
+  assert.deepEqual(new Set(childCaps.get("grandchild")), new Set(["read_probe", "worker_probe"]));
   assert.deepEqual(guarded, [
     [main.sessionId, "read_probe"], [childSessions.get(orch), "read_probe"],
     [childSessions.get("worker"), "read_probe"], [childSessions.get("worker"), "worker_probe"],

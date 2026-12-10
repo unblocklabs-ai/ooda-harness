@@ -120,9 +120,19 @@ that database before starting `0.0.3` and migrating it.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 900 (0 disables the timer).
+  Workers are leaves: a non-orchestrator child never gets `sessions_spawn` or `subagents` (and cannot spawn
+  through the manager) unless `subagents.allowWorkerSpawns` is `true` (default `false`) or its profile lists
+  `sessions_spawn` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
+  `sessions_history` drops each entry's redundant `sessionId`/`conversationId` and clips long payload text head + tail
+  so each entry stays near `subagents.historyMaxEntryChars` (default 4000; 0 = unlimited); pass `maxEntryChars: 0` for full entries.
   `completionDebounceMs` (default 2000; 0 = same event-loop burst) batches sibling completions into one parent wake.
   Wait once with `subagents({action:"wait", runIds:[...]})`; override the timer with `checkInSec` or set it to `0` to park.
   Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
+- `process` `run`/`log` show the model raw output (with one compact `[exit 1]`-style status line when the run failed,
+  timed out, or was truncated); codemode scripts still get the structured result. `run` honors `tailChars` like `log`
+  (0 = all retained output). In codemode, a printed `read_file` or `process` result renders the same raw way.
+- Inline `data:<mime>;base64,` payloads of at least `tools.inlineBase64MaxChars` characters (default 2048; 0 = unlimited)
+  in tool or script text are replaced by a pointer to a spill of the full output under `agent.stateDir`; image parts are kept.
 - `subagents.ledger` tracks depth-one orchestrators. Restart notices and sweeps share the reminder cooldown.
   An empty sweep never starts a model turn.
   Set `enabled` (env `OODA_LEDGER_ENABLED`) to disable ledger reminders;

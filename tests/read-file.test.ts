@@ -480,9 +480,8 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal(res.structuredContent?.droppedChars, 70);
     assert.equal((res.structuredContent?.output as string).length, 50);
     assert.equal(res.structuredContent?.output, "A".repeat(50));
-    const parsed = JSON.parse((res.content[0] as { type: "text"; text: string }).text);
-    assert.equal(parsed.truncated, true);
-    assert.equal(parsed.droppedChars, 70);
+    // The model sees raw output under one compact status line, never a JSON-escaped envelope.
+    assert.equal((res.content[0] as { type: "text"; text: string }).text, `[exit 0, truncated 70 chars]\n${"A".repeat(50)}`);
   }
 
   // 2. Output within processRetentionChars reports truncated: false and omits droppedChars.
@@ -493,6 +492,27 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal(res.structuredContent?.truncated, false);
     assert.equal(res.structuredContent?.droppedChars, undefined);
     assert.equal(res.structuredContent?.output, "hello world");
+    assert.equal((res.content[0] as { type: "text"; text: string }).text, "hello world");
+  }
+
+  // 2b. run honors tailChars (0 = all retained output) and rejects an invalid one.
+  {
+    const { call } = await fixture(t, { processRetentionChars: 50 });
+    const command = `${nodeBin} -e 'process.stdout.write("x".repeat(80) + "\\nline \\"two\\"\\n")'`;
+    const tailed = await call("process", { action: "run", command, tailChars: 11 });
+    assert.equal(tailed.structuredContent?.output, "line \"two\"\n");
+    assert.equal(tailed.structuredContent?.truncated, true);
+    assert.equal(tailed.structuredContent?.droppedChars, 42 + 39);
+    assert.equal((tailed.content[0] as { type: "text"; text: string }).text, "[exit 0, truncated 81 chars]\nline \"two\"\n");
+    const all = await call("process", { action: "run", command, tailChars: 0 });
+    assert.equal((all.structuredContent?.output as string).length, 50);
+    assert.equal(all.structuredContent?.droppedChars, 42);
+    const failed = await call("process", { action: "run", command: "printf oops >&2; exit 3", tailChars: 1.5 });
+    assert.equal(failed.isError, true);
+    assert.match((failed.content[0] as { type: "text"; text: string }).text, /tailChars must be a non-negative integer/);
+    const exited = await call("process", { action: "run", command: "printf oops >&2; exit 3" });
+    assert.equal((exited.content[0] as { type: "text"; text: string }).text, "[exit 3]\noops");
+    assert.equal(((await call("process", { action: "run", command: "true" })).content[0] as { text: string }).text, "(no output)");
   }
 
   // 3. processRetentionChars: 0 (unlimited) retains all output with truncated: false.
@@ -527,5 +547,6 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal(tailed.structuredContent?.truncated, true);
     assert.equal(tailed.structuredContent?.droppedChars, 75);
     assert.equal((tailed.structuredContent?.output as string).length, 25);
+    assert.equal((tailed.content[0] as { type: "text"; text: string }).text, `[process ${id} exit 0, truncated 75 chars]\n${"X".repeat(25)}`);
   }
 });
