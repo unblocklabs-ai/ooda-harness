@@ -41,6 +41,27 @@ export function appendProcessOutput(tail: { output: string; droppedChars: number
   }
 }
 
+/**
+ * Bounds process output to at most `maxChars` UTF-16 code units while preserving both head
+ * (summary headers / command banners) and tail (latest errors / final status): 35% head +
+ * marker + 65% tail. Zero keeps all text. Below the marker's own length, keeps the tail.
+ */
+export function sliceProcessOutput(text: string, maxChars: number): { output: string; droppedChars: number } {
+  if (!maxChars || text.length <= maxChars) return { output: text, droppedChars: 0 };
+  const marker = (omitted: number) => `\n... [truncated ${omitted} chars] ...\n`;
+  const room = maxChars - marker(text.length).length;
+  if (room < 2) {
+    return { output: text.slice(-maxChars), droppedChars: text.length - maxChars };
+  }
+  const head = Math.max(1, Math.floor(room * 0.35));
+  const tail = room - head;
+  const droppedChars = text.length - (head + tail);
+  return {
+    output: text.slice(0, head) + marker(droppedChars) + text.slice(-tail),
+    droppedChars,
+  };
+}
+
 export function runShell(command: string, cwd: string, signal: AbortSignal,
   { maxOutputChars, killGraceMs }: { maxOutputChars: number; killGraceMs: number },
 ) {

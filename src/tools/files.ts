@@ -455,17 +455,77 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
     {
       name: "edit_file",
       label: "Edit File",
-      description: "Atomically replace exact literal text in a UTF-8 file. Multiple matches require replaceAll: true.",
-      parameters: { type: "object", required: ["path", "oldText", "newText"], properties: {
-        path: { type: "string", minLength: 1 }, oldText: { type: "string" }, newText: { type: "string" },
-        replaceAll: { type: "boolean", default: false },
-      } },
-      outputSchema: { type: "object", required: ["ok", "path", "replacements", "bytes"], properties: {
-        ok: { type: "boolean" }, path: { type: "string" }, replacements: { type: "integer" }, bytes: { type: "integer" },
-      } },
+      description:
+        "Atomically replace exact literal text in a UTF-8 file. Pass oldText/newText for a single edit, or edits: [{ oldText, newText, replaceAll? }] to apply multiple non-overlapping edits against the original file in one atomic write. Multiple matches require replaceAll: true.",
+      parameters: {
+        type: "object",
+        required: ["path"],
+        properties: {
+          path: { type: "string", minLength: 1 },
+          oldText: { type: "string", description: "Exact literal text to replace (single-edit mode; omit when using edits)." },
+          newText: { type: "string", description: "Replacement text (single-edit mode; omit when using edits)." },
+          replaceAll: { type: "boolean", default: false, description: "Replace all occurrences in single-edit mode." },
+          edits: {
+            type: "array",
+            description: "Batch of atomic edits to apply against the original file (mutually exclusive with oldText/newText).",
+            items: {
+              type: "object",
+              required: ["oldText", "newText"],
+              properties: {
+                oldText: { type: "string" },
+                newText: { type: "string" },
+                replaceAll: { type: "boolean", default: false },
+              },
+            },
+          },
+        },
+      },
+      outputSchema: {
+        type: "object",
+        required: ["ok", "path", "replacements", "editsApplied", "bytes"],
+        properties: {
+          ok: { type: "boolean" },
+          path: { type: "string" },
+          replacements: { type: "integer" },
+          editsApplied: { type: "integer" },
+          bytes: { type: "integer" },
+        },
+      },
       async execute(params, ctx) {
-        const oldText = String(params.oldText);
-        if (!oldText) return failure("oldText must not be empty");
+        const hasSingleText = params.oldText !== undefined || params.newText !== undefined;
+        const hasEdits = params.edits !== undefined;
+        if (hasEdits && hasSingleText) {
+          return failure("Provide either edits or oldText/newText, not both");
+        }
+        if (!hasEdits && !hasSingleText) {
+          return failure("Provide either oldText and newText, or a non-empty edits array");
+        }
+
+        const singleMode = !hasEdits;
+        const editSpecs: Array<{ oldText: string; newText: string; replaceAll: boolean }> = [];
+        if (singleMode) {
+          if (typeof params.oldText !== "string" || typeof params.newText !== "string") {
+            return failure("oldText and newText are required when edits is not provided");
+          }
+          if (!params.oldText) return failure("oldText must not be empty");
+          editSpecs.push({ oldText: params.oldText, newText: params.newText, replaceAll: params.replaceAll === true });
+        } else {
+          if (!Array.isArray(params.edits) || params.edits.length === 0) {
+            return failure("edits must not be empty");
+          }
+          for (const [index, raw] of params.edits.entries()) {
+            if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+              return failure(`edits[${index}] must be an object with oldText and newText`);
+            }
+            const item = raw as Record<string, unknown>;
+            if (typeof item.oldText !== "string" || typeof item.newText !== "string") {
+              return failure(`edits[${index}] must include string oldText and newText`);
+            }
+            if (!item.oldText) return failure(`edits[${index}].oldText must not be empty`);
+            editSpecs.push({ oldText: item.oldText, newText: item.newText, replaceAll: item.replaceAll === true });
+          }
+        }
+
         const file = path.resolve(ctx.workspace, expandHome(String(params.path)));
         return withFileWrite(file, ctx.signal, async (target, mode) => {
           if (mode === undefined) return failure(`File does not exist: ${file}`);
@@ -476,21 +536,53 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
           } catch {
             return failure(`Invalid UTF-8 in ${file}`);
           }
-          const first = content.indexOf(oldText);
-          if (first < 0) return failure(`oldText not found in ${file}`);
-          const newText = String(params.newText);
-          let replacements = 0;
-          let updated: string;
-          if (params.replaceAll === true) {
-            updated = content.replaceAll(oldText, () => { replacements++; return newText; });
-          } else {
-            if (content.indexOf(oldText, first + 1) !== -1) return failure(`oldText matches multiple times in ${file}; use replaceAll: true or provide a unique match`);
-            updated = content.slice(0, first) + newText + content.slice(first + oldText.length);
-            replacements = 1;
+
+          const spans: Array<{ start: number; end: number; newText: string; editIndex: number }> = [];
+          const errors: string[] = [];
+          for (const [editIndex, { oldText, newText, replaceAll }] of editSpecs.entries()) {
+            const label = singleMode ? "oldText" : `edits[${editIndex}].oldText`;
+            const first = content.indexOf(oldText);
+            if (first < 0) {
+              errors.push(`${label} not found in ${file}`);
+              continue;
+            }
+            if (replaceAll) {
+              let cursor = first;
+              while (cursor >= 0) {
+                spans.push({ start: cursor, end: cursor + oldText.length, newText, editIndex });
+                cursor = content.indexOf(oldText, cursor + oldText.length);
+              }
+            } else {
+              if (content.indexOf(oldText, first + 1) !== -1) {
+                errors.push(`${label} matches multiple times in ${file}; use replaceAll: true or provide a unique match`);
+                continue;
+              }
+              spans.push({ start: first, end: first + oldText.length, newText, editIndex });
+            }
           }
+          if (errors.length > 0) return failure(errors.join("; "));
+
+          spans.sort((a, b) => a.start - b.start || a.end - b.end || a.editIndex - b.editIndex);
+          for (let i = 1; i < spans.length; i++) {
+            const prev = spans[i - 1];
+            const curr = spans[i];
+            if (curr.start < prev.end) {
+              return failure(`Overlapping edits: edits[${prev.editIndex}] and edits[${curr.editIndex}] overlap in ${file}`);
+            }
+          }
+
+          const parts: string[] = [];
+          let cursor = 0;
+          for (const span of spans) {
+            parts.push(content.slice(cursor, span.start), span.newText);
+            cursor = span.end;
+          }
+          parts.push(content.slice(cursor));
+          const updated = parts.join("");
+
           const data = Buffer.from(updated);
           await writeAtomic(target, data, mode, ctx.signal);
-          const result = { ok: true, path: file, replacements, bytes: data.length };
+          const result = { ok: true, path: file, replacements: spans.length, editsApplied: editSpecs.length, bytes: data.length };
           return jsonResult(result, { structuredContent: result });
         });
       },

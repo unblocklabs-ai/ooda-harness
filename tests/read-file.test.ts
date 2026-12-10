@@ -550,3 +550,133 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal((tailed.content[0] as { type: "text"; text: string }).text, `[process ${id} exit 0, truncated 75 chars]\n${"X".repeat(25)}`);
   }
 });
+
+test("process wait awaits completion or times out cleanly without killing, and start honors custom ids", async (t) => {
+  const nodeBin = JSON.stringify(process.execPath);
+  const { call } = await fixture(t, { processRetentionChars: 10000, processLogTailChars: 120 });
+
+  // 1. Custom id on start + wait for completion + immediate return when already exited.
+  const started = await call("process", {
+    action: "start",
+    id: "  my-build  ",
+    command: `${nodeBin} -e 'console.log("HEADER: start"); setTimeout(() => { console.log("FOOTER: done"); process.exit(7); }, 60)'`,
+  });
+  assert.equal(started.isError, undefined);
+  assert.equal(started.structuredContent?.id, "my-build");
+
+  // Duplicate custom id while running is rejected.
+  const dupRunning = await call("process", { action: "start", id: "my-build", command: "true" });
+  assert.equal(dupRunning.isError, true);
+  assert.match((dupRunning.content[0] as { text: string }).text, /Process id already in use: my-build/);
+
+  const waited = await call("process", { action: "wait", id: "my-build", timeoutSec: 5 });
+  assert.equal(waited.isError, undefined);
+  assert.equal(waited.structuredContent?.action, "wait");
+  assert.equal(waited.structuredContent?.id, "my-build");
+  assert.equal(waited.structuredContent?.running, false);
+  assert.equal(waited.structuredContent?.exitCode, 7);
+  assert.equal(waited.structuredContent?.timedOut, false);
+  assert.equal(waited.structuredContent?.truncated, false);
+  assert.equal(waited.structuredContent?.output, "HEADER: start\nFOOTER: done\n");
+  assert.equal((waited.content[0] as { text: string }).text, "[process my-build exit 7]\nHEADER: start\nFOOTER: done\n");
+
+  // Waiting on an already-exited process returns immediately with the same result.
+  const immediate = await call("process", { action: "wait", id: "my-build", timeoutSec: 0.001 });
+  assert.equal(immediate.structuredContent?.running, false);
+  assert.equal(immediate.structuredContent?.exitCode, 7);
+  assert.equal(immediate.structuredContent?.timedOut, false);
+
+  // Duplicate custom id after exit is still rejected.
+  const dupExited = await call("process", { action: "start", id: "my-build", command: "true" });
+  assert.equal(dupExited.isError, true);
+  assert.match((dupExited.content[0] as { text: string }).text, /Process id already in use: my-build/);
+
+  // Blank id falls back to generated proc_... id.
+  const blankId = await call("process", { action: "start", id: "   ", command: "printf ok" });
+  assert.equal(blankId.isError, undefined);
+  assert.match(String(blankId.structuredContent?.id), /^proc_/);
+  await call("process", { action: "wait", id: blankId.structuredContent?.id });
+
+  // 2. wait timeout leaves the background process running so a subsequent wait or kill succeeds.
+  const slow = await call("process", {
+    action: "start",
+    id: "slow-job",
+    command: `${nodeBin} -e 'console.log("BOOTING"); setTimeout(() => { console.log("FINISHED"); }, 250)'`,
+  });
+  assert.equal(slow.structuredContent?.id, "slow-job");
+
+  const timed = await call("process", { action: "wait", id: "slow-job", timeoutSec: 0.05 });
+  assert.equal(timed.isError, undefined);
+  assert.equal(timed.structuredContent?.running, true);
+  assert.equal(timed.structuredContent?.exitCode, null);
+  assert.equal(timed.structuredContent?.timedOut, true);
+  assert.match((timed.content[0] as { text: string }).text, /^\[process slow-job running, timedOut\]\n/);
+
+  // Second wait with timeoutSec: 0 (unlimited) completes cleanly.
+  const finished = await call("process", { action: "wait", id: "slow-job", timeoutSec: 0 });
+  assert.equal(finished.structuredContent?.running, false);
+  assert.equal(finished.structuredContent?.exitCode, 0);
+  assert.equal(finished.structuredContent?.timedOut, false);
+  assert.equal(finished.structuredContent?.output, "BOOTING\nFINISHED\n");
+
+  // Unknown id, invalid tailChars, and caller abort fail cleanly.
+  const unknown = await call("process", { action: "wait", id: "no-such-proc" });
+  assert.equal(unknown.isError, true);
+  assert.match((unknown.content[0] as { text: string }).text, /Process not found: no-such-proc/);
+  const badTail = await call("process", { action: "wait", id: "slow-job", tailChars: -5 });
+  assert.equal(badTail.isError, true);
+  assert.match((badTail.content[0] as { text: string }).text, /tailChars must be a non-negative integer/);
+
+  await call("process", { action: "start", id: "abort-job", command: "sleep 10" });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error("caller aborted wait")), 30);
+  const aborted = await call("process", { action: "wait", id: "abort-job", timeoutSec: 5 }, ac.signal);
+  assert.equal(aborted.isError, true);
+  assert.match((aborted.content[0] as { text: string }).text, /caller aborted wait/);
+  await call("process", { action: "kill", id: "abort-job" });
+});
+
+test("process head+tail truncation preserves summary header and tail across run, log, and wait while omitting tailChars keeps full output", async (t) => {
+  const nodeBin = JSON.stringify(process.execPath);
+  const { call } = await fixture(t, { processRetentionChars: 10000, processLogTailChars: 120 });
+
+  const emitCmd = `${nodeBin} -e 'process.stdout.write("SUMMARY_HEAD_MARKER\\n" + "M".repeat(400) + "\\nFINAL_TAIL_MARKER\\n")'`;
+  const totalLen = "SUMMARY_HEAD_MARKER\n".length + 400 + "\nFINAL_TAIL_MARKER\n".length;
+
+  // 1. Omitting tailChars on run returns full retained output (for d1 Shield extraction).
+  const fullRun = await call("process", { action: "run", command: emitCmd });
+  assert.equal(fullRun.structuredContent?.truncated, false);
+  assert.equal((fullRun.structuredContent?.output as string).length, totalLen);
+
+  // 2. Explicit tailChars on run preserves both head and tail with an explicit truncation marker.
+  const slicedRun = await call("process", { action: "run", command: emitCmd, tailChars: 120 });
+  const runOut = slicedRun.structuredContent?.output as string;
+  assert.equal(slicedRun.structuredContent?.truncated, true);
+  assert.ok(runOut.length <= 120, `expected <= 120, got ${runOut.length}`);
+  assert.ok(runOut.startsWith("SUMMARY_HEAD_MARKER"), runOut);
+  assert.ok(runOut.endsWith("FINAL_TAIL_MARKER\n"), runOut);
+  assert.match(runOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+  assert.equal(slicedRun.structuredContent?.droppedChars, totalLen - (runOut.length - runOut.match(/\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/)![0].length));
+
+  // 3. Background start + wait (full by default) + wait(tailChars) + log (uses processLogTailChars=120).
+  await call("process", { action: "start", id: "head-tail-job", command: emitCmd });
+  const fullWait = await call("process", { action: "wait", id: "head-tail-job" });
+  assert.equal(fullWait.structuredContent?.truncated, false);
+  assert.equal((fullWait.structuredContent?.output as string).length, totalLen);
+
+  const slicedWait = await call("process", { action: "wait", id: "head-tail-job", tailChars: 120 });
+  const waitOut = slicedWait.structuredContent?.output as string;
+  assert.equal(slicedWait.structuredContent?.truncated, true);
+  assert.ok(waitOut.length <= 120);
+  assert.ok(waitOut.startsWith("SUMMARY_HEAD_MARKER"), waitOut);
+  assert.ok(waitOut.endsWith("FINAL_TAIL_MARKER\n"), waitOut);
+  assert.match(waitOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+
+  const slicedLog = await call("process", { action: "log", id: "head-tail-job" });
+  const logOut = slicedLog.structuredContent?.output as string;
+  assert.equal(slicedLog.structuredContent?.truncated, true);
+  assert.ok(logOut.length <= 120);
+  assert.ok(logOut.startsWith("SUMMARY_HEAD_MARKER"), logOut);
+  assert.ok(logOut.endsWith("FINAL_TAIL_MARKER\n"), logOut);
+  assert.match(logOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+});
