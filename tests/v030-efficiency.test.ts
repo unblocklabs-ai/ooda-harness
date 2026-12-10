@@ -24,7 +24,7 @@ test("inline base64 data URIs at or above the threshold spill; short ones, image
   const wrapped = `${payload(1200)}\n${payload(1200)}`;
   const image = { type: "image" as const, data: payload(4000), mimeType: "image/png" };
   const content = [text(`before data:image/jpg;base64,${big}== after\nsmall data:text/plain;base64,${payload(40)} end`),
-    image, text(`data:application/pdf;base64,${wrapped}\nDone`)];
+    image, text(`data:application/pdf;base64,${wrapped}\n/usr/local/lib/python3/site-packages/foo.py:12: error here\nDone`)];
   const scrubbed = await scrubInlineBase64(content, 2048, stateDir, "session-a");
   assert.ok(scrubbed);
   const [first, kept, second] = scrubbed as [{ text: string }, typeof image, { text: string }];
@@ -32,8 +32,8 @@ test("inline base64 data URIs at or above the threshold spill; short ones, image
   assert.ok(spill);
   assert.equal(first.text, `before [base64 image/jpg omitted: 3002 chars; full output saved to ${spill}] after\n` +
     `small data:text/plain;base64,${payload(40)} end`);
-  // A payload wrapped across lines is one payload; the text after it is not swallowed.
-  assert.equal(second.text, `[base64 application/pdf omitted: ${wrapped.length} chars; full output saved to ${spill}]\nDone`);
+  // A payload wrapped across lines is one payload; a path or log line after it is never swallowed.
+  assert.equal(second.text, `[base64 application/pdf omitted: ${wrapped.length} chars; full output saved to ${spill}]\n/usr/local/lib/python3/site-packages/foo.py:12: error here\nDone`);
   assert.equal(kept, image);
   const original = await readFile(spill, "utf8");
   assert.ok(original.includes(big) && original.includes(wrapped));
