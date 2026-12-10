@@ -144,7 +144,7 @@ export function claimOrchestratorReminders(db: DatabaseSync, write: Write, opts:
   return write(() => {
     const claimed = db.prepare(`UPDATE child_runs SET last_reminded_at = :now, remind_count = remind_count + 1
     WHERE resolution IS NULL AND ${LEDGER_SCOPE_SQL}
-      AND (status = 'failed' OR (:includeInterrupted = 1 AND status = 'interrupted')
+      AND ((status = 'failed' AND wake_delivered = 0) OR (:includeInterrupted = 1 AND status = 'interrupted')
         OR (status = 'completed' AND wake_delivered = 0)
         OR (status = 'running' AND :stale > 0
           AND COALESCE(json_extract(telemetry_json, '$.lastActivityAt'), started_at) <= :now - :stale

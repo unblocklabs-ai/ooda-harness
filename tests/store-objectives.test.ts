@@ -75,7 +75,11 @@ function fixture(t: TestContext) {
 test("objectives config defaults validate and keep 0 = unlimited knobs", () => {
   const cfg = defaultConfig();
   assert.equal(cfg.objectives.cron.mode, "on_failure");
-  assert.deepEqual(cfg.objectives.wake, { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10 });
+  assert.deepEqual(cfg.objectives.wake, { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10,
+    maxObjectiveChars: 0 });
+  assert.equal(cfg.objectives.steward.judgeMaxTextChars, 0);
+  assert.equal(cfg.objectives.steward.maxFieldChars, 0);
+  assert.equal(cfg.objectives.steward.watchPokeDebounceMs, 2000);
   assert.equal(cfg.objectives.steward.maxBackoffSec, 43_200);
   const loaded = loadConfig(undefined, { authored: JSON.stringify({ objectives: { steward: { maxAutoAttempts: 0, intervalSec: 0 } } }) });
   assert.equal(loaded.config.objectives.steward.maxAutoAttempts, 0);
@@ -696,4 +700,31 @@ test("wake: a cold private session tombstones only where a block may have been p
   assert.deepEqual((await cold.contribute(ctx))?.contextBlocks, [OBJECTIVES_WAKE_TOMBSTONE]);
   cold.confirm(sessionId);
   assert.equal(await cold.contribute(ctx), null, "tombstone emitted once");
+});
+
+test("wake: internal sessions dedupe like private ones, and objective text is unlimited unless maxObjectiveChars is set", async (t) => {
+  const { db, origin } = fixture(t);
+  const cfg = defaultConfig();
+  cfg.objectives.enabled = true;
+  const principal = { medium: "cli", chatType: "internal" as const, userId: "U1" };
+  const cli = db.commitIngress({ eventKey: "cli-1", sessionKey: "cli:main", prompt: "hi", principal });
+  const longGoal = `Rebuild the report pipeline ${"carefully ".repeat(80)}END_OF_GOAL`;
+  db.createObjective({ ...origin, originConversationId: cli.conversationId, originMedium: "cli", originAccountId: null,
+    originChannelId: null, originChatType: "internal", originPrincipal: principal, title: "CLI goal", objective: longGoal, now: Date.now() });
+  const wake = createObjectivesWakeContributor({ cfg, db, identities: identityStub, policyResolver: policyStub(grantOf(["read_file"], true)) });
+  const ctx: WakeContext = {
+    agentId: "a", sessionId: cli.sessionId, sessionKey: "cli:main", conversationId: cli.conversationId, runId: "run", lane: "cli",
+    contextStrategy: "append", prompt: "hi", principal, recentEvents: [], deadlineMs: 1000,
+  };
+  const first = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? "";
+  assert.match(first, /CLI goal/);
+  assert.match(first, /END_OF_GOAL/, "0 = unlimited objective text");
+  wake.confirm(cli.sessionId);
+  assert.equal(await wake.contribute(ctx), null, "an unchanged internal session is not re-sent every turn");
+
+  cfg.objectives.wake.maxObjectiveChars = 40;
+  wake.forget(cli.sessionId);
+  const clipped = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? "";
+  assert.doesNotMatch(clipped, /END_OF_GOAL/);
+  assert.match(clipped, /Rebuild the report pipeline carefully c…/);
 });

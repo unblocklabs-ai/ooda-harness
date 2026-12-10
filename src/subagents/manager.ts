@@ -672,18 +672,27 @@ export class SubagentManager {
     };
   }
 
+  /** Full-text status summary of one child (the `subagents status` view). */
+  statusSummary(child: ChildRunRecord) { return this.summary(child, Date.now(), true); }
+
   private summary(child: ChildRunRecord, now: number, full = true) {
     const live = this.work.get(child.runId);
     const telemetry = live?.telemetry ?? child.telemetry;
     const { runId, childSessionId, label, status, runner, model, resultText, error } = child;
+    const progress = telemetry?.progressNote ?? null;
+    const shown = full ? { resultText, error, progressNote: progress }
+      : { resultText: this.preview(resultText), error: this.preview(error), progressNote: this.preview(progress) };
+    // A clipped preview says so: `subagents status` returns the full text.
+    const truncated = !full && (shown.resultText !== resultText || shown.error !== error || shown.progressNote !== progress);
     return {
       runId, childSessionId, label, status, runner, model,
-      resultText: full ? resultText : this.preview(resultText), error: full ? error : this.preview(error),
+      resultText: shown.resultText, error: shown.error,
       depth: telemetry?.depth ?? null, profile: telemetry?.profile ?? null, phase: telemetry?.phase ?? null,
-      progressNote: full ? telemetry?.progressNote ?? null : this.preview(telemetry?.progressNote ?? null),
+      progressNote: shown.progressNote,
       lastTool: telemetry?.lastTool ?? null, unconsumedParentMessageCount: telemetry?.unconsumedParentMessages?.length ?? 0,
       elapsedSec: Math.max(0, ((child.endedAt ?? now) - child.startedAt) / 1000),
       lastActivitySec: Math.max(0, (now - (telemetry?.lastActivityAt ?? child.endedAt ?? child.startedAt)) / 1000),
+      ...(truncated && { truncated: true as const }),
     };
   }
 
@@ -1029,6 +1038,7 @@ export class SubagentManager {
         if (state.kind === "finalizing" && state.failure) failures.push(state.failure.cause);
         else active.push(done);
       }
+      this.ledger.flushCompletions(sessions);
       const waking = this.ledger.pendingWakes(sessions);
       if (!active.length && !waking.length) {
         if (failures.length) throw new AggregateError(failures, "Child terminal persistence failed");

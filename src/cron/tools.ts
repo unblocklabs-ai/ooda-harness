@@ -27,7 +27,7 @@ const parameters = Type.Object({
   jobId: Type.Optional(text),
   ...cronJobFields.properties,
   ...cronTestInput.properties,
-  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  limit: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "0 = unlimited" })),
   includeDisabled: Type.Optional(Type.Boolean()),
 });
 

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -161,6 +162,8 @@ test("list always shows running children and caps only terminal previews", { tim
       const history = children.filter(({ status }) => status === "completed");
       assert.deepEqual(history.map(({ runId }) => runId), ids.slice(-expected).reverse());
       assert.ok(history.every(({ resultText }) => resultText === `${longResult.slice(0, 17)}…`));
+    // A clipped preview says so; status has the full text.
+    assert.ok(history.every(({ truncated }) => truncated === true));
     }
     f.cfg.subagents.listLimit = 0;
     const unlimited = (await list()).children;
@@ -168,6 +171,12 @@ test("list always shows running children and caps only terminal previews", { tim
     assert.equal(unlimited.length, 22);
     const status = payload(await f.call("subagents", { action: "status", runId: ids[0] }));
     assert.equal((status.child as { resultText: string }).resultText, longResult);
+    // status is the concise full-text summary, not the raw DB row.
+    const summary = status.child as Record<string, unknown>;
+    assert.equal(summary.runId, ids[0]);
+    assert.equal(summary.status, "completed");
+    assert.equal(typeof summary.elapsedSec, "number");
+    for (const raw of ["task", "telemetry", "parentSessionId", "truncated"]) assert.equal(raw in summary, false, raw);
     f.cfg.subagents.statusPreviewChars = 0;
     const { children } = await list(1);
     assert.ok(Array.isArray(children));
@@ -503,4 +512,57 @@ test("completion prompt freezes batch membership on first read, not at enqueue",
   while (coordinator.pendingWakeCount) await Promise.all(coordinator.pendingWakes());
   assert.deepEqual(prompts.map(completionIds), [[first.runId, second.runId], [first.runId, second.runId], [late.runId]]);
   assert.equal(prompts[0], prompts[1]);
+});
+
+test("a completion already posted by the child with no live objective settles without a parent turn", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t, (cfg) => { cfg.objectives.enabled = false; });
+  const parentTurns: string[] = [];
+  f.setResponse(async (req) => {
+    if (req.lane === "user") {
+      parentTurns.push(req.prompt);
+      return "NO_REPLY";
+    }
+    f.db.recordOutboundIntent({ sessionId: req.sessionId, runId: req.runId, operationId: `post:${req.runId}`,
+      status: "committed", medium: alice.medium, target: { channelId: alice.channelId, threadId: alice.threadId, accountId: alice.accountId },
+      platformReceipt: { action: "post", messageId: `message:${req.runId}` } });
+    return longResult;
+  });
+  const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task: "Post directly", label: "poster",
+    isOrchestrator: true, wakeOnComplete: true });
+  await waitForChild(f.manager, runId);
+  await f.manager.settleSession(f.parent.sessionId);
+  assert.deepEqual(parentTurns, [], "a parent turn could only answer NO_REPLY");
+  assert.equal(f.db.getChildRun(runId)?.wakeDelivered, true);
+  const raw = new DatabaseSync(f.db.dbPath, { readOnly: true });
+  t.after(() => raw.close());
+  const recorded = raw.prepare("SELECT payload_json FROM events WHERE session_id = ?").all(f.parent.sessionId)
+    .map(({ payload_json }) => JSON.parse(String(payload_json)) as { source?: string; runIds?: string[]; text?: string })
+    .filter(({ source }) => source === "child_completion_direct");
+  assert.equal(recorded.length, 1);
+  assert.deepEqual(recorded[0].runIds, [runId]);
+  assert.match(String(recorded[0].text), /poster finished and posted the answer directly/);
+});
+
+test("sibling completions inside completionDebounceMs batch into one parent wake; flush releases it early", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t, (cfg) => { cfg.subagents.completionDebounceMs = 60_000; });
+  const [first, second] = await Promise.all(["First", "Second"].map(async (task) => {
+    const child = await waitForChild(f.manager, await spawn(f, task));
+    assert.ok(child);
+    return child;
+  }));
+  const coordinator = new LedgerCoordinator({ cfg: f.cfg, db: f.db, engine: f.engine, liveRuns: () => [],
+    heldReceiptIds: () => [], parentTurnOptions: () => undefined, preview: (text) => text });
+  const prompts: string[] = [];
+  t.mock.method(f.engine, "runTurn", async (input: Parameters<typeof f.engine.runTurn>[0]) => {
+    prompts.push(input.prompt);
+    return { sessionId: f.parent.sessionId, runId: "wake", runner: "fixture", model: "fixture", durationMs: 0, text: "NO_REPLY", noReply: true };
+  });
+  coordinator.scheduleCompletion(first, alice);
+  await new Promise((resolve) => setTimeout(resolve, 20)); // Well past one event-loop burst.
+  coordinator.scheduleCompletion(second, alice);
+  assert.deepEqual(prompts, [], "still inside the debounce window");
+  coordinator.flushCompletions(new Set([f.parent.sessionId]));
+  while (coordinator.pendingWakeCount) await Promise.all(coordinator.pendingWakes());
+  assert.deepEqual(prompts.map(completionIds), [[first.runId, second.runId]]);
+  coordinator.stop();
 });

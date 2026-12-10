@@ -15,9 +15,9 @@ import { loadIdentities, rawPrincipal } from "../identities.ts";
 import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
-import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
+import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
-import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
+import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import {
   canFailoverToNextCandidate, classifyRunnerFailure, countsAgainstRouteHealth, independentRouteFailureKinds,
@@ -791,6 +791,10 @@ export class OodaEngine {
       // every later byte of the system prompt and bust its cached prefix. Its own wording limits it to
       // new user requests, and spawn_orchestrator separately refuses objective-less internal wakes.
       const delegate = !inherited && completionSink && allowedToolNames.includes(orchestratorTools.spawn);
+      // Without spawn_orchestrator (e.g. CLI direct mode), sessions_spawn needs its own direct-first discipline.
+      // Subagent orchestrators already carry it in their profile prompt.
+      const fanOut = !inherited && lane !== "subagent" && allowedToolNames.includes("sessions_spawn")
+        && !allowedToolNames.includes(orchestratorTools.spawn);
       const assemble = (attemptModel: string | undefined): AssembledPrompt => {
         const additions = [
           ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
@@ -798,7 +802,8 @@ export class OodaEngine {
           ...styleDirectives(cfg, attemptModel),
         ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
         return {
-          text: [base.text, delegate ? mainDelegation : undefined, ...additions].filter(Boolean).join("\n\n"),
+          text: [base.text, delegate ? mainDelegation : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
+            .filter(Boolean).join("\n\n"),
           bootstrapPaths: base.bootstrapPaths, additions: [...(inherited?.additions ?? []), ...additions],
         };
       };
@@ -860,7 +865,7 @@ export class OodaEngine {
             parentMailbox: input.parentMailbox, images: input.images, principal: { ...active.context.principal },
             ...(internalWake && { internalWake }),
             ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
-            provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? cfg.runtime.thinkingLevel,
+            provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? laneThinkingLevel(cfg.runtime, lane),
             autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
             systemPrompt: systemPrompt.text, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,

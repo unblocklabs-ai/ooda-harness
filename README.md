@@ -95,9 +95,10 @@ that database before starting `0.0.3` and migrating it.
   `runtime.codemode.extraDirectTools` (or `OODA_CODEMODE_EXTRA_DIRECT_TOOLS`) adds node-specific direct
   tools without replacing the defaults.
   Zero means unlimited for the inline and output budgets; zero runtime workers uses Pi's default.
-  `runtime.codemode.maxResultChars` defaults to `0` (disabled — Pi's `maxOutputTokens` remains the
-  output bound). Set a positive integer (or `OODA_CODEMODE_MAX_RESULT_CHARS`) to compact script text
-  above that character threshold and point to the original under `agent.stateDir`.
+  `runtime.codemode.maxOutputTokens` defaults to `0` (no blind Pi truncation; the output shield compresses
+  large results). `runtime.codemode.maxResultChars` defaults to `0` (disabled). Set a positive integer
+  (or `OODA_CODEMODE_MAX_RESULT_CHARS`) to compact script text above that character threshold to a
+  head + tail preview and point to the original under `agent.stateDir`.
   `runtime.codemode.spillRetentionSec` (or `OODA_CODEMODE_SPILL_RETENTION_SEC`) prunes session-owned
   spills after 86,400 seconds by default; `0` disables pruning.
   An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence for the process-wide pool.
@@ -115,7 +116,8 @@ that database before starting `0.0.3` and migrating it.
   Both settings hot-reload and apply after profile and wake instructions.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
-  `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 120 (0 disables the timer).
+  `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 900 (0 disables the timer).
+  `completionDebounceMs` (default 2000; 0 = same event-loop burst) batches sibling completions into one parent wake.
   Wait once with `subagents({action:"wait", runIds:[...]})`; override the timer with `checkInSec` or set it to `0` to park.
   Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
 - `subagents.ledger` tracks depth-one orchestrators. Restart notices and sweeps share the reminder cooldown.

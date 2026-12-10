@@ -9,6 +9,7 @@ import { Check } from "typebox/value";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
+import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
 import { CronScheduler } from "../src/cron/scheduler.ts";
 import { createCronTools } from "../src/cron/tools.ts";
 import { loadIdentities } from "../src/identities.ts";
@@ -1511,7 +1512,8 @@ test("heartbeat skips missing and comments-only files, runs real instructions, a
   await ready.done;
   await nextTick();
   assert.equal(f.requests[2].prompt, "Check the custom checklist");
-  assert.equal(f.requests[2].thinkingLevel, f.cfg.runtime.thinkingLevel);
+  // An unset heartbeat lane defaults to "low" (runtime.thinkingLevelByLane), never above runtime.thinkingLevel.
+  assert.equal(f.requests[2].thinkingLevel, "low");
   assert.deepEqual(f.deliveries, [["C3", "Custom check passed", undefined]]);
   assert.equal(f.scheduler.listRuns().length, 5);
 });
@@ -1931,4 +1933,29 @@ test("sessions_send rejects archived IDs and cannot retarget a queued prompt aft
     finish.release();
     await active;
   }
+});
+
+test("the builtin heartbeat skips its model turn while instructions, routing, and open work are unchanged", { timeout: 5000 }, async (t) => {
+  const f = await fixture(t);
+  const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
+  await writeFile(file, "Check the queue");
+  f.setResponse(async () => ({ text: "HEARTBEAT_OK" }));
+  const now = Date.now();
+  const job = { id: HEARTBEAT_CRON_ID, instanceId: HEARTBEAT_CRON_ID, name: "Heartbeat", enabled: true, timezone: "UTC",
+    scheduleKind: "every", scheduleExpr: "3600", payloadKind: "heartbeat", payloadText: "", sessionTarget: "main",
+    deliveryMode: "none", deliveryChannel: null, deliveryThreadTs: null, deliveryMedium: null, runner: null, model: null,
+    thinking: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now, lastRunAt: null, nextRunAt: null,
+    lastStatus: null, lastError: null };
+  const fire = () => (f.scheduler as unknown as { execute(job: unknown): Promise<{ status: string; summary: string | null }> }).execute(job);
+  assert.equal((await fire()).status, "ok");
+  const quiet = await fire();
+  assert.equal(quiet.status, "skipped");
+  assert.match(quiet.summary ?? "", /unchanged/);
+  assert.equal(f.requests.length, 1, "zero model turns while nothing changed");
+  await writeFile(file, "Check the queue and the inbox");
+  assert.equal((await fire()).status, "ok");
+  assert.equal(f.requests.length, 2, "edited instructions run again");
+  f.cfg.cron.heartbeat.skipUnchanged = false;
+  assert.equal((await fire()).status, "ok");
+  assert.equal(f.requests.length, 3, "skipUnchanged: false always runs");
 });

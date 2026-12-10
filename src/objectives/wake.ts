@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
+import { isSharedAudience } from "../config.ts";
 import type { CronJobInstance } from "../cron/read.ts";
 import { cronDelivery } from "../cron/schema.ts";
 import type { ObjectiveRecord } from "../types.ts";
@@ -11,7 +12,6 @@ import {
 const OBJECTIVES_WAKE_ID = "ooda-objectives";
 /** Replaces a previously injected block so a persisted wake context never replays stale blocked text. */
 export const OBJECTIVES_WAKE_TOMBSTONE = "<open_objectives>none</open_objectives>";
-const OBJECTIVE_TEXT_LIMIT = 400;
 
 const RECENT_CLOSE_MS = 7 * 86_400_000;
 
@@ -68,8 +68,9 @@ export interface ObjectivesWakeContributor extends WakeContributor {
 
 const active = ["open", "blocked"] as const;
 
+/** 0 = unlimited. */
 function clip(text: string, max: number): string {
-  return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+  return !(max > 0) || text.length <= max ? text : `${text.slice(0, max - 1)}…`;
 }
 
 /** Drops null, undefined, and empty-string fields (prompt/JSON views). */
@@ -92,10 +93,10 @@ function limited<T>(items: readonly T[], max: number): { items: T[]; omitted: nu
 }
 
 // Key order is part of the prompt-cache hash: keep these byte-stable.
-function threadItem(objective: ObjectiveRecord, linked?: true) {
+function threadItem(objective: ObjectiveRecord, maxObjectiveChars: number, linked?: true) {
   return compact({
     id: objective.objectiveId, title: objective.title, status: objective.status,
-    objective: clip(objective.objective, OBJECTIVE_TEXT_LIMIT), source: objective.source, linked,
+    objective: clip(objective.objective, maxObjectiveChars), source: objective.source, linked,
     blockerKind: objective.blockerKind, blockerSummary: objective.blockerSummary,
     waitingOn: objective.waitingOn, unblockHint: objective.unblockHint,
   });
@@ -123,7 +124,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     const cfg = live(deps.cfg);
     const { db } = deps;
     const { chatType, conversationId } = caller;
-    const { crossThreadScope, maxThreadItems, maxCrossThreadItems } = cfg.objectives.wake;
+    const { crossThreadScope, maxThreadItems, maxCrossThreadItems, maxObjectiveChars = 0 } = cfg.objectives.wake;
     const here = new Set([ctx.conversationId]);
     // listObjectives(conversationId) matches origin or link; a link alone grants nothing, so re-check Read.
     const local = db.listObjectives({ conversationId: ctx.conversationId, statuses: active })
@@ -142,7 +143,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     if (!thread.items.length && !parked.items.length && !others.items.length) return null;
     return wrapBlock({
       thread: thread.items.length ? thread.items.map((objective) =>
-        threadItem(objective, objective.originConversationId === ctx.conversationId ? undefined : true)) : undefined,
+        threadItem(objective, maxObjectiveChars, objective.originConversationId === ctx.conversationId ? undefined : true)) : undefined,
       threadOmitted: thread.omitted || undefined,
       parked: parked.items.length
         ? parked.items.map(({ objectiveId, title, status }) => ({ id: objectiveId, title, status })) : undefined,
@@ -175,7 +176,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     const cfg = live(deps.cfg);
     const audience = backgroundAudience(ctx);
     if (!audience) return null;
-    const { maxThreadItems, maxCrossThreadItems } = cfg.objectives.wake;
+    const { maxThreadItems, maxCrossThreadItems, maxObjectiveChars = 0 } = cfg.objectives.wake;
     const visible = deps.db.listObjectives({ statuses: active, includeParked: false })
       .filter((objective) => canDiscloseObjectiveToBackgroundWake(caller, objective, audience)).sort(byCreation);
     const isOwn = (objective: ObjectiveRecord) =>
@@ -184,7 +185,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     const others = limited(visible.filter((objective) => !isOwn(objective)), maxCrossThreadItems);
     if (!own.items.length && !others.items.length) return null;
     return wrapBlock({
-      thread: own.items.length ? own.items.map((objective) => threadItem(objective)) : undefined,
+      thread: own.items.length ? own.items.map((objective) => threadItem(objective, maxObjectiveChars)) : undefined,
       threadOmitted: own.omitted || undefined,
       otherThreads: others.items.length ? others.items.map(otherItem) : undefined,
       otherThreadsOmitted: others.omitted || undefined,
@@ -216,9 +217,10 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
       if (background && (deps.stewardScope?.(ctx.sessionKey) !== undefined || ctx.sessionKey.startsWith(STEWARD_SESSION_PREFIX))) return null;
       const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
       const block = background ? renderBackground(ctx, caller) : render(ctx, caller);
-      // Only a private append session with persistWakeContext enabled replays its persisted wake context;
+      // Only a non-shared append session with persistWakeContext enabled replays its persisted wake context;
       // shared audiences, situated turns, and non-persisting configs rebuild context every turn.
-      if (ctx.contextStrategy !== "append" || !isPrivateChat(caller.chatType) || !cfg.runtime.persistWakeContext) {
+      // Internal (heartbeat/cron/CLI/worker) sessions are private too: dedupe instead of re-appending every turn.
+      if (ctx.contextStrategy !== "append" || isSharedAudience(caller.chatType) || !cfg.runtime.persistWakeContext) {
         dedupe.forget(ctx.sessionId);
         return block === null ? null : { contextBlocks: [block] };
       }

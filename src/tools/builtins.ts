@@ -465,7 +465,8 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
         const truncated = maxChars > 0 && body.length > maxChars;
         const text = truncated ? body.slice(0, maxChars) : body;
         return {
-          content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated ? "\n...[truncated]" : ""}` }],
+          content: [{ type: "text", text: `HTTP ${res.status} (${contentType})\n\n${text}${truncated
+            ? `\n\n[truncated: kept ${maxChars} of ${body.length} chars; pass a larger maxChars (0 = unlimited) for more]` : ""}` }],
           structuredContent: { ...response, text, truncated },
           isError: !res.ok,
         };

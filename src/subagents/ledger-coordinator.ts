@@ -1,5 +1,4 @@
 import { startTimer, type MediumDeliveryTarget, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
-import { setImmediate as nextTick } from "node:timers/promises";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../core/outage.ts";
 import type { StateDb } from "../store/db.ts";
@@ -36,7 +35,7 @@ export function completionDirective(children: readonly Pick<ChildRunRecord, "lab
   return `${outcome}. ${verify} against the objective: report what actually happened, deliver any verified partial result, and do not claim unfinished work is done. Retry or follow up only if it is still needed.`;
 }
 type LiveRun = { child: ChildRunRecord; telemetry: ChildRunTelemetry; ending: boolean };
-type CompletionBatch = { children: Map<string, ChildRunRecord>; runIds: string[] };
+type CompletionBatch = { children: Map<string, ChildRunRecord>; runIds: string[]; parentSessionId: string; release?: () => void };
 type Options = {
   cfg: OodaConfig;
   db: StateDb;
@@ -197,15 +196,17 @@ export class LedgerCoordinator {
       pending.runIds.push(runId);
       return;
     }
-    const batch: CompletionBatch = { children: new Map([[runId, child]]), runIds: [runId] };
+    const batch: CompletionBatch = { children: new Map([[runId, child]]), runIds: [runId], parentSessionId };
     this.completions.set(key, batch);
     const closeBatch = () => {
       if (this.completions.get(key) === batch) this.completions.delete(key);
     };
     const prompt = this.options.cfg.subagents.wakePrompt ?? wakePrompt;
-    // Batch this event-loop burst, and keep accepting compatible receipts until the parent turn dequeues.
-    const wake = nextTick().then(async () => {
+    // Batch sibling completions inside the debounce window (0 = this event-loop burst), and keep accepting
+    // compatible receipts until the parent turn dequeues.
+    const wake = this.completionWindow(batch).then(async () => {
       if (!batch.children.size) return;
+      if (this.settlePostedCompletions(batch, closeBatch)) return;
       const result = await this.runParentWake(child, "child_completion", prompt, "Background agent finished", principal, () => {
         closeBatch();
         return [...batch.children.values()];
@@ -221,6 +222,66 @@ export class LedgerCoordinator {
       if (err !== noPendingCompletions && !this.abort.signal.aborted) console.error(`[child wake] ${parentSessionId}:`, err);
     }).finally(closeBatch);
     this.track(wake, parentSessionId, batch.runIds);
+  }
+
+  /** Release pending debounce windows now (e.g. before settling or archiving these parent sessions). */
+  flushCompletions(sessions?: ReadonlySet<string>): void {
+    for (const batch of this.completions.values()) {
+      if (!sessions || sessions.has(batch.parentSessionId)) batch.release?.();
+    }
+  }
+
+  private completionWindow(batch: CompletionBatch): Promise<void> {
+    const debounceMs = this.options.cfg.subagents.completionDebounceMs ?? 0;
+    return new Promise<void>((resolve) => {
+      if (debounceMs <= 0 || this.abort.signal.aborted) {
+        setImmediate(resolve);
+        return;
+      }
+      const release = () => {
+        clearTimeout(timer);
+        this.abort.signal.removeEventListener("abort", release);
+        batch.release = undefined;
+        resolve();
+      };
+      const timer = setTimeout(release, debounceMs);
+      batch.release = release;
+      // Stop releases the window at once; the aborted wake then exits without a turn.
+      this.abort.signal.addEventListener("abort", release, { once: true });
+    });
+  }
+
+  /**
+   * Every child in the batch already posted its final answer to the thread and no objective is still live there:
+   * a parent turn could only answer NO_REPLY, so record the completion without spending a model turn.
+   */
+  private settlePostedCompletions(batch: CompletionBatch, closeBatch: () => void): boolean {
+    const { db, cfg } = this.options;
+    const children = [...batch.children.values()];
+    if (this.abort.signal.aborted || !children.every((entry) => this.hasCommittedChildDelivery(entry))) return false;
+    const parent = db.getSessionById(batch.parentSessionId);
+    if (!parent || parent.status === "archived") return false;
+    if (cfg.objectives.enabled) {
+      const live = (status: string | undefined) => status === "open" || status === "blocked";
+      if (children.some(({ runId }) => live(objectiveSummaryForRun(db, runId)?.objectiveStatus))) return false;
+      if (db.listObjectives({ statuses: ["open", "blocked"], conversationId: parent.conversationId, limit: 1 }).length) return false;
+    }
+    closeBatch();
+    const runIds = children.map(({ runId }) => runId);
+    for (const runId of runIds) db.markChildWakeDelivered(runId);
+    db.acknowledgeChildWaitReceipts(parent.sessionId, runIds, "wake");
+    const names = children.map(({ label, runId }) => label || runId).join(", ");
+    const text = `[${children.length === 1 ? "Background agent" : "Background agents"} ${names} finished and posted the answer directly to this thread; no parent turn was needed.]`;
+    try {
+      db.appendEvent(parent.sessionId, {
+        kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text, isSynthetic: true },
+        payload: { text, source: "child_completion_direct", runIds },
+        idempotencyKey: `child-completion-direct:${[...runIds].sort().join(",")}`,
+      });
+    } catch (err) {
+      console.error(`[child wake] ${parent.sessionId}: could not record direct completion`, err);
+    }
+    return true;
   }
 
   suppressCompletions(runIds: readonly string[]): void {

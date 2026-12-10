@@ -108,6 +108,8 @@ export interface ObjectiveSweepResult {
   skipped?: "disabled" | "stopping" | "quiescing";
   /** Checks refunded by a proven-clean model outage (held until routes may recover; no backoff spent). */
   deferred?: number;
+  /** Claimed checks skipped with zero model calls: blocked on a user/third party with nothing new since the last check. */
+  awaiting?: number;
   checkinsSent: number;
   checkinsPending: number;
   parked: number;
@@ -121,27 +123,32 @@ export interface ObjectiveSweepResult {
 
 // --- Helpers ---
 
-const JUDGE_TEXT_HEAD = 2_000;
-const JUDGE_TEXT_TAIL = 2_000;
 const outcomes = new Set(["achieved", "blocked", "incomplete"]);
 const blockerKinds = new Set<string>(objectiveBlockerKinds);
+/** Blockers only an outside party can clear: with nothing new since the last check, a model turn cannot help. */
+const externalBlockerKinds = new Set<string>(["needs_user", "needs_third_party"]);
 
-function headTail(text: string): string {
-  if (text.length <= JUDGE_TEXT_HEAD + JUDGE_TEXT_TAIL) return text;
-  return `${text.slice(0, JUDGE_TEXT_HEAD)}\n…[${text.length - JUDGE_TEXT_HEAD - JUDGE_TEXT_TAIL} chars omitted]…\n${text.slice(-JUDGE_TEXT_TAIL)}`;
+/** Keep head and tail within `max` chars (0 = unlimited). */
+function headTail(text: string, max: number): string {
+  if (!(max > 0) || text.length <= max) return text;
+  const head = Math.ceil(max / 2);
+  const tail = max - head;
+  return `${text.slice(0, head)}\n…[${text.length - max} chars omitted]…\n${tail > 0 ? text.slice(-tail) : ""}`;
 }
 
-function optionalText(value: unknown, max = 1_000): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim().slice(0, max) : undefined;
+function optionalText(value: unknown, max: number): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const text = value.trim();
+  return max > 0 ? text.slice(0, max) : text;
 }
 
-function sanitizeVerdict(value: ObjectiveJudgeResult | null | undefined): ObjectiveJudgeResult | null {
+function sanitizeVerdict(value: ObjectiveJudgeResult | null | undefined, maxFieldChars = 0): ObjectiveJudgeResult | null {
   if (!value || typeof value !== "object" || !outcomes.has(value.outcome)) return null;
   const confidence = typeof value.confidence === "number" && Number.isFinite(value.confidence)
     ? Math.min(1, Math.max(0, value.confidence)) : undefined;
-  const blockerSummary = optionalText(value.blockerSummary);
-  const waitingOn = optionalText(value.waitingOn);
-  const unblockHint = optionalText(value.unblockHint);
+  const blockerSummary = optionalText(value.blockerSummary, maxFieldChars);
+  const waitingOn = optionalText(value.waitingOn, maxFieldChars);
+  const unblockHint = optionalText(value.unblockHint, maxFieldChars);
   return {
     outcome: value.outcome, ...(confidence !== undefined && { confidence }),
     ...(typeof value.blockerKind === "string" && blockerKinds.has(value.blockerKind) && { blockerKind: value.blockerKind }),
@@ -191,6 +198,7 @@ export class ObjectiveSteward {
   private stopTimer?: () => void;
   private sweeping?: Promise<ObjectiveSweepResult>;
   private pokeAgain = false;
+  private pokeTimer?: ReturnType<typeof setTimeout>;
   private stopped = false;
 
   constructor(options: ObjectiveStewardOptions) { this.options = options; }
@@ -270,6 +278,8 @@ export class ObjectiveSteward {
 
   stop(): void {
     this.stopped = true;
+    clearTimeout(this.pokeTimer);
+    this.pokeTimer = undefined;
     this.stopTimer?.();
     this.stopTimer = undefined;
     this.abort.abort(new Error("Objective steward stopped"));
@@ -323,8 +333,8 @@ export class ObjectiveSteward {
       raw = await abortable(judge({
         objectiveId: objective.objectiveId, title: redact(objective.title), objective: redact(objective.objective),
         runId: input.runId, runStatus: input.runStatus,
-        resultText: evidence === null ? null : headTail(redact(evidence)),
-        error: input.error === null ? null : headTail(redact(input.error)),
+        resultText: evidence === null ? null : headTail(redact(evidence), steward.judgeMaxTextChars ?? 0),
+        error: input.error === null ? null : headTail(redact(input.error), steward.judgeMaxTextChars ?? 0),
         declaredOutcome: input.declaredOutcome?.outcome ?? null,
         declaredBlockerSummary: input.declaredOutcome?.blockerSummary ? redact(input.declaredOutcome.blockerSummary) : null,
       }, { signal }), signal);
@@ -335,7 +345,7 @@ export class ObjectiveSteward {
       raw = null;
     }
     if (this.abort.signal.aborted) return null;
-    const verdict = sanitizeVerdict(raw);
+    const verdict = sanitizeVerdict(raw, steward.maxFieldChars ?? 0);
     // Graceful degradation: an abstaining, failing, or timed-out judge never strands a declared achievement.
     if (!verdict) return this.applyDeclaredAchievement(input);
     const judged = db.applyJudgeVerdictCas({
@@ -372,6 +382,18 @@ export class ObjectiveSteward {
    */
   poke(): void {
     if (this.stopped) return;
+    // Coalesce a burst of watch/gate pokes into one sweep.
+    const debounceMs = this.cfg.objectives.steward.watchPokeDebounceMs ?? 0;
+    if (debounceMs <= 0) return this.pokeNow();
+    if (this.pokeTimer) return;
+    this.pokeTimer = setTimeout(() => {
+      this.pokeTimer = undefined;
+      this.pokeNow();
+    }, debounceMs);
+  }
+
+  private pokeNow(): void {
+    if (this.stopped) return;
     if (this.sweeping) { this.pokeAgain = true; return; }
     void this.sweep().catch((err: unknown) => this.log.error("[objective steward] sweep failed", { error: errorMessage(err) }));
   }
@@ -381,7 +403,7 @@ export class ObjectiveSteward {
     if (this.sweeping) return this.sweeping;
     const run = this.runSweep().finally(() => {
       this.sweeping = undefined;
-      if (this.pokeAgain) { this.pokeAgain = false; this.poke(); }
+      if (this.pokeAgain) { this.pokeAgain = false; this.pokeNow(); }
     });
     this.sweeping = run;
     return run;
@@ -406,8 +428,11 @@ export class ObjectiveSteward {
       ledgerEnabled: ledger.enabled, maxRemindersPerRun: ledger.maxRemindersPerRun, remindCooldownSec: ledger.remindCooldownSec,
     });
     result.claimed = claimed.length;
+    // Zero-model skip: the claim already advanced nextCheckAt (with backoff); nothing new means no turn.
+    const due = claimed.filter((objective) => !this.awaitingExternal(objective));
+    if (due.length < claimed.length) result.awaiting = claimed.length - due.length;
     // Step C: one isolated turn per authority group.
-    const groups = this.groupByAuthority(claimed, result);
+    const groups = this.groupByAuthority(due, result);
     result.groups = groups.length;
     const outcomes = await Promise.allSettled(groups.map((group) => this.track(this.runGroup(group, result))));
     for (const outcome of outcomes) {
@@ -421,6 +446,21 @@ export class ObjectiveSteward {
     if (this.halted(result) || result.deferred) return result;
     await this.checkinAndPark(result);
     return result;
+  }
+
+  /**
+   * Blocked on a user or third party, and nothing has happened since the previous check: no progress, no newly
+   * ended attempt, and no new note from anyone but the harness (a watch/gate `signal_wake` counts as new).
+   */
+  private awaitingExternal(objective: ClaimedObjective): boolean {
+    if (objective.status !== "blocked" || !objective.blockerKind || !externalBlockerKinds.has(objective.blockerKind)) return false;
+    const since = objective.previousCheck.lastCheckedAt;
+    if (since === null || objective.lastProgressAt > since) return false;
+    const { db } = this.options;
+    const run = objective.latestRunId ? db.getChildRun(objective.latestRunId) : undefined;
+    if (run && (run.status === "running" || (run.endedAt ?? 0) > since)) return false;
+    return !db.listObjectiveNotes(objective.objectiveId, 50).some(({ author, kind, createdAt }) =>
+      createdAt > since && (author !== HARNESS_AUTHOR || kind === "signal_wake"));
   }
 
   /**
