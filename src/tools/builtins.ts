@@ -177,6 +177,7 @@ export class ProcessManager {
           if (existing && existing.exitedAt === null) {
             return failure(`Process id already in use: ${requestedId}`);
           }
+          if (!fs.existsSync(cwd)) return failure(`Working directory does not exist: ${cwd}`);
           const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;
           const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
           let close!: () => void;

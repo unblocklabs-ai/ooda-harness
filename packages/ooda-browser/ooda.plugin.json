@@ -1,7 +1,7 @@
 {
   "id": "ooda-browser",
   "name": "OODA Browser",
-  "version": "0.0.34",
+  "version": "0.0.35",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {

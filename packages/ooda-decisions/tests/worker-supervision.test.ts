@@ -42,7 +42,7 @@ function register(pluginConfig: Record<string, unknown>) {
 
 const base = { exposeTools: false, shield: { enabled: false }, toolWhisperer: { enabled: false } };
 const ctx = () => ({ signal: new AbortController().signal });
-const facts = { turns: 4, toolsOk: 1, toolsErr: 0, lastExitCode: 1, filesReadCount: 0, filesEdited: [] };
+const facts = { turns: 4, toolsOk: 1, toolsErr: 0, lastExitCode: 1, filesReadCount: 0, filesEdited: [], shellOk: 3 };
 const auditInput = {
   task: "Fix the build; token=sk-live-SECRET", label: "fixer",
   resultText: "All verified with api_key=sk-live-SECRET and mock-key-123456", harnessFacts: facts,
@@ -65,6 +65,9 @@ test("completion audit: one batched noul call, flags at or above minConfidence, 
   assert.deepEqual(Object.keys(server.bodies[0]!.questions).sort(), ["gave_up_early", "unverified_claim"]);
   assert.doesNotMatch(JSON.stringify(server.bodies[0]), /sk-live-SECRET|mock-key-123456/);
   assert.match(JSON.stringify(server.bodies[0]!.state), /"lastExitCode":1/);
+  // shellOk reaches the auditor, and the rubric explains that shell commands can read, edit, and test files.
+  assert.match(JSON.stringify(server.bodies[0]!.state), /"shellOk":3/);
+  assert.match(JSON.stringify(server.bodies[0]!.questions.unverified_claim), /shellOk.*read files, edit files, and run tests/);
 });
 
 test("worker monitor: one 3-way choice call, abstains below minConfidence, exposes its turn schedule", async (t) => {

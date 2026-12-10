@@ -90,7 +90,7 @@ test("TrustedReceipt counts tool facts deterministically and precedes the worker
   await waitForChild(f.daemon.subagents, child.runId);
   const stored = f.daemon.subagents.get(child.runId)!;
   assert.deepEqual(stored.telemetry?.harnessFacts, {
-    turns: 2, toolsOk: 4, toolsErr: 1, lastExitCode: 3, filesReadCount: 1, filesEdited: ["out/b.txt"],
+    turns: 2, toolsOk: 4, toolsErr: 1, lastExitCode: 3, filesReadCount: 1, filesEdited: ["out/b.txt"], shellOk: 0,
   });
   const receipt = "TrustedReceipt: turns=2 toolsOk=4 toolsErr=1 lastExit=3 filesRead=1 filesEdited=1 [out/b.txt]";
   const [row] = f.daemon.subagents.listStatus(f.parent.sessionId).children;
@@ -98,6 +98,45 @@ test("TrustedReceipt counts tool facts deterministically and precedes the worker
   assert.ok(Object.keys(row).indexOf("trustedReceipt") < Object.keys(row).indexOf("resultText"), "receipt is printed above the prose");
   const waited = await f.daemon.subagents.waitMany({ requesterSessionId: f.parent.sessionId });
   assert.equal(waited.completed[0].trustedReceipt, receipt);
+});
+
+test("codemode-nested file and shell calls count toward TrustedReceipt, shellOk, collisions, and the completion auditor", async (t) => {
+  const f = await fixture(t);
+  await writeFile(join(f.workspace, "shared.txt"), "alpha\n");
+  const inputs: WorkerCompletionAuditInput[] = [];
+  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, (async (input) => { inputs.push(input); return { flags: [] }; }) satisfies WorkerCompletionAuditor);
+  const ready = gate();
+  const hold = gate();
+  let child!: ReturnType<typeof f.spawnWorker>;
+  f.setResponse(async (req) => {
+    if (req.lane === "subagent") {
+      // What Pi codemode does for `tools.*` inside a script: the same registry path, flagged nested under the script call.
+      const nested = (name: string, args: Record<string, unknown>) => f.daemon.tools.execute(name, args, {
+        agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
+        runId: req.runId, lane: req.lane, principal: { ...req.principal }, workspace: f.workspace,
+        toolCallId: `${name}-nested`, parentToolCallId: "script", isCodemodeNested: true });
+      f.daemon.subagents.noteModelRequest(req.sessionId);
+      await nested("read_file", { path: "shared.txt" });
+      await nested("edit_file", { path: "shared.txt", oldText: "alpha", newText: "beta" });
+      await nested("process", { action: "run", command: "exit 0" });
+      await f.call(req, "process", { action: "run", command: "true" });
+      ready.release();
+      await hold.done;
+      return "Fixed and verified.";
+    }
+    child = f.spawnWorker("fix it", "fixer");
+    await ready.done;
+    await f.call(req, "write_file", { path: "shared.txt", content: "parent" });
+    hold.release();
+    await waitForChild(f.daemon.subagents, child.runId);
+    await tick();
+    return "parent";
+  });
+  await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
+  assert.deepEqual(f.parentUpdates(/conflict/), ['[Subagent update — conflict]\nCONFLICT: shared.txt edited by both you (parent) and "fixer"']);
+  assert.equal(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].trustedReceipt,
+    "TrustedReceipt: turns=1 toolsOk=4 toolsErr=0 lastExit=0 filesRead=1 filesEdited=1 [shared.txt] shellOk=2");
+  assert.equal(inputs[0].harnessFacts.shellOk, 2);
 });
 
 test("CONFLICT and STALL / ERROR_LOOP reach an active parent once per state change; a re-steer re-arms a badge", async (t) => {
@@ -441,4 +480,7 @@ test("sessions_spawn tells parents the worker is fresh and run-to-completion; wo
   await waitForChild(f.daemon.subagents, child.runId);
   assert.match(prompts[0] ?? "", /Inspect the workspace and evidence before concluding a task cannot be done or is blocked\./);
   assert.match(prompts[0] ?? "", /call report_progress with a concise 1-line summary/);
+  // Top-level (main / CLI) turns get the same observe-first line, exactly once.
+  await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
+  assert.equal(prompts[1]?.split("Inspect the workspace and evidence before concluding").length, 2);
 });

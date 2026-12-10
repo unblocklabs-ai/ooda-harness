@@ -11,7 +11,7 @@ import type { IngestMessageInput, OodaRunner, Principal, RunnerTurnResult, WakeC
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
-import { replyStyle } from "../src/core/prompt.ts";
+import { observeFirst, replyStyle } from "../src/core/prompt.ts";
 import { StateDb } from "../src/store/db.ts";
 import type { TurnCommitRequest } from "../src/store/db.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
@@ -425,6 +425,7 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
   // shared audience filtering (SOUL.md included, PRIVATE.md excluded), and deadline enforcement.
   assert.equal(captured[0].systemPrompt, [
     "Base system prompt",
+    observeFirst,
     "## SOUL.md\n\nShared soul guidance",
     "Fleet shared prompt",
     "ADD-A",

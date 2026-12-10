@@ -1107,8 +1107,13 @@ export class SubagentManager {
     const work = this.work.get(runId);
     const child = this.get(runId);
     const notFound = () => new Error(`${orchestratorOnly ? "Orchestrator" : "Child run"} not found: ${runId}`);
-    if (!child || ((!caller || !this.callerScope(caller)) && child.parentSessionId !== parentSessionId)
-      || (orchestratorOnly && !isLedgerOrchestrator(child))) throw notFound();
+    if (!child || ((!caller || !this.callerScope(caller)) && child.parentSessionId !== parentSessionId)) throw notFound();
+    if (orchestratorOnly && !isLedgerOrchestrator(child)) {
+      if (child.parentSessionId === parentSessionId) {
+        throw new Error(`Run ${runId} is a regular worker, not an orchestrator — use subagents({ action: "steer", runId }) instead.`);
+      }
+      throw notFound();
+    }
     if (!text.trim()) throw new Error("message is required");
     const control = caller && this.sessionControl(caller, child.childSessionId, orchestratorOnly ? orchestratorTools.message : "subagents");
     if (control?.canDeliver() === false) throw new Error(controlDenied);

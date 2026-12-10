@@ -1,4 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import { startTimer } from "../core/timer.ts";
 
 function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals, completed: boolean): boolean {
@@ -66,6 +67,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
   { maxOutputChars, killGraceMs }: { maxOutputChars: number; killGraceMs: number },
 ) {
   signal.throwIfAborted();
+  if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
   return new Promise<{
     stdout: string; stderr: string; output: string;
     truncated: boolean; droppedChars: number;

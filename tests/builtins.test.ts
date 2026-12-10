@@ -113,6 +113,9 @@ test("edit_file applies multi-hunk edits atomically and rejects missing, overlap
     [{ path }, /oldText.*edits/i],
     [{ path, oldText: "foo" }, /oldText and newText are required/i],
     [{ path, edits: [{ oldText: "", newText: "x" }] }, /edits\[0\]\.oldText must not be empty/i],
+    // Strict tool-calling defaults: all-empty is still a clear error; non-empty text plus non-empty edits is ambiguous.
+    [{ path, oldText: "", newText: "", replaceAll: false, edits: [] }, /oldText must not be empty/i],
+    [{ path, oldText: "foo", newText: "", edits: [{ oldText: "bar", newText: "BAR" }] }, /not both/i],
   ] as const) {
     const res = await call("edit_file", args as Record<string, unknown>);
     assert.equal(res.isError, true, JSON.stringify(args));
@@ -171,6 +174,22 @@ test("edit_file applies multi-hunk edits atomically and rejects missing, overlap
     bytes: Buffer.byteLength(expected),
   });
   assert.equal(await readFile(target, "utf8"), expected);
+});
+
+test("edit_file accepts OpenAI strict tool-call shapes that fill omitted params with empty defaults", async (t) => {
+  const { workspace, call } = await fixture(t);
+  const path = "strict.txt";
+  const target = join(workspace, path);
+  await writeFile(target, "one\ntwo\nthree\n");
+
+  const multi = await call("edit_file", { path, oldText: "", newText: "", replaceAll: false,
+    edits: [{ oldText: "one", newText: "ONE" }, { oldText: "three", newText: "THREE" }] });
+  assert.equal(multi.isError, undefined, JSON.stringify(multi.content));
+  assert.equal(await readFile(target, "utf8"), "ONE\ntwo\nTHREE\n");
+
+  const single = await call("edit_file", { path, oldText: "two", newText: "TWO", replaceAll: false, edits: [] });
+  assert.equal(single.isError, undefined, JSON.stringify(single.content));
+  assert.equal(await readFile(target, "utf8"), "ONE\nTWO\nTHREE\n");
 });
 
 test("parallel edit_file calls retain every edit through canonical path aliases", async (t) => {

@@ -43,7 +43,7 @@ If you uncover a key root cause or breakthrough mid-run, call report_progress wi
 export const delegationDiscipline = `Coupled work is one track: if slices share files, a build, a test suite, or a latency/performance budget that must pass together, execute it yourself in one tight loop with direct tools (or codemode to chain hidden tools), so context and cache stay hot. Spawn sessions_spawn workers only for 2+ genuinely independent slices that can each be finished and verified on their own (or clearly separate subsystems) — never for a single command or a quick edit. Before spawning on the same repo or problem, scout once (map the layout, read key files and tests once), then batch-spawn workers with fork: true so every worker inherits what you already read instead of cold-reading from scratch. Use a fresh worker (fork: false) only when this thread is already long/noisy, the subtask is unrelated, or you want an independent clean-room verification. After workers return, run the full integrated checks yourself.`;
 
 /** Direct-first worker discipline for turns that can sessions_spawn but have no spawn_orchestrator (e.g. CLI direct mode). */
-export const workerFanOutDiscipline = `Worker fan-out: ${delegationDiscipline} Do independent work first, then call subagents({ action: "wait" }) once, directly; never poll. ${observeFirst}`;
+export const workerFanOutDiscipline = `Worker fan-out: ${delegationDiscipline} Do independent work first, then call subagents({ action: "wait" }) once, directly; never poll.`;
 
 export const mainDelegation = `On main-session turns prompted by a new user request, when spawn_orchestrator is available, handle quick checks, lookups, skill or file inspection, status queries, and edits that take one or two tool calls inline. For multi-step work, builds, coding beyond a quick edit, CAD/slicing, web research, or anything likely to take over 20 seconds, call spawn_orchestrator directly right away, not sessions_spawn. After a successful spawn, acknowledge in 2–6 casual words ("on it", "yup, give me a few") and end the turn without waiting. Don’t echo the spec, list dimensions or plans, or repeat what the user told you not to do. Ask only to resolve genuine ambiguity. Use orchestrator_status for progress, message_orchestrator for corrections, terminate_orchestrator to cancel, and resolve_orchestrator to clear the ledger.
 When this thread has an open or blocked objective and new information or a quick check opens an already-authorized path to finish it, answer concisely AND immediately act or call spawn_orchestrator (passing objectiveId) in the same turn — don't stop at answering a side question while the goal remains unfinished. Omit profile and thinkingLevel on spawn_orchestrator unless intentionally overriding the profile default.`;
@@ -108,7 +108,10 @@ export async function buildSystemPrompt(
     readBootstrapPrompt(workspace, principal, [...bootstrapForLane(cfg, lane), ...(extraBootstrapFiles ?? [])]),
     fleetPrompt(cfg, signal),
   ]), signal, () => signal?.reason);
-  return { text: [override ?? systemPrompt, bootstrap.text, fleetText].filter(Boolean).join("\n\n"), bootstrapPaths: bootstrap.bootstrapPaths };
+  // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
+  const observe = lane === "subagent" ? undefined : observeFirst;
+  return { text: [override ?? systemPrompt, observe, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
+    bootstrapPaths: bootstrap.bootstrapPaths };
 }
 
 function fleetPromptSettled(cfg: OodaConfig): boolean {

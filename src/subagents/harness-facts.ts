@@ -11,9 +11,12 @@ export interface SessionFacts {
   filesEdited: Set<string>;
   toolOkCount: number;
   toolErrCount: number;
+  /** `process` commands that exited 0 (direct or inside codemode). */
+  shellOk: number;
   lastExitCode: number | null;
   turns: number;
   pollStreak: number;
+  lastPollOutput: Map<string, string>;
   consecErr: number;
   lastErrorText: string | null;
   steps: WorkerHealthStep[];
@@ -29,8 +32,8 @@ export interface SessionFacts {
 }
 
 export function createFacts(runId?: string): SessionFacts {
-  return { runId, filesRead: new Set(), filesEdited: new Set(), toolOkCount: 0, toolErrCount: 0, lastExitCode: null,
-    turns: 0, pollStreak: 0, consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0, emittedBadges: new Set() };
+  return { runId, filesRead: new Set(), filesEdited: new Set(), toolOkCount: 0, toolErrCount: 0, shellOk: 0, lastExitCode: null,
+    turns: 0, pollStreak: 0, lastPollOutput: new Map(), consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0, emittedBadges: new Set() };
 }
 
 const clip = (text: string, max: number) => max > 0 && text.length > max ? text.slice(0, max - 1) + "…" : text;
@@ -87,10 +90,22 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
     if (file && name === "read_file") facts.filesRead.add(file);
     if (file && (name === "write_file" || name === "edit_file")) facts.filesEdited.add(file);
   }
-  facts.pollStreak = isPoll(name, params) ? facts.pollStreak + 1 : 0;
+  if (isPoll(name, params)) {
+    const isLog = name === "process" && params.action === "log" && !failed;
+    const key = isLog ? String(params.id ?? "") : "";
+    const tail = isLog ? output.slice(-2000) : "";
+    const prev = isLog ? facts.lastPollOutput.get(key) : undefined;
+    const advancingLog = isLog && prev !== undefined && tail !== prev;
+    if (isLog) facts.lastPollOutput.set(key, tail);
+    facts.pollStreak = advancingLog ? 0 : facts.pollStreak + 1;
+  } else {
+    facts.pollStreak = 0;
+    facts.lastPollOutput.clear();
+  }
   if (name === "process") {
     const details = (result.structuredContent ?? result.details) as { exitCode?: unknown } | undefined;
     if (typeof details?.exitCode === "number") facts.lastExitCode = details.exitCode;
+    if (!failed && details?.exitCode === 0 && (params.action === "run" || params.action === "wait")) facts.shellOk++;
   }
   flushText(facts, monitor);
   pushStep(facts, { role: "tool", toolName: name, ...(failed && { isError: true }), text: output }, monitor);
@@ -98,7 +113,7 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
 
 export function harnessFacts(facts: SessionFacts): WorkerHarnessFacts {
   return { turns: facts.turns, toolsOk: facts.toolOkCount, toolsErr: facts.toolErrCount, lastExitCode: facts.lastExitCode,
-    filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited] };
+    filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited], shellOk: facts.shellOk };
 }
 
 /** One line of harness-counted facts (plus audit flags) to show above a worker's own prose summary. */
@@ -106,7 +121,8 @@ export function trustedReceipt(facts: WorkerHarnessFacts | undefined, flags?: Wo
   if (!facts) return;
   const edited = facts.filesEdited.length ? ` [${facts.filesEdited.join(", ")}]` : "";
   return [`TrustedReceipt: turns=${facts.turns} toolsOk=${facts.toolsOk} toolsErr=${facts.toolsErr}`
-    + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`,
+    + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`
+    + (facts.shellOk ? ` shellOk=${facts.shellOk}` : ""),
   ...(flags ?? []).map(({ kind, confidence }) => `[Audit flag: ${kind} (${confidence.toFixed(2)})]`)].join(" ");
 }
 

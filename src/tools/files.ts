@@ -492,8 +492,10 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
         },
       },
       async execute(params, ctx) {
-        const hasSingleText = params.oldText !== undefined || params.newText !== undefined;
-        const hasEdits = params.edits !== undefined;
+        // Strict tool calling (e.g. OpenAI) fills omitted optional params with "" / []; treat those defaults as omitted.
+        const textGiven = params.oldText !== undefined || params.newText !== undefined;
+        const hasEdits = params.edits !== undefined && !(Array.isArray(params.edits) && params.edits.length === 0 && textGiven);
+        const hasSingleText = hasEdits ? Boolean(params.oldText) || Boolean(params.newText) : textGiven;
         if (hasEdits && hasSingleText) {
           return failure("Provide either edits or oldText/newText, not both");
         }

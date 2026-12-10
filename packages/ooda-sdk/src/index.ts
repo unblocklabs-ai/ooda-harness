@@ -1033,8 +1033,11 @@ export interface WorkerHarnessFacts {
   toolsErr: number;
   /** Exit code of the last finished `process` command, or null if none finished. */
   lastExitCode: number | null;
+  /** Direct `read_file` / `write_file` / `edit_file` calls only (including those made inside codemode). */
   filesReadCount: number;
   filesEdited: string[];
+  /** `process` commands (direct or inside codemode) that exited 0; shell commands can read, edit, and test files too. */
+  shellOk?: number;
 }
 
 /** Capability a plugin registers to audit a worker's completion claim against its harness facts. */

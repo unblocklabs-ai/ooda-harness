@@ -16,7 +16,7 @@ import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, gptStyle, replyStyle, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, gptStyle, observeFirst, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
@@ -167,7 +167,7 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base instructions" });
   cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
-  const publicPrompt = "Base instructions\n\n## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
+  const publicPrompt = `Base instructions\n\n${observeFirst}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
   for (const chatType of ["channel", "group"] as const) {
     assert.equal((await buildSystemPrompt(cfg, { medium: "slack", chatType })).text, publicPrompt);
   }
@@ -177,9 +177,9 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
   cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
   assert.equal((await buildSystemPrompt(cfg, principal, "Turn override")).text,
-    "Turn override\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.");
+    `Turn override\n\n${observeFirst}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
   cfg.agent.bootstrapFiles = [];
-  assert.equal((await buildSystemPrompt(cfg, principal)).text, "Base instructions");
+  assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}`);
 });
 
 test("aborting the first fleet prompt caller leaves the shared fetch alive for another turn", { timeout: 5000 }, async (t) => {
@@ -520,7 +520,7 @@ for await (const line of input) {
   if (m.type === 'control_request') {
     assert.equal(m.request.subtype, 'initialize');
     const persona = resumed ? 'Updated persona' : 'Original persona';
-    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n## SOUL.md\n\n' + persona + '\n\n' + ${JSON.stringify(replyStyle)});
+    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\n' + persona + '\n\n' + ${JSON.stringify(replyStyle)});
     send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   } else if (m.type === 'user') {
     const context = 'recalled memory\n\n';
@@ -979,7 +979,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
       assert.equal(lookup.inputSchema.properties.key.type, 'string');
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nOriginal persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nOriginal persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
       assert.equal(params.config.project_doc_max_bytes, 0);
       writeFileSync('persisted-tool', tool);
       reply(id, { thread: { id: threadId } });
@@ -988,7 +988,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(initialized);
       assert.equal(params.threadId, threadId);
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n## SOUL.md\n\nUpdated persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nUpdated persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
       if (readFileSync('persisted-tool', 'utf8') === 'missing') {
         send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } });
         break;
@@ -1158,7 +1158,7 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   await assert.rejects(runner.runTurn({
     ...input, agentId: cfg.agent.id, sessionId, runId: "resume-check", conversationId: "conversation",
     lane: "api", contextStrategy: "append", prompt: "next", nativeHandleId: first.nativeHandleId,
-    systemPrompt: "test instructions\n\n## SOUL.md\n\nUpdated persona\n\n" + replyStyle + "\n\n" + gptStyle, wakeContextBlocks: [],
+    systemPrompt: `test instructions\n\n${observeFirst}\n\n## SOUL.md\n\nUpdated persona\n\n` + replyStyle + "\n\n" + gptStyle, wakeContextBlocks: [],
   }), { code: "MISSING_NATIVE_HANDLE" });
 });
 
