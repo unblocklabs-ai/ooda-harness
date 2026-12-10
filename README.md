@@ -123,10 +123,18 @@ that database before starting `0.0.3` and migrating it.
   Workers are leaves: a non-orchestrator child never gets `sessions_spawn` or `subagents` (and cannot spawn
   through the manager) unless `subagents.allowWorkerSpawns` is `true` (default `false`) or its profile lists
   `sessions_spawn` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
-  `sessions_history` drops each entry's redundant `sessionId`/`conversationId` and clips long payload text head + tail
-  so each entry stays near `subagents.historyMaxEntryChars` (default 4000; 0 = unlimited); pass `maxEntryChars: 0` for full entries.
+  `sessions_history` returns compact `{ seq, role, ts, toolName?, isError?, text }` entries (one deduplicated text per
+  event; `includeRaw: true` returns full canonical rows) and clips long text head + tail so each entry stays near
+  `subagents.historyMaxEntryChars` (default 4000; 0 = unlimited); pass `maxEntryChars: 0` for full entries.
   `completionDebounceMs` (default 2000; 0 = same event-loop burst) batches sibling completions into one parent wake.
   Wait once with `subagents({action:"wait", runIds:[...]})`; override the timer with `checkInSec` or set it to `0` to park.
+  `subagents({action:"steer"})` delivers after the child's current step and its tools finish; `interrupt: true` cuts off
+  its in-flight response (and skips a not-yet-started mutating call) so it resumes with the correction right away.
+  While a Pi parent works, each model request ends with an ephemeral, never-persisted status block for its running
+  and finished-but-uncollected children. `list` previews clip at `subagents.statusPreviewChars` (default 2000; 0 = full).
+  `sessions_send` refuses finished subagents, and a prompt still queued when its subagent target finishes is dropped.
+  Tools can declare `isAvailable(ctx)`: when it returns false (e.g. `objectives`/`report_outcome` with objectives off,
+  `sessions_send` on a leaf worker with no live sibling) the tool is withheld from declarations, codemode, and hints.
   Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
 - `process` `run`/`log` show the model raw output (with one compact `[exit 1]`-style status line when the run failed,
   timed out, or was truncated); codemode scripts still get the structured result. `run` honors `tailChars` like `log`

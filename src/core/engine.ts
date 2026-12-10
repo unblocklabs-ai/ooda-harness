@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { isOodaRunnerError, isRecord, OodaRunnerError } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
-  MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult,
+  MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ThinkingLevel, ToolCallContext, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution, WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
@@ -163,8 +163,21 @@ export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent" | "cleanUserText"> & TurnOverrides & {
   parentSessionId?: string;
   expectedSessionId?: string;
+  /**
+   * Rechecked when the queued turn reaches the front of its session queue, before anything is committed. Returning
+   * false drops the turn (it rejects with `TurnNotAdmittedError`), e.g. a prompt whose subagent target has finished.
+   */
+  admit?: () => boolean;
   jobId?: string;
 };
+
+/** A queued turn whose `admit` check refused it at dequeue; nothing was committed. */
+export class TurnNotAdmittedError extends Error {
+  constructor() {
+    super("Queued turn dropped: its target no longer accepts prompts");
+    this.name = "TurnNotAdmittedError";
+  }
+}
 
 type ActiveRun = {
   runner: OodaRunner;
@@ -189,7 +202,7 @@ type ActiveRun = {
   systemPrompt?: AssembledPrompt;
   internalWake?: WakeContext["internalWake"];
   cleanUserText: string;
-  /** Lane-gated objective tools this run's policy allows but its lane may not call (see laneGatedTools). */
+  /** Tools this run's policy allows but it may not call: lane-gated (see laneGatedTools) or inapplicable (`isAvailable`). */
   authorityOnly: string[];
   /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
   codemode: CodemodeConfig;
@@ -495,6 +508,7 @@ export class OodaEngine {
       if (input.expectedSessionId !== undefined && this.db.getSessionByKey(input.sessionKey)?.sessionId !== input.expectedSessionId) {
         throw new Error("Target session is no longer active");
       }
+      if (input.admit && !input.admit()) throw new TurnNotAdmittedError();
       const prompt = input.parentMailbox?.appendToPrompt(input.prompt) ?? input.prompt;
       const receipt = this.db.commitIngress({ ...input, principal, prompt, displayText: input.displayText ?? input.prompt,
         eventKey: randomUUID() }, input.parentSessionId, this.cfg);
@@ -699,16 +713,22 @@ export class OodaEngine {
           (!persisted.capToolNames || persisted.capToolNames.includes(name))));
       const availableToolNames = this.tools.available(principal, jobId);
       const laneToolNames = availableToolNames.filter(laneAllowsTool);
-      const allowedToolNames = laneToolNames.filter(eligible);
-      const authorityOnly = scoped
-        ? availableToolNames.filter((name) => laneGatedTools.has(name) && !laneAllowsTool(name) && eligible(name)) : [];
+      const grantedToolNames = laneToolNames.filter(eligible);
+      // Tools whose own `isAvailable` check says they cannot apply to this turn (feature off, no targets) are never
+      // declared, listed in codemode, or hinted. Like lane-gated tools, they still count toward the run's authority.
+      const availability = { agentId, sessionId, sessionKey, conversationId, lane, principal, ...(jobId !== undefined && { jobId }) };
+      const inapplicable = new Set(availableToolNames.filter((name) => !this.tools.isApplicable(name, availability)));
+      const allowedToolNames = grantedToolNames.filter((name) => !inapplicable.has(name));
+      const authorityOnly = scoped ? availableToolNames.filter((name) => eligible(name)
+        && ((laneGatedTools.has(name) && !laneAllowsTool(name)) || (inapplicable.has(name) && laneAllowsTool(name)))) : [];
       const allowed = new Set(allowedToolNames);
       const effective: RunToolGrant = { ...current, allowed, guarded: intersectSet([
         ...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? [],
       ], allowed) };
       // A leaf worker's spawn tools are withheld for efficiency, not authority (dispatch still refuses them), so they
       // never disqualify a runner that cannot hide tools.
-      const leafTools: ReadonlySet<string> = new Set(isLeafWorker(cfg, telemetry) ? workerSpawnTools : []);
+      // Inapplicable tools are withheld for the same reason.
+      const leafTools: ReadonlySet<string> = new Set([...isLeafWorker(cfg, telemetry) ? workerSpawnTools : [], ...inapplicable]);
       const runnerMustHide = leafTools.size ? (name: string) => !leafTools.has(name) && laneAllowsTool(name) : laneAllowsTool;
       // Per-candidate authority: a restricted run never falls back to a runner that cannot enforce its tool list.
       let policyError: unknown;
@@ -733,7 +753,7 @@ export class OodaEngine {
         && humanAuthored && !session.parentSessionId && jobId === undefined && !input.parentMailbox;
       const failoverAware = remaining.length > 1 || retryEligible;
       // A legacy profile can narrow dispatch without opting into scoped ownership rules.
-      const legacyToolCap = !scoped && allowedToolNames.length < laneToolNames.length ? allowedToolNames : undefined;
+      const legacyToolCap = !scoped && grantedToolNames.length < laneToolNames.length ? grantedToolNames : undefined;
       const extraDirect = [
         ...(mainTurn && cfg.subagents.enabled ? orchestratorLifecycleTools : []),
         ...(cfg.subagents.enabled && allowed.has("subagents") ? ["subagents"] : []),
@@ -1375,7 +1395,7 @@ export class OodaEngine {
     };
   }
 
-  async steer(sessionId: string, text: string, mailbox?: MailboxSteer, canDeliver?: () => boolean): Promise<boolean> {
+  async steer(sessionId: string, text: string, mailbox?: MailboxSteer, canDeliver?: () => boolean, options?: SteerOptions): Promise<boolean> {
     const active = this.active.get(sessionId);
     if (!active || active.context.signal?.aborted || canDeliver?.() === false) return false;
     const { runner } = active;
@@ -1388,9 +1408,10 @@ export class OodaEngine {
       if (claimed) return true;
     }
     if (mailbox && runner.steerMailbox) {
-      return runner.steerMailbox(sessionId, mailbox);
+      return runner.steerMailbox(sessionId, mailbox, options);
     }
-    return mailbox ? mailbox.legacy((batch) => runner.steer(sessionId, batch)) : runner.steer(sessionId, text, canDeliver);
+    return mailbox ? mailbox.legacy((batch) => runner.steer(sessionId, batch, undefined, options))
+      : runner.steer(sessionId, text, canDeliver, options);
   }
 
   /** Cancel the session's active turn (a durable replay in flight is cancelled, never requeued). */

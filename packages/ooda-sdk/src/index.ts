@@ -398,11 +398,22 @@ export interface OodaTool {
    * treated as potentially mutating.
    */
   readOnly?: boolean;
+  /**
+   * Optional applicability check, evaluated once per turn before tools are declared. A tool that returns false is
+   * withheld from the model, codemode, and tool hints for that turn (it still counts toward the run's authority).
+   * Use it for tools that cannot do anything useful in this context (feature disabled, wrong lane, no targets),
+   * not for permissions. Omitted means always applicable.
+   */
+  isAvailable?(ctx: ToolAvailabilityContext): boolean;
   execute(
     params: Record<string, unknown>,
     ctx: ToolCallContext,
   ): Promise<ToolExecutionResult>;
 }
+
+/** What a tool's `isAvailable` check sees: the turn's identity and lane, before any tool runs. */
+export type ToolAvailabilityContext = Pick<ToolCallContext, "agentId" | "sessionId" | "sessionKey" | "conversationId" | "lane" | "principal">
+  & { jobId?: string };
 
 export type OodaToolDescriptor = Pick<OodaTool, "name" | "label" | "description" | "parameters" | "outputSchema">;
 
@@ -661,6 +672,14 @@ export interface RunnerCapabilities {
   detectsSilentReply?: boolean;
 }
 
+export interface SteerOptions {
+  /**
+   * Urgent correction: cut off the in-flight model response and resume with the correction right away, and skip
+   * any not-yet-started mutating tool call. Default (false): deliver after the current step and its tools finish.
+   */
+  interrupt?: boolean;
+}
+
 export interface MailboxSteer {
   peek(): readonly { text: string }[];
   acknowledge(messages: readonly { text: string }[]): void;
@@ -674,8 +693,8 @@ export interface OodaRunner {
   readonly defaultModel?: string;
   runTurn(req: RunnerTurnRequest): Promise<RunnerTurnResult>;
   /** Recheck canDeliver immediately before consuming a queued correction. */
-  steer(sessionId: string, text: string, canDeliver?: () => boolean): Promise<boolean>;
-  steerMailbox?(sessionId: string, mailbox: MailboxSteer): boolean | Promise<boolean>;
+  steer(sessionId: string, text: string, canDeliver?: () => boolean, options?: SteerOptions): Promise<boolean>;
+  steerMailbox?(sessionId: string, mailbox: MailboxSteer, options?: SteerOptions): boolean | Promise<boolean>;
   abort(sessionId: string): Promise<boolean>;
   dispose(): Promise<void>;
 }

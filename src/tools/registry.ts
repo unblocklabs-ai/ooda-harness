@@ -1,4 +1,4 @@
-import { isRecord, type ObservationSignal, type OodaTool, type Principal, type ToolCallContext, type ToolExecutionResult, type ToolGuard, type ToolResultTransform } from "@unblocklabs/ooda-sdk";
+import { isRecord, type ObservationSignal, type OodaTool, type Principal, type ToolAvailabilityContext, type ToolCallContext, type ToolExecutionResult, type ToolGuard, type ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { Check, Errors } from "typebox/value";
 import { defaultInlineBase64MaxChars, matchesPrincipalList } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
@@ -403,9 +403,29 @@ export class ToolRegistry {
     return this.runPolicies.get(runId)?.grant.allowed.has(name) ?? true;
   }
 
-  available(principal: ToolCallContext["principal"], jobId?: string): string[] {
+  /**
+   * Tools the principal may use in this job scope. With `ctx`, tools whose `isAvailable` check says they do not apply
+   * to this turn are dropped too (see `isApplicable`).
+   */
+  available(principal: ToolCallContext["principal"], jobId?: string, ctx?: ToolAvailabilityContext): string[] {
     if (matchesPrincipalList(this.cfg.permissions.deny, principal)) return [];
-    return [...this.tools.values()].filter((tool) => matchesJobScope(tool, jobId)).map((tool) => tool.name);
+    return [...this.tools.values()]
+      .filter((tool) => matchesJobScope(tool, jobId) && (!ctx || this.isApplicable(tool.name, ctx))).map((tool) => tool.name);
+  }
+
+  /**
+   * The single applicability gate: whether a tool's optional `isAvailable` check admits this turn. Unknown tools and
+   * tools without a check apply; a check that throws withholds the tool rather than failing the turn.
+   */
+  isApplicable(name: string, ctx: ToolAvailabilityContext): boolean {
+    const tool = this.tools.get(name);
+    if (!tool?.isAvailable) return true;
+    try {
+      return tool.isAvailable(ctx) !== false;
+    } catch (err) {
+      console.warn(`[tool availability] ${name}:`, errorMessage(err));
+      return false;
+    }
   }
 
   scopeRun(runId: string, jobId: string): () => void {

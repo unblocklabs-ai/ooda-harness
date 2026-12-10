@@ -84,7 +84,7 @@ test("shared-thread callers cannot steer an owner run or steer, kill, or message
   const childActive = signal<void>();
   const releaseOwner = signal<void>();
   const releaseChild = signal<void>();
-  const followup = signal<RunnerTurnRequest>();
+  let followedUp = false;
   const corrections: string[] = [];
   daemon.engine.registerRunner(runner("fixture", async (req) => {
     if (req.prompt === "owner turn") {
@@ -93,7 +93,7 @@ test("shared-thread callers cannot steer an owner run or steer, kill, or message
         conversationId: req.conversationId });
       await hold(req, releaseOwner.promise);
     } else if (req.prompt === "queued guest prompt") {
-      followup.resolve(req);
+      followedUp = true;
     } else if (req.lane === "subagent") {
       childActive.resolve();
       await hold(req, releaseChild.promise);
@@ -122,7 +122,9 @@ test("shared-thread callers cannot steer an owner run or steer, kill, or message
       assert.match(JSON.stringify((await call("sessions_history", { sessionId: other.sessionId })).content), /outside the caller/);
       const safe = await call("sessions_history", { sessionId: target.sessionId });
       assert.equal(safe.isError, undefined);
-      assert.equal(field(await call("sessions_send", { sessionId: target.childSessionId, text: "queued guest prompt" }), "status"), "queued");
+      const queued = await call("sessions_send", { sessionId: target.childSessionId, text: "queued guest prompt" });
+      assert.equal(field(queued, "status"), "queued");
+      assert.match(field(queued, "note"), /mid-run.*dropped.*mode=steer/);
     }
     return "";
   }, true, (text) => corrections.push(text)));
@@ -137,9 +139,11 @@ test("shared-thread callers cannot steer an owner run or steer, kill, or message
     await daemon.engine.runTurn({ sessionKey: "owner", lane: "user", principal: guest, prompt: "another sender in parent session" });
     assert.deepEqual(corrections, []);
   } finally { releaseChild.resolve(); }
-  const req = await followup.promise;
-  assert.deepEqual(new Set(req.allowedToolNames), new Set(["sessions_send", "sessions_history", "subagents"]));
-  assert.equal(req.principal.userId, guest.userId);
+  // The child runs one turn: the guest prompt still queued behind it is dropped, never run as a zombie turn.
+  const { sessionId } = await ownerActive.promise;
+  await daemon.subagents.settleSession(sessionId);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(followedUp, false);
 });
 
 test("steering requires the target's ownership, tools, and unguarded reach", { timeout: 5000 }, async (t) => {
@@ -230,7 +234,7 @@ test("a narrow worker's unconsumed correction cannot reach its richer parent wak
   assert.ok(!req.prompt.includes(rejected));
 });
 
-test("after restart a worker follow-up uses the current profile allow, deny, and guard", { timeout: 7000 }, async (t) => {
+test("after restart a follow-up prompt never revives a finished worker", { timeout: 7000 }, async (t) => {
   const { cfg, startable } = await fixture(t);
   cfg.toolPolicies = { team: { allow: ["sessions_spawn", "sessions_send", "deny_probe", "guard_probe", "allow_probe"] } };
   cfg.toolAccess = [{ who: ["slack:TTEST:UOWNER"], policy: "team" }];
@@ -259,31 +263,22 @@ test("after restart a worker follow-up uses the current profile allow, deny, and
   assert.equal((await waitForChild(first.subagents, child.runId))?.status, "completed");
   await first.stop();
 
-  cfg.subagents.profiles.worker = { toolsAllow: ["deny_probe", "guard_probe"], toolsDeny: ["deny_probe"], toolsGuard: ["guard_probe"] };
   const restarted = startable();
   register(restarted);
-  const followed = signal<RunnerTurnRequest>();
-  restarted.tools.registerToolGuard(() => ({ allow: false, reason: "new worker guard" }));
+  const lanes: string[] = [];
+  let rejected: ToolExecutionResult | undefined;
   restarted.engine.registerRunner(runner("fixture", async (req) => {
+    lanes.push(req.lane);
     if (req.lane !== "subagent") {
-      assert.equal(field(await restarted.engine.executeTool("sessions_send",
-        { sessionId: child.childSessionId, text: "resume worker" }, req), "status"), "queued");
-    } else {
-      try {
-        for (const name of ["deny_probe", "allow_probe"]) {
-          await assert.rejects(restarted.engine.executeTool(name, {}, req), /not available/);
-        }
-        const guarded = await restarted.engine.executeTool("guard_probe", {}, req);
-        assert.equal(guarded.isError, true);
-        assert.match(JSON.stringify(guarded.content), /new worker guard/);
-        followed.resolve(req);
-      } catch (err) { followed.reject(err); throw err; }
+      rejected = await restarted.engine.executeTool("sessions_send", { sessionId: child.childSessionId, text: "resume worker" }, req);
     }
     return "";
   }));
   await restarted.start();
   await run(restarted, "send follow-up");
-  assert.deepEqual((await followed.promise).allowedToolNames, ["guard_probe"]);
+  assert.equal(rejected?.isError, true);
+  assert.match(JSON.stringify(rejected?.content), /Subagent run already completed/);
+  assert.deepEqual(lanes, ["user"]);
   assert.equal(effects, 0);
 });
 

@@ -2,7 +2,7 @@ import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKin
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
-export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
+export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolAvailabilityContext, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
 
 export type BackendKind = string;
 
@@ -401,7 +401,7 @@ export interface SubagentsConfig {
   /** `sessions_history` bounds each entry's payload strings to this many serialized chars; 0 = unlimited. */
   historyMaxEntryChars?: number;
   listLimit?: number; // 0 = all
-  statusPreviewChars: number; // 0 = full
+  statusPreviewChars: number; // Default 2000 (short results show in full; longer ones point to wait/status). 0 = full
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited
   wakePrompt?: string;

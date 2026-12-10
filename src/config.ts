@@ -238,7 +238,7 @@ export function defaultConfig(): OodaConfig {
       historyDefaultLimit: 50,
       historyMaxEntryChars: defaultHistoryMaxEntryChars,
       listLimit: 20,
-      statusPreviewChars: 400,
+      statusPreviewChars: 2000,
       labelMaxWords: 8,
       labelMaxChars: 60,
       cliOrchestration: false,

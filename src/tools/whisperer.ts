@@ -63,7 +63,9 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         if (!ctx.prompt.trim()) return null;
         const prompt = (ctx.cleanUserText?.trim() ? ctx.cleanUserText : ctx.prompt).trim();
 
-        const allowedNames = ctx.allowedToolNames ?? deps.tools.available(ctx.principal, ctx.jobId);
+        const { agentId, sessionId, sessionKey, conversationId, lane, principal, jobId } = ctx;
+        const allowedNames = ctx.allowedToolNames
+          ?? deps.tools.available(principal, jobId, { agentId, sessionId, sessionKey, conversationId, lane, principal, jobId });
         const authorized = deps.tools.list(allowedNames).filter((tool) => deps.tools.runAllows(ctx.runId, tool.name));
         if (!authorized.length) return null;
 

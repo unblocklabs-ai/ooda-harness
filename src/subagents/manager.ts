@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { startTimer, type MailboxSteer, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { startTimer, type MailboxSteer, type RunnerTurnResult, type SteerOptions } from "@unblocklabs/ooda-sdk";
 import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
@@ -32,14 +32,15 @@ export function profileDirectTools(profile: SubagentProfileConfig | undefined, a
   return direct === undefined ? undefined : unionTools(direct, lifecycle.filter(allows));
 }
 
-const orchestratorPrompt = `You are the OODA Loop Orchestrator. Own the objective end to end.
+// report_outcome exists only while objectives are enabled; never tell a child to call a tool it does not have.
+const orchestratorPrompt = (objectives: boolean) => `You are the OODA Loop Orchestrator. Own the objective end to end.
 Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode.
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
 Decide: Do sequential or single-track work yourself with direct tools (process, read_file, write_file, edit_file), or codemode when chaining several hidden or plugin tools, so context and cache stay hot in this session. Spawn sessions_spawn workers (profile: "worker", wakeOnComplete: false) only for (1) two or more genuinely independent parallel slices, (2) heavy exploration that would bloat this thread, or (3) an independent verification pass on complex work. Never spawn a worker for a single command or a quick edit you already have context for. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
-Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified. If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing. Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
+Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
 Delivery: Do not post full prose summaries directly into the user's thread—return the verified report to the parent. If you must upload an attachment or screenshot directly into the thread, keep its caption minimal (or if you already posted the complete answer with the attachment, say so clearly and omit same-thread permalinks).`;
 
-const forkHandoff = `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. Do sequential or single-track work yourself with direct tools (or codemode to chain hidden tools). Use sessions_spawn with profile: "worker" and wakeOnComplete: false only for 2+ genuinely independent parallel slices, heavy context-polluting exploration, or an independent verification pass — never for a single command or quick edit; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs, call report_outcome once before finishing if you are blocked or finished, and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
+const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. Do sequential or single-track work yourself with direct tools (or codemode to chain hidden tools). Use sessions_spawn with profile: "worker" and wakeOnComplete: false only for 2+ genuinely independent parallel slices, heavy context-polluting exploration, or an independent verification pass — never for a single command or quick edit; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
 
 export type StewardOrigin = {
   parentSessionId: string;
@@ -83,7 +84,7 @@ export interface SpawnInput {
   constraints?: string;
 }
 
-function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean) {
+function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean) {
   const context = input.context ?? input.task;
   const scope = [
     input.objective?.trim() && `Objective:\n${input.objective}`,
@@ -94,7 +95,7 @@ function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefi
   const requested = input.objective?.trim() || input.focus?.trim() || input.context?.trim()
     ? scope.join("\n\n") : input.task?.trim();
   const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
-  const handoff = forked ? [forkHandoff, input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
+  const handoff = forked ? [forkHandoff(objectives), input.label?.trim() && `Label: ${input.label}`, ...scope, constraints,
     profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`].filter(Boolean).join("\n\n") : task;
   return { task, handoff };
 }
@@ -117,6 +118,8 @@ interface ChildWork {
   slot?: "ordinary" | "control";
   /** Run ID of the child turn currently executing; report_outcome must come from it. */
   activeTurnRunId?: string;
+  /** The child's one turn has started; once it is no longer running, no queued prompt may run in its session. */
+  turnStarted?: boolean;
   /** Steward attempt under locked-down outreach: no origin card, wake, or delivery. */
   suppressOriginWake?: boolean;
   waitWakers: Set<(parentMessage?: true) => void>;
@@ -176,6 +179,8 @@ export class SubagentManager {
   private readonly ledger: LedgerCoordinator;
   private readonly resuming = new Map<ChildWork, { ready: Promise<void>; resolve: () => void }>();
   private readonly declaredOutcomes = new Map<string, ObjectiveOutcomeDeclaration>();
+  /** Sessions that spawned a child in this process; only they pay for a live-status lookup. */
+  private readonly parentsWithChildren = new Set<string>();
   onChildTerminalForJudge?: (child: ChildRunRecord, objective: ObjectiveRecord, declaration: ObjectiveOutcomeDeclaration | undefined) => void | Promise<void>;
   assertObjectiveControl?: (ctx: ToolCallContext, objective: ObjectiveRecord) => void;
   resolveStewardOrigin?: (ctx: ToolCallContext, objectiveId?: string) => StewardOrigin | undefined;
@@ -253,7 +258,7 @@ export class SubagentManager {
     ), isOrchestrator);
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
-      systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt : undefined),
+      systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt(this.cfg.objectives.enabled) : undefined),
       bootstrapFiles: profile?.bootstrapFiles,
       codemodeOverride: directTools === undefined ? profile?.codemode
         : { ...profile?.codemode, directTools },
@@ -434,7 +439,7 @@ export class SubagentManager {
       ? this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId)?.trim() : undefined;
     const impliedTask = resumed?.objective || latestPrompt;
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
-      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint);
+      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled);
     const hasExplicitTask = Boolean(resumed || objectiveText || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && input.parentRunId
       ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);
@@ -509,7 +514,7 @@ export class SubagentManager {
       ...(explicitRoutePin && { explicitPin: true }),
       parentSessionId, title: label, principal, signal: abort.signal,
       originPrincipal,
-      onRunStart: (turnRunId) => { work.activeTurnRunId = turnRunId; },
+      onRunStart: (turnRunId) => { work.activeTurnRunId = turnRunId; work.turnStarted = true; },
       parentMailbox: {
         revision: () => work.mailboxRevision,
         peek: () => [...this.liveInbox(work)],
@@ -536,6 +541,7 @@ export class SubagentManager {
     };
     this.work.set(runId, work);
     this.bySession.set(child.childSessionId, work);
+    this.parentsWithChildren.add(parentSessionId);
     this.pending.add(work);
     this.bus.emit("child.lifecycle", { type: "spawned", child });
     this.drain();
@@ -664,6 +670,73 @@ export class SubagentManager {
     const receipt = this.db.resolveLedgerEntry(runId, resolution, note, { parentSessionId });
     if (!receipt) throw new Error(`Orchestrator not found: ${runId}`);
     return receipt;
+  }
+
+  /**
+   * Whether a prompt queued for this child session may still run. A child runs exactly one turn, so once that turn
+   * has started and is no longer running, anything still queued behind it would only revive a finished worker.
+   */
+  acceptsQueuedPrompt(sessionId: string): boolean {
+    const work = this.bySession.get(sessionId);
+    return !!work && acceptsWork(work) && (!work.turnStarted || this.engine.isRunning(sessionId));
+  }
+
+  /**
+   * Whether sessions_send has anything to offer this session. Outside leaf workers it always does; a leaf worker may
+   * not message its ancestors, so it needs a live sibling (same parent, not yet finished) within its reach.
+   */
+  hasSendTargets(ctx: Caller): boolean {
+    const own = this.bySession.get(ctx.sessionId);
+    const child = own?.child ?? this.db.getChildRunBySession(ctx.sessionId);
+    if (!child || !isLeafWorker(this.cfg, own?.telemetry ?? child.telemetry)) return true;
+    for (const work of this.work.values()) {
+      const { parentSessionId, childSessionId } = work.child;
+      if (parentSessionId !== child.parentSessionId || childSessionId === ctx.sessionId || !acceptsWork(work)) continue;
+      const session = this.db.getSessionById(childSessionId);
+      if (!session) continue;
+      try {
+        this.assertSessionAccess(ctx, session);
+        return true;
+      } catch { /* Outside this worker's reach. */ }
+    }
+    return false;
+  }
+
+  /**
+   * A compact, ephemeral status note for a parent's next model request: its running children and the finished ones
+   * whose results it has not collected yet. Undefined when there is nothing to report (and, without a query, for any
+   * session that never spawned a child in this process).
+   */
+  liveStatusDelta(parentSessionId: string): string | undefined {
+    if (!this.parentsWithChildren.has(parentSessionId)) return;
+    const children = this.db.listChildWaitTargets(parentSessionId);
+    if (!children.length) {
+      if (![...this.work.values()].some(({ child }) => child.parentSessionId === parentSessionId)) {
+        this.parentsWithChildren.delete(parentSessionId);
+      }
+      return;
+    }
+    const now = Date.now();
+    const quote = (value: string) => JSON.stringify(value);
+    const running: string[] = [];
+    const finished: string[] = [];
+    for (const child of children) {
+      // summary() reads a running child's live telemetry (phase, note, last tool).
+      const { runId, label, status, phase, progressNote, lastTool, resultText, error, elapsedSec } = this.summary(child, now, false);
+      const head = `- ${runId} ${quote(label)} ${status} ${Math.round(elapsedSec)}s`;
+      if (status === "running") {
+        running.push([head, phase && `phase: ${phase}`, progressNote && `note: ${quote(progressNote)}`, lastTool && `last tool: ${lastTool}`]
+          .filter(Boolean).join(" · "));
+      } else {
+        const full = status === "completed" ? child.resultText : child.error;
+        const shown = status === "completed" ? resultText : error;
+        finished.push(`${head}: ${shown ? quote(shown) : "(no output)"}${shown !== full
+          ? " — truncated; subagents({ action: \"wait\" }) returns the full result" : ""}`);
+      }
+    }
+    return ["[Live subagent status — ephemeral, do not reply to this block]",
+      ...running.length ? ["Running:", ...running] : [],
+      ...finished.length ? ["Finished, not yet collected:", ...finished] : []].join("\n");
   }
 
   private preview(text: string | null): string | null {
@@ -865,7 +938,8 @@ export class SubagentManager {
     }
   }
 
-  async message(runId: string, text: string, parentSessionId: string, orchestratorOnly = false, caller?: Caller): Promise<MessageReceipt> {
+  async message(runId: string, text: string, parentSessionId: string, orchestratorOnly = false, caller?: Caller,
+    options?: SteerOptions): Promise<MessageReceipt> {
     const work = this.work.get(runId);
     const child = this.get(runId);
     const notFound = () => new Error(`${orchestratorOnly ? "Orchestrator" : "Child run"} not found: ${runId}`);
@@ -924,7 +998,7 @@ export class SubagentManager {
         return request;
       },
     };
-    const steered = await this.engine.steer(work.child.childSessionId, text, mailbox).catch(() => false);
+    const steered = await this.engine.steer(work.child.childSessionId, text, mailbox, undefined, options).catch(() => false);
     if (steered) {
       work.telemetry.lastActivityAt = Date.now();
       // Keep the legacy acknowledgement; "delivery" describes consumption, not runner acceptance.

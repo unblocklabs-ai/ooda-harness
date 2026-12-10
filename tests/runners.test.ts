@@ -1861,7 +1861,10 @@ type PiFixtureRequest = {
   model: string;
   tools: { name: string; description?: string; parameters?: { properties?: Record<string, unknown> } }[];
   input: Array<{ role?: string; type?: string; output?: string; content?: unknown; name?: string; call_id?: string }>;
+  /** The ephemeral trailing live-subagent-status block, lifted out of `input` so "latest user message" stays the real one. */
+  liveStatus?: string;
 };
+const LIVE_STATUS_MARKER = "[Live subagent status — ephemeral";
 type PiFixtureCall = { name: string; args: Record<string, unknown> };
 type PiFixtureReply = string | PiFixtureCall | { calls: PiFixtureCall[]; truncated?: boolean; narration?: string } |
   { text: string; commentary?: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
@@ -1874,7 +1877,13 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       req.setEncoding("utf8");
       let body = "";
       for await (const chunk of req) body += chunk;
-      const response = await reply(JSON.parse(body), req.headers);
+      const request = JSON.parse(body) as PiFixtureRequest;
+      const last = request.input.at(-1);
+      if (last?.role === "user" && JSON.stringify(last.content).includes(LIVE_STATUS_MARKER)) {
+        request.input = request.input.slice(0, -1);
+        request.liveStatus = (last.content as { text?: string }[]).map(({ text }) => text ?? "").join("");
+      }
+      const response = await reply(request, req.headers);
       const id = ++index;
       const truncated = typeof response !== "string" && "truncated" in response && response.truncated;
       const calls = typeof response === "string" ? undefined : "calls" in response ? response.calls : "name" in response ? [response] : undefined;
@@ -3463,6 +3472,10 @@ test("Pi retries a stalled first model call on a fresh session without duplicati
   assert.deepEqual(sessions(), { opened: 2, disposed: 2, leaked: 0 });
   assertStalledRepliesOmitted(db, result.sessionId, 1);
   assert.match(JSON.stringify(db.loadPiSession(result.sessionId)), /partial stalled draft/, "raw audit history keeps the partial reply");
+  // An idle stall is an unexpected end, never "degenerate whitespace".
+  assert.match(JSON.stringify(db.loadPiSession(result.sessionId)),
+    /The model provider stream ended unexpectedly; its incomplete response was discarded\. Continue from the last completed step\./);
+  assert.doesNotMatch(JSON.stringify(db.loadPiSession(result.sessionId)), /degenerate whitespace/);
 
   // The omission and the hidden retry trigger stay out of the resumed native session.
   assert.equal((await engine.runTurn({ sessionKey, principal, prompt: "Follow up" })).text, "follow-up reply");
@@ -3724,6 +3737,8 @@ test("Pi aborts degenerate whitespace tool arguments and resumes after the last 
   assert.ok(sent.chunks < 2_000, `${sent.chunks} chunks streamed before the abort`);
   assert.equal(calls.length, 1, "completed tools are not executed again");
   assert.deepEqual(statusTexts(events), ["Model provider emitted degenerate whitespace — reconnecting (retry 1/2)..."]);
+  assert.match(JSON.stringify(db.loadPiSession(result.sessionId)),
+    /The model provider stream emitted degenerate whitespace; its incomplete response was discarded/);
   // The retry sends exactly the request that degenerated, without the aborted partial.
   assert.deepEqual(bodies[2].input, bodies[1].input);
   assert.equal(bodies[2].input.at(-1)?.type, "function_call_output");
@@ -4329,8 +4344,9 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
         return { name: "apply_change", args: {} };
       }
       case 3:
+        // An ordinary steer never discards the already-generated call: it runs, then the correction arrives.
         assert.equal(userMessages.split(nativeSteer).length, 2);
-        assert.match(output ?? "", /Tool deferred for pending steering/);
+        assert.equal(output, "changed");
         firstSteerConsumed();
         return { name: "subagents", args: { action: "wait", runIds: [workerId], checkInSec: 0 } };
       default:
@@ -4377,7 +4393,7 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
   await Promise.race([steerObserved, finished.then(() => { throw new Error(JSON.stringify(subagents.get(runId))); })]);
   releaseWorker();
   assert.equal((await finished)?.resultText, "Verified.");
-  assert.equal(effects, 0);
+  assert.equal(effects, 1);
   assert.equal(subagents.get(runId)?.telemetry?.unconsumedParentMessages, undefined);
   assert.equal(postedWait?.wakeReason, "completed");
   assert.deepEqual(postedWait?.parentMessages, []);
@@ -4668,4 +4684,131 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
     assert.match(deliveredPrompt, /flags an obvious flaw in a reversible draft[^\n]+own it in one line and fix or re-render it now \(or delegate if spawn_orchestrator is available/);
     assert.match(deliveredPrompt, /save confirmation for external or irreversible actions like printing, sending, deploying, or deleting/);
   });
+});
+
+// --- v0.0.31 Track A: live subagent status and interrupt steering on Pi ---------------------------------------------
+
+/** A text reply that streams one delta and then hangs until the client drops the connection. */
+function hangingReply(started: () => void, closed: { value?: Promise<boolean> }): PiFixtureReply {
+  return { text: "unused", async stream(res, emitDelta) {
+    closed.value = new Promise((resolve) => res.once("close", () => resolve(!res.writableEnded)));
+    emitDelta("partial draft that should never be kept");
+    started();
+    await closed.value;
+  } };
+}
+
+test("Pi shows a parent its children's live status as an ephemeral trailing block, never persisted", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, subagents, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const release = piGate();
+  let runId = "";
+  tools.register({ name: "start_worker", label: "Start", description: "Start a worker", parameters: { type: "object", properties: {} },
+    async execute(_, ctx) {
+      ({ runId } = subagents.spawn({ parentSessionId: ctx.sessionId, principal: ctx.principal, task: "Measure the reading",
+        label: "measure", profile: "worker", wakeOnComplete: false }));
+      return { content: [{ type: "text", text: runId }] };
+    } });
+  tools.register({ name: "finish_worker", label: "Finish", description: "Let the worker finish", parameters: { type: "object", properties: {} },
+    async execute() {
+      release.release();
+      await waitForChild(subagents, runId);
+      return { content: [{ type: "text", text: "finished" }] };
+    } });
+  const seen: (string | undefined)[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ model, input, liveStatus }) => {
+    if (model === "worker-model") {
+      assert.equal(liveStatus, undefined, "a leaf with no children gets no block");
+      await release.done;
+      return "Measured 42";
+    }
+    seen.push(liveStatus);
+    const output = input.findLast(({ type }) => type === "function_call_output")?.output;
+    if (!output) return { name: "start_worker", args: {} };
+    return output === "finished" ? "Parent done" : { name: "finish_worker", args: {} };
+  }));
+  cfg.runtime.providers["idle-fixture"].models.push({ id: "worker-model" });
+  cfg.subagents.profiles.worker = { model: "worker-model" };
+  await start();
+  const result = await engine.runTurn({ sessionKey: "pi:live-status", principal, prompt: "Measure it" });
+  assert.equal(result.text, "Parent done");
+  const [before, running, finished] = seen;
+  assert.equal(before, undefined, "no children, no block");
+  assert.match(running ?? "", /^\[Live subagent status — ephemeral, do not reply to this block\]\nRunning:\n- \S+ "measure" running/);
+  assert.ok(running?.includes(runId));
+  assert.match(finished ?? "", /Finished, not yet collected:\n- \S+ "measure" completed \d+s: "Measured 42"/);
+  // Ephemeral: never written to the native session or the canonical transcript.
+  assert.doesNotMatch(JSON.stringify(db.loadPiSession(result.sessionId)), /Live subagent status/);
+});
+
+test("Pi interrupt steering cuts off the child's in-flight response and resumes with the correction", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, tools, subagents, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60 });
+  const correction = "Stop drafting; answer in one word.";
+  const streaming = piGate();
+  const hung: { value?: Promise<boolean> } = {};
+  const bodies: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+    bodies.push({ input } as PiFixtureRequest);
+    if (bodies.length === 1) return hangingReply(streaming.release, hung);
+    assert.match(JSON.stringify(input), new RegExp(correction));
+    assert.doesNotMatch(JSON.stringify(input), /partial draft/);
+    return "Done.";
+  }));
+  await start();
+  const parent = db.ensureSession({ sessionKey: "interrupt-parent", lane: "cli", principal });
+  const ctx: ToolCallContext = { sessionId: parent.sessionId, sessionKey: parent.sessionKey, conversationId: parent.conversationId,
+    agentId: cfg.agent.id, workspace: cfg.agent.workspace, lane: "cli", principal, runId: "interrupt-parent" };
+  const child = subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Write a long essay", profile: "worker" });
+  await streaming.done;
+  await delay(50); // Let Pi register the streamed delta.
+  const started = performance.now();
+  const steered = await tools.execute("subagents", { action: "steer", runId: child.runId, text: correction, interrupt: true }, ctx);
+  assert.equal(steered.structuredContent?.steered, true, JSON.stringify(steered.content));
+  const done = await waitForChild(subagents, child.runId, 5_000);
+  assert.equal(done?.resultText, "Done.", done?.error ?? undefined);
+  assert.ok(performance.now() - started < 5_000, "did not wait for the hung stream");
+  assert.equal(await hung.value, true, "the in-flight stream was aborted");
+  assert.equal(bodies.length, 2);
+});
+
+test("Pi interrupt steering skips a not-yet-started mutating call; a read-only call still runs", { timeout: 10_000 }, async (t) => {
+  const { cfg, tools, db, subagents, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "on";
+  const holding = piGate();
+  const resume = piGate();
+  let effects = 0;
+  let reads = 0;
+  tools.register({ name: "hold_probe", label: "Hold", description: "Wait", parameters: { type: "object", properties: {} }, readOnly: true,
+    async execute() { holding.release(); await resume.done; return { content: [{ type: "text", text: "held" }] }; } });
+  tools.register({ name: "read_probe", label: "Read", description: "Read", parameters: { type: "object", properties: {} }, readOnly: true,
+    async execute() { reads++; return { content: [{ type: "text", text: "read" }] }; } });
+  tools.register({ name: "apply_change", label: "Apply", description: "Mutate", parameters: { type: "object", properties: {} },
+    async execute() { effects++; return { content: [{ type: "text", text: "changed" }] }; } });
+  const correction = "Do not apply that change.";
+  let finalInput = "";
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+    const output = input.findLast(({ type }) => type === "function_call_output")?.output;
+    if (!output) return { name: "codemode", args: {
+      code: "await tools.hold_probe({}); await tools.read_probe({}); return await tools.apply_change({});",
+    } };
+    finalInput = JSON.stringify(input);
+    return "Acknowledged.";
+  }));
+  await start();
+  const parent = db.ensureSession({ sessionKey: "interrupt-tools-parent", lane: "cli", principal });
+  const ctx: ToolCallContext = { sessionId: parent.sessionId, sessionKey: parent.sessionKey, conversationId: parent.conversationId,
+    agentId: cfg.agent.id, workspace: cfg.agent.workspace, lane: "cli", principal, runId: "interrupt-tools-parent" };
+  const child = subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Apply the change", profile: "worker" });
+  await holding.done;
+  const steered = await tools.execute("subagents", { action: "steer", runId: child.runId, text: correction, interrupt: true }, ctx);
+  assert.equal(steered.structuredContent?.steered, true, JSON.stringify(steered.content));
+  resume.release();
+  const done = await waitForChild(subagents, child.runId, 5_000);
+  assert.equal(done?.resultText, "Acknowledged.", done?.error ?? undefined);
+  assert.equal(reads, 1);
+  assert.equal(effects, 0);
+  assert.match(finalInput, /Tool skipped for an urgent correction/);
+  assert.match(finalInput, new RegExp(correction));
 });

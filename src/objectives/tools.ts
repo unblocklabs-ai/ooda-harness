@@ -244,6 +244,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     label: "Objectives",
     description: "Track goals across turns and threads. list/get read objectives visible here; create opens a goal for this conversation; update changes status, blocker, parking, schedule, links, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.",
     parameters: toolParameters(objectivesParameters),
+    isAvailable: () => live(deps.cfg).objectives.enabled === true,
     outputSchema: {
       type: "object", properties: {
         objective: { type: "object" }, objectives: { type: "array", items: { type: "object" } },
@@ -285,6 +286,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     label: "Report Outcome",
     description: "Child runs only: declare whether this attempt achieved its objective, is blocked (say on what and how to unblock), or is incomplete. Call once before finishing.",
     parameters: toolParameters(reportOutcomeParameters),
+    isAvailable: ({ lane }) => live(deps.cfg).objectives.enabled === true && lane === "subagent",
     outputSchema: { type: "object", properties: { objectiveId: { type: "string" }, runId: { type: "string" }, outcome: { type: "string" } } },
     async execute(raw, ctx) {
       const params = Clean(reportOutcomeParameters, omitBlankOptionalStrings(raw, ["outcome"]));

@@ -1,6 +1,7 @@
+import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 import { Type, type Static, type TObject } from "typebox";
 import { defaultHistoryMaxEntryChars, isSharedAudience, literals, thinkingLevelSchema } from "../config.ts";
-import type { OodaEngine } from "../core/engine.ts";
+import { TurnNotAdmittedError, type OodaEngine } from "../core/engine.ts";
 import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
@@ -112,12 +113,16 @@ function clipHistoryText(text: string, allotted: number): string {
 
 /**
  * Bounds one history entry to about `maxChars` serialized chars by clipping the string leaves of its free-text
- * fields (`payload` and `visibility`). Short leaves keep their full length and long ones share the rest equally;
- * event metadata is never changed.
+ * fields (`payload` and `visibility` of a raw event). Short leaves keep their full length and long ones share the
+ * rest equally; event metadata is never changed.
  */
 export function boundHistoryEntry<T extends { payload: Record<string, unknown>; visibility?: unknown }>(entry: T, maxChars: number): T {
+  return boundTextFields(entry, ["payload", "visibility"], maxChars);
+}
+
+function boundTextFields<T extends object>(entry: T, fields: readonly (keyof T & string)[], maxChars: number): T {
   if (!maxChars || JSON.stringify(entry).length <= maxChars) return entry;
-  const text = { payload: entry.payload, visibility: entry.visibility };
+  const text = Object.fromEntries(fields.map((field) => [field, entry[field]]));
   const lengths: number[] = [];
   mapStrings(text, (leaf) => { lengths.push(leaf.length); return ""; });
   const skeleton = JSON.stringify({ ...entry, ...mapStrings(text, () => "") as object }).length;
@@ -139,6 +144,39 @@ export function boundHistoryEntry<T extends { payload: Record<string, unknown>; 
     budget = Math.max(0, budget - overshoot);
   }
   return bounded;
+}
+
+/** One `sessions_history` row: the event's single text, without the raw row's duplicated copies of it. */
+export type CompactHistoryEntry = {
+  seq: number; role: CanonicalEvent["kind"]; ts: number;
+  toolName?: string; isError?: true; timedOut?: true; signal?: string; text: string;
+};
+
+const stringField = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
+const recordField = (value: unknown): Record<string, unknown> | undefined =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+/**
+ * The compact view of a canonical event. Raw rows repeat the same text up to three times (`visibility.display`,
+ * `payload.text`, and `payload.prompt` or the native message); this keeps one: what the agent saw for a user turn,
+ * the reply for an assistant turn, the arguments of a tool call, and the output of a tool result.
+ */
+export function compactHistoryEntry(event: CanonicalEvent): CompactHistoryEntry {
+  const { payload, visibility } = event;
+  const message = recordField(payload.message);
+  const details = recordField(payload.details) ?? recordField(message?.details);
+  const toolName = stringField(payload.toolName) ?? stringField(message?.toolName)
+    ?? (event.kind === "tool_call" || event.kind === "tool_result" ? stringField(visibility.sourceTool) : undefined);
+  const flag = (name: string) => payload[name] === true || details?.[name] === true;
+  const signal = stringField(payload.signal) ?? stringField(details?.signal);
+  const text = event.kind === "tool_call" ? JSON.stringify(payload.args ?? {})
+    : (event.kind === "user" ? stringField(payload.prompt) : undefined) ?? stringField(payload.text) ?? stringField(visibility.display)
+      ?? JSON.stringify(payload);
+  return {
+    seq: event.seq, role: event.kind, ts: event.occurredAt,
+    ...(toolName && { toolName }), ...(flag("isError") && { isError: true as const }),
+    ...(flag("timedOut") && { timedOut: true as const }), ...(signal && { signal }), text,
+  };
 }
 
 export function createSubagentAndSessionTools(
@@ -224,13 +262,14 @@ export function createSubagentAndSessionTools(
       });
       return result({ runId, childSessionId, status });
     }, Type.Object(childRef)),
-    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer queues a correction or returns the outcome if the child already finished.", Type.Object({
+    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
       action: literals(["list", "status", "wait", "steer", "kill"]),
       runId: Type.Optional(text), text: Type.Optional(text),
+      interrupt: Type.Optional(Type.Boolean({ description: "Steer only: urgent correction. Abort the child's in-flight model response and resume it with this text right away, skipping any not-yet-started mutating tool call. Default false: let the current step and its tools finish first." })),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
       limit: Type.Optional(Type.Integer({ minimum: 0, description: "List only: maximum terminal history rows (uses configured limit; 0 = unlimited)." })),
       checkInSec: Type.Optional(Type.Number({ minimum: 0, description: "Optional check-in in seconds. Omit to use the configured default; 0 parks without a timer. Never poll in 1–2s loops." })),
-    }), async ({ action, runId, runIds, wakeOn, checkInSec, text, limit }, ctx, raw) => {
+    }), async ({ action, runId, runIds, wakeOn, checkInSec, text, limit, interrupt }, ctx, raw) => {
       if (action === "list") {
         if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) return fail("limit must be a non-negative integer");
         return result(subagents.listStatus(ctx.sessionId, limit));
@@ -254,7 +293,7 @@ export function createSubagentAndSessionTools(
       if (!runId) return fail("runId is required");
       if (action === "steer") {
         if (!text?.trim()) return fail("Steering requires nonempty text");
-        const receipt = await subagents.message(runId, text, ctx.sessionId, false, ctx);
+        const receipt = await subagents.message(runId, text, ctx.sessionId, false, ctx, { interrupt: interrupt === true });
         return result("alreadyTerminal" in receipt ? receipt : { steered: receipt.delivered, ...receipt });
       }
       const child = subagents.get(runId);
@@ -286,10 +325,11 @@ export function createSubagentAndSessionTools(
       const page = limit !== undefined && limit > 0 ? visible.slice(0, limit) : visible;
       return result({ sessions: page.map((session) => ({ ...session, running: engine.isRunning(session.sessionId) })) });
     }),
-    tool(names.history, "Read recent canonical events on the active session branch. Long payload text is clipped per entry; pass maxEntryChars: 0 for full entries.", Type.Object({
+    tool(names.history, "Read recent events on the active session branch as compact { seq, role, ts, toolName?, isError?, text } entries. Long text is clipped per entry; pass maxEntryChars: 0 for full entries, includeRaw: true for full canonical event rows.", Type.Object({
       ...targetFields, limit,
       maxEntryChars: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER,
         description: "Approximate serialized size cap per entry (uses configured default; 0 = unlimited)." })),
+      includeRaw: Type.Optional(Type.Boolean({ description: "Return full canonical event rows (payload, visibility, IDs) instead of compact entries." })),
     }), async (params, ctx) => {
       const session = target(params, ctx);
       if (!session) return fail("Session not found");
@@ -298,11 +338,13 @@ export function createSubagentAndSessionTools(
       const events = db.readActiveBranch(session.sessionId, { tail: true, limit: params.limit ?? cfg.subagents.historyDefaultLimit ?? 50 })?.events ?? [];
       const maxEntryChars = params.maxEntryChars ?? cfg.subagents.historyMaxEntryChars ?? defaultHistoryMaxEntryChars;
       // The envelope names the session once; each entry drops its redundant session and conversation IDs.
-      const entries = events.map(({ sessionId: _sessionId, conversationId: _conversationId, ...entry }: typeof events[number] & { conversationId?: string }) =>
-        boundHistoryEntry(entry, maxEntryChars));
+      const entries = params.includeRaw
+        ? events.map(({ sessionId: _sessionId, conversationId: _conversationId, ...entry }: typeof events[number] & { conversationId?: string }) =>
+          boundHistoryEntry(entry, maxEntryChars))
+        : events.map((event) => boundTextFields(compactHistoryEntry(event), ["text"], maxEntryChars));
       return result({ sessionId: session.sessionId, entries });
     }),
-    tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
+    { ...tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
       mode: Type.Optional(literals(["prompt", "steer"])),
     }), async (params, ctx) => {
@@ -314,7 +356,8 @@ export function createSubagentAndSessionTools(
       const seen = new Set<string>();
       for (let id = db.getSession(ctx.sessionId)?.parentSessionId; id && !seen.has(id); id = db.getSession(id)?.parentSessionId) {
         if (id === session.sessionId) {
-          return fail("Do not use sessions_send to message a parent or ancestor session — return your result or blocker normally (or call report_outcome) so the harness wakes your parent and delivers to the user.");
+          return fail(`Do not use sessions_send to message a parent or ancestor session — return your result or blocker normally${
+            cfg.objectives.enabled ? " (or call report_outcome)" : ""} so the harness wakes your parent and delivers to the user.`);
         }
         seen.add(id);
       }
@@ -330,6 +373,10 @@ export function createSubagentAndSessionTools(
           return fail("A shared sender cannot access a private fork");
         }
       }
+      // A finished subagent has no one left to read the prompt; queuing it would only revive a dead worker.
+      if (child && child.status !== "running") {
+        return fail(`Subagent run already ${child.status === "completed" ? "completed" : `ended (${child.status})`}; it cannot receive new prompts`);
+      }
       if (params.mode === "steer") {
         const canDeliver = subagents.assertSessionControl(ctx, session.sessionId, "sessions_send");
         return await engine.steer(session.sessionId, prompt, undefined, canDeliver)
@@ -339,19 +386,25 @@ export function createSubagentAndSessionTools(
       const conversation = db.getConversation(session.conversationId);
       const channelId = conversation && !internalIdentityMedia.has(conversation.medium) ? conversation.nativeChannelId : null;
       const deliver = channelId && subagents.canDiscoverSession(ctx, session) ? subagents.deliver : undefined;
+      // A subagent runs one turn: a prompt still queued when that turn ends is dropped, never run as a zombie turn.
+      const admit = child ? () => subagents.acceptsQueuedPrompt(session.sessionId) : undefined;
+      const midRun = child && engine.isRunning(session.sessionId);
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
-        principal: ctx.principal, suppressHumanIngress: true }).then(async (reply) => {
+        principal: ctx.principal, suppressHumanIngress: true, ...(admit && { admit }) }).then(async (reply) => {
         if (!deliver || !conversation || !channelId || reply.aborted || reply.noReply || !reply.text.trim()) return;
         await deliver(conversation.medium, { channelId, threadId: conversation.threadId ?? undefined,
           accountId: conversation.accountId ?? undefined }, reply.text, reply);
       }).catch((err: unknown) => {
+        if (err instanceof TurnNotAdmittedError) return;
         console.error(`[sessions_send] ${session.sessionId}:`, err);
       });
-      return result({ sessionId: session.sessionId, status: "queued",
-        ...(!deliver && { note: "The target's reply will not be delivered to any human channel." }) });
-    }),
+      const note = midRun
+        ? "The target subagent is mid-run: this prompt is dropped if that run ends first. Use mode=steer to reach its active turn."
+        : !deliver ? "The target's reply will not be delivered to any human channel." : undefined;
+      return result({ sessionId: session.sessionId, status: "queued", ...(note && { note }) });
+    }), isAvailable: (ctx) => subagents.hasSendTargets({ ...ctx, runId: "" }) },
     tool(names.search, "Search session metadata and active transcript text.", Type.Object({
       query: text, channel: Type.Optional(text), limit,
     }), async ({ query, channel, limit = 20 }, ctx) => {

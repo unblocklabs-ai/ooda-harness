@@ -6,8 +6,8 @@ import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
-import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, ToolCallContext,
-  ToolExecutionResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
+import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
+  ToolCallContext, ToolExecutionResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -29,6 +29,7 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
+const LIVE_STATUS = "ooda-live-status";
 const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
 
 const HEX = "0123456789abcdefABCDEF";
@@ -195,6 +196,10 @@ interface ActiveTurn {
   mailbox?: Pick<MailboxSteer, "peek" | "acknowledge">;
   queuedSteers: Set<object>;
   authorizedSteers: { text: string; canDeliver: () => boolean }[];
+  /** An urgent steer arrived: not-yet-started mutating tools of the current step are skipped until it is delivered. */
+  interruptPending: boolean;
+  /** Cuts off the in-flight model response so the turn resumes with the queued corrections right away. */
+  interrupt?: () => void;
   closing: boolean;
   terminalCause?: { kind: "stall"; cause: StreamIdleError | StreamDegeneracyError } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
@@ -246,6 +251,11 @@ export class PiRunner implements OodaRunner {
   onWakeContextReset?: (sessionId: string) => void;
   /** Called after a session's native context was compacted (its cached prefix is rebuilt anyway). */
   onCompaction?: (sessionId: string) => void;
+  /**
+   * Ephemeral status of a session's subagents (running, or finished but not yet collected), appended after the
+   * cached prefix of each model request and never persisted. Undefined adds nothing.
+   */
+  liveSubagentStatus?: (sessionId: string) => string | undefined;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
   /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
@@ -267,6 +277,14 @@ export class PiRunner implements OodaRunner {
   forgetSession(sessionId: string): void {
     this.prunedToolResults.delete(sessionId);
     this.evictedImages.delete(sessionId);
+  }
+
+  private liveStatus(sessionId: string): string | undefined {
+    try { return this.liveSubagentStatus?.(sessionId) || undefined; }
+    catch (err) {
+      console.warn("[pi] live subagent status failed", { sessionId, error: errorMessage(err) });
+      return undefined;
+    }
   }
 
   private resetWakeContext(sessionId: string): void {
@@ -342,7 +360,7 @@ export class PiRunner implements OodaRunner {
     if (this.active.has(req.sessionId)) throw new Error(`Pi turn already active for ${req.sessionId}`);
     const controller = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, controller.signal]) : controller.signal;
-    const turn: ActiveTurn = { controller, signal, mailbox: req.parentMailbox, queuedSteers: new Set(), authorizedSteers: [], closing: false,
+    const turn: ActiveTurn = { controller, signal, mailbox: req.parentMailbox, queuedSteers: new Set(), authorizedSteers: [], interruptPending: false, closing: false,
       done: Promise.resolve().then(() => this.execute(req, turn)) };
     this.active.set(req.sessionId, turn);
     try {
@@ -429,17 +447,15 @@ export class PiRunner implements OodaRunner {
       // Registered and callable, but never declared to the model or listed in codemode.
       const deferredTools = redundantCronAliases(availableTools.map(({ name }) => name));
       const hasCodemodeTools = () => availableTools.some(({ name }) => this.tools.runAllows(req.runId, name));
-      let mailboxRevision = req.parentMailbox?.revision();
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
-      const beforeTool = (wait = false) => {
+      // An ordinary steer never discards work the model already produced: it is delivered after the current step's
+      // tools finish. Only an urgent (interrupt) steer skips a mutating call that has not started yet.
+      const beforeTool = (wait = false, readOnly = false) => {
         throwIfPersistenceFailed();
         signal.throwIfAborted();
         if (this.db.getSessionById(req.sessionId)?.rewriteGeneration !== generation) throw new Error("Session branch changed during the turn");
-        // A direct wait can drain the inbox while other calls are still running. A
-        // revision change stays pending until the model can see the wait result.
-        if (turn.queuedSteers.size || turn.authorizedSteers.some(({ canDeliver }) => canDeliver()) ||
-            (!wait && (turn.mailbox?.peek().length || req.parentMailbox?.revision() !== mailboxRevision))) {
-          throw new Error("Tool deferred for pending steering. Reassess the action after reading the correction.");
+        if (turn.interruptPending && !wait && !readOnly) {
+          throw new Error("Tool skipped for an urgent correction. Reassess the action after reading the correction.");
         }
       };
       const callContext = (toolCallId: string, toolSignal?: AbortSignal): ToolCallContext => ({
@@ -630,7 +646,12 @@ export class PiRunner implements OodaRunner {
           }, evicted);
           if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
           if (!evicted.size) this.evictedImages.delete(req.sessionId);
-          if (!context) return { messages: projected };
+          // Children's live status goes last, after everything cacheable, and only into this request: it is never
+          // persisted, so the next request's cached prefix is unchanged.
+          const live = this.liveStatus(req.sessionId);
+          const withLive = (messages: AgentMessage[]) => !live ? messages
+            : [...messages, { role: "custom" as const, customType: LIVE_STATUS, content: live, display: false, timestamp: Date.now() }];
+          if (!context) return { messages: withLive(projected) };
           // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
           // (and with it every cached token after the prompt).
           const anchor = promptAnchor;
@@ -639,10 +660,10 @@ export class PiRunner implements OodaRunner {
           if (prompt < 0) prompt = projected.findLastIndex(({ role }) => role === "user");
           const afterPrompt = prompt + 1;
           const next = projected[afterPrompt];
-          if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: projected }; // Already persisted.
-          return { messages: [...projected.slice(0, afterPrompt), {
+          if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: withLive(projected) }; // Already persisted.
+          return { messages: withLive([...projected.slice(0, afterPrompt), {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
-          }, ...projected.slice(afterPrompt)] };
+          }, ...projected.slice(afterPrompt)]) };
         });
         // Provenance namespaces ("core", a plugin ID, or "mcp:<server>") back codemode's describeNamespace()
         // and searchTools({ namespace }), and let its inline catalog share the budget fairly across them.
@@ -662,7 +683,7 @@ export class PiRunner implements OodaRunner {
               // before invoking the same registered execute callback as a direct call.
               const parentToolCallId = toolStarts.get(toolCallId)?.parentToolCallId;
               const wait = parentToolCallId === undefined && tool.name === "subagents" && args.action === "wait";
-              beforeTool(wait);
+              beforeTool(wait, tool.readOnly === true);
               const output = await this.tools.execute(tool.name, args, {
                 ...callContext(toolCallId, toolSignal),
                 ...(parentToolCallId !== undefined && { parentToolCallId, isCodemodeNested: true }),
@@ -795,6 +816,33 @@ export class PiRunner implements OodaRunner {
         return id;
       };
       let mailboxDelivery: { message: object; acknowledge: () => void } | undefined;
+      // Hand every deliverable correction to Pi's steering queue: it reaches the model at the start of the next step.
+      const queueSteers = (modelSession: AgentSession): void => {
+        for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
+          if (!canDeliver()) continue;
+          enqueueTextSteer(turn, modelSession, text);
+        }
+        // Direct waits get first claim; otherwise project the remaining inbox in order.
+        const mailbox = turn.mailbox;
+        if (!mailbox || mailboxDelivery) return;
+        const pending = mailbox.peek();
+        if (!pending.length) return;
+        const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
+          timestamp: Date.now() };
+        mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
+        modelSession.agent.steer(message);
+      };
+      // True while the model streams a response; an urgent steer cuts that response off. Pi drops the aborted partial
+      // reply from later requests and, finding the correction queued, continues the run with it right away.
+      let streaming = false;
+      turn.interrupt = () => {
+        if (!admitsSteering(turn)) return;
+        const { session: current } = turn;
+        turn.interruptPending = true;
+        queueSteers(current);
+        // Abort only with a correction queued, so Pi resumes the run instead of ending it.
+        if (streaming && current.agent.hasQueuedMessages()) current.agent.abort();
+      };
       // Consecutive stall retries. Any cleanly completed model step resets it, so a long run
       // can recover from separate stalls far apart.
       let stallAttempt = 0;
@@ -805,11 +853,11 @@ export class PiRunner implements OodaRunner {
           flushJournal(false); // A subsequent request means a previously held reply was intermediate.
           throwIfPersistenceFailed();
           runSignal?.throwIfAborted();
-          mailboxRevision = req.parentMailbox?.revision();
           return prepareRequest?.(request, runSignal);
         };
         let agentStarted = false;
         compacting = false;
+        streaming = false;
         // Whitespace runs per content block of the current assistant message. A new map per attempt
         // (epoch), so a replaced session's partial output never counts toward the next one.
         const whitespaceRuns = new Map<number, WhitespaceRunTracker>();
@@ -827,7 +875,13 @@ export class PiRunner implements OodaRunner {
               (event.type === "message_start" && event.message.role === "assistant")) {
             idle?.resetTools();
           }
-          if (event.type === "message_start" && event.message.role === "assistant") whitespaceRuns.clear();
+          if (event.type === "message_start" && event.message.role === "assistant") {
+            whitespaceRuns.clear();
+            streaming = true;
+            // An urgent correction arrived between steps, after Pi polled its steering queue: cut this response off too.
+            if (turn.interruptPending && modelSession.agent.hasQueuedMessages()) modelSession.agent.abort();
+          }
+          if (event.type === "message_end" && event.message.role === "assistant") streaming = false;
           switch (event.type) {
             case "agent_start":
               agentStarted = true;
@@ -893,20 +947,9 @@ export class PiRunner implements OodaRunner {
               // how a degenerate stream ends when it slips past the guard; it is not progress.
               if (event.message.role === "assistant" && !["aborted", "error", "length"].includes(event.message.stopReason) &&
                   !event.message.content.some((part) => part.type === "toolCall" && part.argumentsError)) stallAttempt = 0;
-              for (const { text, canDeliver } of turn.authorizedSteers.splice(0)) {
-                if (!canDeliver()) continue;
-                enqueueTextSteer(turn, modelSession, text);
-              }
-              // Direct waits get first claim; otherwise project the remaining inbox in order.
-              const mailbox = turn.mailbox;
-              if (!mailbox || mailboxDelivery) break;
-              const pending = mailbox.peek();
-              if (pending.length) {
-                const message = { role: "user" as const, content: pending.map(({ text }) => ({ type: "text" as const, text })),
-                  timestamp: Date.now() };
-                mailboxDelivery = { message, acknowledge: () => mailbox.acknowledge(pending) };
-                modelSession.agent.steer(message);
-              }
+              queueSteers(modelSession);
+              // Every queued correction reaches the model at the start of the next step.
+              turn.interruptPending = false;
               break;
             }
             case "auto_retry_start":
@@ -1008,14 +1051,12 @@ export class PiRunner implements OodaRunner {
       };
       attach(session);
       const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
-      let retryCause = "stalled";
+      let retryCause = "";
       for (;;) {
         try {
           if (promptEntryId === undefined) await session.prompt(prompt, { images, expandPromptTemplates: false });
           // Continue from the committed branch. The trigger is audit-only; the context hook strips it.
-          else await session.sendCustomMessage({ customType: STALL_RETRY, display: false,
-            content: `The model provider stream ${retryCause}; its incomplete response was discarded. Continue from the last completed step.` },
-          { triggerTurn: true });
+          else await session.sendCustomMessage({ customType: STALL_RETRY, display: false, content: retryCause }, { triggerTurn: true });
         } catch (err) {
           // Preserve the watchdog error even if Pi throws during cancellation.
           if (turn.terminalCause?.kind !== "stall") throw err;
@@ -1031,7 +1072,10 @@ export class PiRunner implements OodaRunner {
         flushJournal(false); // Durably record the omission before the stalled transport is closed.
         throwIfPersistenceFailed();
         const attempt = ++stallAttempt;
-        retryCause = degenerate ? "emitted degenerate whitespace" : "stalled";
+        // Name degenerate whitespace only when the guard actually tripped; an idle timeout or a dropped stream is
+        // just an unexpected end.
+        retryCause = `The model provider stream ${degenerate ? "emitted degenerate whitespace" : "ended unexpectedly"
+        }; its incomplete response was discarded. Continue from the last completed step.`;
         req.onEvent?.({ type: "status", text: `Model provider ${degenerate ? "emitted degenerate whitespace"
           : `stalled (${settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
         const stalled = session;
@@ -1122,22 +1166,23 @@ export class PiRunner implements OodaRunner {
     }
   }
 
-  async steer(sessionId: string, text: string, canDeliver?: () => boolean): Promise<boolean> {
+  /** Delivers after the current step's tools finish; `interrupt` cuts off the in-flight response instead. */
+  async steer(sessionId: string, text: string, canDeliver?: () => boolean, options?: SteerOptions): Promise<boolean> {
     const turn = this.active.get(sessionId);
     if (!admitsSteering(turn)) return false;
     if (canDeliver) {
       if (!canDeliver()) return false;
       turn.authorizedSteers.push({ text, canDeliver });
-      return true;
-    }
-    enqueueTextSteer(turn, turn.session, text);
+    } else enqueueTextSteer(turn, turn.session, text);
+    if (options?.interrupt) turn.interrupt?.();
     return true;
   }
 
-  steerMailbox(sessionId: string, mailbox: MailboxSteer): boolean {
+  steerMailbox(sessionId: string, mailbox: MailboxSteer, options?: SteerOptions): boolean {
     const turn = this.active.get(sessionId);
     if (!admitsSteering(turn)) return false;
     turn.mailbox = mailbox;
+    if (options?.interrupt) turn.interrupt?.();
     return true;
   }
 

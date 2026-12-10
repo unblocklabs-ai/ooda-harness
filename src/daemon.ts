@@ -210,6 +210,7 @@ export class OodaDaemon {
       return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
+    piRunner.liveSubagentStatus = (sessionId) => this.subagents.liveStatusDelta(sessionId);
     this.steward = new ObjectiveSteward({
       cfg: () => this.cfg,
       db: this.db,

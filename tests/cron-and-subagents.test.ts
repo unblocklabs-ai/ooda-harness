@@ -1865,7 +1865,8 @@ test("session tools read the canonical branch, find old messages, and queue foll
     f.db.commitIngress({ eventKey: `event:${i}`, sessionKey: parent.sessionKey,
       prompt: i ? `Prompt ${i}` : "Find the aubergine rollout", principal: f.ctx.principal });
   }
-  const history = await f.call("sessions_history", { sessionId: " ", sessionKey: "", limit: 60 });
+  // Raw canonical rows (includeRaw); the default compact view is covered in v031-track-a.test.ts.
+  const history = await f.call("sessions_history", { sessionId: " ", sessionKey: "", limit: 60, includeRaw: true });
   assert.ok(Array.isArray(history.details?.entries));
   assert.equal(history.details.entries.length, 60);
   assert.equal(history.details.entries.at(-1)?.payload.text, "Prompt 64");
@@ -1879,7 +1880,7 @@ test("session tools read the canonical branch, find old messages, and queue foll
   // Oversized payload text is clipped head + tail per entry (subagents.historyMaxEntryChars, default 4000).
   const huge = `HEAD ${"x".repeat(50_000)}\n"quoted" TAIL`;
   f.db.commitIngress({ eventKey: "event:huge", sessionKey: parent.sessionKey, prompt: huge, principal: f.ctx.principal });
-  const latest = async (args: Record<string, unknown> = {}) => (await f.call("sessions_history", { limit: 1, ...args })).details?.entries as any[];
+  const latest = async (args: Record<string, unknown> = {}) => (await f.call("sessions_history", { limit: 1, includeRaw: true, ...args })).details?.entries as any[];
   const [bounded] = await latest();
   assert.ok(JSON.stringify(bounded).length <= 4000, String(JSON.stringify(bounded).length));
   assert.match(bounded.payload.text, /^HEAD x+\n…\[truncated \d+ chars; pass maxEntryChars: 0 for full\]…\nx+\n"quoted" TAIL$/);
@@ -1923,9 +1924,15 @@ test("sessions_send preserves managed overrides and the target audience for boot
   f.cfg.subagents.profiles.restricted = { runner: "fixture", model: "restricted-model", systemPrompt: "Read-only follow-up policy",
     provider: "profile-provider", thinkingLevel: "low", bootstrapFiles: [{ path: "PRIVATE.md", privateOnly: true }],
     toolsAllow: ["report_progress", "sessions_list"], toolsDeny: ["sessions_list"] };
+  // A finished child rejects prompts, so target one still waiting for a concurrency slot: its turn has not started.
+  f.cfg.subagents.maxConcurrent = 1;
+  const slot = gate();
+  f.setResponse(async ({ prompt }) => { if (prompt === "Hold the slot") await slot.done; return { text: "Done" }; });
+  const blocker = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Hold the slot" });
+  t.after(() => slot.release());
   const child = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal, task: "Initial check", profile: "restricted",
     provider: "explicit-provider", thinkingLevel: "high" });
-  await f.subagents.settleSession(f.parent.sessionId);
+  assert.equal(f.subagents.get(blocker.runId)?.status, "running");
   f.cfg.runtime.backend = "another-default";
   const direct = { medium: "cli", chatType: "direct", userId: "operator" } as const;
   const sender = f.db.ensureSession({ sessionKey: "cli:operator", principal: direct });
@@ -1943,9 +1950,11 @@ test("sessions_send preserves managed overrides and the target audience for boot
   assert.match(followup.systemPrompt, /Read-only follow-up policy/);
   assert.doesNotMatch(followup.systemPrompt, /Private follow-up marker/);
   assert.deepEqual(followup.allowedToolNames, ["report_progress"]);
+  slot.release();
+  await f.subagents.settleSession(f.parent.sessionId);
 });
 
-test("sessions_send blocks child-to-ancestor ghost turns, still reaches children, and delivers medium replies", { timeout: 5000 }, async (t) => {
+test("sessions_send blocks child-to-ancestor ghost turns, rejects finished children, and delivers medium replies", { timeout: 5000 }, async (t) => {
   const posted: Array<[string, unknown, string]> = [];
   const f = await fixture(t, async (medium, target, text) => { posted.push([medium, target, text]); return { messageId: "m1" }; });
   f.cfg.subagents.allowWorkerSpawns = true; // The child parents a grandchild.
@@ -1961,17 +1970,17 @@ test("sessions_send blocks child-to-ancestor ghost turns, still reaches children
     assert.equal(ghost.isError, true);
     assert.match(JSON.stringify(ghost.content), /Do not use sessions_send to message a parent or ancestor session/);
   }
+  // A finished child is never revived by a follow-up prompt.
   const down = await f.call("sessions_send", { sessionId: child.childSessionId, text: "Check again" });
-  assert.equal(down.details?.status, "queued");
-  assert.match(String(down.details?.note), /not be delivered to any human channel/);
+  assert.equal(down.isError, true);
+  assert.match(JSON.stringify(down.content), /Subagent run already completed/);
   for (const text of ["Quiet", "Ping"]) {
     const sent = await f.call("sessions_send", { sessionKey: f.parent.sessionKey, text });
     assert.deepEqual(sent.details, { sessionId: f.parent.sessionId, status: "queued" });
   }
   while (!posted.length) await nextTick();
   assert.deepEqual(posted, [["slack", { channelId: "C1", threadId: "102.1", accountId: undefined }, "Re: Ping"]]);
-  assert.ok(f.requests.some(({ prompt, sessionId }) => prompt === "Check again" && sessionId === child.childSessionId));
-  assert.ok(!f.requests.some(({ prompt }) => prompt === "Ghost"));
+  assert.ok(!f.requests.some(({ prompt }) => prompt === "Check again" || prompt === "Ghost"));
 });
 
 test("sessions_send rejects archived IDs and cannot retarget a queued prompt after archival", { timeout: 5000 }, async (t) => {
