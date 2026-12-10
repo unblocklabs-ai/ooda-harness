@@ -599,3 +599,76 @@ test("resource-updated and log notifications become owner signals (bounded, reda
     assert.doesNotMatch(JSON.stringify(s), /private-value/);
   }
 });
+
+test("convertResult deduplicates identical JSON between content and structuredContent and describes blob resources", async t => {
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const { connect } = Client.prototype;
+  t.mock.method(Client.prototype, "connect", function (this: Client, _transport: Parameters<Client["connect"]>[0], options?: Parameters<Client["connect"]>[1]) {
+    return connect.call(this, clientTransport, options);
+  });
+  const payload = { items: [{ id: 1, name: "alpha" }] };
+  const mcp = new Server({ name: "result-dedupe", version: "1.0.0" }, { capabilities: { tools: {} } });
+  mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [
+      { name: "mixed", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { items: { type: "array" } } } },
+      { name: "schemaless_dup", inputSchema: { type: "object" } },
+      { name: "schema_dup", inputSchema: { type: "object" }, outputSchema: { type: "object", properties: { items: { type: "array" } } } },
+      { name: "blob_resource", inputSchema: { type: "object" } },
+    ],
+  }));
+  mcp.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
+    switch (params.name) {
+      case "mixed":
+        return {
+          content: [
+            { type: "text", text: "Found 1 item" },
+            { type: "text", text: JSON.stringify(payload, null, 2) },
+          ],
+          structuredContent: payload,
+        };
+      case "schemaless_dup":
+        return {
+          content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+          structuredContent: payload,
+        };
+      case "schema_dup":
+        return {
+          content: [
+            { type: "text", text: JSON.stringify(payload) },
+            { type: "text", text: JSON.stringify(payload, null, 2) },
+          ],
+          structuredContent: payload,
+        };
+      case "blob_resource":
+        return {
+          content: [
+            { type: "resource", resource: { uri: "file:///report.pdf", mimeType: "application/pdf", blob: Buffer.from("hello world").toString("base64") } },
+            { type: "resource", resource: { uri: "file:///raw.bin", blob: Buffer.from("abc").toString("base64") } },
+          ],
+        };
+      default:
+        return { content: [] };
+    }
+  });
+  await mcp.connect(serverTransport);
+  t.after(() => mcp.close());
+  const { tools } = await registerMcp(t, { fixture: { url: "http://unused.invalid" } });
+
+  const mixed = await tools.get("fixture__mixed")!.execute({}, ctx);
+  assert.deepEqual(mixed.content, [{ type: "text", text: "Found 1 item" }]);
+  assert.deepEqual(mixed.structuredContent, payload);
+
+  const schemaless = await tools.get("fixture__schemaless_dup")!.execute({}, ctx);
+  assert.deepEqual(schemaless.content, [{ type: "text", text: JSON.stringify(payload) }]);
+  assert.equal(schemaless.structuredContent, undefined);
+
+  const schemaDup = await tools.get("fixture__schema_dup")!.execute({}, ctx);
+  assert.deepEqual(schemaDup.content, [{ type: "text", text: JSON.stringify(payload) }]);
+  assert.deepEqual(schemaDup.structuredContent, payload);
+
+  const blobs = await tools.get("fixture__blob_resource")!.execute({}, ctx);
+  assert.deepEqual(blobs.content, [
+    { type: "text", text: "[resource file:///report.pdf (application/pdf, 11 bytes)]" },
+    { type: "text", text: "[resource file:///raw.bin (application/octet-stream, 3 bytes)]" },
+  ]);
+});

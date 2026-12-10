@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { JSHandle, Page } from "playwright-core";
 import { abortReason, errorMessage, isRecord, raceAbort, textResult, type JsonSchemaObject, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
 import type { BrowserManager, BrowserTab, ScreenshotFormat } from "./manager.ts";
-import { dialogPending } from "./manager.ts";
+import { dialogPending, readTabConsole } from "./manager.ts";
 
 const actions = ["status", "start", "stop", "profiles", "tabs", "open", "focus", "close", "navigate",
   "snapshot", "screenshot", "console", "text", "pdf", "act", "dialog", "downloads"] as const;
@@ -95,8 +95,10 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
         format: { type: "string", enum: ["png", "jpeg"], description: "Screenshot image format (defaults to plugin screenshotFormat)." },
         quality: { type: "integer", minimum: 1, maximum: 100, description: "JPEG screenshot quality (1-100; used when format is jpeg)." },
         selector: { type: "string", description: "Limit a snapshot to this selector." },
-        diff: { type: "boolean", description: "Show changes from the last snapshot of the same document and selector." },
-        since: { type: "number", description: "Console cursor: return entries after this timestamp (Unix milliseconds)." },
+        diff: { type: "boolean", description: "Show changes from the last snapshot of the same document and selector (defaults to true when a baseline exists; pass false for a full snapshot)." },
+        focus: { type: "string", description: "Optional extraction intent for snapshot or text actions (used by output shielding when large pages or accessibility trees are condensed)." },
+        since: { type: "number", description: "Console cursor: return entries after this timestamp (Unix milliseconds); overrides the unread cursor." },
+        all: { type: "boolean", description: "Console mode: return all buffered console and network failure entries instead of only unread entries since the last read." },
         accept: { type: "boolean", description: "Accept or dismiss the pending dialog. Omit to inspect it." },
         promptText: { type: "string" },
         request: actRequestSchema,
@@ -127,7 +129,7 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
         case "open": return result(await manager.open(owner, url, profile, signal));
         case "focus": return result(await manager.focus(owner, id, profile, signal));
         case "close": return result(await manager.close(owner, id, profile, signal));
-        case "snapshot": return result(await manager.snapshot(owner, id, profile, string(params.selector), params.diff === true, signal));
+        case "snapshot": return result(await manager.snapshot(owner, id, profile, string(params.selector), params.diff !== false, signal));
         case "navigate": return result(await manager.navigate(owner, required(url, "url"), id, profile, signal));
         case "dialog": {
           if (params.accept !== undefined && typeof params.accept !== "boolean") throw new Error("accept must be boolean");
@@ -156,10 +158,8 @@ export function createBrowserTool(manager: BrowserManager): OodaTool {
             };
           });
         }
-        case "console": return manager.withTab(owner, profile, id, signal, async ({ messages }) => {
-          const since = number(params.since);
-          return result(since === undefined ? messages : messages.filter(({ timestamp }) => timestamp > since));
-        });
+        case "console": return manager.withTab(owner, profile, id, signal, async (tab) =>
+          result(readTabConsole(tab, { since: number(params.since), all: params.all === true })));
         case "downloads": return manager.withTab(owner, profile, id, signal, async ({ downloads }) => result(downloads));
         case "text": return manager.withTab(owner, profile, id, signal, async ({ page }, actionSignal) =>
           result(await page.locator("body").innerText({ signal: actionSignal })));
@@ -523,8 +523,9 @@ async function runActBatch(
 ): Promise<ToolExecutionResult> {
   const initialRevision = tab.revision;
   const initialUrl = safePageUrl(tab.page);
+  let lastUrl = initialUrl;
   const batchDocumentChanged = () => tab.revision !== initialRevision || safePageUrl(tab.page) !== initialUrl;
-  const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url: string }> = [];
+  const results: Array<{ step: number; kind: string; ok: true; value?: unknown; url?: string }> = [];
   let stoppedReason: string | undefined;
   let inFlightEffectUnknown = false;
   for (let i = 0; i < requests.length; i++) {
@@ -579,12 +580,13 @@ async function runActBatch(
         holdLane,
         markInFlightUnknown: () => { inFlightEffectUnknown = true; },
       });
+      const afterUrl = safePageUrl(tab.page);
       const stepResult = {
         step: i,
         kind: stepKind,
         ok: true as const,
         ...(outcome.hasValue ? { value: outcome.value } : {}),
-        url: safePageUrl(tab.page),
+        ...(afterUrl !== lastUrl ? { url: afterUrl } : {}),
       };
       try {
         JSON.stringify(stepResult);
@@ -592,6 +594,7 @@ async function runActBatch(
         stoppedReason = `Step ${i + 1} (${stepKind}) returned a non-JSON-serializable value: ${errorMessage(serializeError)}`;
         break;
       }
+      lastUrl = afterUrl;
       results.push(stepResult);
     } catch (error) {
       if (signal?.aborted) stoppedReason = `Step ${i + 1} (${stepKind}) cancelled`;

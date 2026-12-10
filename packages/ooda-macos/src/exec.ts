@@ -476,7 +476,7 @@ export function createMacosExecTool(deps: MacosToolDeps, runtime = new MacosExec
               ...(previous !== undefined ? { previous } : {}),
               ...(current !== undefined ? { current } : {}),
             } : {}),
-            frames: attached.map((d) => d.captured.frame),
+            ...(attached.length ? { frameIds: attached.map((d) => d.captured.frame.frameId) } : {}),
           };
 
           return framesToolResult(attached, summary, !ok);
