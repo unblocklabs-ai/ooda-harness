@@ -68,6 +68,8 @@ const summaryFields = {
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
   unconsumedParentMessageCount: count,
+  /** Active health alerts of a running worker (STALL / ERROR_LOOP badges, rabbit-hole monitor). */
+  alerts: Type.Optional(Type.Array(Type.String())),
   /** A preview was clipped to `subagents.statusPreviewChars`; `status` returns the full text. */
   truncated: Type.Optional(Type.Literal(true)),
 };
@@ -88,7 +90,7 @@ const messageReceipt = Type.Object({ delivered: Type.Boolean() }, {
 const runningSummary = Type.Object({
   runId: text, label: Type.String(), status, depth: Type.Optional(count),
   phase: Type.Optional(Type.String()), progressNote: Type.Optional(Type.String()), lastTool: Type.Optional(Type.String()),
-  elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
+  elapsedSec: Type.Number(), lastActivitySec: Type.Number(), alerts: Type.Optional(Type.Array(Type.String())),
 });
 const wakeOn = literals(["all", "any", "first_error"]);
 const wakeReason = literals(["completed", "any", "first_error", "parent_message", "check_in", "aborted"]);
@@ -321,7 +323,7 @@ export function createSubagentAndSessionTools(
       }
     }, Type.Object({
       child: Type.Optional(Type.Union([childRecord, childSummary])), children: Type.Optional(Type.Array(childSummary)), totalCount: Type.Optional(count),
-      steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
+      conflicts: Type.Optional(Type.Array(Type.String())), steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
       accepted: Type.Optional(delivery.accepted), delivery: Type.Optional(delivery.delivery),
       delivered: Type.Optional(delivery.delivered), mode: Type.Optional(delivery.mode),
       ok: Type.Optional(terminalDelivery.ok), alreadyTerminal: Type.Optional(terminalDelivery.alreadyTerminal),

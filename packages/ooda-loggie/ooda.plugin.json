@@ -1,7 +1,7 @@
 {
   "id": "ooda-loggie",
   "name": "OODA Loggie",
-  "version": "0.0.32",
+  "version": "0.0.33",
   "entry": "./dist/index.js",
   "sdkApiVersion": 1,
   "apiVersion": 1

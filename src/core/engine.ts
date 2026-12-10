@@ -1395,11 +1395,13 @@ export class OodaEngine {
     };
   }
 
-  async steer(sessionId: string, text: string, mailbox?: MailboxSteer, canDeliver?: () => boolean, options?: SteerOptions): Promise<boolean> {
+  /** `wakeParked: false` queues behind a parked `subagents(wait)` instead of returning it early as a parent message. */
+  async steer(sessionId: string, text: string, mailbox?: MailboxSteer, canDeliver?: () => boolean,
+    options?: SteerOptions & { wakeParked?: boolean }): Promise<boolean> {
     const active = this.active.get(sessionId);
     if (!active || active.context.signal?.aborted || canDeliver?.() === false) return false;
     const { runner } = active;
-    if (!mailbox) {
+    if (!mailbox && options?.wakeParked !== false) {
       // Wake parallel waits, but only the first live waiter owns the correction.
       let claimed = false;
       for (const wake of [...this.parkedSteering.get(sessionId) ?? []]) {

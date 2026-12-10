@@ -37,6 +37,7 @@ async function fixture(t: TestContext, configure?: (cfg: ReturnType<typeof defau
     await rm(workspace, { recursive: true, force: true });
   });
   const requests: RunnerTurnRequest[] = [];
+  const steers: [string, string][] = [];
   let respond: Respond = () => "ok";
   const runner: OodaRunner = {
     id: "fixture", capabilities: { supportsFreshFrame: true, supportsNativeResume: false, supportsLiveSteer: true,
@@ -47,7 +48,7 @@ async function fixture(t: TestContext, configure?: (cfg: ReturnType<typeof defau
       return { runId: req.runId, sessionId: req.sessionId, runner: "fixture", model: "fixture", durationMs: 0,
         ...(typeof reply === "string" ? { text: reply } : { text: "", ...reply }) };
     },
-    async steer() { return true; },
+    async steer(sessionId, text) { steers.push([sessionId, text]); return true; },
     async abort() { return true; },
     async dispose() {},
   };
@@ -61,7 +62,7 @@ async function fixture(t: TestContext, configure?: (cfg: ReturnType<typeof defau
   };
   const spawnWorker = (task: string, label = task) =>
     daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: owner, task, label, profile: "worker", wakeOnComplete: false });
-  return { cfg, daemon, requests, parent, ctx, spawnWorker, setResponse: (next: Respond) => { respond = next; } };
+  return { cfg, daemon, requests, steers, parent, ctx, spawnWorker, setResponse: (next: Respond) => { respond = next; } };
 }
 
 const toolsOf = (requests: RunnerTurnRequest[], match: (req: RunnerTurnRequest) => boolean) =>
@@ -161,38 +162,68 @@ test("a leaf worker gets sessions_send only with a live sibling, and its ancesto
   await Promise.all([a, b].map(({ runId }) => waitForChild(f.daemon.subagents, runId)));
 });
 
-// --- 2. Live subagent status (harness side; the Pi injection is covered in runners.test.ts) ----------------------
+// --- 2. Append-only subagent updates (harness side; Pi persistence is covered in runners.test.ts) -----------------
 
-test("liveStatusDelta reports running and uncollected children, and nothing for sessions without them", async (t) => {
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("an active parent gets each terminal update once, append-only; routine progress and quiet turns add nothing", async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.statusPreviewChars = 40;
-  const other = f.daemon.db.ensureSession({ sessionKey: "no-children", lane: "user", principal: owner });
-  assert.equal(f.daemon.subagents.liveStatusDelta(other.sessionId), undefined);
-  assert.equal(f.daemon.subagents.liveStatusDelta(f.parent.sessionId), undefined);
   const hold = gate();
-  f.setResponse(async ({ prompt }) => {
-    await hold.done;
-    return prompt === "short" ? "Short answer." : `Long answer ${"x".repeat(200)}`;
+  const runs: Record<string, string> = {};
+  f.setResponse(async ({ lane, prompt }) => {
+    if (lane === "subagent") {
+      await hold.done;
+      return prompt === "short" ? "Short answer." : `Long answer ${"x".repeat(200)}`;
+    }
+    if (prompt !== "go") return "quiet";
+    const short = f.spawnWorker("short", "short task");
+    const long = f.spawnWorker("long", "long task");
+    Object.assign(runs, { short: short.runId, long: long.runId });
+    f.daemon.subagents.reportProgress(short.childSessionId, "build", "compiling");
+    assert.equal(f.daemon.subagents.listStatus(f.parent.sessionId).children.find(({ runId }) => runId === short.runId)?.progressNote, "compiling");
+    hold.release();
+    await Promise.all([short, long].map(({ runId }) => waitForChild(f.daemon.subagents, runId)));
+    await tick();
+    return "done";
   });
-  const short = f.spawnWorker("short", "short task");
-  const long = f.spawnWorker("long", "long task");
-  f.daemon.subagents.reportProgress(short.childSessionId, "build", "compiling");
-  const running = f.daemon.subagents.liveStatusDelta(f.parent.sessionId)!;
-  assert.match(running, /^\[Live subagent status — ephemeral, do not reply to this block\]\nRunning:/);
-  assert.match(running, new RegExp(`- ${short.runId} "short task" running \\d+s · phase: build · note: "compiling"`));
-  assert.match(running, new RegExp(long.runId));
-  hold.release();
-  await Promise.all([short, long].map(({ runId }) => waitForChild(f.daemon.subagents, runId)));
-  const finished = f.daemon.subagents.liveStatusDelta(f.parent.sessionId)!;
-  assert.match(finished, /Finished, not yet collected:/);
-  assert.doesNotMatch(finished, /Running:/);
-  // A short result is shown in full; a long one points to wait for the rest.
-  assert.match(finished, new RegExp(`${short.runId} "short task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Short answer\\."(\\n|$)`));
-  assert.match(finished, new RegExp(`${long.runId} "long task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Long answer x+…" — truncated; subagents\\(\\{ action: "wait" \\}\\) returns the full result`));
-  // Collected results drop out of the delta.
+  await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
+  const updates = f.steers.filter(([id]) => id === f.parent.sessionId).map(([, text]) => text);
+  assert.equal(updates.length, 2, updates.join("\n---\n"));
+  // A short result is shown in full; a long one points to wait for the rest. Receipts precede the prose.
+  assert.ok(updates.some((text) => new RegExp(`^\\[Subagent update — completed\\]\\n- ${runs.short} "short task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Short answer\\."$`).test(text)), updates.join("\n---\n"));
+  assert.ok(updates.some((text) => new RegExp(`^\\[Subagent update — completed\\]\\n- ${runs.long} "long task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Long answer x+…" — truncated; subagents\\(\\{ action: "wait" \\}\\) returns the full result$`).test(text)), updates.join("\n---\n"));
+  await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "again" });
+  assert.equal(f.steers.length, 2, "quiet turns add nothing");
+  // Uncollected results still reach an explicit wait in full.
   const waited = await f.daemon.tools.execute("subagents", { action: "wait" }, f.ctx());
   assert.equal((waited.structuredContent?.completed as unknown[]).length, 2);
-  assert.equal(f.daemon.subagents.liveStatusDelta(f.parent.sessionId), undefined);
+});
+
+test("a parent parked in wait gets no duplicate update; an idle parent without wakeOnComplete is never woken", async (t) => {
+  const f = await fixture(t);
+  const parked = () => (f.daemon.subagents as unknown as { subscribers: Map<string, unknown> }).subscribers.size > 0;
+  f.setResponse(async (req) => {
+    if (req.lane === "subagent") {
+      if (req.prompt === "waited") {
+        while (!parked()) await tick();
+        f.daemon.subagents.reportProgress(req.sessionId, "build", "compiling");
+      }
+      return `${req.prompt} done`;
+    }
+    const child = f.spawnWorker("waited");
+    const waited = await f.daemon.engine.executeTool("subagents", { action: "wait", runIds: [child.runId] }, { runId: req.runId, toolCallId: "wait-1" });
+    return JSON.stringify(waited.structuredContent);
+  });
+  const { text } = await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
+  assert.equal(JSON.parse(text).completed[0].resultText, "waited done");
+  assert.deepEqual(f.steers, [], "wait returned the result; no steered progress or completion");
+  const parentTurns = f.requests.filter(({ lane }) => lane === "user").length;
+  const idle = f.spawnWorker("idle");
+  await waitForChild(f.daemon.subagents, idle.runId);
+  await f.daemon.subagents.settleSession(f.parent.sessionId);
+  assert.deepEqual(f.steers, []);
+  assert.equal(f.requests.filter(({ lane }) => lane === "user").length, parentTurns, "no wake");
 });
 
 // --- 4. Zombie wakes ----------------------------------------------------------------------------------------------

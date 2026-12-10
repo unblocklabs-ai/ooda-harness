@@ -29,7 +29,6 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
-const LIVE_STATUS = "ooda-live-status";
 const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
 
 const HEX = "0123456789abcdefABCDEF";
@@ -251,11 +250,6 @@ export class PiRunner implements OodaRunner {
   onWakeContextReset?: (sessionId: string) => void;
   /** Called after a session's native context was compacted (its cached prefix is rebuilt anyway). */
   onCompaction?: (sessionId: string) => void;
-  /**
-   * Ephemeral status of a session's subagents (running, or finished but not yet collected), appended after the
-   * cached prefix of each model request and never persisted. Undefined adds nothing.
-   */
-  liveSubagentStatus?: (sessionId: string) => string | undefined;
   /** Called once per model request of a session (harness turn counting); must be cheap and never throw into Pi. */
   onModelRequest?: (sessionId: string) => void;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
@@ -281,14 +275,9 @@ export class PiRunner implements OodaRunner {
     this.evictedImages.delete(sessionId);
   }
 
-  private liveStatus(sessionId: string): string | undefined {
+  private noteModelRequest(sessionId: string): void {
     try { this.onModelRequest?.(sessionId); }
     catch (err) { console.warn("[pi] model request hook failed", { sessionId, error: errorMessage(err) }); }
-    try { return this.liveSubagentStatus?.(sessionId) || undefined; }
-    catch (err) {
-      console.warn("[pi] live subagent status failed", { sessionId, error: errorMessage(err) });
-      return undefined;
-    }
   }
 
   private resetWakeContext(sessionId: string): void {
@@ -650,12 +639,10 @@ export class PiRunner implements OodaRunner {
           }, evicted);
           if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
           if (!evicted.size) this.evictedImages.delete(req.sessionId);
-          // Children's live status goes last, after everything cacheable, and only into this request: it is never
-          // persisted, so the next request's cached prefix is unchanged.
-          const live = this.liveStatus(req.sessionId);
-          const withLive = (messages: AgentMessage[]) => !live ? messages
-            : [...messages, { role: "custom" as const, customType: LIVE_STATUS, content: live, display: false, timestamp: Date.now() }];
-          if (!context) return { messages: withLive(projected) };
+          // Nothing ephemeral rides at the tail: subagent updates arrive as persisted steers, so every request is a
+          // pure append to the cached prefix.
+          this.noteModelRequest(req.sessionId);
+          if (!context) return { messages: projected };
           // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
           // (and with it every cached token after the prompt).
           const anchor = promptAnchor;
@@ -664,10 +651,10 @@ export class PiRunner implements OodaRunner {
           if (prompt < 0) prompt = projected.findLastIndex(({ role }) => role === "user");
           const afterPrompt = prompt + 1;
           const next = projected[afterPrompt];
-          if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: withLive(projected) }; // Already persisted.
-          return { messages: withLive([...projected.slice(0, afterPrompt), {
+          if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: projected }; // Already persisted.
+          return { messages: [...projected.slice(0, afterPrompt), {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
-          }, ...projected.slice(afterPrompt)]) };
+          }, ...projected.slice(afterPrompt)] };
         });
         // Provenance namespaces ("core", a plugin ID, or "mcp:<server>") back codemode's describeNamespace()
         // and searchTools({ namespace }), and let its inline catalog share the budget fairly across them.

@@ -22,11 +22,15 @@ export interface SessionFacts {
   monitorInFlight?: boolean;
   /** Bumped on every steer, so a health check started before the steer cannot latch an alert after it. */
   steerEpoch: number;
+  /** Badge kinds (STALL / ERROR_LOOP) already announced to the parent; a kind re-announces only after it clears or a steer. */
+  emittedBadges: Set<string>;
+  /** The steerEpoch whose rabbit-hole alert was announced: at most one announcement per epoch. */
+  emittedMonitorEpoch?: number;
 }
 
 export function createFacts(runId?: string): SessionFacts {
   return { runId, filesRead: new Set(), filesEdited: new Set(), toolOkCount: 0, toolErrCount: 0, lastExitCode: null,
-    turns: 0, pollStreak: 0, consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0 };
+    turns: 0, pollStreak: 0, consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0, emittedBadges: new Set() };
 }
 
 const clip = (text: string, max: number) => max > 0 && text.length > max ? text.slice(0, max - 1) + "…" : text;
@@ -105,6 +109,9 @@ export function trustedReceipt(facts: WorkerHarnessFacts | undefined, flags?: Wo
     + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`,
   ...(flags ?? []).map(({ kind, confidence }) => `[Audit flag: ${kind} (${confidence.toFixed(2)})]`)].join(" ");
 }
+
+/** "STALL" or "ERROR_LOOP" of a badge from deterministicBadges(). */
+export const badgeKind = (badge: string) => badge.slice(1, badge.indexOf(":"));
 
 /** Deterministic STALL / ERROR_LOOP badges for a running worker (thresholds of 0 are off). */
 export function deterministicBadges(facts: SessionFacts, monitor: Monitor): string[] {

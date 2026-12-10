@@ -1861,10 +1861,7 @@ type PiFixtureRequest = {
   model: string;
   tools: { name: string; description?: string; parameters?: { properties?: Record<string, unknown> } }[];
   input: Array<{ role?: string; type?: string; output?: string; content?: unknown; name?: string; call_id?: string }>;
-  /** The ephemeral trailing live-subagent-status block, lifted out of `input` so "latest user message" stays the real one. */
-  liveStatus?: string;
 };
-const LIVE_STATUS_MARKER = "[Live subagent status — ephemeral";
 type PiFixtureCall = { name: string; args: Record<string, unknown> };
 type PiFixtureReply = string | PiFixtureCall | { calls: PiFixtureCall[]; truncated?: boolean; narration?: string } |
   { text: string; commentary?: string; inputTokens?: number; stream?: (res: ServerResponse, emitDelta: (delta: string) => void) => Promise<void> };
@@ -1878,11 +1875,6 @@ async function piFixtureEndpoint(t: TestContext, reply: (body: PiFixtureRequest,
       let body = "";
       for await (const chunk of req) body += chunk;
       const request = JSON.parse(body) as PiFixtureRequest;
-      const last = request.input.at(-1);
-      if (last?.role === "user" && JSON.stringify(last.content).includes(LIVE_STATUS_MARKER)) {
-        request.input = request.input.slice(0, -1);
-        request.liveStatus = (last.content as { text?: string }[]).map(({ text }) => text ?? "").join("");
-      }
       const response = await reply(request, req.headers);
       const id = ++index;
       const truncated = typeof response !== "string" && "truncated" in response && response.truncated;
@@ -4698,7 +4690,7 @@ function hangingReply(started: () => void, closed: { value?: Promise<boolean> })
   } };
 }
 
-test("Pi shows a parent its children's live status as an ephemeral trailing block, never persisted", { timeout: 10_000 }, async (t) => {
+test("Pi delivers a child's completion to its active parent as a persisted append-only steer, never an ephemeral tail", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, tools, subagents, start } = await fixture(t, "pi");
   cfg.runtime.codemode.mode = "off";
   const release = piGate();
@@ -4715,14 +4707,14 @@ test("Pi shows a parent its children's live status as an ephemeral trailing bloc
       await waitForChild(subagents, runId);
       return { content: [{ type: "text", text: "finished" }] };
     } });
-  const seen: (string | undefined)[] = [];
-  configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ model, input, liveStatus }) => {
+  const inputs: string[][] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ model, input }) => {
+    assert.doesNotMatch(JSON.stringify(input), /Live subagent status/, "no ephemeral block on any request");
     if (model === "worker-model") {
-      assert.equal(liveStatus, undefined, "a leaf with no children gets no block");
       await release.done;
       return "Measured 42";
     }
-    seen.push(liveStatus);
+    inputs.push(input.map((item) => JSON.stringify(item)));
     const output = input.findLast(({ type }) => type === "function_call_output")?.output;
     if (!output) return { name: "start_worker", args: {} };
     return output === "finished" ? "Parent done" : { name: "finish_worker", args: {} };
@@ -4732,14 +4724,16 @@ test("Pi shows a parent its children's live status as an ephemeral trailing bloc
   await start();
   const result = await engine.runTurn({ sessionKey: "pi:live-status", principal, prompt: "Measure it" });
   assert.equal(result.text, "Parent done");
-  const [before, running, finished] = seen;
-  assert.equal(before, undefined, "no children, no block");
-  assert.match(running ?? "", /^\[Live subagent status — ephemeral, do not reply to this block\]\nRunning:\n- \S+ "measure" running/);
-  assert.ok(running?.includes(runId));
-  // The harness-counted receipt (a real Pi model request) precedes the worker's own prose.
-  assert.match(finished ?? "", /Finished, not yet collected:\n- \S+ "measure" completed \d+s:\n  TrustedReceipt: turns=1 toolsOk=0 toolsErr=0 lastExit=none filesRead=0 filesEdited=0\n  "Measured 42"/);
-  // Ephemeral: never written to the native session or the canonical transcript.
-  assert.doesNotMatch(JSON.stringify(db.loadPiSession(result.sessionId)), /Live subagent status/);
+  assert.equal(inputs.length, 3);
+  // Every request only appends to the previous one, so the provider's cached prefix never moves.
+  for (const [i, next] of inputs.slice(1).entries()) assert.deepEqual(next.slice(0, inputs[i].length), inputs[i], `request ${i + 2} rewrote its prefix`);
+  // The completion arrives once, right after the tool step it finished during, as a real user message.
+  const [update, ...repeats] = inputs[2].filter((item) => item.includes("[Subagent update"));
+  assert.equal(repeats.length, 0);
+  assert.equal(inputs[2].at(-1), update);
+  assert.match(update, new RegExp(`\\[Subagent update — completed\\]\\\\n- ${runId} \\\\"measure\\\\" completed \\d+s:\\\\n  TrustedReceipt: turns=1 [^"]+\\\\n  \\\\"Measured 42\\\\"`));
+  // Persisted in the native session, so later turns keep the same prefix.
+  assert.match(JSON.stringify(db.loadPiSession(result.sessionId)), /\[Subagent update — completed\]/);
 });
 
 test("Pi interrupt steering cuts off the child's in-flight response and resumes with the correction", { timeout: 10_000 }, async (t) => {

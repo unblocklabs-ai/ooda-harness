@@ -18,7 +18,7 @@ import type { RunToolGrant } from "../tools/registry.ts";
 import type { BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveAuthorityCeiling, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig, OrchestratorResolution, Principal, SessionRecord, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
 import { canDiscloseObjectiveToConversation, filterNotesForAudience, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
 import {
-  createFacts, deterministicBadges, harnessFacts, observeText, observeTool, trustedReceipt, type SessionFacts,
+  badgeKind, createFacts, deterministicBadges, harnessFacts, observeText, observeTool, trustedReceipt, type SessionFacts,
 } from "./harness-facts.ts";
 import { LedgerCoordinator, objectiveSummaryForRun, type Deliver } from "./ledger-coordinator.ts";
 import {
@@ -190,10 +190,12 @@ export class SubagentManager {
   private readonly ledger: LedgerCoordinator;
   private readonly resuming = new Map<ChildWork, { ready: Promise<void>; resolve: () => void }>();
   private readonly declaredOutcomes = new Map<string, ObjectiveOutcomeDeclaration>();
-  /** Sessions that spawned a child in this process; only they pay for a live-status lookup. */
+  /** Sessions with a live child in this process; only they track their own edits for collisions. */
   private readonly parentsWithChildren = new Set<string>();
   /** Current-turn harness facts of parents that are not themselves live children (for edit collisions). */
   private readonly parentFacts = new Map<string, SessionFacts>();
+  /** CONFLICT lines already announced, per parent, so each collision goes out once. */
+  private readonly emittedCollisions = new Map<string, Set<string>>();
   /** Optional d1 hooks, read live so a plugin reload takes effect. Both fail open. */
   completionAuditor?: () => WorkerCompletionAuditor | undefined;
   workerMonitor?: () => WorkerHealthMonitor | undefined;
@@ -720,47 +722,44 @@ export class SubagentManager {
   }
 
   /**
-   * A compact, ephemeral status note for a parent's next model request: its running children and the finished ones
-   * whose results it has not collected yet. Undefined when there is nothing to report (and, without a query, for any
-   * session that never spawned a child in this process).
+   * Append-only parent update on a real state change: steered into the parent's active turn (Pi persists it after
+   * the current step, so the cached prefix only grows), else `wakeOnIdle`. Never re-sent on quiet turns.
+   * `wakeParked: false` queues behind a parked `subagents(wait)` instead of returning it early.
    */
-  liveStatusDelta(parentSessionId: string): string | undefined {
-    if (!this.parentsWithChildren.has(parentSessionId)) return;
-    const children = this.db.listChildWaitTargets(parentSessionId);
-    if (!children.length) {
-      if (![...this.work.values()].some(({ child }) => child.parentSessionId === parentSessionId)) {
-        this.parentsWithChildren.delete(parentSessionId);
-        this.parentFacts.delete(parentSessionId);
-      }
-      return;
+  private notifyParent(parentSessionId: string, text: string, wakeOnIdle?: () => void, wakeParked = true): void {
+    if (this.stopping) return;
+    if (!this.engine.isRunning(parentSessionId)) return wakeOnIdle?.();
+    void this.engine.steer(parentSessionId, text, undefined, undefined, { wakeParked })
+      .catch(() => false).then((steered) => { if (!steered) wakeOnIdle?.(); });
+  }
+
+  /** A severe alert wakes an idle parent only when the child would wake it on completion anyway. */
+  private alert(work: ChildWork, text: string, parentSessionId = work.child.parentSessionId): void {
+    const wake = parentSessionId === work.child.parentSessionId && work.telemetry.wakeOnComplete && !work.suppressOriginWake
+      ? () => { if (!this.stopping && acceptsWork(work)) this.ledger.scheduleAlert({ ...work.child, telemetry: work.telemetry }, text, work.parentPrincipal); }
+      : undefined;
+    this.notifyParent(parentSessionId, text, wake);
+  }
+
+  private alertLine(work: ChildWork, detail: string): string {
+    return `[Subagent update — alert] - ${work.child.runId} ${JSON.stringify(work.child.label)} ${detail}`;
+  }
+
+  /** A terminal child's one update: steered into an active parent turn; an idle parent keeps the completion wake. */
+  private announceTerminal(stored: ChildRunRecord, wake?: () => void): void {
+    const full = stored.status === "completed" ? stored.resultText : stored.error;
+    const shown = this.preview(full);
+    // A wake with ledger, objective, or parent-correction duties (or a clipped result) stays the sole delivery.
+    if (wake && (isLedgerOrchestrator(stored) || stored.objectiveId || stored.telemetry?.unconsumedParentMessages?.length || shown !== full)) {
+      return wake();
     }
-    const now = Date.now();
-    const quote = (value: string) => JSON.stringify(value);
-    const monitor = this.cfg.subagents.monitor;
-    const running: string[] = [];
-    const finished: string[] = [];
-    for (const child of children) {
-      // summary() reads a running child's live telemetry (phase, note, last tool).
-      const { runId, label, status, phase, progressNote, lastTool, resultText, error, elapsedSec, trustedReceipt: receipt } = this.summary(child, now, false);
-      const head = `- ${runId} ${quote(label)} ${status} ${Math.round(elapsedSec)}s`;
-      if (status === "running") {
-        const facts = this.work.get(runId)?.facts;
-        const badges = facts ? [...deterministicBadges(facts, monitor), ...facts.monitorAlert ? [`[${facts.monitorAlert}]`] : []] : [];
-        running.push([head, phase && `phase: ${phase}`, progressNote && `note: ${quote(progressNote)}`, lastTool && `last tool: ${lastTool}`]
-          .filter(Boolean).join(" · ") + (badges.length ? ` ${badges.join(" ")}` : ""));
-      } else {
-        const full = status === "completed" ? child.resultText : child.error;
-        const shown = status === "completed" ? resultText : error;
-        // Harness-counted facts go above the worker's own prose, so a claim they contradict stands out.
-        finished.push(`${head}:${receipt ? `\n  ${receipt}\n ` : ""} ${shown ? quote(shown) : "(no output)"}${shown !== full
-          ? " — truncated; subagents({ action: \"wait\" }) returns the full result" : ""}`);
-      }
-    }
-    const conflicts = this.editConflicts(parentSessionId);
-    return ["[Live subagent status — ephemeral, do not reply to this block]",
-      ...conflicts,
-      ...running.length ? ["Running:", ...running] : [],
-      ...finished.length ? ["Finished, not yet collected:", ...finished] : []].join("\n");
+    const receipt = trustedReceipt(stored.telemetry?.harnessFacts, stored.telemetry?.auditFlags);
+    const elapsed = Math.round(Math.max(0, ((stored.endedAt ?? Date.now()) - stored.startedAt) / 1000));
+    // Harness-counted facts go above the worker's own prose, so a claim they contradict stands out.
+    const text = `[Subagent update — ${stored.status}]\n- ${stored.runId} ${JSON.stringify(stored.label)} ${stored.status} ${elapsed}s:`
+      + `${receipt ? `\n  ${receipt}\n ` : ""} ${shown ? JSON.stringify(shown) : "(no output)"}`
+      + (shown !== full ? " — truncated; subagents({ action: \"wait\" }) returns the full result" : "");
+    this.notifyParent(stored.parentSessionId, text, wake, false);
   }
 
   /** Files edited by two or more active runs in this parent's tree (the parent's current turn and its live children). */
@@ -790,11 +789,34 @@ export class SubagentManager {
     return facts;
   }
 
-  /** Tool execution hook: deterministic telemetry only (no model calls, no IO). */
+  /** Tool execution hook: deterministic telemetry (no model calls, no IO), announcing each new badge or collision once. */
   observeToolResult(name: string, params: Record<string, unknown>, ctx: Pick<ToolCallContext, "sessionId" | "runId" | "workspace">,
     result: ToolExecutionResult): void {
     const facts = this.factsFor(ctx.sessionId, ctx.runId);
-    if (facts) observeTool(facts, name, params, result, ctx.workspace, this.cfg.subagents.monitor);
+    if (!facts) return;
+    observeTool(facts, name, params, result, ctx.workspace, this.cfg.subagents.monitor);
+    const work = this.bySession.get(ctx.sessionId);
+    if (work) {
+      const badges = deterministicBadges(facts, this.cfg.subagents.monitor);
+      const active = new Set(badges.map(badgeKind));
+      for (const kind of facts.emittedBadges) if (!active.has(kind)) facts.emittedBadges.delete(kind);
+      const fresh = badges.filter((badge) => !facts.emittedBadges.has(badgeKind(badge)));
+      for (const badge of fresh) facts.emittedBadges.add(badgeKind(badge));
+      if (fresh.length) this.alert(work, this.alertLine(work, fresh.join(" ")));
+    }
+    if (result.isError || (name !== "write_file" && name !== "edit_file")) return;
+    // An edit can collide in the tree this session runs in and in the tree it parents.
+    for (const parentSessionId of new Set([work?.child.parentSessionId, this.parentsWithChildren.has(ctx.sessionId) ? ctx.sessionId : undefined])) {
+      if (!parentSessionId) continue;
+      let emitted = this.emittedCollisions.get(parentSessionId);
+      const fresh = this.editConflicts(parentSessionId).filter((line) => !emitted?.has(line));
+      if (!fresh.length) continue;
+      if (!emitted) this.emittedCollisions.set(parentSessionId, emitted = new Set());
+      for (const line of fresh) emitted.add(line);
+      const text = ["[Subagent update — conflict]", ...fresh].join("\n");
+      if (work) this.alert(work, text, parentSessionId);
+      else this.notifyParent(parentSessionId, text);
+    }
   }
 
   /** One model request of a session: counts the turn and may start a sparse, async health check. */
@@ -824,8 +846,13 @@ export class SubagentManager {
       if (!acceptsWork(work) || facts.steerEpoch !== epoch) return;
       if (health?.status === "rabbit_hole" && Number.isFinite(health.confidence)) {
         facts.monitorAlert = `possible rabbit hole / side-tangent (p=${health.confidence.toFixed(2)})`;
+        if (facts.emittedMonitorEpoch !== epoch) {
+          facts.emittedMonitorEpoch = epoch;
+          this.alert(work, this.alertLine(work, `[${facts.monitorAlert}]`));
+        }
       } else if (health?.status === "routine" || health?.status === "breakthrough") {
         facts.monitorAlert = undefined;
+        facts.emittedMonitorEpoch = undefined;
       }
     }).catch(() => {}).finally(() => { facts.monitorInFlight = false; });
   }
@@ -853,9 +880,11 @@ export class SubagentManager {
 
   listStatus(parentSessionId: string, limit = this.cfg.subagents.listLimit ?? 20) {
     const now = Date.now();
+    const conflicts = this.editConflicts(parentSessionId);
     return {
       children: this.db.listChildStatus(parentSessionId, limit).map((child) => this.summary(child, now, false)),
       totalCount: this.db.countChildStatuses(parentSessionId).reduce((total, row) => total + row.count, 0),
+      ...(conflicts.length && { conflicts }),
     };
   }
 
@@ -872,6 +901,8 @@ export class SubagentManager {
     // A clipped preview says so: `subagents status` returns the full text.
     const truncated = !full && (shown.resultText !== resultText || shown.error !== error || shown.progressNote !== progress);
     const receipt = trustedReceipt(telemetry?.harnessFacts, telemetry?.auditFlags);
+    const facts = live && acceptsWork(live) ? live.facts : undefined;
+    const alerts = facts ? [...deterministicBadges(facts, this.cfg.subagents.monitor), ...facts.monitorAlert ? [`[${facts.monitorAlert}]`] : []] : [];
     return {
       runId, childSessionId, label, status, runner, model,
       // Harness-counted facts precede the worker's own prose.
@@ -882,14 +913,15 @@ export class SubagentManager {
       lastTool: telemetry?.lastTool ?? null, unconsumedParentMessageCount: telemetry?.unconsumedParentMessages?.length ?? 0,
       elapsedSec: Math.max(0, ((child.endedAt ?? now) - child.startedAt) / 1000),
       lastActivitySec: Math.max(0, (now - (telemetry?.lastActivityAt ?? child.endedAt ?? child.startedAt)) / 1000),
+      ...(alerts.length && { alerts }),
       ...(truncated && { truncated: true as const }),
     };
   }
 
   private runningSummary(child: ChildRunRecord, now: number) {
-    const { runId, label, status, depth, phase, progressNote, lastTool, elapsedSec, lastActivitySec } = this.summary(child, now, false);
+    const { runId, label, status, depth, phase, progressNote, lastTool, elapsedSec, lastActivitySec, alerts } = this.summary(child, now, false);
     return { runId, label, status, ...(depth !== null && { depth }), ...(phase !== null && { phase }),
-      ...(progressNote !== null && { progressNote }), ...(lastTool !== null && { lastTool }), elapsedSec, lastActivitySec };
+      ...(progressNote !== null && { progressNote }), ...(lastTool !== null && { lastTool }), elapsedSec, lastActivitySec, ...(alerts && { alerts }) };
   }
 
   getStatus(parentSessionId: string, runId?: string) {
@@ -1067,8 +1099,11 @@ export class SubagentManager {
     const entry: ChildWork["inbox"][number] = { text, ...control };
     work.inbox.push(entry);
     work.mailboxRevision++;
-    // A correction answers any soft health alert; a check already in flight may not re-raise it.
+    // A correction answers any soft health alert and resets deterministic streaks so a fresh threshold is required.
     work.facts.monitorAlert = undefined;
+    work.facts.pollStreak = 0;
+    work.facts.consecErr = 0;
+    work.facts.emittedBadges.clear();
     work.facts.steerEpoch++;
     const queued = { accepted: true, delivery: "queued", delivered: false, mode: "queued" } as const;
     const woke = { accepted: true, delivery: "immediate", delivered: true, mode: "woke_wait" } as const;
@@ -1400,6 +1435,11 @@ export class SubagentManager {
     }
     this.work.delete(child.runId);
     this.bySession.delete(child.childSessionId);
+    if (![...this.work.values()].some((live) => live.child.parentSessionId === child.parentSessionId)) {
+      this.parentsWithChildren.delete(child.parentSessionId);
+      this.parentFacts.delete(child.parentSessionId);
+      this.emittedCollisions.delete(child.parentSessionId);
+    }
     if (work.suppressOriginWake && stored.status !== "interrupted" && isLedgerOrchestrator(stored)) {
       // Nobody in the origin will resolve a silent attempt; release ledger ownership so the Steward rechecks it.
       try { this.db.resolveLedgerEntry(stored.runId, "resolved", "Steward attempt under locked-down outreach"); }
@@ -1408,9 +1448,12 @@ export class SubagentManager {
     const wake = !work.suppressOriginWake && work.telemetry.wakeOnComplete && !stopping && !this.stopping
       ? () => this.ledger.scheduleCompletion(stored, work.parentPrincipal) : undefined;
     if (this.hasParentWait(subscribers, child.parentSessionId)) {
+      // The parent's wait returns the full result (and receipt), so it gets no separate update.
       this.heldReceipts.set(child.runId, { child: stored, wake });
-    } else {
+    } else if (stopping || work.suppressOriginWake) {
       wake?.();
+    } else {
+      this.announceTerminal(stored, wake);
     }
     work.resolve(stored);
     this.bus.emit("child.lifecycle", { type: "ended", child: stored });

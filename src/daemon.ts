@@ -214,7 +214,6 @@ export class OodaDaemon {
       return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
-    piRunner.liveSubagentStatus = (sessionId) => this.subagents.liveStatusDelta(sessionId);
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
     this.tools.observeToolResults((name, params, ctx, result) => this.subagents.observeToolResult(name, params, ctx, result));
     this.subagents.completionAuditor = () =>
