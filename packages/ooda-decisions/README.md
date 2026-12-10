@@ -13,6 +13,13 @@
 
 The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (default: the decisions SDK's `DEFAULT_DECISIONS_MODEL`) applies to every call; `decisionModel` overrides it for `/v1/decisions` (decide, guard, attention gate, objective judge, tool whisperer) and `extractionModel` for `/v1/extractions` (extract, shield, guard risky-span previews, objective-judge evidence and blocker details). The objective judge bounds `resultText` and `error` to `objectiveJudge.maxResultChars` (`4000`; `0` is unlimited): larger evidence is first reduced to verbatim spans relevant to the objective (± `extractContextLines`, default `2`), falling back to head + tail when extraction is unavailable, fails, or finds nothing. `toolWhisperer.model` overrides the scorer alone. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
 
+## Worker supervision
+
+With credentials, the plugin registers two optional ooda-core hooks; both use the plugin's `decisionModel`/`model` unless their own `decisionModel`/`model` is set, mask secrets before dispatch, and fail open (no flags / no alert) on any error or timeout.
+
+- `completionAudit` (`enabled: true`, `minConfidence: 0.70`, `timeoutMs: 3000`, `maxResultChars: 4000`; `0` = unlimited): one batched noul call per completed worker asks whether it gave up early or claimed unverified completion against its harness facts; flags at or above `minConfidence` are attached to the worker's TrustedReceipt.
+- `workerMonitor` (`enabled: true`, `minTurns: 8`, `everyTurns: 4`, `minConfidence: 0.50`, `timeoutMs: 3000`; `minTurns: 0` = no minimum, `everyTurns: 0` = check once, `timeoutMs: 0` = unlimited): one async 3-way choice (`routine` / `rabbit_hole` / `breakthrough`) on a running worker's recent steps; a confident `rabbit_hole` adds a soft alert to the parent's live status until the worker is steered or finishes.
+
 ## Pre-tool guard
 
 On hosts with `registerToolGuard`, the plugin grades calls selected by a tool policy's `guard` list. It works with `exposeTools: false`. Unguarded calls and, by default, owner calls make no decision requests. Guarded calls send a redacted argument and user request preview, tool name and surface metadata to the configured decision endpoint. Redaction is best-effort; choose an endpoint authorized to receive those previews.

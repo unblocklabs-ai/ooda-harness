@@ -1023,6 +1023,57 @@ export interface ObjectiveJudgeResult {
 export type ObjectiveOutcomeJudge = (input: ObjectiveJudgeInput, ctx: { signal: AbortSignal }) => Promise<ObjectiveJudgeResult | null>;
 
 // ---------------------------------------------------------------------------
+// Worker supervision capabilities (completion audit, async health monitor)
+// ---------------------------------------------------------------------------
+/** Deterministic harness facts about one worker run, counted from tool execution (never model-reported). */
+export interface WorkerHarnessFacts {
+  /** Model requests the worker made. */
+  turns: number;
+  toolsOk: number;
+  toolsErr: number;
+  /** Exit code of the last finished `process` command, or null if none finished. */
+  lastExitCode: number | null;
+  filesReadCount: number;
+  filesEdited: string[];
+}
+
+/** Capability a plugin registers to audit a worker's completion claim against its harness facts. */
+export const WORKER_COMPLETION_AUDITOR_CAPABILITY = "ooda.workerCompletionAuditor.v1" as const;
+/** Open in SDK 1.x; tolerate unknown values. */
+export type WorkerAuditFlagKind = "gave_up_early" | "unverified_claim";
+export interface WorkerAuditFlag { kind: WorkerAuditFlagKind; confidence: number }
+export interface WorkerCompletionAuditInput {
+  task: string;
+  label: string;
+  resultText: string | null;
+  harnessFacts: WorkerHarnessFacts;
+}
+export interface WorkerCompletionAuditResult { flags: WorkerAuditFlag[] }
+/** Resolve `null` to abstain. Must honor `ctx.signal`; the host fails open on any error. */
+export type WorkerCompletionAuditor = (input: WorkerCompletionAuditInput, ctx: { signal: AbortSignal }) => Promise<WorkerCompletionAuditResult | null>;
+
+/** Capability a plugin registers to spot a running worker drifting into a rabbit hole. */
+export const WORKER_HEALTH_MONITOR_CAPABILITY = "ooda.workerHealthMonitor.v1" as const;
+/** Open in SDK 1.x; tolerate unknown values. */
+export type WorkerHealthStatus = "routine" | "rabbit_hole" | "breakthrough";
+export interface WorkerHealthStep { role: string; toolName?: string; isError?: boolean; text: string }
+export interface WorkerHealthInput {
+  task: string;
+  label: string;
+  turns: number;
+  recentSteps: WorkerHealthStep[];
+}
+export interface WorkerHealthResult { status: WorkerHealthStatus; confidence: number }
+export interface WorkerHealthMonitor {
+  /** First turn to check (0 = no minimum). */
+  minTurns: number;
+  /** Re-check every N turns after `minTurns` (0 = check once, at `minTurns`). */
+  everyTurns: number;
+  /** Resolve `null` to abstain (including below the plugin's confidence floor). Must honor `ctx.signal`. */
+  check(input: WorkerHealthInput, ctx: { signal: AbortSignal }): Promise<WorkerHealthResult | null>;
+}
+
+// ---------------------------------------------------------------------------
 // Observe / delta(Env): Signal Bus, Typed Watch predicates, world state, sensors (SDK 1.8)
 // ---------------------------------------------------------------------------
 /**

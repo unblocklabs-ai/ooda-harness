@@ -4736,7 +4736,8 @@ test("Pi shows a parent its children's live status as an ephemeral trailing bloc
   assert.equal(before, undefined, "no children, no block");
   assert.match(running ?? "", /^\[Live subagent status — ephemeral, do not reply to this block\]\nRunning:\n- \S+ "measure" running/);
   assert.ok(running?.includes(runId));
-  assert.match(finished ?? "", /Finished, not yet collected:\n- \S+ "measure" completed \d+s: "Measured 42"/);
+  // The harness-counted receipt (a real Pi model request) precedes the worker's own prose.
+  assert.match(finished ?? "", /Finished, not yet collected:\n- \S+ "measure" completed \d+s:\n  TrustedReceipt: turns=1 toolsOk=0 toolsErr=0 lastExit=none filesRead=0 filesEdited=0\n  "Measured 42"/);
   // Ephemeral: never written to the native session or the canonical transcript.
   assert.doesNotMatch(JSON.stringify(db.loadPiSession(result.sessionId)), /Live subagent status/);
 });

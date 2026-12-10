@@ -132,6 +132,13 @@ that database before starting `0.0.3` and migrating it.
   its in-flight response (and skips a not-yet-started mutating call) so it resumes with the correction right away.
   While a Pi parent works, each model request ends with an ephemeral, never-persisted status block for its running
   and finished-but-uncollected children. `list` previews clip at `subagents.statusPreviewChars` (default 2000; 0 = full).
+  Each finished child carries a harness-counted `TrustedReceipt` (turns, tool ok/error counts, last `process` exit code,
+  files read, files edited) shown above its own prose in `wait`, `list`, completion wakes, and the live status block.
+  The block also flags `CONFLICT: <path>` when the parent and a live child (or two children) edit the same file, and
+  badges running children with `[STALL: pollStreak=N]` / `[ERROR_LOOP: consecErr=N — …]` at
+  `subagents.monitor.pollStreakThreshold` / `consecErrThreshold` (default 3 each; 0 = off). Optional plugin hooks
+  (`ooda.workerCompletionAuditor.v1`, `ooda.workerHealthMonitor.v1`, e.g. from `ooda-decisions`) add audit flags to
+  the receipt and a soft async rabbit-hole alert; both fail open and never block a child turn.
   `sessions_send` refuses finished subagents, and a prompt still queued when its subagent target finishes is dropped.
   Tools can declare `isAvailable(ctx)`: when it returns false (e.g. `objectives`/`report_outcome` with objectives off,
   `sessions_send` on a leaf worker with no live sibling) the tool is withheld from declarations, codemode, and hints.

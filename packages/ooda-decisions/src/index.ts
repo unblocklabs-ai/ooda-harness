@@ -7,6 +7,7 @@ import {
 } from "@unblocklabs/decisions";
 import {
   ATTENTION_GATE_CAPABILITY, defineOodaPlugin, maskSecretText, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal,
+  WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
 } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
@@ -20,12 +21,18 @@ import { createToolGuard, toolGuardOptions, type ToolGuardConfig } from "./tool-
 import { createAttentionGate } from "./attention-gate.js";
 import { createToolWhispererScorer, toolWhispererOptions, type ToolWhispererScorerConfig } from "./tool-whisperer.js";
 import { extractExcerpts, scopedDecisionClient } from "./client.js";
+import {
+  completionAuditOptions, createCompletionAuditor, createWorkerMonitor, workerMonitorOptions,
+  type CompletionAuditConfig, type WorkerMonitorConfig,
+} from "./worker-supervision.js";
 export { createAttentionGate } from "./attention-gate.js";
 export { createObjectiveJudge } from "./objective-judge.js";
 export { createToolWhispererScorer, TOOL_WHISPERER_SCORER_ID } from "./tool-whisperer.js";
 export type { ObjectiveJudgeConfig } from "./objective-judge.js";
 export type { ToolGuardConfig } from "./tool-guard.js";
 export type { ToolWhispererScorerConfig } from "./tool-whisperer.js";
+export { createCompletionAuditor, createWorkerMonitor } from "./worker-supervision.js";
+export type { CompletionAuditConfig, WorkerMonitorConfig } from "./worker-supervision.js";
 
 export { resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
 export type { OutputShieldConfig, ShieldInput, ShieldRequest, ShieldResult, ShieldRunner } from "./shield.js";
@@ -48,6 +55,10 @@ export interface OodaDecisionsConfig {
   toolGuard?: Partial<ToolGuardConfig>;
   objectiveJudge?: Partial<ObjectiveJudgeConfig>;
   toolWhisperer?: Partial<ToolWhispererScorerConfig>;
+  /** Audits a finished worker's claims against its harness facts (one batched noul call). */
+  completionAudit?: Partial<CompletionAuditConfig>;
+  /** Sparse async rabbit-hole check on running workers (one 3-way choice call). */
+  workerMonitor?: Partial<WorkerMonitorConfig>;
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
@@ -71,6 +82,8 @@ const configOptions = z.object({
   toolGuard: toolGuardOptions.default(() => toolGuardOptions.parse({})),
   objectiveJudge: objectiveJudgeOptions.default(() => objectiveJudgeOptions.parse({})),
   toolWhisperer: toolWhispererOptions.default(() => toolWhispererOptions.parse({})),
+  completionAudit: completionAuditOptions.default(() => completionAuditOptions.parse({})),
+  workerMonitor: workerMonitorOptions.default(() => workerMonitorOptions.parse({})),
   preDispatchRetryAfterOrigins: z.array(z.string()).optional(),
 });
 
@@ -452,6 +465,13 @@ export default defineOodaPlugin({
       decisionConfig.apiKey || decisionConfig.apiKeyFile ||
       defaultAmbientEnvKeys(decisionConfig.endpoint).some((key) => process.env[key]?.trim()),
     );
+    // Worker supervision hooks sit on child lifecycles: register them only when d1 can actually answer.
+    if (options.completionAudit.enabled && hasCredentials) {
+      api.host.registerCapability?.(WORKER_COMPLETION_AUDITOR_CAPABILITY, createCompletionAuditor(decisionConfig, options.completionAudit));
+    }
+    if (options.workerMonitor.enabled && hasCredentials) {
+      api.host.registerCapability?.(WORKER_HEALTH_MONITOR_CAPABILITY, createWorkerMonitor(decisionConfig, options.workerMonitor));
+    }
     if (options.toolWhisperer.enabled && hasCredentials) {
       api.registerToolScorer?.(createToolWhispererScorer(decisionConfig, options.toolWhisperer));
     }

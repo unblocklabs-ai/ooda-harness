@@ -24,6 +24,7 @@ type RunPolicy = { grant: RunToolGrant; principal?: Principal; userPrompt?: stri
  */
 export type ToolEffectFence = (name: string, ctx: ToolCallContext) => string | undefined;
 export type ActionObservation = Extract<ObservationSignal, { kind: "action" }>;
+export type ToolResultObserver = (name: string, params: Record<string, unknown>, ctx: ToolCallContext, result: ToolExecutionResult) => void;
 type ActionBlock = { blockSource: "policy" } | { blockSource: "guard"; guardReason: string };
 type GuardDenial = { message: string; reason: "action not approved" | "no tool guard registered" };
 const processActions = new Set<string>(PROCESS_ACTIONS);
@@ -285,6 +286,7 @@ export class ToolRegistry {
   private readonly guards = new Set<ToolGuard>();
   private readonly effectFences = new Map<string, ToolEffectFence>();
   private actionObserver?: (action: ActionObservation) => void;
+  private resultObserver?: ToolResultObserver;
   private readonly cfg: OodaConfig;
 
   constructor(cfg: OodaConfig) {
@@ -375,6 +377,12 @@ export class ToolRegistry {
     return () => { if (this.actionObserver === observer) this.actionObserver = undefined; };
   }
 
+  /** Sees every finished call's result (harness telemetry); it must be cheap and can never affect execution. */
+  observeToolResults(observer: ToolResultObserver): () => void {
+    this.resultObserver = observer;
+    return () => { if (this.resultObserver === observer) this.resultObserver = undefined; };
+  }
+
   observePolicyDenial(name: string, params: Record<string, unknown>, ctx: ToolCallContext): void {
     if (!this.tools.has(name)) return;
     const policy = this.runPolicies.get(ctx.runId);
@@ -455,6 +463,15 @@ export class ToolRegistry {
   }
 
   async execute(name: string, params: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolExecutionResult> {
+    const result = await this.dispatch(name, params, ctx);
+    if (this.resultObserver) {
+      try { this.resultObserver(name, params, ctx, result); }
+      catch (err) { console.warn(`[tool result observer] ${name}:`, errorMessage(err)); }
+    }
+    return result;
+  }
+
+  private async dispatch(name: string, params: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolExecutionResult> {
     const tool = this.tools.get(name);
     if (!tool) return failure(`Unknown tool: ${name}`);
     const started = performance.now();

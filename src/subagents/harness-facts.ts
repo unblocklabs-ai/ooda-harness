@@ -1,0 +1,119 @@
+import path from "node:path";
+import type { ToolExecutionResult, WorkerAuditFlag, WorkerHarnessFacts, WorkerHealthStep } from "@unblocklabs/ooda-sdk";
+import type { OodaConfig } from "../types.ts";
+
+type Monitor = OodaConfig["subagents"]["monitor"];
+
+/** In-memory harness telemetry for one live session's current run: counted from tool execution, never the model. */
+export interface SessionFacts {
+  runId?: string;
+  filesRead: Set<string>;
+  filesEdited: Set<string>;
+  toolOkCount: number;
+  toolErrCount: number;
+  lastExitCode: number | null;
+  turns: number;
+  pollStreak: number;
+  consecErr: number;
+  lastErrorText: string | null;
+  steps: WorkerHealthStep[];
+  pendingText: string;
+  monitorAlert?: string;
+  monitorInFlight?: boolean;
+  /** Bumped on every steer, so a health check started before the steer cannot latch an alert after it. */
+  steerEpoch: number;
+}
+
+export function createFacts(runId?: string): SessionFacts {
+  return { runId, filesRead: new Set(), filesEdited: new Set(), toolOkCount: 0, toolErrCount: 0, lastExitCode: null,
+    turns: 0, pollStreak: 0, consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0 };
+}
+
+const clip = (text: string, max: number) => max > 0 && text.length > max ? text.slice(0, max - 1) + "…" : text;
+const resultText = (result: ToolExecutionResult) =>
+  result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n").trim();
+
+function isPoll(name: string, params: Record<string, unknown>): boolean {
+  if (name === "events_query") return true;
+  if (name === "subagents") return params.action === "list" || params.action === "status";
+  if (name !== "process") return false;
+  return params.action === "log" || (params.action === "run" && typeof params.command === "string" && /^\s*sleep\s+\d/.test(params.command));
+}
+
+/** Workspace-relative path inside the workspace, else absolute: one stable key for collision checks. */
+function normalizePath(value: unknown, workspace: string): string | undefined {
+  if (typeof value !== "string" || !value.trim()) return;
+  const absolute = path.resolve(workspace, value.replace(/^~(?=$|\/)/, process.env.HOME ?? "~"));
+  const relative = path.relative(workspace, absolute);
+  return relative && !relative.startsWith("..") && !path.isAbsolute(relative) ? relative : absolute;
+}
+
+function pushStep(facts: SessionFacts, step: WorkerHealthStep, monitor: Monitor): void {
+  facts.steps.push({ ...step, text: clip(step.text, monitor.excerptChars) });
+  if (monitor.recentSteps > 0 && facts.steps.length > monitor.recentSteps) facts.steps.splice(0, facts.steps.length - monitor.recentSteps);
+}
+
+/** Buffers streamed assistant text as the next recent step. */
+export function observeText(facts: SessionFacts, text: string, monitor: Monitor): void {
+  facts.pendingText += text;
+  // Keep only what a step can show.
+  if (monitor.excerptChars > 0 && facts.pendingText.length > monitor.excerptChars * 2) {
+    facts.pendingText = facts.pendingText.slice(-monitor.excerptChars);
+  }
+}
+
+function flushText(facts: SessionFacts, monitor: Monitor): void {
+  const text = facts.pendingText.trim();
+  facts.pendingText = "";
+  if (text) pushStep(facts, { role: "assistant", text }, monitor);
+}
+
+export function observeTool(facts: SessionFacts, name: string, params: Record<string, unknown>, result: ToolExecutionResult,
+  workspace: string, monitor: Monitor): void {
+  const failed = result.isError === true;
+  const output = resultText(result);
+  if (failed) {
+    facts.toolErrCount++;
+    facts.consecErr++;
+    facts.lastErrorText = clip(output.split("\n")[0] ?? "", monitor.excerptChars) || "(no error text)";
+  } else {
+    facts.toolOkCount++;
+    facts.consecErr = 0;
+    const file = normalizePath(params.path, workspace);
+    if (file && name === "read_file") facts.filesRead.add(file);
+    if (file && (name === "write_file" || name === "edit_file")) facts.filesEdited.add(file);
+  }
+  facts.pollStreak = isPoll(name, params) ? facts.pollStreak + 1 : 0;
+  if (name === "process") {
+    const details = (result.structuredContent ?? result.details) as { exitCode?: unknown } | undefined;
+    if (typeof details?.exitCode === "number") facts.lastExitCode = details.exitCode;
+  }
+  flushText(facts, monitor);
+  pushStep(facts, { role: "tool", toolName: name, ...(failed && { isError: true }), text: output }, monitor);
+}
+
+export function harnessFacts(facts: SessionFacts): WorkerHarnessFacts {
+  return { turns: facts.turns, toolsOk: facts.toolOkCount, toolsErr: facts.toolErrCount, lastExitCode: facts.lastExitCode,
+    filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited] };
+}
+
+/** One line of harness-counted facts (plus audit flags) to show above a worker's own prose summary. */
+export function trustedReceipt(facts: WorkerHarnessFacts | undefined, flags?: WorkerAuditFlag[]): string | undefined {
+  if (!facts) return;
+  const edited = facts.filesEdited.length ? ` [${facts.filesEdited.join(", ")}]` : "";
+  return [`TrustedReceipt: turns=${facts.turns} toolsOk=${facts.toolsOk} toolsErr=${facts.toolsErr}`
+    + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`,
+  ...(flags ?? []).map(({ kind, confidence }) => `[Audit flag: ${kind} (${confidence.toFixed(2)})]`)].join(" ");
+}
+
+/** Deterministic STALL / ERROR_LOOP badges for a running worker (thresholds of 0 are off). */
+export function deterministicBadges(facts: SessionFacts, monitor: Monitor): string[] {
+  const badges: string[] = [];
+  if (monitor.pollStreakThreshold > 0 && facts.pollStreak >= monitor.pollStreakThreshold) {
+    badges.push(`[STALL: pollStreak=${facts.pollStreak}]`);
+  }
+  if (monitor.consecErrThreshold > 0 && facts.consecErr >= monitor.consecErrThreshold) {
+    badges.push(`[ERROR_LOOP: consecErr=${facts.consecErr} — ${facts.lastErrorText ?? ""}]`);
+  }
+  return badges;
+}

@@ -1,4 +1,4 @@
-import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane } from "@unblocklabs/ooda-sdk";
+import type { ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane, WorkerAuditFlag, WorkerHarnessFacts } from "@unblocklabs/ooda-sdk";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
@@ -120,6 +120,10 @@ export interface ChildRunTelemetry {
   parentToolCap?: string[];
   parentGuardTools?: string[];
   parentToolConstraints?: ToolAuthority[];
+  /** Deterministic facts counted by the harness while the run executed (the TrustedReceipt). */
+  harnessFacts?: WorkerHarnessFacts;
+  /** Completion auditor flags at or above its confidence floor. */
+  auditFlags?: WorkerAuditFlag[];
 }
 
 export const orchestratorResolutions = ["resolved", "dismissed", "retried"] as const;
@@ -407,6 +411,13 @@ export interface SubagentsConfig {
   wakePrompt?: string;
   /** CLI main turns may delegate via spawn_orchestrator (Mouth → Orchestrator). Default false: act directly. */
   cliOrchestration?: boolean;
+  /** Deterministic worker supervision shown in the parent's live status (0 = off / unlimited, per field). */
+  monitor: {
+    pollStreakThreshold: number; // Consecutive polling/sleep calls before a [STALL] badge; 0 = off
+    consecErrThreshold: number; // Consecutive failed tool calls before an [ERROR_LOOP] badge; 0 = off
+    recentSteps: number; // Steps kept for an async health monitor; 0 = unlimited
+    excerptChars: number; // Chars kept per step / error excerpt; 0 = unlimited
+  };
   ledger: {
     enabled: boolean;
     sweepIntervalSec: number; // 0 = no periodic timer

@@ -4,6 +4,7 @@ import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../cor
 import type { StateDb } from "../store/db.ts";
 import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OodaConfig, Principal } from "../types.ts";
 import { childCeiling, controlAuthority, dominatesToolAuthority, intersectTools, readAuthoritySnapshot, unionTools, uniqueAuthorities } from "./tool-authority.ts";
+import { trustedReceipt } from "./harness-facts.ts";
 
 export type Deliver = (medium: string, target: MediumDeliveryTarget, text: string,
   source: Pick<RunnerTurnResult, "sessionId" | "runId">) => Promise<{ messageId?: string } | undefined>;
@@ -355,7 +356,9 @@ export class LedgerCoordinator {
           if (typeof text === "string" && author && dominatesToolAuthority(author, target)) unconsumedParentMessages.push(text);
         }
       }
-      return { label, runId, status, resultText, error, ...(unconsumedParentMessages.length > 0 && { unconsumedParentMessages }),
+      const receipt = trustedReceipt(telemetry?.harnessFacts, telemetry?.auditFlags);
+      return { label, runId, status, ...(receipt && { trustedReceipt: receipt }), resultText, error,
+        ...(unconsumedParentMessages.length > 0 && { unconsumedParentMessages }),
         ...(this.options.cfg.objectives.enabled && objectiveSummaryForRun(db, runId)) };
     };
     let dispatchPrompt: string | undefined;

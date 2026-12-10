@@ -256,6 +256,8 @@ export class PiRunner implements OodaRunner {
    * cached prefix of each model request and never persisted. Undefined adds nothing.
    */
   liveSubagentStatus?: (sessionId: string) => string | undefined;
+  /** Called once per model request of a session (harness turn counting); must be cheap and never throw into Pi. */
+  onModelRequest?: (sessionId: string) => void;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
   /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
@@ -280,6 +282,8 @@ export class PiRunner implements OodaRunner {
   }
 
   private liveStatus(sessionId: string): string | undefined {
+    try { this.onModelRequest?.(sessionId); }
+    catch (err) { console.warn("[pi] model request hook failed", { sessionId, error: errorMessage(err) }); }
     try { return this.liveSubagentStatus?.(sessionId) || undefined; }
     catch (err) {
       console.warn("[pi] live subagent status failed", { sessionId, error: errorMessage(err) });

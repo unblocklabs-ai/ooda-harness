@@ -61,7 +61,10 @@ const childRecord = Type.Object({
   wakeDelivered: Type.Optional(Type.Boolean()), lastRemindedAt: Type.Optional(nullableTime), remindCount: Type.Optional(count),
 });
 const summaryFields = {
-  ...childRef, label: Type.String(), runner: text, model: nullableText, resultText: nullableText, error: nullableText,
+  ...childRef, label: Type.String(), runner: text, model: nullableText,
+  /** Harness-counted facts (and completion-audit flags), shown before the worker's own prose. */
+  trustedReceipt: Type.Optional(Type.String()),
+  resultText: nullableText, error: nullableText,
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
   unconsumedParentMessageCount: count,
@@ -261,8 +264,8 @@ export function createSubagentAndSessionTools(
       subagents.reportProgress(ctx.sessionId, phase, summary);
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })),
-    tool(names.worker, "Start an isolated background agent.", Type.Object({
-      task: Type.String(), label: Type.Optional(text), model: Type.Optional(text),
+    tool(names.worker, "Start an isolated background worker. It starts completely fresh and cannot see this conversation, so `task` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.", Type.Object({
+      task: Type.String({ description: "Self-contained brief (the worker sees nothing else from this conversation): the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it." }), label: Type.Optional(text), model: Type.Optional(text),
       backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
       thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
     }), (params, ctx) => {

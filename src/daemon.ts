@@ -3,7 +3,11 @@ import { existsSync, realpathSync, watch, type FSWatcher } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
-import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION } from "@unblocklabs/ooda-sdk";
+import {
+  ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
+  WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
+  type WorkerCompletionAuditor, type WorkerHealthMonitor,
+} from "@unblocklabs/ooda-sdk";
 import type {
   AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
   ToolRelevanceScorer,
@@ -211,6 +215,11 @@ export class OodaDaemon {
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     piRunner.liveSubagentStatus = (sessionId) => this.subagents.liveStatusDelta(sessionId);
+    piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
+    this.tools.observeToolResults((name, params, ctx, result) => this.subagents.observeToolResult(name, params, ctx, result));
+    this.subagents.completionAuditor = () =>
+      this.capabilities.get(WORKER_COMPLETION_AUDITOR_CAPABILITY)?.impl as WorkerCompletionAuditor | undefined;
+    this.subagents.workerMonitor = () => this.capabilities.get(WORKER_HEALTH_MONITOR_CAPABILITY)?.impl as WorkerHealthMonitor | undefined;
     this.steward = new ObjectiveSteward({
       cfg: () => this.cfg,
       db: this.db,

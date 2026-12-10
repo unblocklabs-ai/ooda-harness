@@ -1,8 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { startTimer, type MailboxSteer, type RunnerTurnResult, type SteerOptions } from "@unblocklabs/ooda-sdk";
+import {
+  raceAbort, startTimer, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
+  type WorkerAuditFlag, type WorkerCompletionAuditor, type WorkerHealthMonitor,
+} from "@unblocklabs/ooda-sdk";
 import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
+import { observeFirst, workerRunDiscipline } from "../core/prompt.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
@@ -13,6 +17,9 @@ import type { ToolAuthority } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
 import type { BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveAuthorityCeiling, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig, OrchestratorResolution, Principal, SessionRecord, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
 import { canDiscloseObjectiveToConversation, filterNotesForAudience, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
+import {
+  createFacts, deterministicBadges, harnessFacts, observeText, observeTool, trustedReceipt, type SessionFacts,
+} from "./harness-facts.ts";
 import { LedgerCoordinator, objectiveSummaryForRun, type Deliver } from "./ledger-coordinator.ts";
 import {
   authoritySnapshot, childCeiling, controlAuthority, dominatesToolAuthority, durableOrigin, intersectTools, isLeafWorker, rawAuthority,
@@ -34,7 +41,7 @@ export function profileDirectTools(profile: SubagentProfileConfig | undefined, a
 
 // report_outcome exists only while objectives are enabled; never tell a child to call a tool it does not have.
 const orchestratorPrompt = (objectives: boolean) => `You are the OODA Loop Orchestrator. Own the objective end to end.
-Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode.
+Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode. ${observeFirst}
 Orient: Define the contract, interfaces, verification criteria, and non-overlapping work slices.
 Decide: Do sequential or single-track work yourself with direct tools (process, read_file, write_file, edit_file), or codemode when chaining several hidden or plugin tools, so context and cache stay hot in this session. Spawn sessions_spawn workers (profile: "worker", wakeOnComplete: false) only for (1) two or more genuinely independent parallel slices, (2) heavy exploration that would bloat this thread, or (3) an independent verification pass on complex work. Never spawn a worker for a single command or a quick edit you already have context for. Do independent work first; when waiting on children, call subagents({action:"wait", runIds:[...]}) ONCE, directly — completion, steering, or cancellation wakes you automatically. Never poll in 1–2s loops.
 Act & Verify: On completion, check-in, or interruptedByParent, return to Observe and Orient. Incorporate parentMessages, verify outputs and receipts, use reviewers or retry as needed, and report_progress({ phase, summary }) at major transitions. Loop until each objective criterion has been verified.${objectives ? " If the objective is achieved, blocked (on a tool, credential, external condition, or human), or incomplete, call report_outcome once before finishing." : ""} Close the turn once with a concise final report of what was done and verified. Mention an unverified item only when it is an objective criterion that failed or could not be checked.
@@ -123,6 +130,10 @@ interface ChildWork {
   /** Steward attempt under locked-down outreach: no origin card, wake, or delivery. */
   suppressOriginWake?: boolean;
   waitWakers: Set<(parentMessage?: true) => void>;
+  /** Harness-counted telemetry for this run (TrustedReceipt, badges, collisions). */
+  facts: SessionFacts;
+  actualRunner?: string;
+  auditFlags?: WorkerAuditFlag[];
   done: Promise<ChildRunRecord>;
   resolve: (child: ChildRunRecord) => void;
   reject: (err: unknown) => void;
@@ -181,6 +192,11 @@ export class SubagentManager {
   private readonly declaredOutcomes = new Map<string, ObjectiveOutcomeDeclaration>();
   /** Sessions that spawned a child in this process; only they pay for a live-status lookup. */
   private readonly parentsWithChildren = new Set<string>();
+  /** Current-turn harness facts of parents that are not themselves live children (for edit collisions). */
+  private readonly parentFacts = new Map<string, SessionFacts>();
+  /** Optional d1 hooks, read live so a plugin reload takes effect. Both fail open. */
+  completionAuditor?: () => WorkerCompletionAuditor | undefined;
+  workerMonitor?: () => WorkerHealthMonitor | undefined;
   onChildTerminalForJudge?: (child: ChildRunRecord, objective: ObjectiveRecord, declaration: ObjectiveOutcomeDeclaration | undefined) => void | Promise<void>;
   assertObjectiveControl?: (ctx: ToolCallContext, objective: ObjectiveRecord) => void;
   resolveStewardOrigin?: (ctx: ToolCallContext, objectiveId?: string) => StewardOrigin | undefined;
@@ -258,7 +274,8 @@ export class SubagentManager {
     ), isOrchestrator);
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
-      systemPromptAddition: profile?.systemPrompt ?? (isOrchestrator ? orchestratorPrompt(this.cfg.objectives.enabled) : undefined),
+      systemPromptAddition: isOrchestrator ? profile?.systemPrompt ?? orchestratorPrompt(this.cfg.objectives.enabled)
+        : [workerRunDiscipline, profile?.systemPrompt].filter(Boolean).join("\n\n"),
       bootstrapFiles: profile?.bootstrapFiles,
       codemodeOverride: directTools === undefined ? profile?.codemode
         : { ...profile?.codemode, directTools },
@@ -536,7 +553,7 @@ export class SubagentManager {
     void done.catch((err: unknown) => console.error(`[subagent] ${runId}:`, err));
     const work: ChildWork = {
       child, turn, parentPrincipal: { ...parentPrincipal }, telemetry, state: { kind: "queued" },
-      abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(),
+      abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(), facts: createFacts(),
       ...(suppressOriginWake && { suppressOriginWake }),
     };
     this.work.set(runId, work);
@@ -713,30 +730,120 @@ export class SubagentManager {
     if (!children.length) {
       if (![...this.work.values()].some(({ child }) => child.parentSessionId === parentSessionId)) {
         this.parentsWithChildren.delete(parentSessionId);
+        this.parentFacts.delete(parentSessionId);
       }
       return;
     }
     const now = Date.now();
     const quote = (value: string) => JSON.stringify(value);
+    const monitor = this.cfg.subagents.monitor;
     const running: string[] = [];
     const finished: string[] = [];
     for (const child of children) {
       // summary() reads a running child's live telemetry (phase, note, last tool).
-      const { runId, label, status, phase, progressNote, lastTool, resultText, error, elapsedSec } = this.summary(child, now, false);
+      const { runId, label, status, phase, progressNote, lastTool, resultText, error, elapsedSec, trustedReceipt: receipt } = this.summary(child, now, false);
       const head = `- ${runId} ${quote(label)} ${status} ${Math.round(elapsedSec)}s`;
       if (status === "running") {
+        const facts = this.work.get(runId)?.facts;
+        const badges = facts ? [...deterministicBadges(facts, monitor), ...facts.monitorAlert ? [`[${facts.monitorAlert}]`] : []] : [];
         running.push([head, phase && `phase: ${phase}`, progressNote && `note: ${quote(progressNote)}`, lastTool && `last tool: ${lastTool}`]
-          .filter(Boolean).join(" · "));
+          .filter(Boolean).join(" · ") + (badges.length ? ` ${badges.join(" ")}` : ""));
       } else {
         const full = status === "completed" ? child.resultText : child.error;
         const shown = status === "completed" ? resultText : error;
-        finished.push(`${head}: ${shown ? quote(shown) : "(no output)"}${shown !== full
+        // Harness-counted facts go above the worker's own prose, so a claim they contradict stands out.
+        finished.push(`${head}:${receipt ? `\n  ${receipt}\n ` : ""} ${shown ? quote(shown) : "(no output)"}${shown !== full
           ? " — truncated; subagents({ action: \"wait\" }) returns the full result" : ""}`);
       }
     }
+    const conflicts = this.editConflicts(parentSessionId);
     return ["[Live subagent status — ephemeral, do not reply to this block]",
+      ...conflicts,
       ...running.length ? ["Running:", ...running] : [],
       ...finished.length ? ["Finished, not yet collected:", ...finished] : []].join("\n");
+  }
+
+  /** Files edited by two or more active runs in this parent's tree (the parent's current turn and its live children). */
+  private editConflicts(parentSessionId: string): string[] {
+    const runs: [string, SessionFacts][] = [];
+    const own = this.bySession.get(parentSessionId)?.facts ?? this.parentFacts.get(parentSessionId);
+    if (own) runs.push(["you (parent)", own]);
+    for (const work of this.work.values()) {
+      if (work.child.parentSessionId === parentSessionId && acceptsWork(work)) runs.push([JSON.stringify(work.child.label), work.facts]);
+    }
+    const editors = new Map<string, string[]>();
+    for (const [label, facts] of runs) {
+      for (const file of facts.filesEdited) editors.set(file, [...editors.get(file) ?? [], label]);
+    }
+    return [...editors].filter(([, labels]) => labels.length > 1).map(([file, labels]) =>
+      `CONFLICT: ${file} edited by both ${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}`);
+  }
+
+  /** Harness facts of a live session's current run: a live child's own, or a parent's (only once it has children). */
+  private factsFor(sessionId: string, runId?: string): SessionFacts | undefined {
+    const work = this.bySession.get(sessionId);
+    if (work) return acceptsWork(work) ? work.facts : undefined;
+    if (!this.parentsWithChildren.has(sessionId)) return;
+    let facts = this.parentFacts.get(sessionId);
+    // A parent's facts describe its current turn.
+    if (!facts || (runId !== undefined && facts.runId !== runId)) this.parentFacts.set(sessionId, facts = createFacts(runId));
+    return facts;
+  }
+
+  /** Tool execution hook: deterministic telemetry only (no model calls, no IO). */
+  observeToolResult(name: string, params: Record<string, unknown>, ctx: Pick<ToolCallContext, "sessionId" | "runId" | "workspace">,
+    result: ToolExecutionResult): void {
+    const facts = this.factsFor(ctx.sessionId, ctx.runId);
+    if (facts) observeTool(facts, name, params, result, ctx.workspace, this.cfg.subagents.monitor);
+  }
+
+  /** One model request of a session: counts the turn and may start a sparse, async health check. */
+  noteModelRequest(sessionId: string): void {
+    const facts = this.factsFor(sessionId);
+    if (!facts) return;
+    facts.turns++;
+    const work = this.bySession.get(sessionId);
+    if (work && !work.telemetry.isOrchestrator) this.checkHealth(work);
+  }
+
+  /** Fire-and-forget: never awaited on a turn's path, one check in flight per worker, and fail-open. */
+  private checkHealth(work: ChildWork): void {
+    const { facts } = work;
+    const monitor = this.workerMonitor?.();
+    if (!monitor || facts.monitorInFlight || !acceptsWork(work)) return;
+    const since = facts.turns - Math.max(1, monitor.minTurns);
+    if (since < 0 || (monitor.everyTurns > 0 ? since % monitor.everyTurns !== 0 : since !== 0)) return;
+    // A deterministic badge already says it; no model call needed.
+    if (deterministicBadges(facts, this.cfg.subagents.monitor).length) return;
+    facts.monitorInFlight = true;
+    const epoch = facts.steerEpoch;
+    const pending = facts.pendingText.trim();
+    const input = { task: work.child.task, label: work.child.label, turns: facts.turns,
+      recentSteps: [...facts.steps, ...pending ? [{ role: "assistant", text: pending }] : []] };
+    void Promise.resolve().then(() => monitor.check(input, { signal: work.abort.signal })).then((health) => {
+      if (!acceptsWork(work) || facts.steerEpoch !== epoch) return;
+      if (health?.status === "rabbit_hole" && Number.isFinite(health.confidence)) {
+        facts.monitorAlert = `possible rabbit hole / side-tangent (p=${health.confidence.toFixed(2)})`;
+      } else if (health?.status === "routine" || health?.status === "breakthrough") {
+        facts.monitorAlert = undefined;
+      }
+    }).catch(() => {}).finally(() => { facts.monitorInFlight = false; });
+  }
+
+  /** Completion audit, bounded by the auditor's own timeout and the run's abort; any failure yields no flags. */
+  private async audit(work: ChildWork, resultText: string | null): Promise<WorkerAuditFlag[] | undefined> {
+    const auditor = this.completionAuditor?.();
+    if (!auditor) return;
+    try {
+      const { signal } = work.abort;
+      const verdict = await raceAbort(auditor({ task: work.child.task, label: work.child.label, resultText,
+        harnessFacts: harnessFacts(work.facts) }, { signal }), signal);
+      const flags = verdict?.flags?.filter(({ kind, confidence }) => typeof kind === "string" && Number.isFinite(confidence))
+        .map(({ kind, confidence }) => ({ kind, confidence }));
+      return flags?.length ? flags : undefined;
+    } catch (err) {
+      console.warn(`[subagent] ${work.child.runId}: completion audit failed open:`, errorMessage(err));
+    }
   }
 
   private preview(text: string | null): string | null {
@@ -764,8 +871,11 @@ export class SubagentManager {
       : { resultText: this.preview(resultText), error: this.preview(error), progressNote: this.preview(progress) };
     // A clipped preview says so: `subagents status` returns the full text.
     const truncated = !full && (shown.resultText !== resultText || shown.error !== error || shown.progressNote !== progress);
+    const receipt = trustedReceipt(telemetry?.harnessFacts, telemetry?.auditFlags);
     return {
       runId, childSessionId, label, status, runner, model,
+      // Harness-counted facts precede the worker's own prose.
+      ...(receipt && { trustedReceipt: receipt }),
       resultText: shown.resultText, error: shown.error,
       depth: telemetry?.depth ?? null, profile: telemetry?.profile ?? null, phase: telemetry?.phase ?? null,
       progressNote: shown.progressNote,
@@ -957,6 +1067,9 @@ export class SubagentManager {
     const entry: ChildWork["inbox"][number] = { text, ...control };
     work.inbox.push(entry);
     work.mailboxRevision++;
+    // A correction answers any soft health alert; a check already in flight may not re-raise it.
+    work.facts.monitorAlert = undefined;
+    work.facts.steerEpoch++;
     const queued = { accepted: true, delivery: "queued", delivered: false, mode: "queued" } as const;
     const woke = { accepted: true, delivery: "immediate", delivered: true, mode: "woke_wait" } as const;
     if (this.pending.has(work)) return queued;
@@ -1193,16 +1306,32 @@ export class SubagentManager {
     }
   }
 
+  private factsObserved(work: ChildWork): boolean {
+    if (work.facts.turns > 0 || work.facts.toolOkCount > 0 || work.facts.toolErrCount > 0) return true;
+    try {
+      return this.engine.getRunner(work.actualRunner ?? work.child.runner).capabilities.enforcesHarnessToolList !== false;
+    } catch {
+      return false;
+    }
+  }
+
   private async execute(work: ChildWork): Promise<void> {
     let outcome: Outcome;
     let turnRunId: string | undefined;
     try {
       const result = await this.engine.runTurn(work.turn).finally(() => { work.activeTurnRunId = undefined; });
       turnRunId = result.runId;
+      work.actualRunner = result.runner;
       outcome = result.aborted ? { status: "failed", error: "Agent turn aborted" }
         : { status: "completed", resultText: result.text };
     } catch (err) {
       outcome = { status: "failed", error: errorMessage(err) };
+    }
+    if (outcome.status === "completed" && work.state.kind === "executing") {
+      work.facts.monitorAlert = undefined;
+      if (!work.telemetry.isOrchestrator && this.factsObserved(work)) {
+        work.auditFlags = await this.audit(work, outcome.resultText ?? null);
+      }
     }
     this.finish(work, work.state.kind === "stopping" ? work.state.termination : outcome, turnRunId);
   }
@@ -1235,6 +1364,8 @@ export class SubagentManager {
       ...work.telemetry, lastActivityAt: endedAt,
       ...(outcome.status === "completed" && { phase: null, progressNote: null }),
       ...(turnRunId && { turnRunId }),
+      ...(this.factsObserved(work) ? { harnessFacts: harnessFacts(work.facts) } : {}),
+      ...(work.auditFlags && { auditFlags: work.auditFlags }),
       ...(inbox.length && { unconsumedParentMessages: inbox.map(({ text }) => text),
         unconsumedParentMessageAuthors: inbox.map(({ author }) => {
           const grant = author?.();
@@ -1310,6 +1441,7 @@ export class SubagentManager {
     const { runId, childSessionId, parentSessionId, label } = work.child;
     const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label };
     work.telemetry.lastActivityAt = Date.now();
+    if (event.type === "delta") observeText(work.facts, event.text, this.cfg.subagents.monitor);
     if (event.type === "tool_start" || event.type === "tool_end") work.telemetry.lastTool = event.toolName;
     if (event.type === "tool_start") {
       this.bus.emit("child.lifecycle", { ...ids, activityKind: "tool_start", toolName: event.toolName });

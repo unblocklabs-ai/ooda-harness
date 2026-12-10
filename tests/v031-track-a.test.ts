@@ -187,8 +187,8 @@ test("liveStatusDelta reports running and uncollected children, and nothing for 
   assert.match(finished, /Finished, not yet collected:/);
   assert.doesNotMatch(finished, /Running:/);
   // A short result is shown in full; a long one points to wait for the rest.
-  assert.match(finished, new RegExp(`${short.runId} "short task" completed \\d+s: "Short answer\\."(\\n|$)`));
-  assert.match(finished, new RegExp(`${long.runId} "long task" completed \\d+s: "Long answer x+…" — truncated; subagents\\(\\{ action: "wait" \\}\\) returns the full result`));
+  assert.match(finished, new RegExp(`${short.runId} "short task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Short answer\\."(\\n|$)`));
+  assert.match(finished, new RegExp(`${long.runId} "long task" completed \\d+s:\\n  TrustedReceipt: [^\\n]+\\n  "Long answer x+…" — truncated; subagents\\(\\{ action: "wait" \\}\\) returns the full result`));
   // Collected results drop out of the delta.
   const waited = await f.daemon.tools.execute("subagents", { action: "wait" }, f.ctx());
   assert.equal((waited.structuredContent?.completed as unknown[]).length, 2);
