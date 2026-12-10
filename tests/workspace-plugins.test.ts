@@ -634,7 +634,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       assert.match(diff, /\+.*Updated footer/);
       assert.doesNotMatch(diff, /Count: clicks/);
 
-      const ref = refOf(await call("snapshot"));
+      const ref = refOf(await call("snapshot", { diff: false }));
       await assert.rejects(call("snapshot", { selector: ":invalid-pseudo-for-snapshot" }), /pseudo|selector/i);
       await deadline(assert.rejects(click(ref), /stale browser ref/), "failed snapshot left its predecessor's refs actionable");
     });

@@ -10,7 +10,7 @@ export function scopeRefs(snapshot: string, prefix: string) {
 }
 
 export function lineDiff(before: string, after: string, maxDiffCells: number): string {
-  if (before === after) return "(no changes)";
+  if (before === after) return "(no changes — pass diff:false for full snapshot)";
   const old = before ? before.split("\n") : [];
   const next = after ? after.split("\n") : [];
   let start = 0;

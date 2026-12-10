@@ -316,9 +316,9 @@ export class PiRunner implements OodaRunner {
             reasoning: model.reasoning ?? false,
             input: model.input ?? ["text"],
             contextWindow,
-            // Configured output limits are honored as-is; unspecified means the context window (Pi clamps each
-            // request to the room left in context), never a hidden 16k clip.
-            maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : contextWindow,
+            // Configured output limits are honored as-is; unspecified defaults to min(contextWindow, 32_000) so
+            // providers with hard output ceilings below their context window do not 400.
+            maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : Math.min(contextWindow, 32_000),
             cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
           };
         }),

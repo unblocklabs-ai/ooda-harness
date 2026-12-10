@@ -13,7 +13,7 @@ test("v0.0.28 defaults: unlimited codemode output, raised check-in, debounces, a
   assert.equal(cfg.runtime.codemode.maxOutputTokens, 0);
   assert.equal(cfg.subagents.defaultWaitCheckInSec, 900);
   assert.equal(cfg.subagents.completionDebounceMs, 2000);
-  assert.equal(cfg.cron.heartbeat.skipUnchanged, true);
+  assert.equal(cfg.cron.heartbeat.skipUnchanged, false);
   assert.deepEqual(cfg.runtime.compaction, { thresholdTokens: 150_000, keepRecentTokens: 20_000 });
   assert.deepEqual(cfg.runtime.toolResultPruning, { enabled: true, minAgeTurns: 6, minChars: 2000, cacheTtlSec: 300 });
   assert.equal(cfg.runtime.cacheWarming, "off");

@@ -236,6 +236,8 @@ export function redactSecretText(text: string, options: RedactSecretTextOptions 
   return out.replace(URL_USERINFO, (_match, scheme: string) => `${scheme}${replacement}@`);
 }
 
+/** Full-line masking for HTTP Authorization / Cookie headers (all tokens to EOL, regardless of shape). */
+const HEADER_SECRET_LINE = /(\b(?:proxy-)?authorization\s*:\s*|\b(?:set-)?cookie\s*:\s*)([^\r\n]+)/giu;
 /** Bearer/Basic only before a credential-shaped token (16+ chars with a digit), so prose like "basic vector" stays intact. */
 const CREDENTIAL_SHAPED_TOKEN = new RegExp(
   String.raw`\b(?:(?:bearer|basic)\s+(?=[\w.~+/-]{16,}=*)(?=[^\s"',;]*\d)[\w.~+/-]+=*|${TOKEN_PREFIXES})`,
@@ -249,12 +251,14 @@ const maskAssignment = (match: string, name: string) => {
 
 /**
  * Same-length variant of {@link redactSecretText}: every secret character becomes `*`, so UTF-16 offsets into the
- * masked text address the original text exactly. Uses greedy assignments and credential-shaped Bearer/Basic tokens.
+ * masked text address the original text exactly. Uses greedy assignments, full-line auth/cookie headers, and
+ * credential-shaped Bearer/Basic tokens.
  */
 export function maskSecretText(text: string, options: { credential?: string } = {}): string {
   if (options.credential) text = text.replaceAll(options.credential, stars);
   return text
     .replace(PRIVATE_KEY_BLOCK, stars)
+    .replace(HEADER_SECRET_LINE, (_match, name: string, value: string) => `${name}${stars(value)}`)
     .replace(CREDENTIAL_SHAPED_TOKEN, stars)
     .replace(JSON_SECRET_ASSIGNMENT, maskAssignment)
     .replace(SECRET_ASSIGNMENT_GREEDY, maskAssignment)

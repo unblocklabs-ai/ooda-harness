@@ -2,7 +2,7 @@ import { choice, textField, type DecisionClient, type DecisionModelConfig } from
 import { extractExcerpts, redactText, scopedDecisionClient } from "./client.js";
 import { boundHeadTail, renderSpans } from "./text.js";
 import {
-  type ObjectiveBlockerKind, type ObjectiveJudgeInput, type ObjectiveJudgeOutcome,
+  withTimeoutSignal, type ObjectiveBlockerKind, type ObjectiveJudgeInput, type ObjectiveJudgeOutcome,
   type ObjectiveJudgeResult, type ObjectiveOutcomeJudge,
 } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
@@ -13,6 +13,8 @@ export const objectiveJudgeOptions = z.object({
   maxResultChars: z.number().int().nonnegative().default(4000),
   /** Lines kept around each extracted span. */
   extractContextLines: z.number().int().nonnegative().default(2),
+  /** Sub-deadline for pre-judge evidence extraction (`0` = share judge deadline); fails open to head+tail. */
+  extractTimeoutMs: z.number().int().nonnegative().default(1000),
 });
 export type ObjectiveJudgeConfig = z.infer<typeof objectiveJudgeOptions>;
 
@@ -141,7 +143,11 @@ export function createObjectiveJudge(
       const client = scopedDecisionClient(config, signal);
       const extractor = scopedDecisionClient(extractionConfig, signal);
       const extractEvidence = extractor.config.extractionsEndpoint
-        ? (text: string, objective: string) => extractedEvidence(extractor, text, objective, resolved.extractContextLines, signal)
+        ? (text: string, objective: string) => withTimeoutSignal(
+          resolved.extractTimeoutMs, signal,
+          () => new DOMException("Objective evidence extraction timed out", "TimeoutError"),
+          (extractSignal) => extractedEvidence(scopedDecisionClient(extractionConfig, extractSignal), text, objective, resolved.extractContextLines, extractSignal),
+        )
         : undefined;
       const evidence = await prepareEvidence(input, resolved.maxResultChars, extractEvidence);
       if (signal.aborted) return null;

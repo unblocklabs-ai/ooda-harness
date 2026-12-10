@@ -152,9 +152,10 @@ test("ooda-browser integration: default snapshot diff, split console/network rin
   const snap1 = await exec({ action: "snapshot", targetId });
   assert.match(snap1.text, /Initial/);
 
-  // 2. Second snapshot without diff param defaults to diff=true -> "(no changes)".
+  // 2. Second snapshot without diff param defaults to diff=true -> "(no changes — pass diff:false for full snapshot)".
   const snap2 = await exec({ action: "snapshot", targetId });
-  assert.equal(snap2.text, "(no changes)");
+  assert.match(snap2.text, /^\(no changes/);
+  assert.match(snap2.text, /diff:false/);
 
   // 3. Mutate DOM -> default snapshot returns unified diff only.
   await exec({

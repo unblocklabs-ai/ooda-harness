@@ -250,9 +250,14 @@ async function admitMeeting(
     const spoken = extractSpokenTranscript(event, detail);
     let spill: TranscriptSpillInfo | undefined;
     if (spillLimit > 0 && spoken && spoken.length > spillLimit) {
-      const spillPath = await spillTranscript(spoken, meetingId, source, event.eventId, config, host);
-      signal.throwIfAborted();
-      spill = { path: spillPath, totalChars: spoken.length, limitChars: spillLimit };
+      try {
+        const spillPath = await spillTranscript(spoken, meetingId, source, event.eventId, config, host);
+        signal.throwIfAborted();
+        spill = { path: spillPath, totalChars: spoken.length, limitChars: spillLimit };
+      } catch (err) {
+        signal.throwIfAborted();
+        host.logger.warn(`Loggie transcript spill failed for meetingId=${JSON.stringify(meetingId)}; falling back to inline transcript: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     content = meetingContent(event, detail, spill);
   }

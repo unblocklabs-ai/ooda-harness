@@ -259,6 +259,8 @@ export class LedgerCoordinator {
     const { db, cfg } = this.options;
     const children = [...batch.children.values()];
     if (this.abort.signal.aborted || !children.every((entry) => this.hasCommittedChildDelivery(entry))) return false;
+    // Never discard unconsumed parent corrections: a wake is required to surface them.
+    if (children.some((entry) => (entry.telemetry?.unconsumedParentMessages?.length ?? 0) > 0)) return false;
     const parent = db.getSessionById(batch.parentSessionId);
     if (!parent || parent.status === "archived") return false;
     if (cfg.objectives.enabled) {
@@ -270,8 +272,8 @@ export class LedgerCoordinator {
     const runIds = children.map(({ runId }) => runId);
     for (const runId of runIds) db.markChildWakeDelivered(runId);
     db.acknowledgeChildWaitReceipts(parent.sessionId, runIds, "wake");
-    const names = children.map(({ label, runId }) => label || runId).join(", ");
-    const text = `[${children.length === 1 ? "Background agent" : "Background agents"} ${names} finished and posted the answer directly to this thread; no parent turn was needed.]`;
+    const names = children.map(({ label, runId }) => (label ? `${label} (${runId})` : runId)).join(", ");
+    const text = `[${children.length === 1 ? "Background agent" : "Background agents"} ${names} finished and posted the answer directly to this thread; no parent turn was needed (inspect full result via subagents status).]`;
     try {
       db.appendEvent(parent.sessionId, {
         kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text, isSynthetic: true },

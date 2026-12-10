@@ -1937,6 +1937,7 @@ test("sessions_send rejects archived IDs and cannot retarget a queued prompt aft
 
 test("the builtin heartbeat skips its model turn while instructions, routing, and open work are unchanged", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
+  f.cfg.cron.heartbeat.skipUnchanged = true;
   const file = join(f.cfg.agent.workspace, "HEARTBEAT.md");
   await writeFile(file, "Check the queue");
   f.setResponse(async () => ({ text: "HEARTBEAT_OK" }));

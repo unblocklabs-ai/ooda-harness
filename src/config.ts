@@ -218,7 +218,7 @@ export function defaultConfig(): OodaConfig {
         file: "HEARTBEAT.md",
         targetChannel: null,
         targetMedium: null,
-        skipUnchanged: true,
+        skipUnchanged: false,
       },
     },
     subagents: {

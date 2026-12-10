@@ -540,7 +540,7 @@ test("a completion already posted by the child with no live objective settles wi
     .filter(({ source }) => source === "child_completion_direct");
   assert.equal(recorded.length, 1);
   assert.deepEqual(recorded[0].runIds, [runId]);
-  assert.match(String(recorded[0].text), /poster finished and posted the answer directly/);
+  assert.match(String(recorded[0].text), /poster \([^)]+\) finished and posted the answer directly/);
 });
 
 test("sibling completions inside completionDebounceMs batch into one parent wake; flush releases it early", { timeout: 5000 }, async (t) => {
