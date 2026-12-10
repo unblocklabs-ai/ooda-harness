@@ -16,7 +16,7 @@ import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-po
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, matchesPrincipalList } from "../config.ts";
-import type { ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
+import type { CodemodeConfig, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
 import { bootstrapForLane, buildSystemPrompt, mainDelegation, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { errorMessage } from "./errors.ts";
 import {
@@ -189,6 +189,8 @@ type ActiveRun = {
   cleanUserText: string;
   /** Lane-gated objective tools this run's policy allows but its lane may not call (see laneGatedTools). */
   authorityOnly: string[];
+  /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
+  codemode: CodemodeConfig;
 };
 
 /**
@@ -356,6 +358,8 @@ export class OodaEngine {
   getRunLegacyToolCap(runId: string): readonly string[] | undefined { return this.activeByRunId.get(runId)?.legacyToolCap; }
   getRunToolAuthority(runId: string): ToolAuthority | undefined { return this.activeByRunId.get(runId)?.authority; }
   getRunToolConstraints(runId: string): ToolAuthority[] { return this.activeByRunId.get(runId)?.constraints ?? []; }
+  getRunCodemode(runId: string): CodemodeConfig | undefined { return this.activeByRunId.get(runId)?.codemode; }
+  getRunRunner(runId: string): string | undefined { return this.activeByRunId.get(runId)?.runner.id; }
   getSessionToolPolicy(sessionId: string): RunToolGrant | undefined { return withAuthorityOnly(this.active.get(sessionId)); }
 
   resolveToolAuthority(authority: ToolAuthority, constraints: readonly ToolAuthority[] = [], jobId?: string): RunToolGrant {
@@ -726,9 +730,10 @@ export class OodaEngine {
       };
       const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
         : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
+      const codemode: CodemodeConfig = { ...cfg.runtime.codemode, ...codemodeOverride };
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
         allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId, laneAllowsTool,
-        grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly };
+        grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
       this.activeByRunId.set(runId, active);

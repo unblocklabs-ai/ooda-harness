@@ -134,6 +134,7 @@ export function defaultConfig(): OodaConfig {
         defaultTimeoutMs: 0, maxTimeoutMs: 0, maxResultChars: defaultCodemodeMaxResultChars,
         spillRetentionSec: defaultCodemodeSpillRetentionSec,
         directTools: [...codemodeDirectTools] },
+      toolWhisperer: { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 200 },
       providers: {
         "codex-lb": {
           baseUrl: process.env.CODEX_LB_BASE_URL || "http://127.0.0.1:2455/backend-api/codex",
@@ -462,6 +463,10 @@ const reloadableSchemas = {
       maxChars: nonnegativeInt, maxExcerptChars: nonnegativeInt, maxLabelChars: nonnegativeInt,
     }),
     codemode: Type.Object({ ...codemodeSchema.properties, spillRetentionSec: Type.Optional(seconds) }, { additionalProperties: false }),
+    toolWhisperer: Type.Object({
+      enabled: Type.Boolean(), minScore: Type.Number({ minimum: 0, maximum: 1 }), maxTools: nonnegativeInt,
+      timeoutMs: nonnegativeInt, maxDescriptionChars: nonnegativeInt, lanes: Type.Optional(Type.Array(turnLane)),
+    }, { additionalProperties: false }),
     providers: Type.Record(Type.String(), Type.Object({
       baseUrl: Type.String(),
       api: literals(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"]),

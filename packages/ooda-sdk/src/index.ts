@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 8;
+export const OODA_PLUGIN_API_MINOR = 9;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -1353,6 +1353,31 @@ export type ToolResultTransform = (
   input: ToolResultTransformInput,
 ) => ToolExecutionResult | Promise<ToolExecutionResult>;
 
+// ---------------------------------------------------------------------------
+// Tool Relevance Scorer (SDK 1.9, Core Tool Whisperer)
+// ---------------------------------------------------------------------------
+export interface ToolRelevanceCandidate {
+  name: string;
+  namespace: string;
+  description: string;
+}
+
+export interface ToolRelevanceInput {
+  prompt: string;
+  lane: TurnLane;
+  candidates: readonly ToolRelevanceCandidate[];
+}
+
+export interface ToolRelevanceScore {
+  name: string;
+  score: number;
+}
+
+export interface ToolRelevanceScorer {
+  id: string;
+  score(input: ToolRelevanceInput, ctx: { signal: AbortSignal }): Promise<readonly ToolRelevanceScore[]>;
+}
+
 export interface OodaPluginApi {
   readonly host: OodaHostContext;
   registerTool(tool: OodaTool, provenance?: { mcpServer?: string }): void;
@@ -1364,6 +1389,8 @@ export interface OodaPluginApi {
   registerService(service: OodaService): void;
   /** Register a `delta(Env)` sensor (SDK 1.8, hosts >= v0.0.24). */
   registerSensor?(sensor: OodaSensor): void;
+  /** Register a tool relevance scorer for Core Tool Whisperer (SDK 1.9). */
+  registerToolScorer?(scorer: ToolRelevanceScorer): () => void;
 }
 
 export interface OodaPluginDefinition {

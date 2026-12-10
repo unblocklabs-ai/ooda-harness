@@ -46,6 +46,7 @@ const pinnedTools = [
   ["write_file", "tools.write_file({ path: string, content: string, createDirs?: boolean })"],
   ["edit_file", "tools.edit_file({ path: string, oldText: string, newText: string, replaceAll?: boolean })"],
 ] as const;
+export const pinnedToolNames: ReadonlySet<string> = new Set(pinnedTools.map(([name]) => name));
 
 const PI_RECEIVED_ARGUMENTS = "\n\nReceived arguments:\n";
 

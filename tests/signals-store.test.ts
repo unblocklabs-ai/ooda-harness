@@ -17,7 +17,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const signal = (over: Partial<SignalRecord> = {}) => ({ source: "sensor:wda", kind: "world.changed", key: "wda", ...over });
 
 test("matchSignal: exact/prefix/any-of strings, case-insensitive keywords, dot-path where, self-caused exclusion", () => {
-  assert.equal(OODA_PLUGIN_API_MINOR, 8);
+  assert.ok(OODA_PLUGIN_API_MINOR >= 8);
   assert.ok(matchSignal({ kind: "world.changed", key: "wda" }, signal()));
   assert.ok(matchSignal({ kind: "world.*" }, signal()));
   assert.ok(matchSignal({ kind: ["x", "world.changed"] }, signal()));

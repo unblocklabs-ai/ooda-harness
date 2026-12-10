@@ -6,6 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION } from "@unblocklabs/ooda-sdk";
 import type {
   AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
+  ToolRelevanceScorer,
 } from "@unblocklabs/ooda-sdk";
 import { LocalApiServer } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
@@ -39,6 +40,7 @@ import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
 import { ToolPolicyResolver } from "./tool-policy.ts";
 import { ToolRegistry } from "./tools/registry.ts";
+import { createToolWhisperer, type ToolWhispererWakeContributor } from "./tools/whisperer.ts";
 import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 import type { DispatchAcceptedTurnInput, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
@@ -114,6 +116,7 @@ export class OodaDaemon {
   readonly subagents: SubagentManager;
   readonly steward: ObjectiveSteward;
   private readonly objectivesWake: ObjectivesWakeContributor;
+  private readonly toolWhisperer: ToolWhispererWakeContributor;
   readonly observe: ObserveRuntime;
   readonly cron: CronScheduler;
   readonly api: LocalApiServer;
@@ -130,6 +133,7 @@ export class OodaDaemon {
   private readonly loadedPlugins: PluginStatus[] = [];
   private readonly pluginSkillDirs: PluginSkillDir[] = [];
   private readonly capabilities = new Map<string, { pluginId: string; impl: unknown }>();
+  private readonly toolScorers = new Map<string, ToolRelevanceScorer>();
   private readonly pluginRpcs = new Map<string, RpcRegistrations>();
   private readonly activeRpcs = new Map<AbortController, Promise<unknown>>();
   private readonly closeEventTools: () => void;
@@ -201,7 +205,7 @@ export class OodaDaemon {
       getActiveConversationIds: () => this.engine.activeConversationIds(),
       getJudgeCapability: () => this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl as ObjectiveOutcomeJudge | undefined,
       deliverToTarget: (req) => this.deliverObjective(req),
-      onSessionArchived: (sessionId) => { this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); },
+      onSessionArchived: (sessionId) => { this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); this.toolWhisperer.forget(sessionId); },
       armProposedWatches: (objective, proposals) => this.observe.watches.armProposed(objective, proposals),
     });
     const objectiveDeps: ObjectiveRuntimeDeps = {
@@ -221,14 +225,24 @@ export class OodaDaemon {
       escalate: (operationId, text) => this.enqueueOwnerAlert(operationId, text, Date.now()),
     });
     this.engine.registerWakeContributor(this.observe.situation);
+    this.toolWhisperer = createToolWhisperer({
+      cfg: () => this.cfg,
+      tools: this.tools,
+      getScorer: () => this.toolScorers.values().next().value,
+      getRunCodemode: (runId) => this.engine.getRunCodemode(runId),
+      getRunRunner: (runId) => this.engine.getRunRunner(runId),
+    });
+    this.engine.registerWakeContributor(this.toolWhisperer);
     // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.
     this.engine.onTurnCommitted = (sessionId, runId) => {
       this.objectivesWake.confirm(sessionId, runId);
       this.observe.situation.confirm(sessionId, runId);
+      this.toolWhisperer.confirm(sessionId, runId);
     };
     this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
       this.objectivesWake.forget(sessionId);
       this.observe.situation.forget(sessionId);
+      this.toolWhisperer.forget(sessionId);
     });
     // A human message is a check-in reply only for objectives in that conversation the speaker may control.
     this.engine.canControlObjectiveForIngress = (ctx, objective) =>
@@ -774,6 +788,13 @@ export class OodaDaemon {
       registerRunner: (runner) => engine.registerRunner(runner),
       registerWakeContributor: (contributor) => engine.registerWakeContributor(contributor),
       registerSensor: (sensor) => this.observe.sensors.register(sensor),
+      registerToolScorer: (scorer) => {
+        if (!scorer.id.trim() || typeof scorer.score !== "function") throw new Error("Tool scorer requires an id and score function");
+        register(this.toolScorers, scorer);
+        const dispose = () => { if (this.toolScorers.get(scorer.id) === scorer) this.toolScorers.delete(scorer.id); };
+        this.cleanups.push(async () => { dispose(); });
+        return dispose;
+      },
       registerObservationSink: (sink) => engine.registerObservationSink(sink),
       registerService: (service) => {
         let stopped: Promise<void> | undefined;

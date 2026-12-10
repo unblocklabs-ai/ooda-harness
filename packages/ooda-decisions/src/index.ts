@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
-  choice, classifyDecisionFailure, DecisionError, DEFAULT_DECISIONS_ENDPOINT,
+  choice, classifyDecisionFailure, DecisionError, defaultAmbientEnvKeys, DEFAULT_DECISIONS_ENDPOINT,
   DEFAULT_DECISIONS_MODEL, noul, score, validateDecisionEndpoint,
   type DecisionClient, type DecisionModelConfig, type ExtractionAsset, type ExtractionField, type QuestionMap,
 } from "@unblocklabs/decisions";
@@ -16,11 +16,14 @@ import {
 import { createObjectiveJudge, objectiveJudgeOptions, type ObjectiveJudgeConfig } from "./objective-judge.js";
 import { createToolGuard, toolGuardOptions, type ToolGuardConfig } from "./tool-guard.js";
 import { createAttentionGate } from "./attention-gate.js";
+import { createToolWhispererScorer, toolWhispererOptions, type ToolWhispererScorerConfig } from "./tool-whisperer.js";
 import { scopedDecisionClient } from "./client.js";
 export { createAttentionGate } from "./attention-gate.js";
 export { createObjectiveJudge } from "./objective-judge.js";
+export { createToolWhispererScorer, TOOL_WHISPERER_SCORER_ID } from "./tool-whisperer.js";
 export type { ObjectiveJudgeConfig } from "./objective-judge.js";
 export type { ToolGuardConfig } from "./tool-guard.js";
+export type { ToolWhispererScorerConfig } from "./tool-whisperer.js";
 
 export { isDenseStructuredOrArt, resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
 export type { OutputShieldConfig, ShieldInput, ShieldResult, ShieldScoring } from "./shield.js";
@@ -37,6 +40,7 @@ export interface OodaDecisionsConfig {
   shield?: Partial<OutputShieldConfig>;
   toolGuard?: Partial<ToolGuardConfig>;
   objectiveJudge?: Partial<ObjectiveJudgeConfig>;
+  toolWhisperer?: Partial<ToolWhispererScorerConfig>;
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
@@ -56,6 +60,7 @@ const configOptions = z.object({
   shield: z.unknown().optional(),
   toolGuard: toolGuardOptions.default(() => toolGuardOptions.parse({})),
   objectiveJudge: objectiveJudgeOptions.default(() => objectiveJudgeOptions.parse({})),
+  toolWhisperer: toolWhispererOptions.default(() => toolWhispererOptions.parse({})),
   preDispatchRetryAfterOrigins: z.array(z.string()).optional(),
 });
 
@@ -397,6 +402,13 @@ export default defineOodaPlugin({
     if (options.attentionGate.enabled) api.host.registerCapability?.(ATTENTION_GATE_CAPABILITY, createAttentionGate(decisionConfig));
     if (options.objectiveJudge.enabled) {
       api.host.registerCapability?.(OBJECTIVE_JUDGE_CAPABILITY, createObjectiveJudge(decisionConfig, options.objectiveJudge));
+    }
+    const hasCredentials = Boolean(
+      decisionConfig.apiKey || decisionConfig.apiKeyFile ||
+      defaultAmbientEnvKeys(decisionConfig.endpoint).some((key) => process.env[key]?.trim()),
+    );
+    if (options.toolWhisperer.enabled && hasCredentials) {
+      api.registerToolScorer?.(createToolWhispererScorer(decisionConfig, options.toolWhisperer));
     }
     if (shieldConfig.enabled && api.registerToolResultTransform) registerShield(api, shieldConfig, decisionConfig);
     if (!options.exposeTools) return;

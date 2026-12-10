@@ -18,6 +18,15 @@ export interface CodemodeConfig {
   directTools?: string[];
 }
 
+export interface ToolWhispererConfig {
+  enabled: boolean;
+  minScore: number; // [0, 1]
+  maxTools: number; // 0 = unlimited
+  timeoutMs: number; // 0 = no extra deadline beyond turn signal
+  maxDescriptionChars: number; // 0 = unlimited
+  lanes?: TurnLane[]; // absent = all active lanes
+}
+
 export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   codemodeOverride?: Partial<CodemodeConfig>;
   codemodeScope?: string;
@@ -443,6 +452,7 @@ export interface OodaConfig {
     shutdownTimeoutMs: number; // 0 = unlimited
     foreignContext: { maxChars: number; maxExcerptChars: number; maxLabelChars: number }; // 0 = unlimited
     codemode: CodemodeConfig & { spillRetentionSec?: number }; // 0 = keep indefinitely
+    toolWhisperer: ToolWhispererConfig;
     providers: Record<string, CustomProviderConfig>;
     /** Ordered global fallback routes tried after the primary; `[]` = no fallback. */
     fallbacks: FallbackTarget[];
