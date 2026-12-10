@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { withTimeoutSignal } from "@unblocklabs/ooda-sdk";
+import { maskSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
+import { boundHeadTail, lineStarts, renderLines, spanLines } from "./text.js";
 
 export interface ShieldInput {
   text: string;
@@ -12,8 +13,10 @@ export interface ShieldInput {
   sessionId: string;
   isCodemodeNested?: boolean;
   focus?: string;
-  /** E.g. a user prompt or the tool's query, used when focus is omitted. */
+  /** The call itself (e.g. its full command, code, query, or URL): the extraction request and the intent signal. */
   hint?: string;
+  /** The tool call's arguments, used to recognize log intent (e.g. `process` with `action: "log"` or no command). */
+  params?: Readonly<Record<string, unknown>>;
   signal?: AbortSignal;
 }
 
@@ -24,27 +27,60 @@ export interface ShieldResult {
   adequacy?: number;
 }
 
-/** The two remote calls. Any rejection fails open to the raw output. */
+export interface ShieldRequest {
+  toolName: string;
+  /** The call (or focus) the output answers. Already secret-masked. */
+  request: string;
+}
+
+/**
+ * The two remote calls. Any rejection fails open to the raw output. Every text a runner receives is already
+ * secret-masked with same-length `*`, so offsets into it address the local output exactly.
+ */
 export interface ShieldRunner {
   /** Call 1 (`/v1/extractions`): verbatim `[start, end)` offsets into `text`. */
-  extract(text: string, query: string, signal: AbortSignal): Promise<readonly (readonly [number, number])[]>;
-  /** Call 2 (`/v1/decisions` noul): probability that `extracted` suffices for `query`. */
-  adequacy(text: string, context: { toolName: string; request: string; extracted: string }, signal: AbortSignal): Promise<number>;
+  extract(text: string, context: ShieldRequest, signal: AbortSignal): Promise<readonly (readonly [number, number])[]>;
+  /** Call 2 (`/v1/decisions` noul): probability that `extracted` suffices for `request`. */
+  adequacy(text: string, context: ShieldRequest & { extracted: string }, signal: AbortSignal): Promise<number>;
   /** Deadline used when `timeoutMs` is 0 (0 = unlimited). */
   timeoutMs?: number;
 }
 
+/** Deliberate file/source/data reads; a preview would drop what the agent asked to see. */
+export const DEFAULT_READ_INTENT_PATTERN = String.raw`(^|[;&|(\x60{\s'])(cat\s+(?!>|<<)|sed\s+-n\s|head\s+-n?\s*\d+\s+(?!\S*\.log\b)|nl\s+-ba\b|jq\s+-[cr]*\s*'\.'|jq\s+-c\b|python3?\s+-m\s+json\.tool\b)|tools\.(read_file|web_fetch|sessions_history)\b|\bgit\s+(show\b|diff\b(?!\s+--check))`;
+/** A test/build/lint runner at command position. A pipe needs trailing whitespace, so `grep -E "a|pytest"` is not a run. */
+export const DEFAULT_RUNNER_PATTERN = String.raw`(^|[;&\x60(]\s*|\|\s+)(\w+=\S*\s+)*(\S*\/)?(pytest|python3?\s+-m\s+pytest|make|npm\s+(run|test)|pnpm|yarn|cargo|go\s+test|tsc|jest|vitest|ruff|mypy|verilator|gradle|mvn)\b`;
+/** Lines always kept in a preview, matched case-insensitively one line at a time. */
+export const DEFAULT_ANCHOR_PATTERN = String.raw`\b(error|errors|fail(ed|ure|ures)?|traceback|exception|warning|not found|no such file|cannot|denied|assert(ion)?error)\b|^E\s{2,}|exit (code|status) [1-9]`;
+
 const count = z.number().int().nonnegative();
 const ratio = z.number().min(0).max(1);
 const modelName = z.string().trim().min(1).optional();
+/** `""` turns a pattern off. */
+const pattern = z.string().refine(source => {
+  try { new RegExp(source, "u"); return true; } catch { return false; }
+}, "must be a valid regular expression");
 // Default (strip) mode: legacy heuristic keys in existing configs are ignored, not rejected.
 const shieldOptions = z.object({
   enabled: z.boolean().default(true),
   thresholdChars: count.default(12_000),
-  maxChars: count.default(0),
-  minAdequacy: ratio.default(0.7),
+  /** Lower threshold for log-like calls (test/build runners, `process` log polls); `0` = off. */
+  logIntentThresholdChars: count.default(6_000),
+  /** Never send outputs larger than this off-host (`0` = unlimited). Formerly `maxChars`. */
+  maxRemoteChars: count.default(0),
+  /** Bound on the call text quoted in both requests (`0` = unlimited). */
+  maxQueryChars: count.default(0),
+  minAdequacy: ratio.default(0.5),
   contextLines: count.default(3),
   maxExtractedRatio: ratio.default(0.85),
+  anchorPattern: pattern.default(DEFAULT_ANCHOR_PATTERN),
+  anchorTailLines: count.default(30),
+  skipReadIntents: z.boolean().default(true),
+  readIntentPattern: pattern.default(DEFAULT_READ_INTENT_PATTERN),
+  runnerPattern: pattern.default(DEFAULT_RUNNER_PATTERN),
+  processLogActions: z.array(z.string().min(1)).default(["log", "poll"]),
+  unwrapCodemodeJson: z.boolean().default(true),
+  unwrapFields: z.array(z.string().min(1)).default(["output", "content", "text", "stdout", "stderr"]),
   timeoutMs: count.default(0),
   model: modelName,
   decisionModel: modelName,
@@ -61,47 +97,60 @@ const shieldOptions = z.object({
 export type OutputShieldConfig = z.infer<typeof shieldOptions>;
 
 export function resolveOutputShieldConfig(config: unknown = {}): OutputShieldConfig {
+  // `maxChars` is the pre-v0.0.28 name of `maxRemoteChars`.
+  if (config && typeof config === "object" && "maxChars" in config && !("maxRemoteChars" in config)) {
+    config = { ...config, maxRemoteChars: config.maxChars };
+  }
   return shieldOptions.parse(config);
 }
 
-function lineStarts(text: string): number[] {
-  const starts = [0];
-  for (const newline of text.matchAll(/\r\n|\n|\r/gu)) {
-    const next = newline.index + newline[0].length;
-    if (next < text.length) starts.push(next); // a trailing newline ends the last line, not a new empty one
+const regex = (source: string, flags = "u") => source ? new RegExp(source, flags) : undefined;
+const escapeRegex = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+
+/** A test/build runner, a `process` log poll (direct or via Codemode `tools.process`), or a `process` call with no command. */
+export function hasLogIntent(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): boolean {
+  const call = input.hint ?? "";
+  if (regex(config.runnerPattern, "mu")?.test(call)) return true;
+  const { action, command } = input.params ?? {};
+  if (input.toolName === "process" && input.params) {
+    return config.processLogActions.includes(String(action)) || typeof command !== "string" || !command.trim();
   }
-  return starts;
+  const actions = config.processLogActions.map(escapeRegex).join("|");
+  return Boolean(actions) && new RegExp(String.raw`\bprocess\s*\(\s*\{[^}]*\baction\s*:\s*["'\x60](?:${actions})["'\x60]`, "u").test(call);
 }
 
-/** Zero-based index of the line containing offset. */
-function lineAt(starts: number[], offset: number): number {
-  let lo = 0;
-  let hi = starts.length;
-  while (lo + 1 < hi) {
-    const mid = (lo + hi) >>> 1;
-    if (starts[mid]! <= offset) lo = mid;
-    else hi = mid;
-  }
-  return lo;
+/** Size above which an eligible output is shielded for this call. */
+export function shieldThreshold(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): number {
+  const { thresholdChars, logIntentThresholdChars } = config;
+  return thresholdChars && logIntentThresholdChars && logIntentThresholdChars < thresholdChars && hasLogIntent(config, input)
+    ? logIntentThresholdChars : thresholdChars;
 }
 
-/** Expands valid spans to whole lines ± context, merges overlaps, and renders verbatim slices of `text`. */
-function renderSpans(text: string, spans: readonly (readonly [number, number])[], contextLines: number): string {
-  const starts = lineStarts(text);
-  const ranges = spans
-    .filter(([start, end]) => Number.isInteger(start) && Number.isInteger(end) && start >= 0 && start < end && end <= text.length)
-    .map(([start, end]) => [Math.max(0, lineAt(starts, start) - contextLines),
-      Math.min(starts.length - 1, lineAt(starts, end - 1) + contextLines)] as [number, number])
-    .sort((a, b) => a[0] - b[0]);
-  const merged: [number, number][] = [];
-  for (const [first, last] of ranges) {
-    const previous = merged.at(-1);
-    if (previous && previous[1] + 1 >= first) previous[1] = Math.max(previous[1], last);
-    else merged.push([first, last]);
-  }
-  return merged.map(([first, last]) =>
-    `[lines ${first + 1}-${last + 1}]\n${text.slice(starts[first], starts[last + 1] ?? text.length).replace(/(?:\r\n|\n|\r)$/u, "")}`,
-  ).join("\n…\n");
+/** A deliberate read without an explicit focus, unless the same call also runs a test/build runner. */
+function isReadIntent(config: OutputShieldConfig, input: ShieldInput): boolean {
+  const call = input.hint ?? "";
+  return config.skipReadIntents && !input.focus?.trim() && Boolean(regex(config.readIntentPattern)?.test(call)) &&
+    !regex(config.runnerPattern, "mu")?.test(call);
+}
+
+/**
+ * Codemode packs each sub-call result as one physical JSON line with escaped newlines. Renders such a line as its
+ * remaining metadata JSON followed by each multi-line string field's raw text, so lines can be counted and quoted.
+ */
+function unwrapCodemode(text: string, fields: readonly string[]): string {
+  return text.split("\n").map(line => {
+    if (!/^\s*\{.*\}\s*$/u.test(line)) return line;
+    try {
+      const record = JSON.parse(line) as Record<string, unknown>;
+      const keys = fields.filter(key => typeof record[key] === "string" && record[key].includes("\n"));
+      if (!keys.length) return line;
+      const meta = { ...record };
+      for (const key of keys) delete meta[key];
+      return `${JSON.stringify(meta)}\n${keys.map(key => `--- ${key} ---\n${String(record[key]).replace(/\n$/u, "")}`).join("\n")}`;
+    } catch {
+      return line;
+    }
+  }).join("\n");
 }
 
 export function expandHome(path: string): string {
@@ -219,25 +268,39 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
 }
 
 /**
- * Extract verbatim spans, then gate on adequacy; spill only when both pass. Never throws: any failure, low adequacy,
- * or an insufficiently smaller preview returns the raw output unchanged.
+ * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
+ * only when every step passes. Never throws: any failure, low adequacy, or an insufficiently smaller preview returns
+ * the raw output unchanged.
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean): Promise<ShieldResult> {
-  const { text, toolName } = input;
-  const passthrough: ShieldResult = { text, strategy: "passthrough" };
-  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || text.length <= config.thresholdChars ||
-      (config.maxChars > 0 && text.length > config.maxChars) ||
-      lineStarts(text).length <= 1 + 2 * config.contextLines ||
-      !runner || input.signal?.aborted) return passthrough;
+  const { toolName } = input;
+  const { contextLines } = config;
+  const raw = input.text;
+  const passthrough: ShieldResult = { text: raw, strategy: "passthrough" };
+  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || !runner || input.signal?.aborted ||
+      raw.length <= shieldThreshold(config, input) || (config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars) ||
+      isReadIntent(config, input)) return passthrough;
+  // Offsets address `text`; only its same-length mask leaves the host.
+  const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(raw, config.unwrapFields) : raw;
+  const starts = lineStarts(text);
+  if (starts.length <= 1 + 2 * contextLines) return passthrough;
   try {
-    const request = input.focus?.trim() || input.hint?.trim() ||
-      `the key results, errors, identifiers, and decisive evidence from the ${toolName} output`;
+    const masked = maskSecretText(text);
+    const request = boundHeadTail(maskSecretText(input.focus?.trim() || input.hint?.trim() ||
+      `the key results, errors, identifiers, and decisive evidence from the ${toolName} output`), config.maxQueryChars);
     const gated = await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
       () => new DOMException("Shield timed out", "TimeoutError"), async (signal) => {
-        const preview = renderSpans(text, await runner.extract(text, request, signal), config.contextLines);
-        if (!preview || (config.maxExtractedRatio > 0 && preview.length >= text.length * config.maxExtractedRatio)) return;
-        const adequacy = await runner.adequacy(text, { toolName, request, extracted: preview }, signal);
+        const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
+        const anchor = regex(config.anchorPattern, "iu");
+        if (anchor) for (let line = 0; line < starts.length; line++) {
+          if (anchor.test(masked.slice(starts[line], starts[line + 1] ?? masked.length).replace(/(?:\r\n|\n|\r)$/u, ""))) ranges.push([line, line]);
+        }
+        if (config.anchorTailLines) ranges.push([Math.max(0, starts.length - config.anchorTailLines), starts.length - 1]);
+        const preview = renderLines(text, starts, ranges, contextLines);
+        if (!preview || (config.maxExtractedRatio > 0 && preview.length >= raw.length * config.maxExtractedRatio)) return;
+        const extracted = renderLines(masked, starts, ranges, contextLines);
+        const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
         return adequacy >= config.minAdequacy ? { preview, adequacy } : undefined;
       });
     if (!gated) return passthrough;
@@ -246,7 +309,7 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
     if (!spillPath) return passthrough;
     const { preview, adequacy } = gated;
     return {
-      text: `${preview}\n\n[Full raw output saved to ${spillPath} (${text.length} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
+      text: `${preview}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
       strategy: "d1", spillPath, adequacy,
     };
   } catch {

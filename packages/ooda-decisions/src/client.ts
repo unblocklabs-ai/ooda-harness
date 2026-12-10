@@ -1,5 +1,6 @@
-import { createDecisionClient, type DecisionModelConfig } from "@unblocklabs/decisions";
+import { createDecisionClient, listField, type DecisionClient, type DecisionModelConfig } from "@unblocklabs/decisions";
 import { redactSecretText } from "@unblocklabs/ooda-sdk";
+import { reconcileSpans } from "./text.js";
 
 export const REDACT_OPTIONS = {
   privateKeyLabel: "[redacted private key]",
@@ -21,4 +22,10 @@ export function scopedDecisionClient(config: DecisionModelConfig, signal: AbortS
   return createDecisionClient({ ...config, timeoutMs: config.timeoutMs || undefined }, {
     fetch: (url, init) => fetchImpl(url, { ...init, signal }),
   });
+}
+
+/** One `/v1/extractions` list field of verbatim passages, reconciled to valid `[start, end)` offsets into `text`. */
+export async function extractExcerpts(client: DecisionClient, text: string, instructions: string, signal: AbortSignal) {
+  const { answers } = await client.extract(text, { excerpts: listField({ items: "text", instructions }) }, { signal });
+  return reconcileSpans(text, answers.excerpts.spans, answers.excerpts.value);
 }

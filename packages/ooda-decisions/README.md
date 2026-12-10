@@ -11,7 +11,7 @@
 
 `decide` accepts `noul`, `choice`, and `score`; `criteria` takes precedence over `options` if both are present. Decision images are base64 image items appended to `state`. `extract` defaults scalar `null_threshold` to `0.5`, defaults list `items` to `text`, and accepts assets only with estimate-only fields. Both tools return the same JSON as text and as Codemode structured output.
 
-The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (default: the decisions SDK's `DEFAULT_DECISIONS_MODEL`) applies to every call; `decisionModel` overrides it for `/v1/decisions` (decide, guard, attention gate, objective judge, tool whisperer) and `extractionModel` for `/v1/extractions` (extract, objective-judge blocker details). `toolWhisperer.model` overrides the scorer alone. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
+The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (default: the decisions SDK's `DEFAULT_DECISIONS_MODEL`) applies to every call; `decisionModel` overrides it for `/v1/decisions` (decide, guard, attention gate, objective judge, tool whisperer) and `extractionModel` for `/v1/extractions` (extract, shield, guard risky-span previews, objective-judge evidence and blocker details). The objective judge bounds `resultText` and `error` to `objectiveJudge.maxResultChars` (`4000`; `0` is unlimited): larger evidence is first reduced to verbatim spans relevant to the objective (± `extractContextLines`, default `2`), falling back to head + tail when extraction is unavailable, fails, or finds nothing. `toolWhisperer.model` overrides the scorer alone. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
 
 ## Pre-tool guard
 
@@ -24,24 +24,41 @@ On hosts with `registerToolGuard`, the plugin grades calls selected by a tool po
 | `threshold` | `0.7` minimum confidence the action is legitimate |
 | `timeoutMs` | `1500`; `0` disables the guard deadline |
 | `onError` | `"deny"`; set `"allow"` to proceed on endpoint failure |
-| `maxPreviewChars` | `8000` per preview; `0` is unlimited |
+| `maxPreviewChars` | `8000` head + tail per preview; `0` is unlimited |
+| `extractLargeArguments` | `true`: arguments over `maxPreviewChars` also get d1-extracted risky spans (secrets, URLs, destructive commands, config/auth paths, shell flags), up to another `maxPreviewChars`; extraction failure falls back to head + tail, while a failed decision still follows `onError` |
+| `extractTimeoutMs` | `750` extraction deadline inside `timeoutMs`; `0` shares the guard deadline |
+| `extractContextChars` | `200` characters kept around each extracted span |
 | `redactKeys` | Credential, environment, and binary-data field names; override to tune |
 
 ## Output shield
 
 On hosts with `registerToolResultTransform` and configured credentials, the plugin shields large tool results with two calls:
 
-1. **Extract** (`/v1/extractions`): a list field returns verbatim spans relevant to the call's `focus`, or its `query`/`command`/`url`/`code` (first 500 chars). Each span expands to whole lines ± `contextLines`; overlaps merge and render as `[lines X-Y]` slices of the original text.
+1. **Extract** (`/v1/extractions`): a list field returns verbatim spans the agent needs, given the call's `focus`, or its full `query`/`command`/`url`/`code`. The spans are joined by every line matching `anchorPattern` and the last `anchorTailLines`. Each one expands to whole lines ± `contextLines`, and overlaps merge and render as `[lines X-Y]` slices of the output.
 2. **Adequacy** (`/v1/decisions`, one `noul`): the full output plus the excerpt; the excerpt is used only at or above `minAdequacy`.
 
-Only when both pass is the raw output saved locally and replaced by the excerpt plus a spill pointer. Any error, timeout, missing credential, empty or invalid span set, low adequacy, insufficient size reduction, or failed spill returns the original result unchanged. Eligible output is sent to the configured endpoint; choose one authorized to receive it.
+Before either call, the shield takes these steps:
+- It passes deliberate reads through (`skipReadIntents`): `cat` (not `cat >`/`cat <<`), `sed -n`, `nl -ba`, `head` of a non-`.log` file, `jq` dumps, `json.tool`, `git show`/`git diff` (not `--check`), and Codemode `read_file`/`web_fetch`/`sessions_history`. A test/build runner at command position in the same call (`runnerPattern`) vetoes the skip, and so does an explicit `focus`.
+- It unwraps Codemode lines that pack JSON-escaped multi-line `unwrapFields`, so they can be counted and quoted as real lines.
+- It masks secrets with same-length `*` (PEM keys, `sk-`/`xox`/GitHub tokens, credential-shaped `Bearer`/`Basic` tokens, `password:`-style assignments, URL userinfo, and the configured API key), so offsets stay exact and secrets never leave the host. The returned preview is rendered from the local text.
+
+Only when both calls pass is the raw output saved locally and replaced by the excerpt plus a spill pointer. Any error, timeout, missing credential, empty or invalid span set, low adequacy, insufficient size reduction, or failed spill returns the original result unchanged. Eligible output is sent to the configured endpoint; choose one authorized to receive it.
 
 | `shield` setting | Default | Behavior |
 | --- | --- | --- |
 | `enabled` | `true` | Turn the shield on or off. |
 | `thresholdChars` | `12000` | Shield eligible output above this size; `0` disables shielding. |
-| `minAdequacy` | `0.7` | Minimum adequacy probability to replace the output. |
+| `logIntentThresholdChars` | `6000` | Lower threshold for log-like calls: a test/build runner, `process` with an action in `processLogActions` (also via Codemode `tools.process`), or `process` without a command. `0` turns it off. |
+| `processLogActions` | `["log", "poll"]` | `process` actions treated as log polls. |
+| `maxRemoteChars` | `0` | Never send output larger than this off-host; `0` is unlimited. The legacy `maxChars` key is read as this. |
+| `maxQueryChars` | `0` | Bound (head + tail) on the call text quoted in both requests; `0` is unlimited. |
+| `minAdequacy` | `0.5` | Minimum adequacy probability to replace the output (calibrated for the bundled rubric). |
 | `contextLines` | `3` | Lines kept around each span; `0` keeps only matched lines. |
+| `anchorPattern` | errors, failures, tracebacks, warnings, `E   `, non-zero exits | Case-insensitive per-line pattern always kept in the excerpt; `""` turns it off. |
+| `anchorTailLines` | `30` | Final lines always kept; `0` turns it off. |
+| `skipReadIntents` | `true` | Pass deliberate reads through without model calls. |
+| `readIntentPattern`, `runnerPattern` | audited v0.0.28 patterns | Read-intent and runner-veto patterns; `""` turns one off. |
+| `unwrapCodemodeJson`, `unwrapFields` | `true`, `["output", "content", "text", "stdout", "stderr"]` | Unwrap packed Codemode JSON lines before counting lines and extracting. |
 | `maxExtractedRatio` | `0.85` | Pass through when the excerpt is at least this fraction of the original; `0` disables the check. |
 | `timeoutMs` | `0` | Deadline for both calls; `0` uses the plugin `timeoutMs` (itself `0` = unlimited). |
 | `model`, `extractionModel`, `decisionModel` | plugin models | Shield-only overrides; `extractionModel`/`decisionModel` take precedence over `model`. |
@@ -60,7 +77,7 @@ Unknown legacy keys from the earlier heuristic shield are ignored. When the host
 import { createOutputShield } from "@unblocklabs/ooda-decisions";
 
 const shield = createOutputShield(pluginConfig);
-const preview = await shield({ toolName, text, stateDir, sessionId, focus, isCodemodeNested, signal });
+const preview = await shield({ toolName, text, stateDir, sessionId, focus, hint, params, isCodemodeNested, signal });
 ```
 
 Pass the plain log or page text, not a serialized envelope. The standalone helper returns a preview and spill path; the host owns result mirroring and spill cleanup when using it without plugin registration.

@@ -149,7 +149,7 @@ export async function withTimeoutSignal<T>(
 export function textResult(value: unknown, options: { isError?: boolean } = {}): ToolExecutionResult {
   return {
     ...(options.isError ? { isError: true } : {}),
-    content: [{ type: "text", text: typeof value === "string" ? value : (JSON.stringify(value, null, 2) ?? "null") }],
+    content: [{ type: "text", text: typeof value === "string" ? value : (JSON.stringify(value) ?? "null") }],
   };
 }
 
@@ -234,6 +234,31 @@ export function redactSecretText(text: string, options: RedactSecretTextOptions 
       ? `${name}${quoted}`
       : `${name}${replacement}`);
   return out.replace(URL_USERINFO, (_match, scheme: string) => `${scheme}${replacement}@`);
+}
+
+/** Bearer/Basic only before a credential-shaped token (16+ chars with a digit), so prose like "basic vector" stays intact. */
+const CREDENTIAL_SHAPED_TOKEN = new RegExp(
+  String.raw`\b(?:(?:bearer|basic)\s+(?=[\w.~+/-]{16,}=*)(?=[^\s"',;]*\d)[\w.~+/-]+=*|${TOKEN_PREFIXES})`,
+  "giu",
+);
+const stars = (value: string) => "*".repeat(value.length);
+const maskAssignment = (match: string, name: string) => {
+  const value = match.slice(name.length);
+  return value === '""' || value === "''" ? match : name + stars(value); // an empty literal (`token = ""`) holds no secret
+};
+
+/**
+ * Same-length variant of {@link redactSecretText}: every secret character becomes `*`, so UTF-16 offsets into the
+ * masked text address the original text exactly. Uses greedy assignments and credential-shaped Bearer/Basic tokens.
+ */
+export function maskSecretText(text: string, options: { credential?: string } = {}): string {
+  if (options.credential) text = text.replaceAll(options.credential, stars);
+  return text
+    .replace(PRIVATE_KEY_BLOCK, stars)
+    .replace(CREDENTIAL_SHAPED_TOKEN, stars)
+    .replace(JSON_SECRET_ASSIGNMENT, maskAssignment)
+    .replace(SECRET_ASSIGNMENT_GREEDY, maskAssignment)
+    .replace(URL_USERINFO, (match: string, scheme: string) => `${scheme}${stars(match.slice(scheme.length, -1))}@`);
 }
 
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
