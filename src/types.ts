@@ -511,6 +511,7 @@ export interface OodaConfig {
     streamStallMaxRetries: number; // Fresh-session retries after a stream idle stall; 0 = off
     streamStallRetryDelayMs: number; // Linear backoff base (delay * retry); 0 = immediate
     streamDegeneracyMaxWhitespaceChars: number; // Consecutive streamed whitespace units before a stall retry; 0 = off
+    streamMaxResponseChars: number; // Streamed text+toolcall chars per assistant response before a stall retry; 0 = off
     maxToolErrorChars: number; // Collapse longer tool errors / argument errors to a head+tail preview; 0 = unlimited
     persistWakeContext: boolean; // Keep each turn's wake context in the native branch for a stable prompt-cache prefix
     shutdownTimeoutMs: number; // 0 = unlimited

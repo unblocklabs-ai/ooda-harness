@@ -11,6 +11,7 @@
     "streamStallMaxRetries": 2,
     "streamStallRetryDelayMs": 2000,
     "streamDegeneracyMaxWhitespaceChars": 512,
+    "streamMaxResponseChars": 256000,
     "maxToolErrorChars": 4096,
     "persistWakeContext": true,
     "maxRetainedImages": 8,

@@ -98,6 +98,20 @@ export class StreamDegeneracyError extends Error {
   }
 }
 
+export class StreamResponseLimitError extends Error {
+  readonly code = "STREAM_RUNAWAY_OUTPUT";
+  readonly retryable = true;
+  readonly maxResponseChars: number;
+
+  constructor(maxResponseChars: number) {
+    super(`Provider stream exceeded ${maxResponseChars} response characters`);
+    this.name = "StreamResponseLimitError";
+    this.maxResponseChars = maxResponseChars;
+  }
+}
+
+type StallCause = StreamIdleError | StreamDegeneracyError | StreamResponseLimitError;
+
 // Raw provider events re-arm the idle watchdog only for lifecycle transitions that settle part of
 // the response. Proxies such as codex-lb repeat `response.in_progress` as a keepalive while the
 // upstream stream is hung; Pi surfaces it only through `provider_stream_event`, so it never counts.
@@ -202,7 +216,7 @@ interface ActiveTurn {
   /** Cuts off the in-flight model response so the turn resumes with the queued corrections right away. */
   interrupt?: () => void;
   closing: boolean;
-  terminalCause?: { kind: "stall"; cause: StreamIdleError | StreamDegeneracyError } | { kind: "abort" | "persistence" };
+  terminalCause?: { kind: "stall"; cause: StallCause } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
   forkPoint?: (toolCallId: string) => string | undefined;
 }
@@ -645,7 +659,8 @@ export class PiRunner implements OodaRunner {
             this.evictedImages.set(req.sessionId, evicted = new Set(seed));
           }
           const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
-            if (message.role === "custom" && message.customType === STALL_RETRY) return [];
+            if (message.role === "custom" && message.customType === STALL_RETRY &&
+              !(message as { details?: { deliver?: boolean } }).details?.deliver) return [];
             if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {
               return [];
             }
@@ -864,6 +879,7 @@ export class PiRunner implements OodaRunner {
       // can recover from separate stalls far apart.
       let stallAttempt = 0;
       const degeneracyLimit = settings.streamDegeneracyMaxWhitespaceChars;
+      const maxResponseChars = settings.streamMaxResponseChars;
       // A fresh watchdog for another model run on the attached session (e.g. a completion-gate bounce).
       let rearmIdle = () => {};
       const attach = (modelSession: AgentSession): void => {
@@ -880,7 +896,8 @@ export class PiRunner implements OodaRunner {
         // Whitespace runs per content block of the current assistant message. A new map per attempt
         // (epoch), so a replaced session's partial output never counts toward the next one.
         const whitespaceRuns = new Map<number, WhitespaceRunTracker>();
-        const latchStall = (cause: StreamIdleError | StreamDegeneracyError): void => {
+        let responseChars = 0;
+        const latchStall = (cause: StallCause): void => {
           if (turn.terminalCause || signal.aborted) return;
           turn.terminalCause = { kind: "stall", cause };
           idle?.stop(); // Idempotent once the watchdog itself fired.
@@ -897,6 +914,7 @@ export class PiRunner implements OodaRunner {
           }
           if (event.type === "message_start" && event.message.role === "assistant") {
             whitespaceRuns.clear();
+            responseChars = 0;
             streaming = true;
             // An urgent correction arrived between steps, after Pi polled its steering queue: cut this response off too.
             if (turn.interruptPending && modelSession.agent.hasQueuedMessages()) modelSession.agent.abort();
@@ -950,6 +968,13 @@ export class PiRunner implements OodaRunner {
                 if (fed.degenerate) {
                   latchStall(new StreamDegeneracyError(degeneracyLimit));
                   break;
+                }
+                if (maxResponseChars > 0 && (update.type === "text_delta" || update.type === "toolcall_delta")) {
+                  responseChars += update.delta.length;
+                  if (responseChars > maxResponseChars) {
+                    latchStall(new StreamResponseLimitError(maxResponseChars));
+                    break;
+                  }
                 }
                 progress = fed.meaningful; // Whitespace alone never proves the stream is alive.
               }
@@ -1076,6 +1101,7 @@ export class PiRunner implements OodaRunner {
       attach(session);
       const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
       let retryCause = "";
+      let deliverRetryCause = false;
       let bounce: string | undefined;
       for (;;) {
         try {
@@ -1084,8 +1110,13 @@ export class PiRunner implements OodaRunner {
           else if (bounce !== undefined) {
             await session.sendCustomMessage({ customType: COMPLETION_GATE_BOUNCE, display: false, content: bounce }, { triggerTurn: true });
           }
-          // Continue from the committed branch. The trigger is audit-only; the context hook strips it.
-          else await session.sendCustomMessage({ customType: STALL_RETRY, display: false, content: retryCause }, { triggerTurn: true });
+          // Continue from the committed branch. Idle/whitespace triggers are audit-only; runaway output delivers a self-healing hint.
+          else {
+            await session.sendCustomMessage(
+              { customType: STALL_RETRY, display: false, content: retryCause, ...(deliverRetryCause && { details: { deliver: true } }) },
+              { triggerTurn: true },
+            );
+          }
         } catch (err) {
           // Preserve the watchdog error even if Pi throws during cancellation.
           if (turn.terminalCause?.kind !== "stall") throw err;
@@ -1105,18 +1136,23 @@ export class PiRunner implements OodaRunner {
           continue;
         }
         if (signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
-        const degenerate = turn.terminalCause.cause instanceof StreamDegeneracyError;
+        const cause = turn.terminalCause.cause;
+        const degenerate = cause instanceof StreamDegeneracyError;
+        const runaway = cause instanceof StreamResponseLimitError;
         await aborting;
         throwIfPersistenceFailed();
         if (signal.aborted || !omitStalledAttempt()) break;
         flushJournal(false); // Durably record the omission before the stalled transport is closed.
         throwIfPersistenceFailed();
         const attempt = ++stallAttempt;
-        // Name degenerate whitespace only when the guard actually tripped; an idle timeout or a dropped stream is
-        // just an unexpected end.
-        retryCause = `The model provider stream ${degenerate ? "emitted degenerate whitespace" : "ended unexpectedly"
-        }; its incomplete response was discarded. Continue from the last completed step.`;
-        req.onEvent?.({ type: "status", text: `Model provider ${degenerate ? "emitted degenerate whitespace"
+        deliverRetryCause = runaway;
+        // Name degenerate whitespace or runaway output only when that guard actually tripped.
+        retryCause = runaway
+          ? `Your previous response exceeded ${cause.maxResponseChars} characters and was aborted as runaway output. Split large payloads across smaller tool calls or generate large files with a script instead of emitting them inline.`
+          : `The model provider stream ${degenerate ? "emitted degenerate whitespace" : "ended unexpectedly"
+          }; its incomplete response was discarded. Continue from the last completed step.`;
+        req.onEvent?.({ type: "status", text: `Model provider ${runaway ? `exceeded max response size (${cause.maxResponseChars} chars)`
+          : degenerate ? "emitted degenerate whitespace"
           : `stalled (${settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
         const stalled = session;
         session = turn.session = undefined;

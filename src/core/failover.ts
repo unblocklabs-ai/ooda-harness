@@ -223,9 +223,11 @@ export function classifyRunnerFailure(err: unknown, context: { stage?: RunnerFai
   const extra = { httpStatus: status, code, retryAfterMs };
   const has = (pattern: RegExp) => codes.some((value) => pattern.test(value));
   if (evidence.aborted) return failure("aborted", "turn", false, stage, extra);
-  // Harness stream watchdogs (Pi stall / degenerate whitespace) after their own bounded retries.
+  // Harness stream watchdogs (Pi stall / degenerate whitespace / runaway output) after their own bounded retries.
   if (codes.includes("STREAM_IDLE_TIMEOUT")) return failure("timeout", "endpoint", true, stage, extra);
-  if (codes.includes("STREAM_DEGENERATE_WHITESPACE")) return failure("server_error", "endpoint", true, stage, extra);
+  if (codes.includes("STREAM_DEGENERATE_WHITESPACE") || codes.includes("STREAM_RUNAWAY_OUTPUT")) {
+    return failure("server_error", "endpoint", true, stage, extra);
+  }
   if (codes.includes(POOL_UNAVAILABLE)) return failure("pool_unavailable", "endpoint", true, stage, { ...extra, code: POOL_UNAVAILABLE });
   if (has(contextCodes)) return failure("context_overflow", "turn", false, stage, extra);
   if (has(policyCodes)) return failure("policy_denied", "turn", false, stage, extra);

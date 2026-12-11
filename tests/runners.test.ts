@@ -18,7 +18,7 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
+import { isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
@@ -3828,6 +3828,114 @@ test("a length-truncated tool call does not reset the consecutive degeneracy ret
   assert.equal(calls.length, 0, "a truncated tool call never executes");
   assert.match(JSON.stringify(bodies[2].input), /output token limit/);
   assert.deepEqual(statusTexts(events), ["Model provider emitted degenerate whitespace — reconnecting (retry 1/1)..."]);
+});
+
+test("Pi aborts runaway text+toolcall output, discards the partial, and retries with a self-healing hint", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, calls, start, transcripts } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const bodies: PiFixtureRequest[] = [];
+  const sent = { chunks: 0 } as { chunks: number; closed?: Promise<boolean> };
+  const runawayReply: PiFixtureReply = { text: "", async stream(res, emitDelta) {
+    sent.closed = new Promise((resolve) => res.once("close", () => resolve(!res.writableEnded)));
+    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    // 70 chars of text_delta alone is under the 120-char limit; combined with toolcall_delta it exceeds it.
+    emitDelta("n".repeat(70));
+    const item = { type: "function_call", id: "fc_runaway", call_id: "call_runaway_1", name: "lookup", arguments: "", status: "in_progress" };
+    emit("response.output_item.added", { output_index: 1, item });
+    for (let i = 0; !res.destroyed && i < 10_000; i++) {
+      sent.chunks++;
+      emit("response.function_call_arguments.delta", { output_index: 1, item_id: item.id, delta: i === 0 ? '{"key":"' : "x".repeat(20) });
+      await delay(1);
+    }
+  } };
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return [{ name: "lookup", args: { key: "one" } }, runawayReply][bodies.length - 1] ?? "finished";
+  }));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 2, streamStallRetryDelayMs: 0,
+    streamMaxResponseChars: 120 });
+  const sessions = trackPiSessions(t);
+  await start();
+  const events: TurnEvent[] = [];
+  const result = await engine.runTurn({ sessionKey: "pi:runaway-output", principal, prompt: "Look it up",
+    onEvent: (event) => events.push(event) });
+  assert.equal(result.text, "finished");
+  assert.equal(await sent.closed, true, "the runaway transport is closed");
+  assert.ok(sent.chunks < 500, `${sent.chunks} chunks streamed before the abort`);
+  assert.equal(calls.length, 1, "completed tools are not executed again");
+  assert.deepEqual(statusTexts(events), ["Model provider exceeded max response size (120 chars) — reconnecting (retry 1/2)..."]);
+  const retryInput = JSON.stringify(bodies[2].input);
+  assert.match(retryInput, /Your previous response exceeded 120 characters and was aborted as runaway output/);
+  assert.match(retryInput, /Split large payloads across smaller tool calls or generate large files with a script/);
+  assert.doesNotMatch(retryInput, /call_runaway_1|nnnnnnnnnn|xxxxxxxxxx/, "aborted runaway partial is omitted from retry");
+  assert.deepEqual(sessions(), { opened: 2, disposed: 2, leaked: 0 });
+  assertStalledRepliesOmitted(db, result.sessionId, 1);
+  const branch = transcripts.readActiveBranch(result.sessionId)?.events ?? [];
+  assert.equal(branch.filter(({ kind }) => kind === "tool_result").length, 1);
+});
+
+test("thinking_delta larger than streamMaxResponseChars and exact-limit output never trip the guard", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  const exactReply = "a".repeat(64);
+  const longThought = "r".repeat(300);
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({ text: exactReply, async stream(res, emitDelta) {
+    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    const thought = { type: "reasoning", id: "rs_long", summary: [{ type: "summary_text", text: longThought }] };
+    emit("response.output_item.added", { output_index: 1, item: { type: "reasoning", id: "rs_long", summary: [] } });
+    for (let i = 0; i < 10; i++) emit("response.reasoning_summary_text.delta", { output_index: 1, delta: "r".repeat(30) });
+    emit("response.output_item.done", { output_index: 1, item: thought });
+    emitDelta(exactReply);
+  } })));
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 0, streamMaxResponseChars: 64 });
+  await start();
+  const events: TurnEvent[] = [];
+  const result = await engine.runTurn({ sessionKey: "pi:runaway-thinking", principal, prompt: "Think deeply",
+    onEvent: (event) => events.push(event) });
+  assert.equal(result.text, exactReply);
+  assert.deepEqual(statusTexts(events), []);
+  assert.ok(JSON.stringify(db.loadPiSession(result.sessionId)).includes(longThought),
+    "thinking_delta stream was actually delivered to Pi");
+});
+
+test("streamMaxResponseChars resets per assistant message and 0 disables the guard", { timeout: 10_000 }, async (t) => {
+  await t.test("multi-message turn resets budget on each assistant message", async (t) => {
+    const { cfg, engine, calls, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    let step = 0;
+    const finalReply = "c".repeat(75);
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => {
+      step++;
+      if (step <= 2) {
+        const key = `${step === 1 ? "a" : "b"}`.repeat(45);
+        return rawToolCallReply("lookup", `call_step_${step}`, async function* () {
+          yield '{"key":"';
+          yield key;
+          yield '"}';
+        });
+      }
+      return finalReply;
+    }));
+    // Each message streams 55-75 chars (<= 80), while their combined total across the turn is > 180 chars.
+    Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 0, streamMaxResponseChars: 80 });
+    await start();
+    const result = await engine.runTurn({ sessionKey: "pi:runaway-per-message", principal, prompt: "Multi step" });
+    assert.equal(result.text, finalReply);
+    assert.equal(calls.length, 2);
+  });
+
+  await t.test("streamMaxResponseChars=0 disables the guard and retries=0 surfaces StreamResponseLimitError when enabled", async (t) => {
+    const { cfg, engine, start } = await fixture(t, "pi");
+    const largeReply = "z".repeat(5_000);
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => largeReply));
+    Object.assign(cfg.runtime, { streamIdleTimeoutSec: 60, streamStallMaxRetries: 0, streamMaxResponseChars: 0 });
+    await start();
+    const ok = await engine.runTurn({ sessionKey: "pi:runaway-disabled", principal, prompt: "Big output" });
+    assert.equal(ok.text, largeReply);
+
+    cfg.runtime.streamMaxResponseChars = 100;
+    await assert.rejects(engine.runTurn({ sessionKey: "pi:runaway-rejected", principal, prompt: "Big output" }),
+      StreamResponseLimitError);
+  });
 });
 
 test("Pi collapses malformed-argument echoes before they reach the model or SQLite", { timeout: 15_000 }, async (t) => {

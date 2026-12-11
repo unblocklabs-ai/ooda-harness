@@ -83,6 +83,9 @@ that database before starting `0.0.3` and migrating it.
   row (default `2`; `0` disables it). Retry `n` waits
   `runtime.streamStallRetryDelayMs * n` (default `2000`; `0` retries immediately).
   Override with `OODA_STREAM_STALL_MAX_RETRIES` and `OODA_STREAM_STALL_RETRY_DELAY_MS`.
+  `runtime.streamMaxResponseChars` caps streamed non-thinking output (`text_delta` + `toolcall_delta`)
+  per assistant message (default `256000`; `0` disables it; override with `OODA_STREAM_MAX_RESPONSE_CHARS`).
+  Exceeding it aborts the runaway response and retries via `streamStallMaxRetries` with a self-healing hint.
 - Pi image eviction is cache-safe and sticky: once an image is omitted it stays omitted for the session, and new
   evictions run in one batch down to `runtime.maxRetainedImages` (default `8`; `0` never evicts). A batch runs only
   when the prompt cache is already cold (`runtime.toolResultPruning.cacheTtlSec`) or, while warm, once more than
