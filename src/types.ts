@@ -331,6 +331,8 @@ export interface CustomModelConfig {
   id: string;
   name?: string;
   reasoning?: boolean;
+  /** Maps Pi thinking levels to provider wire values; `null` disables a level. */
+  thinkingLevelMap?: Partial<Record<ThinkingLevel, string | null>>;
   input?: Array<"text" | "image">;
   contextWindow?: number;
   maxTokens?: number;

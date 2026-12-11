@@ -3,7 +3,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import type { ImageContent } from "@earendil-works/pi-ai";
+import type { ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
@@ -21,7 +21,7 @@ import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import { createFacts, harnessFacts, observeTool } from "../subagents/harness-facts.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
-import type { OodaConfig } from "../types.ts";
+import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext, messageText,
   mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
@@ -32,6 +32,54 @@ const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
 const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields, top matches, or tools.extract/tools.decide outputs rather than whole pages. Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
+
+const defaultReasoningThinkingLevelMap: ThinkingLevelMap = { xhigh: "xhigh", max: "max" };
+// pi-ai's Google adapter accepts only minimal..xhigh (no "max"); clamping max -> xhigh avoids a runtime throw.
+const googleReasoningThinkingLevelMap: ThinkingLevelMap = { xhigh: "xhigh" };
+
+function resolveThinkingLevelMap(
+  api: CustomProviderConfig["api"],
+  reasoning: boolean,
+  configured?: CustomModelConfig["thinkingLevelMap"],
+): ThinkingLevelMap | undefined {
+  const overrides = configured
+    ? Object.fromEntries(Object.entries(configured).filter(([, value]) => value !== undefined)) as ThinkingLevelMap
+    : undefined;
+  if (!reasoning) return overrides && Object.keys(overrides).length ? overrides : undefined;
+  const defaults = api === "google-generative-ai" ? googleReasoningThinkingLevelMap : defaultReasoningThinkingLevelMap;
+  return { ...defaults, ...overrides };
+}
+
+export async function createPiModelRuntime(providers: OodaConfig["runtime"]["providers"]): Promise<ModelRuntime> {
+  const runtime = await ModelRuntime.create({
+    credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
+  });
+  for (const [id, provider] of Object.entries(providers)) {
+    runtime.registerProvider(id, {
+      ...provider,
+      // OpenAI-compatible local servers may not require authentication, but the client needs a key.
+      apiKey: provider.apiKey || (!runtime.getProvider(id) && !provider.authHeader ? "unused" : undefined),
+      models: provider.models.map((model) => {
+        const contextWindow = model.contextWindow ?? 128_000;
+        const reasoning = model.reasoning ?? false;
+        const thinkingLevelMap = resolveThinkingLevelMap(provider.api, reasoning, model.thinkingLevelMap);
+        return {
+          id: model.id,
+          name: model.name ?? model.id,
+          reasoning,
+          ...(thinkingLevelMap && { thinkingLevelMap }),
+          input: model.input ?? ["text"],
+          contextWindow,
+          // Configured output limits are honored as-is; unspecified defaults to min(contextWindow, 32_000) so
+          // providers with hard output ceilings below their context window do not 400.
+          maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : Math.min(contextWindow, 32_000),
+          cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        };
+      }),
+    });
+  }
+  return runtime;
+}
 
 const HEX = "0123456789abcdefABCDEF";
 const ESCAPED_HEX_WHITESPACE = new Set(["0020", "0009", "000a", "000d"]);
@@ -338,34 +386,6 @@ export class PiRunner implements OodaRunner {
     };
   }
 
-  private async createRuntime(providers: OodaConfig["runtime"]["providers"]): Promise<ModelRuntime> {
-    const runtime = await ModelRuntime.create({
-      credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
-    });
-    for (const [id, provider] of Object.entries(providers)) {
-      runtime.registerProvider(id, {
-        ...provider,
-        // OpenAI-compatible local servers may not require authentication, but the client needs a key.
-        apiKey: provider.apiKey || (!runtime.getProvider(id) && !provider.authHeader ? "unused" : undefined),
-        models: provider.models.map((model) => {
-          const contextWindow = model.contextWindow ?? 128_000;
-          return {
-            id: model.id,
-            name: model.name ?? model.id,
-            reasoning: model.reasoning ?? false,
-            input: model.input ?? ["text"],
-            contextWindow,
-            // Configured output limits are honored as-is; unspecified defaults to min(contextWindow, 32_000) so
-            // providers with hard output ceilings below their context window do not 400.
-            maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : Math.min(contextWindow, 32_000),
-            cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          };
-        }),
-      });
-    }
-    return runtime;
-  }
-
   async runTurn(req: TurnCommitRequest): Promise<RunnerTurnResult> {
     if (this.disposed) throw new Error("Pi runner is disposed");
     if (this.active.has(req.sessionId)) throw new Error(`Pi turn already active for ${req.sessionId}`);
@@ -395,7 +415,7 @@ export class PiRunner implements OodaRunner {
     if (!record) throw new Error(`Unknown session: ${req.sessionId}`);
     let cached = this.runtime;
     if (!cached || !isDeepStrictEqual(cached.providers, settings.providers)) {
-      this.runtime = cached = { providers: settings.providers, value: this.createRuntime(settings.providers) };
+      this.runtime = cached = { providers: settings.providers, value: createPiModelRuntime(settings.providers) };
     }
     let runtime: ModelRuntime;
     try {

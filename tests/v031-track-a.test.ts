@@ -134,6 +134,19 @@ test("objectives and report_outcome are withheld unless objectives are enabled (
   assert.match(childReq.systemPrompt, /call report_outcome once before finishing/);
 });
 
+test("report_progress is withheld on non-subagent lanes and exposed on subagent turns", async (t) => {
+  const f = await fixture(t);
+  for (const lane of ["user", "cli", "cron", "heartbeat"] as const) {
+    await f.daemon.engine.runTurn({ sessionKey: `root:${lane}`, lane, principal: owner, prompt: `root-${lane}` });
+    assert.ok(!toolsOf(f.requests, ({ prompt }) => prompt === `root-${lane}`).includes("report_progress"),
+      `report_progress must be hidden on ${lane} lane`);
+  }
+  const child = f.daemon.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: owner, task: "child-progress",
+    isOrchestrator: false, profile: "worker", fork: false, wakeOnComplete: false });
+  await waitForChild(f.daemon.subagents, child.runId);
+  assert.ok(toolsOf(f.requests, ({ lane, prompt }) => lane === "subagent" && prompt === "child-progress").includes("report_progress"));
+});
+
 test("a leaf worker gets sessions_send only with a live sibling, and its ancestor-send error matches objectives", async (t) => {
   const f = await fixture(t);
   const hold = gate();

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Principal } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
-import { workerRunDiscipline } from "../src/core/prompt.ts";
+import { observeFirst } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { responsesServer, type ResponsesReply } from "./helpers/responses-server.ts";
 
@@ -102,7 +102,8 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
     assert.equal(body.input.length, prefix + 1);
     const handoff = text(body.input[prefix]);
     assert.match(handoff, /^You are a focused worker forked from the parent conversation — not the orchestrator/);
-    assert.ok(handoff.includes(workerRunDiscipline));
+    assert.ok(handoff.includes(observeFirst));
+    assert.ok(!handoff.includes("report_progress"), "main-forked worker handoff omits unavailable report_progress");
     assert.match(handoff, new RegExp(`Your slice:\\nSlice ${slice}`));
     assert.equal(sessionHeader, parent.sessionId);
     assert.equal(body.prompt_cache_key, parent.sessionId);

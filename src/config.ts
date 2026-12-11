@@ -421,6 +421,11 @@ export const sensorSpecFields = {
   cwd: Type.Optional(nonempty), intervalSec: Type.Optional(positiveSeconds), maxBackoffSec: Type.Optional(seconds),
   timeoutMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
 };
+const thinkingLevelMapEntry = Type.Optional(Type.Union([nonempty, Type.Null()]));
+const thinkingLevelMapSchema = Type.Object({
+  off: thinkingLevelMapEntry, minimal: thinkingLevelMapEntry, low: thinkingLevelMapEntry,
+  medium: thinkingLevelMapEntry, high: thinkingLevelMapEntry, xhigh: thinkingLevelMapEntry, max: thinkingLevelMapEntry,
+}, { additionalProperties: false });
 const optionalText = Type.Optional(nonempty);
 const signalAudienceSchema = Type.Object({ scope: literals(["owner", "principal", "conversation", "channel", "public"]),
   principalId: optionalText, conversationId: optionalText, medium: optionalText, accountId: optionalText,
@@ -521,6 +526,7 @@ const reloadableSchemas = {
       headers: Type.Optional(Type.Record(Type.String(), Type.String())),
       models: Type.Array(Type.Object({
         id: Type.String(), name: Type.Optional(Type.String()), reasoning: Type.Optional(Type.Boolean()),
+        thinkingLevelMap: Type.Optional(thinkingLevelMapSchema),
         input: Type.Optional(Type.Array(literals(["text", "image"]))),
         contextWindow: Type.Optional(Type.Number()), maxTokens: Type.Optional(Type.Number()),
         cost: Type.Optional(Type.Object({ input: Type.Number(), output: Type.Number(), cacheRead: Type.Number(), cacheWrite: Type.Number() })),

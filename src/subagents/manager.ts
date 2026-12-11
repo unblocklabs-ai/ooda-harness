@@ -50,8 +50,8 @@ Delivery: Do not post full prose summaries directly into the user's thread—ret
 const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
 
 /** Persona override for a worker forked from its parent's conversation (its system prompt is the parent's, verbatim). */
-const workerForkHandoff = `You are a focused worker forked from the parent conversation — not the orchestrator and not the main chat session. Everything above is inherited context; the parent's persona, delegation, and acknowledgment rules do not apply to you. Own ONLY your assigned slice below, do not spawn subagents (some tools above are declared but unavailable to you), finish and verify your slice end-to-end, and report back with concrete evidence (files changed, commands run, results).
-${workerRunDiscipline}`;
+const workerForkHandoff = (hasProgressTool: boolean) => `You are a focused worker forked from the parent conversation — not the orchestrator and not the main chat session. Everything above is inherited context; the parent's persona, delegation, and acknowledgment rules do not apply to you. Own ONLY your assigned slice below, do not spawn subagents (some tools above are declared but unavailable to you), finish and verify your slice end-to-end, and report back with concrete evidence (files changed, commands run, results).
+${hasProgressTool ? workerRunDiscipline : observeFirst}`;
 
 export type StewardOrigin = {
   parentSessionId: string;
@@ -95,7 +95,10 @@ export interface SpawnInput {
   constraints?: string;
 }
 
-function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean, isOrchestrator: boolean) {
+function childPrompts(
+  input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean, isOrchestrator: boolean,
+  hasProgressTool = true,
+) {
   const context = input.context ?? input.task;
   const scope = [
     input.objective?.trim() && `Objective:\n${input.objective}`,
@@ -109,7 +112,7 @@ function childPrompts(input: SpawnInput, profile: SubagentProfileConfig | undefi
   const label = input.label?.trim() && `Label: ${input.label}`;
   const profileText = profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`;
   const handoff = !forked ? task : (isOrchestrator ? [forkHandoff(objectives), label, ...scope, constraints, profileText]
-    : [workerForkHandoff, label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
+    : [workerForkHandoff(hasProgressTool), label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
   return { task, handoff };
 }
 
@@ -483,7 +486,8 @@ export class SubagentManager {
       ? this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId)?.trim() : undefined;
     const impliedTask = resumed?.objective || latestPrompt;
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
-      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator);
+      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator,
+      !parentRoute || parentRoute.tools.toolNames.includes("report_progress"));
     const hasExplicitTask = Boolean(resumed || objectiveText || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && isOrchestrator && input.parentRunId
       ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);

@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-mcp",
-  "version": "0.0.39",
+  "version": "0.0.40",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -20,7 +20,7 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "0.0.39",
+    "@unblocklabs/ooda-sdk": "0.0.40",
     "@modelcontextprotocol/sdk": "^1.12.0"
   },
   "license": "MIT",

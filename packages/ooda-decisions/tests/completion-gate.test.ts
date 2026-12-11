@@ -71,6 +71,7 @@ test("completion gate registers with credentials, asks all four questions in one
   assert.doesNotMatch(sent, /sk-live-SECRET|mock-key-123456/);
   assert.match(sent, /filesOverwritten/);
   assert.match(sent, /filesOverwritten.*edited in place/, "unverified_claim knows what an overwrite means");
+  assert.match(sent, /unexecuted local step.*awaits user approval.*NOT an external blocker/i, "external_blocker excludes skipped local steps while preserving approval holds");
 });
 
 test("completion gate bounces on 1 - P(achieved), not on the collapsed 3-way confidence", async (t) => {

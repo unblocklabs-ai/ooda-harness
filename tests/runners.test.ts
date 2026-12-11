@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
-import { AgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
+import { AgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
   type AgentSessionEvent, type FileEntry } from "@earendil-works/pi-coding-agent";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnCompletionGate, TurnCompletionGateResult, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
@@ -18,9 +18,9 @@ import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
+import { createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, getSupportedThinkingLevels, type AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
@@ -1880,6 +1880,7 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
 
 type PiFixtureRequest = {
   model: string;
+  reasoning?: { effort?: string; summary?: string };
   tools: { name: string; description?: string; parameters?: { properties?: Record<string, unknown> } }[];
   input: Array<{ role?: string; type?: string; output?: string; content?: unknown; name?: string; call_id?: string }>;
 };
@@ -4715,7 +4716,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       // Pi adds cwd metadata after the harness-authored prompt.
       const systemPrompt = system.map(({ content }) => content).join("\n\n").replace(/\n+<cwd>[\s\S]*?<\/cwd>$/, "");
       if (model === mainModel) {
-        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "process", "read_file", "report_progress",
+        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "process", "read_file",
           "resolve_orchestrator", "sessions_spawn", "skills_read", "spawn_orchestrator", "subagents", "terminate_orchestrator", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
@@ -5085,3 +5086,88 @@ test("Pi completion gate fails open: with no registered gate or a failing one, t
   assert.equal(failed.completionGateVerdict, undefined);
   assert.equal(requests, 4);
 });
+
+test("Pi custom provider models pass xhigh/max through when reasoning is true, honor null overrides, and skip non-reasoning models",
+  { timeout: 10_000 }, async (t) => {
+    const runtime = await createPiModelRuntime({
+      custom: {
+        baseUrl: "http://127.0.0.1:1/v1",
+        api: "openai-responses",
+        apiKey: "fixture",
+        models: [
+          { id: "reasoning-default", reasoning: true },
+          { id: "reasoning-no-extended", reasoning: true, thinkingLevelMap: { xhigh: null, max: null } },
+          { id: "reasoning-remapped", reasoning: true, thinkingLevelMap: { off: null, max: "xhigh" } },
+          { id: "plain-model", reasoning: false },
+          { id: "implicit-plain" },
+        ],
+      },
+      "custom-google": {
+        baseUrl: "http://127.0.0.1:1/v1beta",
+        api: "google-generative-ai",
+        apiKey: "fixture",
+        models: [{ id: "gemini-4-neon", reasoning: true }],
+      },
+    });
+    const registry = new ModelRegistry(runtime);
+    const find = (id: string, provider = "custom") => {
+      const model = registry.find(provider, id);
+      assert.ok(model, `missing registered model ${provider}/${id}`);
+      return model;
+    };
+
+    const def = find("reasoning-default");
+    assert.deepEqual(getSupportedThinkingLevels(def), ["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+    assert.equal(clampThinkingLevel(def, "xhigh"), "xhigh");
+    assert.equal(clampThinkingLevel(def, "max"), "max");
+
+    const google = find("gemini-4-neon", "custom-google");
+    assert.deepEqual(getSupportedThinkingLevels(google), ["off", "minimal", "low", "medium", "high", "xhigh"]);
+    assert.equal(clampThinkingLevel(google, "xhigh"), "xhigh");
+    assert.equal(clampThinkingLevel(google, "max"), "xhigh");
+
+    const capped = find("reasoning-no-extended");
+    assert.deepEqual(getSupportedThinkingLevels(capped), ["off", "minimal", "low", "medium", "high"]);
+    assert.equal(clampThinkingLevel(capped, "xhigh"), "high");
+    assert.equal(clampThinkingLevel(capped, "max"), "high");
+
+    const remapped = find("reasoning-remapped");
+    assert.deepEqual(getSupportedThinkingLevels(remapped), ["minimal", "low", "medium", "high", "xhigh", "max"]);
+    assert.equal(clampThinkingLevel(remapped, "off"), "minimal");
+    assert.equal(remapped.thinkingLevelMap?.max, "xhigh");
+
+    for (const id of ["plain-model", "implicit-plain"]) {
+      const plain = find(id);
+      assert.equal(plain.thinkingLevelMap, undefined);
+      assert.deepEqual(getSupportedThinkingLevels(plain), ["off"]);
+      assert.equal(clampThinkingLevel(plain, "xhigh"), "off");
+      assert.equal(clampThinkingLevel(plain, "max"), "off");
+    }
+
+    // End-to-end wire check through PiRunner: xhigh/max arrive intact on the provider request (and null clamps to high).
+    const { cfg, engine, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    const efforts: Array<[string, string | undefined]> = [];
+    const baseUrl = await piFixtureEndpoint(t, (body) => {
+      efforts.push([body.model, body.reasoning?.effort]);
+      return "ok";
+    });
+    cfg.runtime.provider = "custom";
+    cfg.runtime.model = "reasoning-default";
+    cfg.runtime.providers.custom = {
+      baseUrl, api: "openai-responses", apiKey: "fixture",
+      models: [
+        { id: "reasoning-default", reasoning: true },
+        { id: "reasoning-capped", reasoning: true, thinkingLevelMap: { xhigh: null, max: null } },
+      ],
+    };
+    await start();
+    await engine.runTurn({ sessionKey: "pi:thinking-xhigh", principal, lane: "user", prompt: "hi", thinkingLevel: "xhigh" });
+    await engine.runTurn({ sessionKey: "pi:thinking-max", principal, lane: "user", prompt: "hi", thinkingLevel: "max" });
+    await engine.runTurn({ sessionKey: "pi:thinking-capped", principal, lane: "user", prompt: "hi", model: "reasoning-capped", thinkingLevel: "xhigh" });
+    assert.deepEqual(efforts, [
+      ["reasoning-default", "xhigh"],
+      ["reasoning-default", "max"],
+      ["reasoning-capped", "high"],
+    ]);
+  });
