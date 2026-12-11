@@ -42,7 +42,7 @@ On hosts with `registerToolGuard`, the plugin grades calls selected by a tool po
 
 On hosts with `registerToolResultTransform` and configured credentials, the plugin shields large tool results with two calls:
 
-1. **Extract** (`/v1/extractions`): a list field returns verbatim spans the agent needs, given the call's `focus`, or its full `query`/`command`/`url`/`code`. The spans are joined by every line matching `anchorPattern` and the last `anchorTailLines`. Each one expands to whole lines ± `contextLines`, and overlaps merge and render as `[lines X-Y]` slices of the output.
+1. **Extract** (`/v1/extractions`): a list field returns verbatim spans the agent needs, given the call's explicit `focus`, or the turn's `ctx.objective` combined with its `query`/`command`/`url`/`code` (`Task goal: ...\nCommand: ...`), or its call text alone. The spans are joined by every line matching `anchorPattern` and the last `anchorTailLines`. Each one expands to whole lines ± `contextLines`, and overlaps merge and render as `[lines X-Y]` slices of the output.
 2. **Adequacy** (`/v1/decisions`, one `noul`): the full output plus the excerpt; the excerpt is used only at or above `minAdequacy`.
 
 Before either call, the shield takes these steps:
@@ -59,6 +59,7 @@ Only when both calls pass is the raw output saved locally and replaced by the ex
 | `logIntentThresholdChars` | `6000` | Lower threshold for log-like calls: a test/build runner, `process` with an action in `processLogActions` (also via Codemode `tools.process`), or `process` without a command. `0` turns it off. |
 | `processLogActions` | `["log", "poll"]` | `process` actions treated as log polls. |
 | `maxRemoteChars` | `180000` | Larger output is spilled to disk and only its head + tail (this many chars, sized for d1's 64K-token window) is sent off-host; if extraction fails, the model gets a bounded head + tail excerpt plus the spill path. `0` is unlimited. The legacy `maxChars` key is read as this. |
+| `maxGoalChars` | `400` | Bound (head + tail) on the turn-level task goal (`ctx.objective`) included in auto-intent requests; `0` is unlimited. |
 | `maxQueryChars` | `0` | Bound (head + tail) on the call text quoted in both requests; `0` is unlimited. |
 | `maxSpans` | `32` | Verbatim passages extraction may return (`1`..`64`). `0` sends no `max`, i.e. Liquid's default of 16, which silently truncates large logs. |
 | `minAdequacy` | `0.5` | Minimum adequacy probability to replace the output (calibrated for the bundled rubric). |

@@ -1570,7 +1570,7 @@ test("SDK host binds delegated tool authority to the exact committed ingress and
     context: {
       agentId: cfg.agent.id, sessionId: first.sessionId, sessionKey, conversationId: first.conversationId,
       runId: result.runId, lane: "user", principal: { ...admin, trustTier: "trusted_operator" },
-      workspace: cfg.agent.workspace, toolCallId: "host-call-42", hasSignal: true,
+      workspace: cfg.agent.workspace, objective: "probe", toolCallId: "host-call-42", hasSignal: true,
     },
     recent: [], configExposed: false, dbPathExposed: true, executableListed: false,
   });

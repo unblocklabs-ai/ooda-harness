@@ -2965,15 +2965,27 @@ test("outer codemode results pass host result transforms before compaction", { t
   const code = `return await tools.lookup({ key: "k" });`;
   const seen: unknown[] = [];
   tools.registerResultTransform(({ toolName, params, result, ctx }) => {
-    seen.push([toolName, ctx.isCodemodeNested, params]);
+    seen.push([toolName, ctx.isCodemodeNested, params, ctx.objective]);
     return toolName === "codemode" ? { ...result, content: [{ type: "text", text: "shielded" }] } : result;
   });
   let calls = 0;
-  configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ ? "Done" : { name: "codemode", args: { code } }));
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ % 2 ? "Done" : { name: "codemode", args: { code } }));
   await start();
   const turn = await engine.runTurn({ sessionKey: "pi:outer-transform", principal, prompt: "Look it up" });
-  assert.deepEqual(seen, [["lookup", true, { key: "k" }], ["codemode", false, { code }]]);
+  assert.deepEqual(seen, [["lookup", true, { key: "k" }, "Look it up"], ["codemode", false, { code }, "Look it up"]]);
   assert.equal(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText, "shielded");
+
+  // Explicit objective overrides prompt; internal wakes omit ctx.objective so synthetic JSON never enters shield focus.
+  seen.length = 0;
+  await engine.runTurn({ sessionKey: "pi:outer-transform-obj", principal, prompt: "Run lookup", objective: "Verify tax rate" });
+  assert.deepEqual(seen, [["lookup", true, { key: "k" }, "Verify tax rate"], ["codemode", false, { code }, "Verify tax rate"]]);
+
+  seen.length = 0;
+  await engine.runTurn({
+    sessionKey: "pi:outer-transform-wake", principal,
+    prompt: '{"kind":"child_completion","runId":"r1"}', internalWake: "child_completion",
+  });
+  assert.deepEqual(seen, [["lookup", true, { key: "k" }, undefined], ["codemode", false, { code }, undefined]]);
 });
 
 test("Pi pins nested process and file tools under a tight budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {

@@ -12,7 +12,10 @@ export interface ShieldInput {
   stateDir: string;
   sessionId: string;
   isCodemodeNested?: boolean;
+  /** Explicit per-call extraction focus (e.g. `params.focus`). Overrides read-intent skips and turn-goal composition. */
   focus?: string;
+  /** Turn-level task goal (e.g. `ctx.objective`); combined with `hint` when `focus` is absent without overriding read-intent skips. */
+  objective?: string;
   /** The call itself (e.g. its full command, code, query, or URL): the extraction request and the intent signal. */
   hint?: string;
   /** The tool call's arguments, used to recognize log intent (e.g. `process` with `action: "log"` or no command). */
@@ -72,6 +75,8 @@ const shieldOptions = z.object({
    * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
    */
   maxRemoteChars: count.default(180_000),
+  /** Bound on the turn-level task goal quoted in auto-intent shield requests (`0` = unlimited). */
+  maxGoalChars: count.default(400),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
   maxQueryChars: count.default(0),
   /** Verbatim passages extraction may return (Liquid's range is 1..64; `0` sends no `max`, i.e. Liquid's default of 16). */
@@ -130,6 +135,26 @@ export function shieldThreshold(config: OutputShieldConfig, input: Pick<ShieldIn
   const { thresholdChars, logIntentThresholdChars } = config;
   return thresholdChars && logIntentThresholdChars && logIntentThresholdChars < thresholdChars && hasLogIntent(config, input)
     ? logIntentThresholdChars : thresholdChars;
+}
+
+/** Builds the secret-masked request description sent to extraction and adequacy calls. */
+function shieldRequest(
+  input: Pick<ShieldInput, "toolName" | "focus" | "objective" | "hint">,
+  config: Pick<OutputShieldConfig, "maxGoalChars" | "maxQueryChars">,
+): string {
+  const explicit = input.focus?.trim();
+  if (explicit) return boundHeadTail(maskSecretText(explicit), config.maxQueryChars);
+  const goal = input.objective?.trim();
+  const hint = input.hint?.trim();
+  const raw = goal
+    ? (() => {
+        const boundedGoal = boundHeadTail(maskSecretText(goal), config.maxGoalChars);
+        return hint ? `Task goal: ${boundedGoal}\nCommand: ${maskSecretText(hint)}` : `Task goal: ${boundedGoal}`;
+      })()
+    : hint
+      ? maskSecretText(hint)
+      : `the key results, errors, identifiers, and decisive evidence from the ${input.toolName} output`;
+  return boundHeadTail(raw, config.maxQueryChars);
 }
 
 /** A deliberate read without an explicit focus, unless the same call also runs a test/build runner. */
@@ -307,8 +332,7 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   if (starts.length <= 1 + 2 * contextLines) return passthrough();
   try {
     const masked = maskSecretText(text);
-    const request = boundHeadTail(maskSecretText(input.focus?.trim() || input.hint?.trim() ||
-      `the key results, errors, identifiers, and decisive evidence from the ${toolName} output`), config.maxQueryChars);
+    const request = shieldRequest(input, config);
     const gated = await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
       () => new DOMException("Shield timed out", "TimeoutError"), async (signal) => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));

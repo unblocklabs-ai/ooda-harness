@@ -314,7 +314,8 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
 
 function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>) {
   return async ({ toolName, params, result, ctx }: Parameters<ToolResultTransform>[0], canPublish: () => boolean) => {
-    const focus = typeof params.focus === "string" ? params.focus : undefined;
+    const focus = typeof params.focus === "string" && params.focus.trim() ? params.focus : undefined;
+    const objective = typeof ctx.objective === "string" && ctx.objective.trim() ? ctx.objective : undefined;
     // The whole call: a Codemode script's later sub-calls decide its intent as much as its first line.
     const hint = [params.query, params.command, params.url, params.code].find((value): value is string => typeof value === "string");
     const threshold = shieldThreshold(config, { toolName, hint, params });
@@ -325,7 +326,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       if (existing) return existing;
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
-        focus, hint, params, signal: ctx.signal,
+        focus, objective, hint, params, signal: ctx.signal,
       }, canPublish);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;

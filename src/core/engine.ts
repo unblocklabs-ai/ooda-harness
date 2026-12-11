@@ -786,12 +786,17 @@ export class OodaEngine {
         ])],
       } : input.codemodeOverride;
       stopTimeout = timeoutSec > 0 ? startTimer(timeoutSec * 1000, () => abort.abort(timeoutError)) : undefined;
+      const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
+        : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
+      const gateObjective = input.objective?.trim() || cleanUserText.trim();
+      // An internal wake or a synthetic root turn has no real objective: never gate it against its own dispatch prompt.
+      const noObjective = !gateObjective && (internalWake || !session.parentSessionId);
+      const turnObjective = gateObjective || (!noObjective ? prompt.trim() : "");
       const context: ToolCallContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
         ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
+        ...(turnObjective && { objective: turnObjective }),
       };
-      const cleanUserText = internalWake || ingress.visibility.isSynthetic ? ""
-        : input.cleanUserText ?? ingress.visibility.display ?? (typeof ingress.payload.text === "string" ? ingress.payload.text : "");
       const codemode: CodemodeConfig = { ...cfg.runtime.codemode, ...codemodeOverride };
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
         allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId,
@@ -880,9 +885,6 @@ export class OodaEngine {
         };
       };
       const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
-      const gateObjective = input.objective?.trim() || active.cleanUserText.trim();
-      // An internal wake or a synthetic root turn has no real objective: never gate it against its own dispatch prompt.
-      const noObjective = !gateObjective && (internalWake || !session.parentSessionId);
 
       // Attempts over the candidate list, sharing the outer turn deadline.
       const failedScopes = new Set<string>();

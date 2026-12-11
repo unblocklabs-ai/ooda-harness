@@ -459,10 +459,13 @@ export class PiRunner implements OodaRunner {
           throw new Error("Tool skipped for an urgent correction. Reassess the action after reading the correction.");
         }
       };
+      const turnObjective = req.objective === null ? undefined
+        : req.objective?.trim() || (req.internalWake ? undefined : req.prompt.trim() || undefined);
       const callContext = (toolCallId: string, toolSignal?: AbortSignal): ToolCallContext => ({
         agentId: req.agentId, sessionId: req.sessionId, sessionKey: req.sessionKey, conversationId: req.conversationId,
         runId: req.runId, toolCallId, lane: req.lane, principal: { ...req.principal }, workspace,
         ...(req.originPrincipal && { originPrincipal: { ...req.originPrincipal } }),
+        ...(turnObjective && { objective: turnObjective }),
         signal: toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
       });
       const profileWorkers = req.codemodeOverride?.maxWorkers;

@@ -1155,6 +1155,7 @@ test("v0.0.28 shield defaults are calibrated and every pattern is configurable",
   assert.equal(config.minAdequacy, 0.5);
   assert.equal(config.anchorTailLines, 30);
   assert.equal(config.maxRemoteChars, 180_000);
+  assert.equal(config.maxGoalChars, 400);
   assert.equal(config.maxQueryChars, 0);
   assert.equal(config.skipReadIntents, true);
   assert.equal(resolveOutputShieldConfig({ maxChars: 9 }).maxRemoteChars, 9, "legacy maxChars maps to maxRemoteChars");
@@ -1297,6 +1298,76 @@ test("tuned prompts, error/tail anchors, and minAdequacy 0.50 shape the preview 
   assert.equal(server.requests.length, before + 1, "an empty preview never reaches Call 2");
   await shield({ maxQueryChars: 4 });
   assert.match(JSON.stringify(server.requests.at(-2)!.body.fields), /<call>\\npy\\n… \[truncated\] …\\n-q\\n<\/call>/u);
+});
+
+test("shieldTransform composes Task goal + Command from ctx.objective while keeping focus precedence, maxGoalChars, and hint-only intent rules", async t => {
+  const stateDir = await testDir(t);
+  const raw = filler(180);
+  const logRange = filler(100); // ~8k: between logIntentThresholdChars (6k) and thresholdChars (12k)
+  const server = await mockHttp(t, d1Reply());
+  const run = async (
+    params: Record<string, unknown>,
+    objective: string | undefined,
+    { toolName = "process", text = raw, shield }: { toolName?: string; text?: string; shield?: Partial<OutputShieldConfig> } = {},
+  ) => {
+    const from = server.requests.length;
+    const { transform } = await registerShield(t, stateDir, { ...server.config, ...(shield && { shield }) });
+    const result = await transform({
+      toolName, params,
+      result: { content: [{ type: "text", text }] },
+      ctx: { ...runContext, ...(objective !== undefined && { objective }) },
+    });
+    const reqs = server.requests.slice(from);
+    const decideReq = reqs.find(r => r.path.endsWith("/v1/decisions"));
+    const extractReq = reqs.find(r => r.path.endsWith("/v1/extractions"));
+    const request = decideReq ? (decideReq.body.state as [string, { request: string }])[1].request : undefined;
+    const extractInstructions = extractReq ? JSON.stringify(extractReq.body.fields) : undefined;
+    return { result, requests: reqs.length, request, extractInstructions };
+  };
+
+  // 1. ctx.objective + command -> "Task goal: ...\nCommand: ..." in both extract and adequacy (secrets masked).
+  const combined = await run(
+    { action: "run", command: "npm test" },
+    "Fix failing checkout tax calculation with token sk-secret1234567890abcdef",
+  );
+  assert.equal(combined.requests, 2);
+  assert.equal(combined.request, "Task goal: Fix failing checkout tax calculation with token *************************\nCommand: npm test");
+  assert.match(combined.extractInstructions!, /<call>\\nTask goal: Fix failing checkout tax calculation with token \*+\\nCommand: npm test\\n<\/call>/u);
+  assert.doesNotMatch(combined.extractInstructions!, /sk-secret1234567890abcdef/u);
+
+  // 2. ctx.objective without hint -> "Task goal: ...".
+  const goalOnly = await run({ action: "log", id: "proc_1" }, "Check why the background build stalled");
+  assert.equal(goalOnly.requests, 2);
+  assert.equal(goalOnly.request, "Task goal: Check why the background build stalled");
+
+  // 3. Explicit params.focus takes precedence over ctx.objective.
+  const explicit = await run(
+    { action: "run", command: "cat src/app.ts", focus: "Which exports changed?" },
+    "Refactor checkout service",
+  );
+  assert.equal(explicit.requests, 2);
+  assert.equal(explicit.request, "Which exports changed?");
+
+  // 4. maxGoalChars bounds long goals (head + tail); 0 = unlimited.
+  const longGoal = `HEAD_GOAL_${"a".repeat(300)}_TAIL_GOAL`;
+  const bounded = await run({ action: "run", command: "npm test" }, longGoal, { shield: { maxGoalChars: 40 } });
+  assert.equal(bounded.request, `Task goal: ${longGoal.slice(0, 20)}\n… [truncated] …\n${longGoal.slice(-20)}\nCommand: npm test`);
+  const unlimited = await run({ action: "run", command: "npm test" }, longGoal, { shield: { maxGoalChars: 0 } });
+  assert.equal(unlimited.request, `Task goal: ${longGoal}\nCommand: npm test`);
+
+  // 5. isReadIntent still classifies on hint and skips deliberate reads when params.focus is absent.
+  const deliberateRead = await run({ action: "run", command: "cat src/app.ts" }, "Audit checkout handler");
+  assert.equal(deliberateRead.requests, 0);
+  assert.equal(textOf(deliberateRead.result.content[0]), raw);
+
+  // 6. hasLogIntent still classifies on hint, never on task goal text mentioning a test runner.
+  const nonLogWithRunnerGoal = await run(
+    { action: "run", command: "ls -la" },
+    "Run pytest and check npm test failures",
+    { text: logRange },
+  );
+  assert.equal(nonLogWithRunnerGoal.requests, 0);
+  assert.equal(textOf(nonLogWithRunnerGoal.result.content[0]), logRange);
 });
 
 test("objective judge extracts objective-relevant spans from oversized evidence before deciding", async t => {

@@ -364,6 +364,8 @@ export interface ToolCallContext {
   /** Attribution only; tool permissions use principal. */
   originPrincipal?: Principal;
   workspace: string;
+  /** What this turn is trying to accomplish (a spawned objective or user request; omitted on internal wakes). */
+  readonly objective?: string;
   signal?: AbortSignal;
 }
 
