@@ -309,7 +309,7 @@ export function codemodeExtension(
           return { ...changes,
             hiddenDeclarations: [...changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) ?? [], ...denied],
             descriptions: descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
-              (direct.length ? `\n\nDirect tools are also callable in scripts as tools.<name>(args), with the arguments of their own declarations: ${direct.join(", ")}` : "") +
+              (direct.length ? `\n\nDirect tools are also callable in scripts as tools.<name>(args), with the arguments of their own declarations: ${direct.join(", ")}\nInside scripts, direct tools return structured objects (e.g., tools.read_file(...).content, tools.process(...).output); read their fields or pass the returned object directly to text(r) instead of interpolating \`\${r}\`.` : "") +
               (pinned.length ? "\n\nPinned: " + pinned.join("\n") : "") +
               (menu ? "\n\nAvailable in codemode: " + menu : "") } : descriptions,
           };

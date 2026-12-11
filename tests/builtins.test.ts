@@ -283,3 +283,20 @@ test("process run honors tools.childEnvStrip: the default strips CODEX_LB_API_KE
   cfg.tools.childEnvStrip = [];
   assert.equal((await echo()).trim(), "key=sk-codex-lb");
 });
+
+test("process run pipes input to stdin and closes cleanly when input is empty or unread", async (t) => {
+  const { call } = await fixture(t);
+  const piped = await call("process", { action: "run", command: "cat", input: "hello stdin\n" });
+  assert.equal(piped.isError, undefined);
+  assert.equal(piped.structuredContent?.exitCode, 0);
+  assert.equal(piped.structuredContent?.output, "hello stdin\n");
+
+  const empty = await call("process", { action: "run", command: "cat", input: "" });
+  assert.equal(empty.isError, undefined);
+  assert.equal(empty.structuredContent?.exitCode, 0);
+  assert.equal(empty.structuredContent?.output, "");
+
+  const ignored = await call("process", { action: "run", command: "true", input: "unused\n" });
+  assert.equal(ignored.isError, undefined);
+  assert.equal(ignored.structuredContent?.exitCode, 0);
+});

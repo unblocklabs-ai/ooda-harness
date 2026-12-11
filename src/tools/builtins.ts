@@ -124,7 +124,7 @@ export class ProcessManager {
           action: { type: "string", enum: [...PROCESS_ACTIONS] },
           id: { type: "string", description: "Process ID (optional custom ID on start; required on wait, log, write, kill)." },
           command: { type: "string" }, cwd: { type: "string" },
-          input: { type: "string" },
+          input: { type: "string", description: "Stdin input for run, or text to write to a running process on write." },
           timeoutSec: { type: "number", minimum: 0, description: "Timeout in seconds for run/wait (0 = unlimited)." },
         },
       },
@@ -152,8 +152,10 @@ export class ProcessManager {
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
-              const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
-                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill, envStrip: cfg.tools.childEnvStrip }));
+              const running = trackPending(this.foreground, runShell(command, cwd, timer.signal, {
+                maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill,
+                envStrip: cfg.tools.childEnvStrip, input: typeof params.input === "string" ? params.input : undefined,
+              }));
               // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
               const { exitCode, signal, output, truncated, droppedChars, fullOutputPath } = await running;
               const details = {

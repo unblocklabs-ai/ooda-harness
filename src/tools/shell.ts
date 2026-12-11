@@ -115,8 +115,8 @@ export function sliceProcessOutput(text: string, maxChars: number): { output: st
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { maxOutputChars, killGraceMs, spill, envStrip }:
-    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[] },
+  { maxOutputChars, killGraceMs, spill, envStrip, input }:
+    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string },
 ) {
   signal.throwIfAborted();
   if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
@@ -125,18 +125,24 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     truncated: boolean; droppedChars: number; fullOutputPath?: string;
     exitCode: number | null; signal: NodeJS.Signals | null;
   }>((resolve, reject) => {
+    const hasInput = typeof input === "string" && input.length > 0;
     const child = spawn("bash", ["-lc", command], {
-      cwd, env: sanitizedChildEnv(envStrip), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
+      cwd, env: sanitizedChildEnv(envStrip), stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"], detached: process.platform !== "win32",
     });
+    if (hasInput && child.stdin) {
+      child.stdin.on("error", () => { /* Ignore EPIPE / write-after-close when the command exits before reading stdin. */ });
+      child.stdin.write(input);
+      child.stdin.end();
+    }
     let stdout = "";
     let stderr = "";
     const tail: ProcessOutput = { output: "", droppedChars: 0 };
     const retain = (text: string) => maxOutputChars > 0 ? text.slice(-maxOutputChars) : text;
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
       stdout = retain(stdout + chunk);
       appendProcessOutput(tail, chunk, maxOutputChars, spill);
     });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
       stderr = retain(stderr + chunk);
       appendProcessOutput(tail, chunk, maxOutputChars, spill);
     });

@@ -178,6 +178,7 @@ test("codemode-only lists direct tools once, keeps them callable, and gives thei
     assert.doesNotMatch(description, /### `direct_small`|DIRECT_MARKER/);
     assert.match(description, /### `script_big`/);
     assert.match(description, /Direct tools are also callable in scripts as tools\.<name>\(args\)[^\n]*: direct_small$/m);
+    assert.match(description, /return structured objects \(e\.g\., tools\.read_file\(\.\.\.\)\.content, tools\.process\(\.\.\.\)\.output\).*text\(r\)/);
     assert.equal(JSON.stringify(wire[0].tools).split("DIRECT_MARKER").length - 1, 1, "the direct schema is sent exactly once");
     assert.match(description, /Available in codemode: core\(direct_small, script_big\)/);
   });
