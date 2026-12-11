@@ -629,8 +629,11 @@ export interface RunnerTurnRequest {
   nativeHandleId?: string | null;
   coveredThroughSeq?: number;
   allowedToolNames?: string[];
-  /** What this turn must accomplish, for the completion gate (a spawned run's objective; defaults to the prompt). */
-  objective?: string;
+  /**
+   * What this turn must accomplish, for the completion gate (a spawned run's objective; defaults to the prompt).
+   * `null`: the turn has no real objective (e.g. an internal wake), so the gate is skipped.
+   */
+  objective?: string | null;
   signal?: AbortSignal;
   onEvent?: (event: TurnEvent) => void;
 }

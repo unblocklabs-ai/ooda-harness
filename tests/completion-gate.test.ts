@@ -14,7 +14,7 @@ const bounce = result({ verdict: "bounce", outcome: "incomplete", notAchievedPro
 
 /** A gate run over a scripted gate; `calls` is the live tool-call list the runner appends to. */
 function run(answers: Array<TurnCompletionGateResult | null | Error | "hang">, config: Partial<CompletionGateConfig> = {},
-  calls: RunnerRecordedToolCall[] = [call("process")]) {
+  calls: RunnerRecordedToolCall[] = [call("process")], extra: { objective?: string | null; childrenRunning?: () => boolean } = {}) {
   const cfg = { ...defaultConfig().completionGate, ...config };
   const seen: Parameters<TurnCompletionGate>[0][] = [];
   const gate: TurnCompletionGate = async (input) => {
@@ -26,7 +26,7 @@ function run(answers: Array<TurnCompletionGateResult | null | Error | "hang">, c
   };
   const controller = new AbortController();
   const gated = completionGateRun({ config: () => cfg, gate: () => gate, lane: "cli", objective: "Fix the build",
-    toolCalls: calls, facts: () => facts, signal: controller.signal });
+    toolCalls: calls, facts: () => facts, signal: controller.signal, ...extra });
   return { gated, seen, calls, cfg, controller };
 }
 
@@ -55,6 +55,28 @@ test("completion gate skips a 0-tool chat turn and a delegation ack without any 
   const off = run([bounce], { lanes: ["user"] });
   assert.equal(await off.gated.check("done"), undefined);
   assert.equal(off.seen.length, 0);
+});
+
+test("completion gate skips a turn with no objective (an internal wake), even with tool calls", async () => {
+  const wake = run([bounce], {}, [call("process"), call("process")], { objective: null });
+  assert.equal(await wake.gated.check("Relayed the child's result."), undefined);
+  assert.equal(wake.seen.length, 0);
+  assert.equal(wake.gated.verdict, undefined);
+});
+
+test("completion gate treats a spawn whose children are still running as delegation, even after other tool calls", async () => {
+  let running = true;
+  const spawned = () => run([bounce], {}, [call("sessions_spawn"), call("process")], { childrenRunning: () => running });
+  const active = spawned();
+  assert.equal(await active.gated.check("Started the workers."), undefined);
+  assert.equal(active.seen.length, 0);
+  assert.ok(onlyDelegated([call("sessions_spawn"), call("read_file")], true));
+  assert.ok(!onlyDelegated([call("process"), call("read_file")], true), "running children alone are not a handoff");
+  // The children finished within the turn (it waited): real work, so the gate checks it.
+  running = false;
+  const waited = spawned();
+  assert.ok(await waited.gated.check("Done."));
+  assert.equal(waited.seen.length, 1);
 });
 
 test("completion gate releases on achieved and on an external blocker, and passes objective, facts, and threshold", async () => {

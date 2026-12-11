@@ -304,9 +304,9 @@ export class OodaEngine {
   onTurnCommitted?: (sessionId: string, runId: string) => void;
   /**
    * A committed user or cron turn the completion gate released as blocked or incomplete (e.g. to open an Objective the
-   * Steward follows up). Runs while the run is still active, so its authority resolves live.
+   * Steward follows up). Runs while the run is still active, so its authority resolves live. `jobId` is a cron turn's job.
    */
-  onUnfinishedTurn?: (ctx: ToolCallContext, objective: string, verdict: TurnCompletionGateVerdict) => void;
+  onUnfinishedTurn?: (ctx: ToolCallContext, objective: string, verdict: TurnCompletionGateVerdict, jobId?: string) => void;
   /**
    * Whether a human speaking in a conversation may control an objective there; only those objectives treat
    * the message as a check-in reply. Without it, human ingress touches no objective.
@@ -856,8 +856,13 @@ export class OodaEngine {
       // Subagent orchestrators already carry it in their profile prompt.
       const fanOut = !inherited && lane !== "subagent" && allowedToolNames.includes("sessions_spawn")
         && !allowedToolNames.includes(orchestratorTools.spawn);
+      // A cron job targeting an existing user session keeps that session's style: alternating it would bust the cached prefix.
+      const ownStyle = lane === "cron" && session.lane !== "cron";
       const styles = (attemptModel: string | undefined) => {
-        if (!inherited) return styleDirectives(cfg, attemptModel, lane, principal.medium);
+        if (!inherited) {
+          return ownStyle ? styleDirectives(cfg, attemptModel, session.lane, conversation.medium)
+            : styleDirectives(cfg, attemptModel, lane, principal.medium);
+        }
         // A fork keeps its parent's prefix byte-identical: reuse the style family (headless or chat) the parent used.
         const headless = styleDirectives(cfg, attemptModel, "subagent");
         return headless[0] && inherited.additions.includes(headless[0]) ? headless : styleDirectives(cfg, attemptModel);
@@ -876,6 +881,8 @@ export class OodaEngine {
       };
       const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
       const gateObjective = input.objective?.trim() || active.cleanUserText.trim();
+      // An internal wake or a synthetic root turn has no real objective: never gate it against its own dispatch prompt.
+      const noObjective = !gateObjective && (internalWake || !session.parentSessionId);
 
       // Attempts over the candidate list, sharing the outer turn deadline.
       const failedScopes = new Set<string>();
@@ -943,7 +950,7 @@ export class OodaEngine {
               runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
-            ...(gateObjective && { objective: gateObjective }),
+            ...(gateObjective ? { objective: gateObjective } : noObjective && { objective: null }),
             ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
             ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
@@ -1078,8 +1085,9 @@ export class OodaEngine {
         try { this.onTurnCommitted(sessionId, runId); } catch (err) { console.warn("[turn commit callback]", err); }
       }
       const gated = result.completionGateVerdict;
-      if (!result.aborted && gated && gated.outcome !== "achieved" && (lane === "user" || lane === "cron") && this.onUnfinishedTurn) {
-        try { this.onUnfinishedTurn({ ...active.context, runId }, gateObjective || prompt, gated); }
+      if (!result.aborted && gated && gated.outcome !== "achieved" && (lane === "user" || lane === "cron") && gateObjective
+        && this.onUnfinishedTurn) {
+        try { this.onUnfinishedTurn({ ...active.context, runId }, gateObjective, gated, jobId); }
         catch (err) { console.warn("[unfinished turn callback]", err); }
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {

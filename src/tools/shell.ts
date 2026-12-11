@@ -33,13 +33,16 @@ export function deadline(seconds: number, label: string, ...parents: AbortSignal
   };
 }
 
-/** Harness and d1 credentials a child shell never needs: `env` inside `process` would print them into the transcript. */
-const harnessSecretEnv = ["CODEX_LB_API_KEY", "OODA_DECISIONS_API_KEY", "DECISION_MODEL_API_KEY"];
+/**
+ * Default `tools.childEnvStrip`: harness and d1 credentials a child shell rarely needs (`env` inside `process` would
+ * print them into the transcript). A node whose shelled-out `codex` CLI authenticates with one opts out via config.
+ */
+export const defaultChildEnvStrip = ["CODEX_LB_API_KEY", "OODA_DECISIONS_API_KEY", "DECISION_MODEL_API_KEY"];
 
-/** `env` without the harness's own API keys; every other variable (PATH, HOME, task credentials) passes through. */
-export function sanitizedChildEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+/** `env` without the stripped keys; every other variable (PATH, HOME, task credentials) passes through. */
+export function sanitizedChildEnv(strip: readonly string[] = defaultChildEnvStrip, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const clean = { ...env };
-  for (const key of harnessSecretEnv) delete clean[key];
+  for (const key of strip) delete clean[key];
   return clean;
 }
 
@@ -112,7 +115,8 @@ export function sliceProcessOutput(text: string, maxChars: number): { output: st
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { maxOutputChars, killGraceMs, spill }: { maxOutputChars: number; killGraceMs: number; spill?: () => string },
+  { maxOutputChars, killGraceMs, spill, envStrip }:
+    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[] },
 ) {
   signal.throwIfAborted();
   if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
@@ -122,7 +126,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     exitCode: number | null; signal: NodeJS.Signals | null;
   }>((resolve, reject) => {
     const child = spawn("bash", ["-lc", command], {
-      cwd, env: sanitizedChildEnv(), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
+      cwd, env: sanitizedChildEnv(envStrip), stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32",
     });
     let stdout = "";
     let stderr = "";

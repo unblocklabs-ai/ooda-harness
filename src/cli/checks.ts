@@ -91,6 +91,11 @@ export async function doctorReport(configPath: string, preflight: boolean) {
       catch { /* An unreadable heartbeat file cannot provide instructions. */ }
       if (!readable) checks.push({ id: "heartbeat-file", status: "warn", detail: `missing_instructions: heartbeat file missing, empty or unreadable: ${file}` });
     }
+    // A doctor warning, not a load error: an upgraded node must still boot. Announcing heartbeats fail until it is fixed.
+    if (cron.heartbeat.targetChannel?.trim() && !cron.heartbeat.targetMedium?.trim()) {
+      checks.push({ id: "heartbeat-target", status: "warn",
+        detail: "cron.heartbeat.targetMedium is required when cron.heartbeat.targetChannel is set; heartbeat announcements fail until it is" });
+    }
     const failures: string[] = [];
     for (const plugin of plugins) {
       try { await inspectPlugin(plugin, path.dirname(configPath)); }

@@ -153,7 +153,7 @@ export class ProcessManager {
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
-                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill }));
+                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill, envStrip: cfg.tools.childEnvStrip }));
               // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
               const { exitCode, signal, output, truncated, droppedChars, fullOutputPath } = await running;
               const details = {
@@ -174,7 +174,7 @@ export class ProcessManager {
           }
           if (!fs.existsSync(cwd)) return failure(`Working directory does not exist: ${cwd}`);
           const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;
-          const child = spawn("bash", ["-lc", command], { cwd, env: sanitizedChildEnv(), detached: process.platform !== "win32" });
+          const child = spawn("bash", ["-lc", command], { cwd, env: sanitizedChildEnv(cfg.tools.childEnvStrip), detached: process.platform !== "win32" });
           let close!: () => void;
           const closed = new Promise<void>((resolve) => { close = resolve; });
           const rec: ManagedProcess = {

@@ -4914,6 +4914,44 @@ test("Pi completion gate releases when a bounce runs no new tools, and the root 
   assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 1);
 });
 
+test("Pi completion gate skips an internal wake's tool-using turn: no gate call, no Objective from its wake prompt",
+  { timeout: 10_000 }, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    let requests = 0;
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Relayed."));
+    const seen = scriptGate(engine, [gateBounce]);
+    await start();
+    const result = await engine.runTurn({ sessionKey: "pi:gate-wake", principal, lane: "user",
+      prompt: "Internal child completion: {\"runId\":\"r1\"}", internalWake: "child_completion" });
+    assert.equal(result.text, "Relayed.");
+    assert.equal(seen.length, 0);
+    assert.equal(result.completionGateVerdict, undefined);
+    assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 0);
+  });
+
+test("Pi completion gate: isolated runs of one cron job open at most one Objective, and none under objective mode off",
+  { timeout: 10_000 }, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    let requests = 0;
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Partly done."));
+    const unfinished = gateResult({ outcome: "incomplete", notAchievedProb: 0.9 });
+    scriptGate(engine, Array.from({ length: 4 }, () => unfinished));
+    await start();
+    const cronRun = (jobId: string, run: string) => engine.runTurn({ sessionKey: `cron:${jobId}:${run}`, principal, lane: "cron", jobId,
+      prompt: "Reconcile the ledger", cleanUserText: "Reconcile the ledger" });
+    await cronRun("job-a", "run-1");
+    await cronRun("job-a", "run-2");
+    const opened = db.listObjectives({ statuses: ["open", "blocked"], includeParked: true });
+    assert.deepEqual(opened.map(({ cronJobId, objective }) => [cronJobId, objective]), [["job-a", "Reconcile the ledger"]]);
+
+    cfg.objectives.cron.mode = "off";
+    await cronRun("job-b", "run-1");
+    await cronRun("job-b", "run-2");
+    assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, cronJobId: "job-b" }).length, 0);
+  });
+
 test("Pi completion gate fails open: with no registered gate or a failing one, the turn ends normally", { timeout: 10_000 }, async (t) => {
   const { cfg, engine, start } = await fixture(t, "pi");
   cfg.runtime.codemode.mode = "off";

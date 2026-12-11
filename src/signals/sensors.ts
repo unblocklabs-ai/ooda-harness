@@ -44,7 +44,7 @@ export function sensorKey(spec: SensorSpec): string {
   return `${spec.type}:${sha(spec.command ?? spec.script ?? "")}`;
 }
 
-interface ProbeContext { signal: AbortSignal; prev: WorldStateRecord | null; workspace: string; killGraceMs: number }
+interface ProbeContext { signal: AbortSignal; prev: WorldStateRecord | null; workspace: string; killGraceMs: number; envStrip?: readonly string[] }
 
 /**
  * One built-in probe. Unreachable or timed-out targets are `degraded` values, not errors (the error text never enters
@@ -71,11 +71,11 @@ export async function probeBuiltin(spec: SensorSpec, ctx: ProbeContext): Promise
   }
   const cwd = resolve(ctx.workspace, expandHome(spec.cwd ?? "."));
   if (spec.type === "command") {
-    const { stdout, exitCode } = await runShell(spec.command!, cwd, ctx.signal, { maxOutputChars: 0, killGraceMs: ctx.killGraceMs });
+    const { stdout, exitCode } = await runShell(spec.command!, cwd, ctx.signal, { maxOutputChars: 0, killGraceMs: ctx.killGraceMs, envStrip: ctx.envStrip });
     return { value: { exitCode, stdout: stdout.trim() }, status: exitCode === 0 ? "ok" : "degraded", summary: `exit ${exitCode}` };
   }
   const result = await runScriptProbe({ script: spec.script!, inputName: "sensor", input: { prev: ctx.prev?.value ?? null },
-    label: "Sensor script", workspace: cwd, timeoutSec: 0, shutdown: ctx.signal, killGraceMs: ctx.killGraceMs });
+    label: "Sensor script", workspace: cwd, timeoutSec: 0, shutdown: ctx.signal, killGraceMs: ctx.killGraceMs, envStrip: ctx.envStrip });
   const shaped = result !== null && typeof result === "object" && "value" in result ? result as OodaSensorProbeResult : { value: result };
   if (shaped.status !== undefined && !["ok", "degraded", "unknown"].includes(shaped.status)) throw new Error("Invalid sensor status");
   return shaped;
@@ -202,7 +202,8 @@ export class SensorRunner {
     try {
       const result = await withTimeoutSignal(sensor.timeoutMs, this.abort.signal, () => new Error(`Sensor ${sensor.sensorId} timed out`),
         (signal) => plugin ? plugin.probe({ signal, prev })
-          : probeBuiltin(sensor.spec as unknown as SensorSpec, { signal, prev, workspace: this.cfg.agent.workspace, killGraceMs: this.cfg.tools.killGraceMs }));
+          : probeBuiltin(sensor.spec as unknown as SensorSpec, { signal, prev, workspace: this.cfg.agent.workspace,
+            killGraceMs: this.cfg.tools.killGraceMs, envStrip: this.cfg.tools.childEnvStrip }));
       if (this.abort.signal.aborted) return;
       if (result === null) changed = null;
       else changed = this.observe(sensor, result, prev).changed;

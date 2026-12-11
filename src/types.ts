@@ -553,6 +553,8 @@ export interface OodaConfig {
     readFileMaxImageBytes?: number; // 0 = unlimited
     /** Inline `data:<mime>;base64,` payloads at least this long are spilled out of tool text; 0 = unlimited. */
     inlineBase64MaxChars?: number;
+    /** Env vars removed from every child shell (`process`, cron commands, sensors, probes); `[]` passes all through. */
+    childEnvStrip: string[];
   };
   plugins: PluginConfig[];
   permissions: PermissionsConfig;

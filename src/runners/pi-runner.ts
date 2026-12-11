@@ -747,7 +747,8 @@ export class PiRunner implements OodaRunner {
       // Harness-counted facts for this turn (root or child), for the completion gate.
       const facts = createFacts(req.runId);
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
-        objective: req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts), signal });
+        objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts), signal,
+        childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running") });
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       let terminalText = "";
       let providerError: string | undefined;

@@ -327,7 +327,7 @@ test("a child's completion-gate verdict replaces the separate audit call, and sp
   const f = await fixture(t);
   let audited = 0;
   f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, (async () => { audited++; return { flags: [] }; }) satisfies WorkerCompletionAuditor);
-  const objectives: Array<string | undefined> = [];
+  const objectives: Array<string | null | undefined> = [];
   f.setResponse((req) => {
     objectives.push(req.objective);
     return { text: "Done.", completionGateVerdict: { verdict: "release", outcome: "incomplete", notAchievedProb: 0.8,

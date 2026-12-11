@@ -12,6 +12,7 @@ import {
   type CodemodeConfig, type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
 } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
+import { defaultChildEnvStrip } from "./tools/shell.ts";
 import { internalIdentityMedia, matchesPrincipalHandle, normalizeIdentityHandle } from "./identities.ts";
 import { validateToolPolicyConfig } from "./tool-policy.ts";
 
@@ -197,7 +198,8 @@ export function defaultConfig(): OodaConfig {
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
       webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, webFetchMaxDownloadBytes: 10_485_760,
       killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20, webSearchTimeoutSec: 15,
-      readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760, inlineBase64MaxChars: defaultInlineBase64MaxChars },
+      readFileMaxChars: 32_768, readFileMaxBytes: 10_485_760, readFileMaxImageBytes: 10_485_760, inlineBase64MaxChars: defaultInlineBase64MaxChars,
+      childEnvStrip: [...defaultChildEnvStrip] },
     plugins: [],
     permissions: {
       mode: "autonomous",
@@ -552,6 +554,7 @@ const reloadableSchemas = {
     killGraceMs: nonnegativeInt, webSearchTimeoutSec: Type.Optional(seconds),
     readFileMaxChars: Type.Optional(nonnegativeInt), readFileMaxBytes: Type.Optional(nonnegativeInt),
     readFileMaxImageBytes: Type.Optional(nonnegativeInt), inlineBase64MaxChars: Type.Optional(nonnegativeInt),
+    childEnvStrip: Type.Array(Type.String({ minLength: 1 })),
   }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
@@ -876,11 +879,6 @@ export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, target
 /** Cross-field validation that the per-section schemas cannot express. */
 function validateConfig(cfg: OodaConfig): void {
   validateFallbackTargets(cfg, cfg.runtime.fallbacks, "runtime.fallbacks");
-  // Otherwise every announcing heartbeat fails at runtime ("Cron announcement requires a medium and channel").
-  const { targetChannel, targetMedium } = cfg.cron.heartbeat;
-  if (targetChannel?.trim() && !targetMedium?.trim()) {
-    throw new Error("cron.heartbeat.targetMedium is required when cron.heartbeat.targetChannel is set");
-  }
   for (const [name, profile] of Object.entries(cfg.subagents.profiles)) {
     validateFallbackTargets(cfg, profile.fallbacks, `subagents.profiles.${name}.fallbacks`);
   }

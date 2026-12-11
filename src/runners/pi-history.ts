@@ -385,15 +385,16 @@ function unwrapToolEnvelope(line: string): string | undefined {
     (totalLines === undefined || typeof totalLines === "number") && (nextStartLine === undefined || typeof nextStartLine === "number")) {
     return readFileRangeHeader({ path, startLine, endLine, totalLines, truncated, nextStartLine }) + content;
   }
-  const { action, id, running, exitCode, signal, timedOut, output, droppedChars } = value;
+  const { action, id, running, exitCode, signal, timedOut, output, droppedChars, fullOutputPath } = value;
   if ((action === "run" || action === "log" || action === "wait") && typeof output === "string" && output.includes("\n") &&
     (exitCode === null || typeof exitCode === "number") && typeof truncated === "boolean" &&
     (droppedChars === undefined || typeof droppedChars === "number") &&
+    (fullOutputPath === undefined || typeof fullOutputPath === "string") &&
     (action === "run"
       ? (signal === null || typeof signal === "string") && typeof timedOut === "boolean"
       : typeof id === "string" && typeof running === "boolean" && (action !== "wait" || typeof timedOut === "boolean"))) {
     return processResultText({ action, id: id as string | undefined, running: running as boolean | undefined, exitCode,
-      signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, output, truncated, droppedChars });
+      signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, output, truncated, droppedChars, fullOutputPath });
   }
 }
 

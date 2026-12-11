@@ -251,10 +251,16 @@ export class OodaDaemon {
     };
     this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
     // A root work turn the completion gate released unfinished becomes an Objective, so the Steward follows up.
-    this.engine.onUnfinishedTurn = (ctx, goal, verdict) => {
+    this.engine.onUnfinishedTurn = (ctx, goal, verdict, jobId) => {
       const { objectives, subagents: { labelMaxWords, labelMaxChars } } = this.cfg;
       const conversation = this.db.getConversation(ctx.conversationId);
       if (!objectives.enabled || !conversation || !goal.trim()) return;
+      // A cron job's objective follows its objective mode, and is one per job: isolated runs each get a fresh conversation.
+      const cronJobId = ctx.lane === "cron" ? jobId : undefined;
+      if (cronJobId !== undefined) {
+        if ((this.db.getCronJob(cronJobId)?.objectiveMode ?? objectives.cron.mode) === "off") return;
+        if (this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, cronJobId }).length) return;
+      }
       // One tracked goal per conversation: an open objective here already has the Steward's attention.
       if (this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, conversationId: ctx.conversationId }).length) return;
       const caller = objectiveCallerFromContext(objectiveDeps, ctx);
@@ -264,6 +270,7 @@ export class OodaDaemon {
       const now = Date.now();
       this.db.createObjective({
         source: "manual", title, objective: goal, status: verdict.outcome === "blocked" ? "blocked" : "open",
+        ...(cronJobId !== undefined && { cronJobId }),
         ...originFromConversation(conversation), originPrincipal: ctx.principal,
         authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
         nextCheckAt: now + objectives.steward.initialCheckDelaySec * 1000, author: HARNESS_AUTHOR, now,

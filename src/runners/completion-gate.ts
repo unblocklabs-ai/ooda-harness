@@ -10,10 +10,14 @@ export const COMPLETION_GATE_BOUNCE = "ooda-completion-gate";
 
 const delegationTools: ReadonlySet<string> = new Set([orchestratorTools.spawn, "sessions_spawn"]);
 
-/** The turn handed its work off: a successful spawn_orchestrator, or it ended right after a successful spawn. */
-export function onlyDelegated(calls: readonly RunnerRecordedToolCall[]): boolean {
+/**
+ * The turn handed its work off: a successful spawn_orchestrator, it ended right after a successful spawn, or it spawned
+ * and its children are still running (it never waited for them).
+ */
+export function onlyDelegated(calls: readonly RunnerRecordedToolCall[], childrenRunning = false): boolean {
   const ok = calls.filter(({ isError }) => !isError);
-  return ok.some(({ toolName }) => toolName === orchestratorTools.spawn) || delegationTools.has(ok.at(-1)?.toolName ?? "");
+  return ok.some(({ toolName }) => toolName === orchestratorTools.spawn) || delegationTools.has(ok.at(-1)?.toolName ?? "")
+    || (childrenRunning && ok.some(({ toolName }) => delegationTools.has(toolName)));
 }
 
 export function completionBounceText(result: TurnCompletionGateResult, minConfidence: number): string {
@@ -35,17 +39,20 @@ export interface CompletionGateRunOptions {
   config: () => CompletionGateConfig;
   gate: () => TurnCompletionGate | undefined;
   lane: TurnLane;
-  objective: string;
+  /** `null`: no real objective (e.g. an internal wake); the gate is skipped. */
+  objective: string | null;
   /** The turn's live top-level tool calls. */
   toolCalls: readonly RunnerRecordedToolCall[];
   facts: () => WorkerHarnessFacts;
   signal: AbortSignal;
+  /** Whether a child this turn's session spawned is still running. */
+  childrenRunning?: () => boolean;
 }
 
 /**
  * The completion gate for one runner turn. `check` runs when the model finished cleanly and returns the next bounce
- * text, or `undefined` to release. Skips (no d1 call): plain chat, a delegation ack, a bounce that ran no new tool
- * calls, and an exhausted `maxBounces`. Any gate failure or timeout releases.
+ * text, or `undefined` to release. Skips (no d1 call): no objective, plain chat, a delegation ack, a bounce that ran no
+ * new tool calls, and an exhausted `maxBounces`. Any gate failure or timeout releases.
  */
 export function completionGateRun(options: CompletionGateRunOptions) {
   const { toolCalls, signal } = options;
@@ -62,11 +69,13 @@ export function completionGateRun(options: CompletionGateRunOptions) {
       const cfg = options.config();
       const gate = options.gate();
       if (!gate || !cfg.enabled || !cfg.lanes.includes(options.lane)) return release("gate_off");
+      const { objective } = options;
+      if (objective === null) return release("no_objective");
       if (bounces && toolCalls.length === toolsAtBounce) return release("no_progress_after_bounce");
       if (cfg.maxBounces > 0 && bounces >= cfg.maxBounces) return release("max_bounces");
       if (toolCalls.length < cfg.minToolCalls) return release("chat");
-      if (onlyDelegated(toolCalls)) return release("delegated");
-      const input = { objective: options.objective, finalText, harnessFacts: options.facts(), lane: options.lane,
+      if (onlyDelegated(toolCalls, options.childrenRunning?.())) return release("delegated");
+      const input = { objective, finalText, harnessFacts: options.facts(), lane: options.lane,
         minConfidence: cfg.minConfidence };
       const judged = await withTimeoutSignal(cfg.timeoutMs, signal, () => new DOMException("Completion gate timed out", "TimeoutError"),
         (gateSignal) => raceAbort(gate(input, { signal: gateSignal }), gateSignal)).catch(() => null);

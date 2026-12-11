@@ -19,11 +19,24 @@ test("v0.0.36 defaults: the objective judge outlives two d1 calls; skipUnchanged
   assert.equal(cfg.cron.heartbeat.skipUnchangedMaxSec, 21_600);
 });
 
-test("cron.heartbeat.targetChannel without targetMedium is rejected at config load", () => {
+test("cron.heartbeat.targetChannel without targetMedium still loads, and ooda doctor flags it", { timeout: 20_000 }, async (t) => {
   const load = (heartbeat: Record<string, unknown>) => loadConfig(undefined, { authored: JSON.stringify({ cron: { heartbeat } }) });
-  assert.throws(() => load({ targetChannel: "C1" }), /cron\.heartbeat\.targetMedium is required/);
+  assert.equal(load({ targetChannel: "C1" }).config.cron.heartbeat.targetChannel, "C1", "an upgraded node still boots");
   assert.equal(load({ targetChannel: "C1", targetMedium: "slack" }).config.cron.heartbeat.targetMedium, "slack");
   assert.equal(load({ targetChannel: null }).config.cron.heartbeat.targetChannel, null);
+
+  const dir = await tempDir(t);
+  const configPath = join(dir, "ooda.json");
+  const doctor = async (heartbeat: Record<string, unknown>) => {
+    await writeFile(configPath, JSON.stringify({ agent: { workspace: dir, stateDir: dir }, api: { socketPath: join(dir, "ooda.sock") },
+      cron: { heartbeat } }));
+    const { checks } = await doctorReport(configPath, true);
+    assert.equal(checks.find(({ id }) => id === "config-valid")?.status, "pass");
+    return checks.find(({ id }) => id === "heartbeat-target");
+  };
+  assert.match((await doctor({ targetChannel: "C1" }))?.detail ?? "", /targetMedium is required/);
+  assert.equal((await doctor({ targetChannel: "C1" }))?.status, "warn");
+  assert.equal(await doctor({ targetChannel: "C1", targetMedium: "slack" }), undefined);
 });
 
 test("ooda doctor checks a runner plugin's own command before runtime.*Cli.command", { timeout: 20_000 }, async (t) => {

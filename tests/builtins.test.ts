@@ -19,7 +19,7 @@ async function fixture(t: TestContext) {
     agentId: cfg.agent.id, sessionId: "session", sessionKey: "cli:session", conversationId: "conversation",
     runId: "run", lane: "cli", principal: { medium: "cli", chatType: "internal" }, workspace,
   };
-  return { workspace, call: (name: string, params: Record<string, unknown>) => registry.execute(name, params, context) };
+  return { workspace, cfg, call: (name: string, params: Record<string, unknown>) => registry.execute(name, params, context) };
 }
 
 test("write_file creates parent directories and publishes literal UTF-8 by replacing the file", async (t) => {
@@ -270,4 +270,16 @@ test("skills_search narrows exact names without treating SKILL.md as a skill nam
   assert.equal(ranked?.type, "text");
   assert.deepEqual((JSON.parse(ranked.text) as { name: string }[]).map(({ name }) => name).sort(),
     ["browser-read", "browser-write", "read-docs"]);
+});
+
+test("process run honors tools.childEnvStrip: the default strips CODEX_LB_API_KEY, [] passes it through", async (t) => {
+  const saved = process.env.CODEX_LB_API_KEY;
+  t.after(() => { saved === undefined ? delete process.env.CODEX_LB_API_KEY : process.env.CODEX_LB_API_KEY = saved; });
+  process.env.CODEX_LB_API_KEY = "sk-codex-lb";
+  const { cfg, call } = await fixture(t);
+  const echo = async () => String((await call("process", { action: "run", command: "echo \"key=$CODEX_LB_API_KEY\"" })).structuredContent?.output);
+  assert.deepEqual(cfg.tools.childEnvStrip, ["CODEX_LB_API_KEY", "OODA_DECISIONS_API_KEY", "DECISION_MODEL_API_KEY"]);
+  assert.equal((await echo()).trim(), "key=");
+  cfg.tools.childEnvStrip = [];
+  assert.equal((await echo()).trim(), "key=sk-codex-lb");
 });

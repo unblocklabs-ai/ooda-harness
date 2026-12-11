@@ -696,7 +696,7 @@ export class CronScheduler {
           try {
             const maxOutputChars = this.cfg.cron.commandMaxOutputChars;
             const { stdout, stderr, output: combined, exitCode, signal } = await this.dispatchProcess(job, run.id, { command: job.payloadText },
-              () => runShell(job.payloadText, this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs }),
+              () => runShell(job.payloadText, this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs, envStrip: this.cfg.tools.childEnvStrip }),
               caller, timer.signal, (current) => { objectivePolicy = current; });
             this.shutdown.signal.throwIfAborted();
             run.command = { stdout, stderr, exitCode, signal };
@@ -821,7 +821,7 @@ export class CronScheduler {
     const outcome = await this.dispatchProcess(job, runId, { triggerScript: script }, () =>
       runTrigger(script, { state: stateBefore ?? {}, jobId: job.id, now: Date.now() },
         this.cfg.agent.workspace, this.cfg.cron.triggerTimeoutSec, this.shutdown.signal, this.cfg.tools.killGraceMs,
-        (params, signal, execute) => this.dispatchProcess(job, runId, params, execute, caller, signal))
+        (params, signal, execute) => this.dispatchProcess(job, runId, params, execute, caller, signal), this.cfg.tools.childEnvStrip)
         .then((result) => ({ result }), (error: unknown) => ({ error })), caller);
     try {
       if ("error" in outcome) throw outcome.error;

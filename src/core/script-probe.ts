@@ -46,7 +46,8 @@ const workerSource = `
   })().catch((err) => parentPort.postMessage({ error: errorMessage(err) }));
 `;
 
-async function probeExec(args: ExecArgs, workspace: string, signal: AbortSignal, killGraceMs: number, label: string) {
+async function probeExec(args: ExecArgs, workspace: string, signal: AbortSignal, killGraceMs: number, label: string,
+  envStrip?: readonly string[]) {
   const { command, cwd, timeoutSeconds = 0 } = args ?? {};
   if (typeof command !== "string" || !command.trim()) throw new Error("exec command is required");
   if (cwd !== undefined && typeof cwd !== "string") throw new Error("exec cwd must be a string");
@@ -56,7 +57,7 @@ async function probeExec(args: ExecArgs, workspace: string, signal: AbortSignal,
   const timer = deadline(timeoutSeconds, `${label} command`, signal);
   try {
     const { stdout, stderr, output, exitCode } = await runShell(command, resolve(workspace, expandHome(cwd ?? ".")), timer.signal,
-      { maxOutputChars: 0, killGraceMs });
+      { maxOutputChars: 0, killGraceMs, envStrip });
     return { stdout, stderr, aggregated: output, exitCode };
   } finally {
     timer.clear();
@@ -80,11 +81,13 @@ export interface ScriptProbeOptions {
   shutdown: AbortSignal;
   killGraceMs: number;
   dispatchExec?: DispatchProbeExec;
+  /** `tools.childEnvStrip` for `exec` children. */
+  envStrip?: readonly string[];
 }
 
 /** Run a probe script to completion; resolves its JSON-decoded return value (`null` for `undefined`). */
 export async function runScriptProbe(opts: ScriptProbeOptions): Promise<unknown> {
-  const { script, inputName, input, label, workspace, timeoutSec, shutdown, killGraceMs, dispatchExec } = opts;
+  const { script, inputName, input, label, workspace, timeoutSec, shutdown, killGraceMs, dispatchExec, envStrip } = opts;
   shutdown.throwIfAborted();
   const scope = new AbortController();
   const timer = deadline(timeoutSec, label, shutdown, scope.signal);
@@ -103,7 +106,7 @@ export async function runScriptProbe(opts: ScriptProbeOptions): Promise<unknown>
         else if ("error" in message) reject(new Error(message.error));
         else {
           const { id, args } = message;
-          const execute = () => probeExec(args, workspace, timer.signal, killGraceMs, label)
+          const execute = () => probeExec(args, workspace, timer.signal, killGraceMs, label, envStrip)
             .then((result) => ({ result }), (error: unknown) => ({ error }));
           const task = (dispatchExec ? dispatchExec({ command: args?.command, cwd: args?.cwd, timeoutSeconds: args?.timeoutSeconds },
             timer.signal, execute) : execute()).then((outcome) => {
