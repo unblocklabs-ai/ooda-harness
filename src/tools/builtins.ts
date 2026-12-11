@@ -125,7 +125,9 @@ export class ProcessManager {
           id: { type: "string", description: "Process ID (optional custom ID on start; required on wait, log, write, kill)." },
           command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string", description: "Stdin input for run, or text to write to a running process on write." },
-          timeoutSec: { type: "number", minimum: 0, description: `Timeout for run/wait in seconds (default: ${cfg.tools.processRunTimeoutSec}s; 0 = unlimited).` },
+          timeoutSec: { type: "number", minimum: 0, description: cfg.tools.processRunTimeoutSec > 0
+            ? `Timeout for run/wait in seconds (default: ${cfg.tools.processRunTimeoutSec}s; 0 = unlimited).`
+            : "Timeout for run/wait in seconds (default: unlimited; 0 = unlimited)." },
         },
       },
       outputSchema: {

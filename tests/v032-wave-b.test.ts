@@ -144,6 +144,28 @@ test("codemode-nested file and shell calls count toward TrustedReceipt, shellOk,
   assert.equal(inputs[0].harnessFacts.shellOk, 2);
 });
 
+test("implicit process({ command }) without action counts shellOk, pollStreak, and process.run metadata", async (t) => {
+  const f = await fixture(t);
+  assert.equal(f.daemon.tools.actionMetadata({ principal: owner, lane: "subagent" }, "process", undefined, { command: "true" }).targetSummary, "process.run");
+  const ready = gate();
+  const hold = gate();
+  f.setResponse(async (req) => {
+    if (req.lane !== "subagent") return "parent";
+    await f.call(req, "process", { command: "true" });
+    for (let i = 0; i < 3; i++) await f.call(req, "process", { command: "sleep 0" });
+    ready.release();
+    await hold.done;
+    return "done";
+  });
+  const child = f.spawnWorker("implicit run");
+  await ready.done;
+  assert.ok(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].alerts?.some((a) => a.includes("STALL: pollStreak=3")));
+  hold.release();
+  await waitForChild(f.daemon.subagents, child.runId);
+  const stored = f.daemon.subagents.get(child.runId)!;
+  assert.equal(stored.telemetry?.harnessFacts?.shellOk, 4);
+});
+
 test("CONFLICT and STALL / ERROR_LOOP reach an active parent once per state change; a re-steer re-arms a badge", async (t) => {
   const f = await fixture(t);
   const hold = gate();

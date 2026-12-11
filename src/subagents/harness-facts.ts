@@ -46,11 +46,21 @@ const clip = (text: string, max: number) => max > 0 && text.length > max ? text.
 const resultText = (result: ToolExecutionResult) =>
   result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n").trim();
 
-function isPoll(name: string, params: Record<string, unknown>): boolean {
+function processAction(params: Record<string, unknown>, result?: ToolExecutionResult): unknown {
+  const details = (result?.structuredContent ?? result?.details) as { action?: unknown } | undefined;
+  if (typeof details?.action === "string" && details.action) return details.action;
+  if (typeof params.action === "string" && params.action) return params.action;
+  if ((params.action === undefined || params.action === "") && typeof params.command === "string" && params.command.trim()
+    && (params.id === undefined || params.id === "")) return "run";
+  return params.action;
+}
+
+function isPoll(name: string, params: Record<string, unknown>, result?: ToolExecutionResult): boolean {
   if (name === "events_query") return true;
   if (name === "subagents") return params.action === "list" || params.action === "status";
   if (name !== "process") return false;
-  return params.action === "log" || (params.action === "run" && typeof params.command === "string" && /^\s*sleep\s+\d/.test(params.command));
+  const action = processAction(params, result);
+  return action === "log" || (action === "run" && typeof params.command === "string" && /^\s*sleep\s+\d/.test(params.command));
 }
 
 /** Workspace-relative path inside the workspace, else absolute: one stable key for collision checks. */
@@ -99,8 +109,8 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
       facts.filesOverwritten.add(file);
     }
   }
-  if (isPoll(name, params)) {
-    const isLog = name === "process" && params.action === "log" && !failed;
+  if (isPoll(name, params, result)) {
+    const isLog = name === "process" && processAction(params, result) === "log" && !failed;
     const key = isLog ? String(params.id ?? "") : "";
     const tail = isLog ? output.slice(-2000) : "";
     const prev = isLog ? facts.lastPollOutput.get(key) : undefined;
@@ -113,8 +123,9 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
   }
   if (name === "process") {
     const details = (result.structuredContent ?? result.details) as { exitCode?: unknown } | undefined;
+    const action = processAction(params, result);
     if (typeof details?.exitCode === "number") facts.lastExitCode = details.exitCode;
-    if (!failed && details?.exitCode === 0 && (params.action === "run" || params.action === "wait")) facts.shellOk++;
+    if (!failed && details?.exitCode === 0 && (action === "run" || action === "wait")) facts.shellOk++;
   }
   flushText(facts, monitor);
   pushStep(facts, { role: "tool", toolName: name, ...(failed && { isError: true }), text: output }, monitor);

@@ -327,12 +327,16 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
   const passthrough = async (reason: string, spillLocally = oversized): Promise<ShieldResult> => {
     if (!spillLocally) return { text: raw, strategy: "passthrough", reason };
+    const headTail = boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`);
+    if (!oversized && (config.maxExtractedRatio > 0 ? headTail.length >= raw.length * config.maxExtractedRatio : headTail.length >= raw.length)) {
+      return { text: raw, strategy: "passthrough", reason };
+    }
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
     const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
     // Never drop output the agent cannot re-read: without a spill file, keep all of it.
     if (!spillPath) return { text: raw, strategy: "passthrough", reason: "spill-failed" };
     return {
-      text: `${boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`)}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars)]`,
+      text: `${headTail}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars)]`,
       strategy: "spill", spillPath, reason,
     };
   };

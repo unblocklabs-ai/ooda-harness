@@ -749,6 +749,9 @@ test("shield spills single-line outputs without RPCs, sends oversized ones head 
   assert.equal(local.reason, "short-lines");
   assert.ok(local.text.length < singleLine.length && local.text.startsWith("HEAD") && local.text.includes("TAIL"));
   assert.equal(await readFile(local.spillPath!, "utf8"), singleLine);
+  const barelyOver = `HEAD${"x".repeat(12_100)}TAIL`;
+  assert.deepEqual(await shield({ stateDir, sessionId: "one-short", toolName: "process", text: barelyOver }),
+    { text: barelyOver, strategy: "passthrough", reason: "short-lines" });
   assert.equal((await shieldToolOutput(input, { maxInlineChars: 0 }, approve)).text, singleLine);
   assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
   const oversized = filler(600);

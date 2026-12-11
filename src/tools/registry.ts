@@ -370,7 +370,12 @@ export class ToolRegistry {
     // Only fixed, recognized operation names may be added to the summary.
     if (toolProvenance === "plugin:core" && name === "process" && params) {
       const action: unknown = Object.getOwnPropertyDescriptor(params, "action")?.value;
-      if (typeof action === "string" && processActions.has(action)) targetSummary = `${name}.${action}`;
+      const command: unknown = Object.getOwnPropertyDescriptor(params, "command")?.value;
+      const id: unknown = Object.getOwnPropertyDescriptor(params, "id")?.value;
+      const resolved = typeof action === "string" && action ? action
+        : (action === undefined || action === "") && typeof command === "string" && command.trim() && (id === undefined || id === "")
+          ? "run" : undefined;
+      if (resolved && processActions.has(resolved)) targetSummary = `${name}.${resolved}`;
     }
     return { personId: principal.personId ?? null, senderHandle: verifiedHandle(principal) ?? null,
       policyName: policyName ?? null, medium: principal.medium, channelId: principal.channelId ?? null, lane,
