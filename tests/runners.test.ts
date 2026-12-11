@@ -4220,36 +4220,55 @@ test("Pi keeps persisted wake context out of compaction summaries", { timeout: 1
     "the private branch still persists its wake context");
 });
 
-test("Pi pins the verbatim request after compaction so stale summary steps cannot override the kept transcript", { timeout: 12_000 }, async (t) => {
+test("Pi pins the verbatim request after mid-run compaction so T+1 sees it immediately", { timeout: 12_000 }, async (t) => {
   const inMemory = SettingsManager.inMemory;
   t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
     inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
-  const { cfg, db, engine, start } = await fixture(t, "pi");
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
   cfg.runtime.codemode.mode = "off";
+  tools.register({
+    name: "big_probe", label: "Big Probe", description: "Returns a large probe output.",
+    parameters: { type: "object", properties: {} },
+    async execute() { return { content: [{ type: "text", text: "probe-data ".repeat(400) }] }; },
+  });
   const requests: string[] = [];
-  let replies = 0;
+  let compacted = false;
+  let step = 0;
   configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
     const input = JSON.stringify(body.input);
-    if (input.includes("<conversation>")) return "Next Steps: stale plan";
+    if (input.includes("<conversation>") || input.includes("# Conversation")) {
+      compacted = true;
+      return "Next Steps: stale plan";
+    }
     requests.push(input);
-    return { text: ++replies === 1 ? "old history" : "current reply", inputTokens: replies === 1 ? 10 : 1000 };
+    step++;
+    if (step === 1) return { text: "old history", inputTokens: 10 };
+    if (step === 2) return { name: "big_probe", args: {} };
+    return { text: "done after compaction", inputTokens: 400 };
   }));
   cfg.runtime.providers["idle-fixture"].models![0].contextWindow = 1024;
   await start();
   const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:compaction-pin", principal, prompt });
-  const request = `Current turn ${"context ".repeat(100)}`;
+  const request = "Fix the exact temporal merge edge case in anon.py";
   await run("Old turn");
-  const { sessionId } = await run(request);
+  const { sessionId, text } = await run(request);
+  assert.equal(text, "done after compaction");
+  assert.equal(compacted, true, "mid-run compaction ran before T+1");
+  // requests[2] is T+1 (the very first LLM call after mid-run compaction, inside the same turn).
+  assert.equal(requests.length, 3);
+  assert.ok(requests[2]!.includes("Next Steps: stale plan"), "T+1 carries the compaction summary");
+  assert.ok(requests[2]!.includes(`Original request (verbatim):\\n${request}`),
+    "T+1 sees the verbatim request pin immediately on mid-run compaction");
   const entries = db.loadPiSession(sessionId)?.entries as { type: string; customType?: string; content?: unknown; display?: boolean }[];
   const compaction = entries.findIndex(({ type }) => type === "compaction");
   assert.ok(compaction >= 0, "compaction ran");
   const pin = entries.slice(compaction).find(({ customType }) => customType === "ooda-compaction-pin");
   assert.ok(pin, "the pin is persisted after the compaction");
   assert.equal(pin.display, false);
-  assert.equal(pin.content, `Original request (verbatim):\n${request.trim()}\n\n` +
+  assert.equal(pin.content, `Original request (verbatim):\n${request}\n\n` +
     "The recent transcript kept after the compaction summary overrides any stale 'Next Steps' or status claims in that summary.");
   await run("Next turn");
-  assert.ok(requests.at(-1)!.includes("Original request (verbatim)"), "later requests replay the pin");
+  assert.ok(requests.at(-1)!.includes("Original request (verbatim)"), "later turns replay the pin");
 });
 
 test("split JSON whitespace escapes never re-arm the idle watchdog with the degeneracy guard off", { timeout: 10_000 }, async (t) => {

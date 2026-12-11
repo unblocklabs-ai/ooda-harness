@@ -739,8 +739,9 @@ test("shield skips single-line outputs without RPCs, sends oversized ones head +
     return { body: { model: body.model, answers: { adequate: { type: "noul", noul: 0.91 } } } };
   });
 
-  // `maxChars` is the legacy name of `maxRemoteChars`.
-  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, maxInlineChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
+  // `maxChars` is the legacy name of `maxRemoteChars`, and unset `maxInlineChars` inherits it (including 0 = unlimited).
+  assert.equal(resolveOutputShieldConfig({ maxRemoteChars: 0 }).maxInlineChars, 0);
+  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
   const singleLine = "x".repeat(15_000);
   assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }),
     { text: singleLine, strategy: "passthrough", reason: "short-lines" });

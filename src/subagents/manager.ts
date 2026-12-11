@@ -55,8 +55,10 @@ Delivery: Do not post full prose summaries directly into the user's thread—ret
 const forkHandoff = (objectives: boolean) => `You are the forked background orchestrator, not the main chat session. The main-session delegation and short-acknowledgment rules do not apply to you — execute the work end-to-end and never reply with only an acknowledgment. Carry out the user's latest request, scoped by any notes below. ${delegationDiscipline} Use profile: "worker" and wakeOnComplete: false; when you need their results, call subagents({ action: "wait" }) once, directly. Call report_progress at major transitions, verify the outputs,${objectives ? " call report_outcome once before finishing if you are blocked or finished," : ""} and report the finished result to the parent session. Keep captions for direct thread attachments minimal.`;
 
 /** Persona override for a worker forked from its parent's conversation (its system prompt is the parent's, verbatim). */
-const workerForkHandoff = (hasProgressTool: boolean) => `You are a focused worker forked from the parent conversation — not the orchestrator and not the main chat session. Everything above is inherited context; the parent's persona, delegation, and acknowledgment rules do not apply to you. Own ONLY your assigned slice below, do not spawn subagents (some tools above are declared but unavailable to you), finish and verify your slice end-to-end, and report back with concrete evidence (files changed, commands run, results).
-${hasProgressTool ? workerRunDiscipline : observeFirst}`;
+const workerForkHandoff = (progressMode: "none" | "direct" | "codemode") => `You are a focused worker forked from the parent conversation — not the orchestrator and not the main chat session. Everything above is inherited context; the parent's persona, delegation, and acknowledgment rules do not apply to you. Own ONLY your assigned slice below, do not spawn subagents (some tools above are declared but unavailable to you), finish and verify your slice end-to-end, and report back with concrete evidence (files changed, commands run, results).
+${progressMode === "direct" ? workerRunDiscipline : progressMode === "codemode"
+    ? `${observeFirst}\nIf you uncover a key root cause or breakthrough mid-run, call tools.report_progress({ phase, summary }) inside codemode with a concise 1-line summary.`
+    : observeFirst}`;
 
 export type StewardOrigin = {
   parentSessionId: string;
@@ -102,7 +104,7 @@ export interface SpawnInput {
 
 function childPrompts(
   input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, objectives: boolean, isOrchestrator: boolean,
-  hasProgressTool = true,
+  progressMode: "none" | "direct" | "codemode" = "direct",
 ) {
   const context = input.context ?? input.task;
   const scope = [
@@ -117,7 +119,7 @@ function childPrompts(
   const label = input.label?.trim() && `Label: ${input.label}`;
   const profileText = profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`;
   const handoff = !forked ? task : (isOrchestrator ? [forkHandoff(objectives), label, ...scope, constraints, profileText]
-    : [workerForkHandoff(hasProgressTool), label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
+    : [workerForkHandoff(progressMode), label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
   return { task, handoff };
 }
 
@@ -490,11 +492,12 @@ export class SubagentManager {
     const impliedTask = resumed?.objective || latestPrompt;
     const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator, toolCap);
     // The child's own grant decides, not its parent's declarations. A fork reaches undeclared tools only from codemode.
-    const forkReaches = (tool: string) => !parentRoute || parentRoute.tools.toolNames.includes(tool)
-      || (parentRoute.tools.codemodeOverride?.mode ?? this.cfg.runtime.codemode.mode) !== "off";
+    const progressAllowed = childAllows("report_progress", toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames);
+    const progressMode: "none" | "direct" | "codemode" = !progressAllowed ? "none"
+      : !parentRoute || parentRoute.tools.toolNames.includes("report_progress") ? "direct"
+        : (parentRoute.tools.codemodeOverride?.mode ?? this.cfg.runtime.codemode.mode) !== "off" ? "codemode" : "none";
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
-      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator,
-      childAllows("report_progress", toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames) && forkReaches("report_progress"));
+      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator, progressMode);
     const hasExplicitTask = Boolean(resumed || objectiveText || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && isOrchestrator && input.parentRunId
       ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);

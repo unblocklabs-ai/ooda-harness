@@ -674,12 +674,16 @@ export class PiRunner implements OodaRunner {
             for (let i = messages.length - 1; i >= 0; i--) if (isWakeContext(messages[i])) messages.splice(i, 1);
           }
         });
-        // A summary's "Next Steps" can go stale or paraphrase the ask: pin the verbatim request right after it.
+        // A summary's "Next Steps" can go stale or paraphrase the ask: pin the verbatim request right after compaction
+        // directly on the session tree so the very next LLM call (T+1) sees it, even during mid-run auto-compaction.
         pi.on("session_compact", () => {
-          pi.sendMessage({ customType: COMPACTION_PIN, display: false, content: [
+          if (own !== epoch) return;
+          const pin = [
             ...(turnObjective ? [`Original request (verbatim):\n${turnObjective}`] : []),
             "The recent transcript kept after the compaction summary overrides any stale 'Next Steps' or status claims in that summary.",
-          ].join("\n\n") }, { triggerTurn: false });
+          ].join("\n\n");
+          sessionManager.appendCustomMessageEntry(COMPACTION_PIN, pin, false);
+          if (session) session.agent.state.messages = sessionManager.buildSessionProjection().messages;
         });
         // Argument validation fails before tool_result hooks run, and argumentsError lives on the assistant
         // message itself. Bound both (and always strip Pi's raw received-arguments dump, even when

@@ -115,9 +115,13 @@ const shieldOptions = z.object({
 export type OutputShieldConfig = z.infer<typeof shieldOptions>;
 
 export function resolveOutputShieldConfig(config: unknown = {}): OutputShieldConfig {
-  // `maxChars` is the pre-v0.0.28 name of `maxRemoteChars`.
-  if (config && typeof config === "object" && "maxChars" in config && !("maxRemoteChars" in config)) {
-    config = { ...config, maxRemoteChars: config.maxChars };
+  // `maxChars` is the pre-v0.0.28 name of `maxRemoteChars`; inherit `maxInlineChars` when unset so legacy/0 bounds stick.
+  if (config && typeof config === "object") {
+    const raw = config as Record<string, unknown>;
+    const next: Record<string, unknown> = { ...raw };
+    if ("maxChars" in raw && !("maxRemoteChars" in raw)) next.maxRemoteChars = raw.maxChars;
+    if (!("maxInlineChars" in raw) && "maxRemoteChars" in next) next.maxInlineChars = next.maxRemoteChars;
+    config = next;
   }
   return shieldOptions.parse(config);
 }

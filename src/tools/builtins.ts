@@ -118,7 +118,7 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Do not truncate output yourself (head/tail/cut) to save context: the harness extracts what matters from large outputs and saves the full raw output to disk. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
+        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
       parameters: {
         type: "object", required: ["action"], properties: {
           action: { type: "string", enum: [...PROCESS_ACTIONS] },
