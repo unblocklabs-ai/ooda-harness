@@ -15,6 +15,8 @@ export interface SessionFacts {
   filesOverwritten: Set<string>;
   toolOkCount: number;
   toolErrCount: number;
+  /** Failed codemode scripts (their nested calls are counted in toolOk/toolErr on their own). */
+  scriptsErr: number;
   /** `process` commands that exited 0 (direct or inside codemode). */
   shellOk: number;
   lastExitCode: number | null;
@@ -36,7 +38,7 @@ export interface SessionFacts {
 }
 
 export function createFacts(runId?: string): SessionFacts {
-  return { runId, filesRead: new Set(), filesEdited: new Set(), filesOverwritten: new Set(), toolOkCount: 0, toolErrCount: 0, shellOk: 0, lastExitCode: null,
+  return { runId, filesRead: new Set(), filesEdited: new Set(), filesOverwritten: new Set(), toolOkCount: 0, toolErrCount: 0, scriptsErr: 0, shellOk: 0, lastExitCode: null,
     turns: 0, pollStreak: 0, lastPollOutput: new Map(), consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0, emittedBadges: new Set() };
 }
 
@@ -121,6 +123,7 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
 export function harnessFacts(facts: SessionFacts): HarnessFacts {
   return { turns: facts.turns, toolsOk: facts.toolOkCount, toolsErr: facts.toolErrCount, lastExitCode: facts.lastExitCode,
     filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited], shellOk: facts.shellOk,
+    ...(facts.scriptsErr && { scriptsErr: facts.scriptsErr }),
     ...(facts.filesOverwritten.size && { filesOverwritten: [...facts.filesOverwritten] }) };
 }
 
@@ -129,6 +132,7 @@ export function trustedReceipt(facts: HarnessFacts | undefined, flags?: WorkerAu
   if (!facts) return;
   const edited = facts.filesEdited.length ? ` [${facts.filesEdited.join(", ")}]` : "";
   return [`TrustedReceipt: turns=${facts.turns} toolsOk=${facts.toolsOk} toolsErr=${facts.toolsErr}`
+    + (facts.scriptsErr ? ` scriptsErr=${facts.scriptsErr}` : "")
     + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`
     + (facts.shellOk ? ` shellOk=${facts.shellOk}` : "")
     + (facts.filesOverwritten?.length ? ` filesOverwritten=${facts.filesOverwritten.length} [${facts.filesOverwritten.join(", ")}]` : ""),

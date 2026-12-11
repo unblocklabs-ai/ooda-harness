@@ -49,7 +49,9 @@ const fleetCache = new WeakMap<OodaConfig, {
 export const observeFirst = "Inspect the workspace and evidence before concluding a task cannot be done or is blocked.";
 
 /** Contract and tool discipline for every lane. */
-export const workDiscipline = "Change existing files in place with edit_file and keep existing interfaces and tests; editing an existing test to fit your change is a warning sign. Read files with read_file (startLine/endLine), not cat or sed, and do not cut shell output with head/tail just to save context: the harness extracts large tool outputs and spills the raw text to disk.";
+export const workDiscipline = "Change existing files in place with edit_file and keep existing interfaces and tests; editing an existing test to fit your change is a warning sign. Read files with read_file (startLine/endLine), not cat or sed.";
+/** Appended to workDiscipline only while an output shield is active: otherwise it would be a false promise. */
+export const shieldDiscipline = "Do not cut shell output with head/tail just to save context: the harness extracts large tool outputs and spills the raw text to disk.";
 
 /** Default system prompt addition for sessions_spawn workers (run-to-completion children). */
 export const workerRunDiscipline = `${observeFirst}
@@ -116,7 +118,7 @@ async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<strin
 
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
-  extraBootstrapFiles?: readonly ProfileBootstrapFile[],
+  extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false,
 ): Promise<{ text: string; bootstrapPaths: string[] }> {
   const { workspace, systemPrompt } = cfg.agent;
   signal?.throwIfAborted();
@@ -126,7 +128,8 @@ export async function buildSystemPrompt(
   ]), signal, () => signal?.reason);
   // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
   const observe = lane === "subagent" ? undefined : observeFirst;
-  return { text: [override ?? systemPrompt, observe, workDiscipline, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
+  const discipline = outputShield ? `${workDiscipline} ${shieldDiscipline}` : workDiscipline;
+  return { text: [override ?? systemPrompt, observe, discipline, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
     bootstrapPaths: bootstrap.bootstrapPaths };
 }
 
@@ -150,13 +153,13 @@ export class SessionPromptSnapshots {
   private readonly sessions = new Map<string, Map<string, BuiltPrompt>>();
 
   async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
-    extraBootstrapFiles?: readonly ProfileBootstrapFile[]): Promise<BuiltPrompt> {
+    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false): Promise<BuiltPrompt> {
     const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
     const key = JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null, isSharedAudience(principal.chatType), lane,
-      bootstrapForLane(cfg, lane), extraBootstrapFiles ?? []]);
+      bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield]);
     const hit = this.sessions.get(sessionId)?.get(key);
     if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths] };
-    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles);
+    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield);
     if (fleetPromptSettled(cfg)) {
       let snapshots = this.sessions.get(sessionId);
       if (!snapshots) this.sessions.set(sessionId, snapshots = new Map());

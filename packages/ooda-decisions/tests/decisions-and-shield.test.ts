@@ -324,13 +324,14 @@ test("shield bypasses protected tools, nesting, threshold, disabled modes, abort
     [base, {}],
   ];
   for (const [input, overrides, impl] of cases) {
-    assert.deepEqual(await shieldToolOutput(input, overrides, impl), { text: input.text, strategy: "passthrough" });
+    assert.deepEqual(await shieldToolOutput(input, overrides, impl),
+      { text: input.text, strategy: "passthrough", ...(!impl && { reason: "no-runner" }) });
   }
   assert.equal(calls, 0);
   assert.deepEqual(await readdir(stateDir), []);
 });
 
-test("an oversized output fails open to a bounded, spilled head + tail excerpt; maxRemoteChars 0 = unlimited", async t => {
+test("an oversized output fails open to a bounded, spilled head + tail excerpt; maxRemoteChars/maxInlineChars 0 = unlimited", async t => {
   const stateDir = await testDir(t);
   const raw = filler(3_000); // ~250K chars, past the 180K default
   let sent = 0;
@@ -338,13 +339,15 @@ test("an oversized output fails open to a bounded, spilled head + tail excerpt; 
   const input = { stateDir, sessionId: "huge", toolName: "process", text: raw };
   const result = await shieldToolOutput(input, {}, failing);
   assert.ok(sent > 0 && sent < 180_100, `sent ${sent} chars`);
-  assert.equal(result.strategy, "passthrough");
+  assert.equal(result.strategy, "spill");
+  assert.equal(result.reason, "error");
   assert.ok(result.text.length < 12_500, `excerpt is ${result.text.length} chars`);
   assert.ok(result.text.startsWith(raw.slice(0, 200)) && result.text.includes(raw.slice(-200)));
   assert.ok(result.text.endsWith(`[Full raw output saved to ${result.spillPath} (${raw.length} chars)]`), result.text.slice(-300));
   assert.equal(await readFile(result.spillPath!, "utf8"), raw);
 
-  assert.deepEqual(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0 }, failing), { text: raw, strategy: "passthrough" });
+  assert.deepEqual(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0, maxInlineChars: 0 }, failing),
+    { text: raw, strategy: "passthrough", reason: "error" });
   assert.equal(sent, raw.length);
 });
 
@@ -411,21 +414,23 @@ test("shield asks extraction for up to maxSpans passages (default 32, 0 sends no
 test("shield fails open to the raw output without a spill on errors, timeouts, low adequacy, bad spans, and large previews", async t => {
   const stateDir = await testDir(t);
   const text = filler(180);
-  const cases: [string, Parameters<typeof d1Reply>[0], Partial<OutputShieldConfig>?, number?][] = [
-    ["extract 500", { fail: "/v1/extractions" }, {}, 1],
-    ["decide 500", { fail: "/v1/decisions" }, {}, 2],
-    ["low adequacy", { adequacy: 0.49 }, {}, 2],
-    ["no spans or anchors", { spans: () => [] }, { anchorTailLines: 0 }, 1],
-    ["invalid spans", { spans: s => [[-1, 5], [5, 5], [10, s.length + 1]] }, {}, 1],
-    ["preview too large", { spans: s => [[0, s.length]] }, {}, 1],
-    ["timeout", {}, { timeoutMs: 100 }, 1],
+  const cases: [string, Parameters<typeof d1Reply>[0], Partial<OutputShieldConfig>, number, string][] = [
+    ["extract 500", { fail: "/v1/extractions" }, {}, 1, "error"],
+    ["decide 500", { fail: "/v1/decisions" }, {}, 2, "error"],
+    ["low adequacy", { adequacy: 0.49 }, {}, 2, "low-adequacy"],
+    ["no spans or anchors", { spans: () => [] }, { anchorTailLines: 0 }, 1, "no-preview"],
+    ["invalid spans", { spans: s => [[-1, 5], [5, 5], [10, s.length + 1]] }, {}, 1, "error"],
+    ["preview too large", { spans: s => [[0, s.length]] }, {}, 1, "max-ratio"],
+    ["timeout", {}, { timeoutMs: 100 }, 1, "timeout"],
   ];
-  for (const [name, reply, shield = {}, requests] of cases) {
+  for (const [name, reply, shield, requests, reason] of cases) {
     await t.test(name, async t => {
       const handle = d1Reply(reply);
       const server = await mockHttp(t, async req => { if (name === "timeout") await delay(400); return handle(req); });
       const result = await createOutputShield({ ...server.config, shield })({ stateDir, sessionId: "fail", toolName: "web_fetch", text });
-      assert.deepEqual(result, { text, strategy: "passthrough" });
+      const { adequacy, ...rest } = result;
+      assert.deepEqual(rest, { text, strategy: "passthrough", reason });
+      assert.equal(adequacy, reason === "low-adequacy" ? 0.49 : undefined);
       assert.equal(server.requests.length, requests);
     });
   }
@@ -434,11 +439,11 @@ test("shield fails open to the raw output without a spill on errors, timeouts, l
     { maxExtractedRatio: 0 }, { ...approve, async extract() { return [[0, text.length]]; } })).strategy, "d1");
   await rm(join(stateDir, "spills"), { recursive: true });
   const noKey = createOutputShield({ endpoint: "http://127.0.0.1:9/v1/decisions" });
-  assert.deepEqual(await noKey({ stateDir, sessionId: "k", toolName: "web_fetch", text }), { text, strategy: "passthrough" });
+  assert.deepEqual(await noKey({ stateDir, sessionId: "k", toolName: "web_fetch", text }), { text, strategy: "passthrough", reason: "error" });
   const blocked = join(stateDir, "not-a-directory");
   await writeFile(blocked, "sentinel");
   assert.deepEqual(await shieldToolOutput({ stateDir, sessionId: "b", toolName: "x", text }, { spillDir: blocked }, approve),
-    { text, strategy: "passthrough" });
+    { text, strategy: "passthrough", reason: "spill-failed" });
   assert.deepEqual(await readdir(stateDir), ["not-a-directory"]);
 });
 
@@ -650,6 +655,40 @@ test("plugin shields raw process text in place under its status header, without 
   assert.equal(server.requests.length, 2, "the mirrored payload is shielded once");
 });
 
+test("plugin spills a past-maxInlineChars process output when d1 fails, keeps raw if the spill fails, and hints wait polls", async t => {
+  const stateDir = await testDir(t);
+  const raw = filler(900); // ~73K chars
+  const processResult = (action: string) => {
+    const details = { id: "p1", command: "npm test", running: false, exitCode: 1, output: raw, truncated: false };
+    return { content: [{ type: "text" as const, text: `[process p1 exit 1]\n${raw}` }], structuredContent: { action, ...details }, details };
+  };
+  const failing = await mockHttp(t, d1Reply({ fail: "/v1/extractions" }));
+  const { transform } = await registerShield(t, stateDir, { ...failing.config, shield: { maxInlineChars: 20_000 } });
+  const spilled = await transform({ toolName: "process", params: { action: "run", command: "npm test" }, result: processResult("run"), ctx: runContext });
+  const excerpt = spilled.structuredContent?.output;
+  assert(typeof excerpt === "string" && excerpt.length < 20_000 && excerpt.startsWith(raw.slice(0, 200)) && excerpt.includes(raw.slice(-200)));
+  assert.equal(spilled.details?.shieldStrategy, "spill");
+  assert.equal(spilled.details?.shieldReason, "error");
+  assert.ok(excerpt.endsWith(`[Full raw output saved to ${spilled.details?.spillPath} (${raw.length} chars)]`));
+  assert.equal(textOf(spilled.content[0]), `[process p1 exit 1]\n${excerpt}`);
+  assert.equal(await readFile(String(spilled.details?.spillPath), "utf8"), raw);
+
+  // No spill file, no truncation: output the agent could not re-read is never dropped.
+  const blocked = join(stateDir, "not-a-directory");
+  await writeFile(blocked, "sentinel");
+  const { transform: unspillable } = await registerShield(t, stateDir,
+    { ...failing.config, shield: { maxInlineChars: 20_000, spillDir: blocked } }, () => {}); // Retention cannot scan it either.
+  const kept = processResult("run");
+  assert.equal(await unspillable({ toolName: "process", params: { action: "run", command: "npm test" }, result: kept, ctx: runContext }), kept);
+
+  // A wait poll has no command of its own: the shield asks about the command its result names.
+  const server = await mockHttp(t, d1Reply());
+  const { transform: hinted } = await registerShield(t, stateDir, server.config);
+  const waited = await hinted({ toolName: "process", params: { action: "wait", id: "p1" }, result: processResult("wait"), ctx: runContext });
+  assert.equal(waited.details?.shieldStrategy, "d1");
+  assert.equal((server.requests[1]!.body.state as [string, { request: string }])[1].request, "npm test");
+});
+
 test("plugin shields an embedded web_fetch 404 body in place and preserves the HTTP error", async t => {
   const stateDir = await testDir(t);
   const server = await mockHttp(t, d1Reply());
@@ -701,9 +740,10 @@ test("shield skips single-line outputs without RPCs, sends oversized ones head +
   });
 
   // `maxChars` is the legacy name of `maxRemoteChars`.
-  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
+  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, maxInlineChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
   const singleLine = "x".repeat(15_000);
-  assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }), { text: singleLine, strategy: "passthrough" });
+  assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }),
+    { text: singleLine, strategy: "passthrough", reason: "short-lines" });
   assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
   const oversized = filler(600);
   const bounded = await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized });

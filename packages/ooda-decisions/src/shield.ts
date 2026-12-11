@@ -25,9 +25,12 @@ export interface ShieldInput {
 
 export interface ShieldResult {
   text: string;
-  strategy: "passthrough" | "d1";
+  /** `spill`: an output past `maxInlineChars` that d1 could not shield, cut to a head + tail excerpt of its spill file. */
+  strategy: "passthrough" | "d1" | "spill";
   spillPath?: string;
   adequacy?: number;
+  /** Why an eligible output was not extracted (e.g. `timeout`, `low-adequacy`, `spill-failed`). */
+  reason?: string;
 }
 
 export interface ShieldRequest {
@@ -70,11 +73,15 @@ const shieldOptions = z.object({
   /** Lower threshold for log-like calls (test/build runners, `process` log polls); `0` = off. */
   logIntentThresholdChars: count.default(6_000),
   /**
-   * Larger outputs are spilled to disk and only their head + tail (this many chars) is sent off-host, so they fit d1's
-   * context window; if extraction then fails, the model gets a bounded head + tail excerpt plus the spill path.
+   * Only the head + tail (this many chars) of a larger output is sent off-host, so it fits d1's context window.
    * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
    */
   maxRemoteChars: count.default(180_000),
+  /**
+   * An output past this many chars that d1 does not shield is spilled to disk and replaced by a bounded head + tail
+   * excerpt plus the spill path; if the spill fails, the raw output is kept. `0` = unlimited.
+   */
+  maxInlineChars: count.default(180_000),
   /** Bound on the turn-level task goal quoted in auto-intent shield requests (`0` = unlimited). */
   maxGoalChars: count.default(400),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
@@ -301,7 +308,8 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
 /**
  * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
  * only when every step passes. Never throws: any failure, low adequacy, or an insufficiently smaller preview returns
- * the raw output unchanged, except past `maxRemoteChars`, which returns a spilled, bounded head + tail excerpt.
+ * the raw output unchanged (with a `reason`), except past `maxInlineChars`, which returns a spilled, bounded head + tail
+ * excerpt (`strategy: "spill"`) — or the raw output if that spill fails.
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean): Promise<ShieldResult> {
@@ -312,29 +320,33 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
     return { text: raw, strategy: "passthrough" };
   }
-  const oversized = config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars;
+  const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
   // Fail-open fallback: the raw output, or for an oversized one, a spilled head + tail excerpt of threshold size.
-  const passthrough = async (): Promise<ShieldResult> => {
-    if (!oversized) return { text: raw, strategy: "passthrough" };
+  const passthrough = async (reason: string): Promise<ShieldResult> => {
+    if (!oversized) return { text: raw, strategy: "passthrough", reason };
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
     const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
+    // Never drop output the agent cannot re-read: without a spill file, keep all of it.
+    if (!spillPath) return { text: raw, strategy: "passthrough", reason: "spill-failed" };
     return {
-      text: `${boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`)}\n\n${spillPath
-        ? `[Full raw output saved to ${spillPath} (${raw.length} chars)]` : `[Output truncated from ${raw.length} chars]`}`,
-      strategy: "passthrough", ...(spillPath && { spillPath }),
+      text: `${boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`)}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars)]`,
+      strategy: "spill", spillPath, reason,
     };
   };
-  if (!runner || (!oversized && isReadIntent(config, input))) return passthrough();
-  // Offsets address `text`; only its same-length mask leaves the host. An oversized output sends its head + tail.
-  const source = oversized ? boundHeadTail(raw, config.maxRemoteChars) : raw;
+  if (!runner) return passthrough("no-runner");
+  if (!oversized && isReadIntent(config, input)) return passthrough("read-intent");
+  // Offsets address `text`; only its same-length mask leaves the host. An output past maxRemoteChars sends its head + tail.
+  const source = config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars ? boundHeadTail(raw, config.maxRemoteChars) : raw;
   const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(source, config.unwrapFields) : source;
   const starts = lineStarts(text);
-  if (starts.length <= 1 + 2 * contextLines) return passthrough();
+  if (starts.length <= 1 + 2 * contextLines) return passthrough("short-lines");
+  let timedOut = false;
   try {
     const masked = maskSecretText(text);
     const request = shieldRequest(input, config);
     const gated = await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
-      () => new DOMException("Shield timed out", "TimeoutError"), async (signal) => {
+      () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
+      async (signal): Promise<{ preview: string; adequacy: number } | { reason: string; adequacy?: number }> => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
         const anchor = regex(config.anchorPattern, "iu");
         if (anchor) for (let line = 0; line < starts.length; line++) {
@@ -342,21 +354,22 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
         }
         if (config.anchorTailLines) ranges.push([Math.max(0, starts.length - config.anchorTailLines), starts.length - 1]);
         const preview = renderLines(text, starts, ranges, contextLines);
-        if (!preview || (config.maxExtractedRatio > 0 && preview.length >= source.length * config.maxExtractedRatio)) return;
+        if (!preview) return { reason: "no-preview" };
+        if (config.maxExtractedRatio > 0 && preview.length >= source.length * config.maxExtractedRatio) return { reason: "max-ratio" };
         const extracted = renderLines(masked, starts, ranges, contextLines);
         const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
-        return adequacy >= config.minAdequacy ? { preview, adequacy } : undefined;
+        return adequacy >= config.minAdequacy ? { preview, adequacy } : { reason: "low-adequacy", adequacy };
       });
-    if (!gated) return passthrough();
+    if (!("preview" in gated)) return { ...await passthrough(gated.reason), ...(gated.adequacy !== undefined && { adequacy: gated.adequacy }) };
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
-    const spillPath = await spill(input, config.spillDir, canPublish).finally(release);
-    if (!spillPath) return passthrough();
+    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
+    if (!spillPath) return passthrough("spill-failed");
     const { preview, adequacy } = gated;
     return {
       text: `${preview}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
       strategy: "d1", spillPath, adequacy,
     };
   } catch {
-    return passthrough();
+    return passthrough(timedOut ? "timeout" : input.signal?.aborted ? "aborted" : "error");
   }
 }

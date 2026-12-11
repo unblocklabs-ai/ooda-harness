@@ -835,7 +835,8 @@ export class OodaEngine {
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
-        : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles);
+        : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
+          this.tools.hasResultTransforms());
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)

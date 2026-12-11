@@ -52,7 +52,7 @@ async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply,
     async execute(args) { return { content: [{ type: "text", text: `fact:${String(args.key)}` }] }; },
   });
   await daemon.start();
-  return { wire, engine: daemon.engine, subagents: daemon.subagents };
+  return { wire, engine: daemon.engine, subagents: daemon.subagents, daemon };
 }
 
 test("scout once, then batch-forked workers replay the parent's exact prefix, route, and cache key", { timeout: 20_000 }, async (t) => {
@@ -103,7 +103,8 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
     const handoff = text(body.input[prefix]);
     assert.match(handoff, /^You are a focused worker forked from the parent conversation — not the orchestrator/);
     assert.ok(handoff.includes(observeFirst));
-    assert.ok(!handoff.includes("report_progress"), "main-forked worker handoff omits unavailable report_progress");
+    // The child may call report_progress (registered deferred, callable from codemode), though the parent never declared it.
+    assert.ok(handoff.includes("report_progress"), "a forked worker's handoff follows its own grant, not its parent's declarations");
     assert.match(handoff, new RegExp(`Your slice:\\nSlice ${slice}`));
     assert.equal(sessionHeader, parent.sessionId);
     assert.equal(body.prompt_cache_key, parent.sessionId);
@@ -116,13 +117,13 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
     assert.equal(child.telemetry?.forked, true);
   }
 
-  // Runtime enforcement: declared for parity, refused at execution, directly and inside codemode.
+  // Runtime enforcement: declared for parity but refused directly, and never even visible inside codemode.
   const workerA = children.find(({ resultText }) => resultText === "A done")!;
   const probe = wire.filter(({ body }) => isWorkerFork(body) && text(body.input[lastUser(body.input)]).includes("Slice A")).at(-1)!;
   const refusals = outputsSinceUser(probe.body.input).map(text);
   assert.equal(refusals.length, 2);
   assert.match(refusals[0], /Tool subagents is not available in this run/);
-  assert.match(refusals[1], /Tool sessions_spawn is not available in this run/);
+  assert.match(refusals[1], /tools\.sessions_spawn does not exist/);
   assert.deepEqual(subagents.list(workerA.childSessionId), []);
 });
 
@@ -160,4 +161,43 @@ test("subagents.workerForkDefault forks by default, fork: false still starts fre
   const fallback = subagents.spawn({ parentSessionId: parent.sessionId, principal, task: "Slice C", isOrchestrator: false, wakeOnComplete: false });
   assert.notEqual(fallback.telemetry?.forked, true);
   await subagents.settleSession(parent.sessionId);
+});
+
+test("a forked worker can call exactly its own grant: child-only tools deferred, parent-only tools hidden, tools[] byte-identical", { timeout: 20_000 }, async (t) => {
+  const prompt = "Fork one worker";
+  const probe = `const progress = await tools.report_progress({ phase: "verify", summary: "slice checked" });
+    return JSON.stringify({ all: ALL_TOOLS.map((tool) => tool.name).sort(), reported: progress.reported });`;
+  let probed: { all: string[]; reported: boolean } | undefined;
+  const { wire, engine, subagents, daemon } = await forkDaemon(t, (body) => {
+    if (isWorkerFork(body)) {
+      const [output] = outputsSinceUser(body.input);
+      if (!output) return { call: { name: "codemode", args: { code: probe } } };
+      probed = JSON.parse(text(output).match(/\{"all".*\}/)![0]);
+      return "A done";
+    }
+    return outputsSincePrompt(body.input, prompt).length ? "Parent done"
+      : { call: { name: "sessions_spawn", args: { task: "Slice A", fork: true, wakeOnComplete: false } } };
+  }, (cfg) => { cfg.runtime.codemode.mode = "only"; });
+  const whispered: { lane: string; names: string[] }[] = [];
+  Reflect.get(daemon, "toolScorers").set("probe", { id: "probe", async score(input: { lane: string; candidates: { name: string }[] }) {
+    whispered.push({ lane: input.lane, names: input.candidates.map(({ name }) => name) });
+    return [];
+  } });
+
+  const parent = await engine.runTurn({ sessionKey: "v041-fork-grant", principal, prompt });
+  await subagents.settleSession(parent.sessionId);
+  assert.equal(subagents.list(parent.sessionId)[0]?.resultText, "A done");
+  const spawnRequest = wire.find(({ body }) => !isWorkerFork(body))!.body;
+  const worker = wire.find(({ body }) => isWorkerFork(body))!.body;
+  assert.equal(JSON.stringify(worker.tools), JSON.stringify(spawnRequest.tools), "the fork's tools[] bytes are the parent's");
+  assert.ok(!JSON.stringify(spawnRequest.tools).includes("report_progress"), "the parent never declared report_progress");
+
+  assert(probed);
+  assert.equal(probed.reported, true, "a child-only tool is callable from codemode on a fork");
+  assert.ok(probed.all.includes("report_progress") && probed.all.includes("lookup"));
+  for (const parentOnly of ["sessions_spawn", "subagents", "objectives"]) assert.ok(!probed.all.includes(parentOnly), parentOnly);
+  assert.ok(!probed.all.includes("report_outcome"), "a worker has no objective to report on");
+  const childWhisper = whispered.find(({ lane }) => lane === "subagent");
+  assert(childWhisper);
+  for (const name of childWhisper.names) assert.ok(probed.all.includes(name), `whispered ${name} is callable on the fork`);
 });

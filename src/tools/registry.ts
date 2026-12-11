@@ -311,6 +311,11 @@ export class ToolRegistry {
     };
   }
 
+  /** Whether any result transform (today: the Output Shield) rewrites tool outputs. */
+  hasResultTransforms(): boolean {
+    return this.resultTransforms.size > 0;
+  }
+
   /** Runs registered result transforms in order; a failing transform is skipped, and an error stays an error. */
   async applyResultTransforms(toolName: string, params: Record<string, unknown>, result: ToolExecutionResult,
     ctx: ToolCallContext): Promise<ToolExecutionResult> {

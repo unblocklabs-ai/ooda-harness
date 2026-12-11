@@ -605,6 +605,8 @@ export type TurnEvent =
       summary?: string;
       parentToolCallId?: string;
       nested?: boolean;
+      /** A subprocess result's exit code (telemetry only: a non-zero exit is not a tool error). */
+      exitCode?: number | null;
     }
   | { type: "status"; text: string };
 
@@ -647,6 +649,8 @@ export interface RunnerRecordedToolCall {
   resultText: string;
   isError: boolean;
   durationMs: number;
+  /** A subprocess result's exit code (telemetry only: a non-zero exit is not a tool error). */
+  exitCode?: number | null;
 }
 
 export interface RunnerTurnResult {
@@ -1040,6 +1044,8 @@ export interface WorkerHarnessFacts {
   turns: number;
   toolsOk: number;
   toolsErr: number;
+  /** Failed codemode scripts, counted apart from toolsErr (their nested calls are counted there on their own). */
+  scriptsErr?: number;
   /** Exit code of the last finished `process` command, or null if none finished. */
   lastExitCode: number | null;
   /** Direct `read_file` / `write_file` / `edit_file` calls only (including those made inside codemode). */

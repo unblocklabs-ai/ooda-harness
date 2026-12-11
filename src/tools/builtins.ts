@@ -279,7 +279,7 @@ export class ProcessManager {
           // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
           const { droppedChars, fullOutputPath } = rec;
           const details = {
-            id: rec.id, running, exitCode: rec.exitCode, timedOut, output: rec.output, truncated: droppedChars > 0,
+            id: rec.id, command: rec.command, running, exitCode: rec.exitCode, timedOut, output: rec.output, truncated: droppedChars > 0,
             ...(droppedChars > 0 && { droppedChars }), ...(fullOutputPath && { fullOutputPath }),
           };
           return {
@@ -298,7 +298,7 @@ export class ProcessManager {
           const droppedChars = rec.droppedChars + sliceDropped;
           const truncated = droppedChars > 0;
           const details = {
-            id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,
+            id: rec.id, command: rec.command, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,
             ...(droppedChars > 0 && { droppedChars }), ...(rec.fullOutputPath && { fullOutputPath: rec.fullOutputPath }),
           };
           return { content: [{ type: "text", text: processResultText({ action, ...details }) }],

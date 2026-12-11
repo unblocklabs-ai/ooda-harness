@@ -31,7 +31,16 @@ import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
-const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields, top matches, or tools.extract/tools.decide outputs rather than whole pages. Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
+const COMPACTION_PIN = "ooda-compaction-pin";
+
+/** Mentions only tools the run declares and a shield that is actually active, so the prompt never promises either falsely. */
+export const codemodePrompt = ({ extract, shield }: { extract: boolean; shield: boolean }) => [
+  "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls.",
+  `Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields${extract ? ", top matches, or tools.extract/tools.decide outputs" : " or top matches"} rather than whole pages.`,
+  shield && "Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk.",
+  "Shell commands inside JS template literals interpret backslashes (\\n, \\(, \\d): use String.raw`...` to keep them literal (do not double-escape), or write multi-line scripts with write_file.",
+  "The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.",
+].filter(Boolean).join(" ");
 
 const defaultReasoningThinkingLevelMap: ThinkingLevelMap = { xhigh: "xhigh", max: "max" };
 // pi-ai's Google adapter accepts only minimal..xhigh (no "max"); clamping max -> xhigh avoids a runtime throw.
@@ -475,12 +484,17 @@ export class PiRunner implements OodaRunner {
       const agentDir = join(agent.stateDir, "pi");
       const settingsManager = SettingsManager.inMemory(piSessionSettings(settings, model.contextWindow));
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
-      // A forked worker declares (and lists in codemode) its parent's exact tools; execute still checks its own grant.
+      // A forked worker declares (and lists in codemode) its parent's exact tools, so its prefix stays byte-identical.
+      // A tool is callable iff the run allows it: parent-only tools are refused, and child-only ones (e.g.
+      // report_progress) are registered deferred, callable from scripts without changing the declared surface.
       const declared = req.declaredToolNames;
-      const availableTools = this.tools.list(declared ?? req.allowedToolNames);
+      const allowed = req.allowedToolNames;
+      const availableTools = this.tools.list(declared && allowed ? [...new Set([...declared, ...allowed])] : declared ?? allowed);
       const declares = (name: string) => declared ? declared.includes(name) : this.tools.runAllows(req.runId, name);
+      const callable = (name: string) => (!allowed || allowed.includes(name)) && this.tools.runAllows(req.runId, name);
       // Registered and callable, but never declared to the model or listed in codemode.
       const deferredTools = redundantCronAliases(availableTools.map(({ name }) => name));
+      if (declared) for (const { name } of availableTools) if (!declared.includes(name)) deferredTools.add(name);
       const hasCodemodeTools = () => availableTools.some(({ name }) => declares(name));
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
       // An ordinary steer never discards work the model already produced: it is delivered after the current step's
@@ -511,15 +525,22 @@ export class PiRunner implements OodaRunner {
         profileWorkers && profileWorkers > 0 ? (toolSignal) => this.reserveCodemodeSlot(
           req.codemodeScope ?? req.sessionId, profileWorkers, toolSignal ? AbortSignal.any([signal, toolSignal]) : signal,
         ) : undefined,
-        (name) => declares(name) ? this.tools.source(name) : undefined,
+        (name) => declares(name) ? this.tools.source(name) : undefined, callable,
         (toolCallId) => originalToolImages.get(toolCallId)?.slice(),
         // The outer script result passes the same host transforms (e.g. an output shield) as a direct tool call.
         async (toolCallId, code, output) => {
           const result = await this.tools.applyResultTransforms("codemode", { code },
             output as ToolExecutionResult, { ...callContext(toolCallId), isCodemodeNested: false });
-          // Pi's details (e.g. its own fullOutputPath spill) stay authoritative for compaction.
-          return result === output ? output : { ...output, content: result.content, isError: result.isError };
+          if (result === output) return output;
+          // Pi's details (e.g. its own fullOutputPath spill) stay authoritative for compaction; the shield's own keys ride along.
+          const { shieldStrategy, spillPath, shieldReason } = (result.details ?? {}) as Record<string, unknown>;
+          const details = shieldStrategy === undefined ? output.details : { ...output.details as object, shieldStrategy, spillPath,
+            ...(shieldReason !== undefined && { shieldReason }) } as typeof output.details;
+          return { ...output, content: result.content, isError: result.isError, details };
         }, this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars);
+      // Declared, not callable: a fork's prompt must match its parent's byte for byte.
+      const lists = (name: string) => declares(name) && availableTools.some((tool) => tool.name === name);
+      const codemodeText = codemodePrompt({ extract: lists("extract") || lists("decide"), shield: this.tools.hasResultTransforms() });
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -618,7 +639,7 @@ export class PiRunner implements OodaRunner {
         });
         pi.on("before_agent_start", (event) => {
           // Keep the harness prompt as the shared prefix even when a fork uses a different codemode profile.
-          event.systemPromptOptions.customPrompt = codemodeFactory ? req.systemPrompt + "\n\n" + codemodePrompt : req.systemPrompt;
+          event.systemPromptOptions.customPrompt = codemodeFactory ? req.systemPrompt + "\n\n" + codemodeText : req.systemPrompt;
           // A stall retry resumes after the prompt, which already carries the recovered tools.
           if (recoveredContext && promptEntryId === undefined) return { message: { customType: RECOVERED_TOOLS, content: recoveredContext, display: false } };
         });
@@ -652,6 +673,13 @@ export class PiRunner implements OodaRunner {
           for (const messages of [preparation.messagesToSummarize, preparation.turnPrefixMessages]) {
             for (let i = messages.length - 1; i >= 0; i--) if (isWakeContext(messages[i])) messages.splice(i, 1);
           }
+        });
+        // A summary's "Next Steps" can go stale or paraphrase the ask: pin the verbatim request right after it.
+        pi.on("session_compact", () => {
+          pi.sendMessage({ customType: COMPACTION_PIN, display: false, content: [
+            ...(turnObjective ? [`Original request (verbatim):\n${turnObjective}`] : []),
+            "The recent transcript kept after the compaction summary overrides any stale 'Next Steps' or status claims in that summary.",
+          ].join("\n\n") }, { triggerTurn: false });
         });
         // Argument validation fails before tool_result hooks run, and argumentsError lives on the assistant
         // message itself. Bound both (and always strip Pi's raw received-arguments dump, even when
@@ -1087,11 +1115,13 @@ export class PiRunner implements OodaRunner {
               // Codemode's own call is not a harness tool; its nested calls are counted one by one.
               if (event.toolName !== "codemode") observeTool(facts, event.toolName, started?.args ?? {},
                 { ...event.result, isError: event.isError } as ToolExecutionResult, workspace, this.cfg.subagents.monitor);
+              const exitCode = (event.result.details as { exitCode?: number | null } | undefined)?.exitCode;
+              const exit = exitCode !== undefined && { exitCode };
               if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
-                args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
+                args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs, ...exit });
               req.onEvent?.({
                 type: "tool_end", toolName: event.toolName, toolCallId: event.toolCallId, isError: event.isError,
-                durationMs, summary,
+                durationMs, summary, ...exit,
                 ...(parentToolCallId !== undefined && { parentToolCallId, nested: true }),
               });
               toolStarts.delete(event.toolCallId);

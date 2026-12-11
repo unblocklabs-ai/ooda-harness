@@ -39,6 +39,11 @@ export function profileDirectTools(profile: SubagentProfileConfig | undefined, a
   return direct === undefined ? undefined : unionTools(direct, lifecycle.filter(allows));
 }
 
+/** Whether a child with these turn options may call `tool`. Presentation only: dispatch still enforces the grant. */
+function childAllows(tool: string, toolCap: string[] | undefined, allowed: string[] | undefined, denied: string[] | undefined): boolean {
+  return toolCap?.includes(tool) ?? (!denied?.includes(tool) && (allowed?.includes(tool) ?? !orchestratorLifecycleTools.has(tool)));
+}
+
 // report_outcome exists only while objectives are enabled; never tell a child to call a tool it does not have.
 const orchestratorPrompt = (objectives: boolean) => `You are the OODA Loop Orchestrator. Own the objective end to end.
 Observe: Gather ground truth about the workspace, current state, and constraints with your direct tools or codemode. ${observeFirst}
@@ -284,9 +289,7 @@ export class SubagentManager {
     const leaf = isLeafWorker(this.cfg, { isOrchestrator: isOrchestrator === true, profile: name ?? null });
     const profileDenied = expand(profile?.toolsDeny);
     const deniedToolNames = toolCap !== undefined ? undefined : leaf ? unionTools(profileDenied, workerSpawnTools) : profileDenied;
-    const directTools = profileDirectTools(profile, (tool) => toolCap?.includes(tool) ?? (
-      !deniedToolNames?.includes(tool) && (allowedToolNames?.includes(tool) ?? !orchestratorLifecycleTools.has(tool))
-    ), isOrchestrator);
+    const directTools = profileDirectTools(profile, (tool) => childAllows(tool, toolCap, allowedToolNames, deniedToolNames), isOrchestrator);
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
       systemPromptAddition: isOrchestrator ? profile?.systemPrompt ?? orchestratorPrompt(this.cfg.objectives.enabled)
@@ -485,9 +488,13 @@ export class SubagentManager {
     const latestPrompt = trackObjective && forkPoint && !resumed && !objectiveText && !input.focus?.trim()
       ? this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId)?.trim() : undefined;
     const impliedTask = resumed?.objective || latestPrompt;
+    const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator, toolCap);
+    // The child's own grant decides, not its parent's declarations. A fork reaches undeclared tools only from codemode.
+    const forkReaches = (tool: string) => !parentRoute || parentRoute.tools.toolNames.includes(tool)
+      || (parentRoute.tools.codemodeOverride?.mode ?? this.cfg.runtime.codemode.mode) !== "off";
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
       ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, this.cfg.objectives.enabled, isOrchestrator,
-      !parentRoute || parentRoute.tools.toolNames.includes("report_progress"));
+      childAllows("report_progress", toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames) && forkReaches("report_progress"));
     const hasExplicitTask = Boolean(resumed || objectiveText || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || (forkPoint && isOrchestrator && input.parentRunId
       ? this.engine.getActiveUserText(input.parentSessionId, input.parentRunId) : input.task);
@@ -550,7 +557,6 @@ export class SubagentManager {
     const objectiveBlock = resumeBlock || (objective && forked ? this.objectiveBlock(objective, false, chatType) : "");
     const telemetry = { ...child.telemetry };
     const abort = new AbortController();
-    const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator, toolCap);
     const turn: ChildWork["turn"] = {
       ...profileOptions,
       ...childCeiling(telemetry),
@@ -1525,6 +1531,8 @@ export class SubagentManager {
     work.telemetry.lastActivityAt = Date.now();
     if (event.type === "delta") observeText(work.facts, event.text, this.cfg.subagents.monitor);
     if (event.type === "tool_start" || event.type === "tool_end") work.telemetry.lastTool = event.toolName;
+    // Codemode is not a harness tool, so a failed script is never in toolsErr: count it on its own.
+    if (event.type === "tool_end" && event.toolName === "codemode" && event.isError && !event.nested) work.facts.scriptsErr++;
     if (event.type === "tool_start") {
       this.bus.emit("child.lifecycle", { ...ids, activityKind: "tool_start", toolName: event.toolName });
     } else if (event.type === "tool_end") {

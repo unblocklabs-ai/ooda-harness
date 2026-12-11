@@ -286,7 +286,12 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     label: "Report Outcome",
     description: "Child runs only: declare whether this attempt achieved its objective, is blocked (say on what and how to unblock), or is incomplete. Call once before finishing.",
     parameters: toolParameters(reportOutcomeParameters),
-    isAvailable: ({ lane }) => live(deps.cfg).objectives.enabled === true && lane === "subagent",
+    // Only a child bound to an objective (an orchestrator, not a worker) can report one: never offer a call that must fail.
+    isAvailable: ({ lane, sessionId }) => {
+      if (live(deps.cfg).objectives.enabled !== true || lane !== "subagent") return false;
+      const child = db.getChildRunBySession(sessionId);
+      return !!child && !!(child.objectiveId ? db.getObjective(child.objectiveId) : db.getObjectiveForRun(child.runId));
+    },
     outputSchema: { type: "object", properties: { objectiveId: { type: "string" }, runId: { type: "string" }, outcome: { type: "string" } } },
     async execute(raw, ctx) {
       const params = Clean(reportOutcomeParameters, omitBlankOptionalStrings(raw, ["outcome"]));

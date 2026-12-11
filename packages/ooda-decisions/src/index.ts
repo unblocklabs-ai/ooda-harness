@@ -312,12 +312,16 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
   try { return JSON.parse(text); } catch { /* Plain text, not an envelope. */ }
 }
 
-function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>) {
+function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>,
+  logger?: Partial<OodaPluginApi["host"]["logger"]>) {
   return async ({ toolName, params, result, ctx }: Parameters<ToolResultTransform>[0], canPublish: () => boolean) => {
     const focus = typeof params.focus === "string" && params.focus.trim() ? params.focus : undefined;
     const objective = typeof ctx.objective === "string" && ctx.objective.trim() ? ctx.objective : undefined;
+    // A `process` wait/log poll carries no command of its own; its result names the command it is polling.
+    const command = [params.command, result.details?.command, result.structuredContent?.command]
+      .find((value): value is string => typeof value === "string" && value.trim() !== "");
     // The whole call: a Codemode script's later sub-calls decide its intent as much as its first line.
-    const hint = [params.query, params.command, params.url, params.code].find((value): value is string => typeof value === "string");
+    const hint = [params.query, command, params.url, params.code].find((value): value is string => typeof value === "string");
     const threshold = shieldThreshold(config, { toolName, hint, params });
     const payloads = new Map<string, ShieldResult>();
     let firstShielded: ShieldResult | undefined;
@@ -330,6 +334,10 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       }, canPublish);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
+      if (shielded.reason || shielded.strategy !== "passthrough") logger?.debug?.("ooda-decisions shield", {
+        toolName, strategy: shielded.strategy, reason: shielded.reason, chars: text.length, shieldedChars: shielded.text.length,
+        ...(shielded.adequacy !== undefined && { adequacy: shielded.adequacy }),
+      });
       return shielded;
     };
 
@@ -376,7 +384,8 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
     return {
       ...result, content,
       ...(structuredContent && { structuredContent }),
-      details: { ...(details ?? result.details), shieldStrategy: firstShielded.strategy, spillPath: firstShielded.spillPath },
+      details: { ...(details ?? result.details), shieldStrategy: firstShielded.strategy, spillPath: firstShielded.spillPath,
+        ...(firstShielded.reason && { shieldReason: firstShielded.reason }) },
     };
   };
 }
@@ -388,7 +397,7 @@ type SpillSession =
 function registerShield(api: OodaPluginApi, config: OutputShieldConfig, models: ModelConfigs): void {
   const { spillDir, spillRetentionSec } = config;
   const { stateDir, logger } = api.host;
-  const transform = shieldTransform(stateDir, config, configuredShield(config, models));
+  const transform = shieldTransform(stateDir, config, configuredShield(config, models), logger);
   const sessions = new Map<string, SpillSession>();
   let stopped = false;
 

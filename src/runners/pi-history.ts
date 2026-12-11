@@ -259,7 +259,10 @@ export function withNestedImages<T>(output: AgentToolResult<T>, nested?: readonl
 
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
+  /** Provenance of a tool listed in codemode's menu, or undefined to leave it out. */
   source?: (name: string) => string | undefined,
+  /** Whether a script may see and call a tool (ALL_TOOLS, searchTools, describeTool); defaults to being listed. */
+  callable?: (name: string) => boolean,
   /** Images returned by tools called inside the script, keyed by the outer codemode call ID. */
   nestedImages?: (toolCallId: string) => readonly ImageContent[] | undefined,
   /** Host tool-result transforms for the outer codemode call, applied before output compaction. */
@@ -271,7 +274,7 @@ export function codemodeExtension(
   const load = createCodemodeExtension({
     mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
   });
-  const allows = (name: string) => !source || source(name) !== undefined;
+  const allows = callable ?? ((name: string) => !source || source(name) !== undefined);
   return (pi) => load({
     ...pi,
     registerTool(tool) {

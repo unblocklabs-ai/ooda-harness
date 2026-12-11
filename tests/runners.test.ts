@@ -16,9 +16,9 @@ import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, shieldDiscipline, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
+import { codemodePrompt, createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
 import { clampThinkingLevel, getSupportedThinkingLevels, type AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
@@ -144,7 +144,15 @@ test("reply style is lane-aware: chat mediums keep the reply style, headless CLI
   }
   assert.match(replyStyle, /Unfinished work you can still finish or verify yourself is not a reportable state/);
   assert.doesNotMatch(replyStyle, /Report real failures and unfinished work plainly/);
-  assert.match(workDiscipline, /edit_file.*existing test to fit your change is a warning sign.*read_file \(startLine\/endLine\).*head\/tail/);
+  assert.match(workDiscipline, /edit_file.*existing test to fit your change is a warning sign.*read_file \(startLine\/endLine\)/);
+  assert.match(shieldDiscipline, /head\/tail.*extracts large tool outputs/);
+  // Codemode names only tools the run declares and a shield that is active; the String.raw tip is always there.
+  const plain = codemodePrompt({ extract: false, shield: false });
+  assert.doesNotMatch(plain, /tools\.extract|tools\.decide|spills the raw text/);
+  assert.match(plain, /template literals interpret backslashes.*String\.raw`\.\.\.`.*do not double-escape.*write_file/);
+  const full = codemodePrompt({ extract: true, shield: true });
+  assert.match(full, /tools\.extract\/tools\.decide outputs/);
+  assert.match(full, /without head\/tail just to save context: the harness extracts large outputs and spills the raw text to disk/);
   // Explicit overrides still win on headless lanes.
   cfg.prompt.style = "Operator style";
   cfg.prompt.modelStyles = [{ match: "^gpt", text: "Operator GPT calibration" }];
@@ -201,6 +209,8 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
     `Turn override\n\n${observeFirst}\n\n${workDiscipline}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
   cfg.agent.bootstrapFiles = [];
   assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}\n\n${workDiscipline}`);
+  assert.equal((await buildSystemPrompt(cfg, principal, undefined, "user", undefined, undefined, true)).text,
+    `Base instructions\n\n${observeFirst}\n\n${workDiscipline} ${shieldDiscipline}`, "the shield promise only while a shield is active");
 });
 
 test("aborting the first fleet prompt caller leaves the shared fetch alive for another turn", { timeout: 5000 }, async (t) => {
@@ -2970,9 +2980,16 @@ test("outer codemode results pass host result transforms before compaction", { t
     return toolName === "codemode" ? { ...result, content: [{ type: "text", text: "shielded" }] } : result;
   });
   let calls = 0;
-  configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ % 2 ? "Done" : { name: "codemode", args: { code } }));
+  let firstRequest = "";
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (request) => {
+    firstRequest ||= JSON.stringify(request);
+    return calls++ % 2 ? "Done" : { name: "codemode", args: { code } };
+  }));
   await start();
   const turn = await engine.runTurn({ sessionKey: "pi:outer-transform", principal, prompt: "Look it up" });
+  // A registered result transform (the Output Shield) turns on its prompt promises, in the system prompt and codemode alike.
+  assert.ok(firstRequest.includes(JSON.stringify(shieldDiscipline).slice(1, -1)));
+  assert.ok(firstRequest.includes("the harness extracts large outputs and spills the raw text to disk"));
   assert.deepEqual(seen, [["lookup", true, { key: "k" }, "Look it up"], ["codemode", false, { code }, "Look it up"]]);
   assert.equal(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText, "shielded");
 
@@ -3041,7 +3058,11 @@ test("codemode shows nested process and read_file results as raw text, keeps scr
   configurePiFixture(cfg, await piFixtureEndpoint(t, () => calls++ ? "Done" : { name: "codemode", args: { code } }));
   cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", maxResultChars: 0 };
   await start();
-  const turn = await engine.runTurn({ sessionKey: "pi:raw-envelopes", principal, prompt: "Inspect" });
+  const processEnds: { exitCode?: number | null; isError: boolean }[] = [];
+  const turn = await engine.runTurn({ sessionKey: "pi:raw-envelopes", principal, prompt: "Inspect",
+    onEvent: (event) => { if (event.type === "tool_end" && event.toolName === "process") processEnds.push(event); } });
+  // Telemetry carries the exit code; a non-zero exit is still not a tool error.
+  assert.deepEqual(processEnds.map(({ exitCode, isError }) => ({ exitCode, isError })), [{ exitCode: 2, isError: false }]);
   const text = turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText ?? "";
   assert.match(text, /==> text 1\/4 <==\n\[exit 2\]\none\ntwo "q"\n/);
   assert.match(text, /==> text 2\/4 <==\n\[\S*notes\.txt lines 1-2\/2\]\nfirst "line"\nsecond line\n/);
@@ -4197,6 +4218,38 @@ test("Pi keeps persisted wake context out of compaction summaries", { timeout: 1
   assert.ok(entries.some(({ type }) => type === "compaction"));
   assert.ok(entries.some(({ type, customType }) => type === "custom_message" && customType === "ooda-context"),
     "the private branch still persists its wake context");
+});
+
+test("Pi pins the verbatim request after compaction so stale summary steps cannot override the kept transcript", { timeout: 12_000 }, async (t) => {
+  const inMemory = SettingsManager.inMemory;
+  t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
+    inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const requests: string[] = [];
+  let replies = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    const input = JSON.stringify(body.input);
+    if (input.includes("<conversation>")) return "Next Steps: stale plan";
+    requests.push(input);
+    return { text: ++replies === 1 ? "old history" : "current reply", inputTokens: replies === 1 ? 10 : 1000 };
+  }));
+  cfg.runtime.providers["idle-fixture"].models![0].contextWindow = 1024;
+  await start();
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:compaction-pin", principal, prompt });
+  const request = `Current turn ${"context ".repeat(100)}`;
+  await run("Old turn");
+  const { sessionId } = await run(request);
+  const entries = db.loadPiSession(sessionId)?.entries as { type: string; customType?: string; content?: unknown; display?: boolean }[];
+  const compaction = entries.findIndex(({ type }) => type === "compaction");
+  assert.ok(compaction >= 0, "compaction ran");
+  const pin = entries.slice(compaction).find(({ customType }) => customType === "ooda-compaction-pin");
+  assert.ok(pin, "the pin is persisted after the compaction");
+  assert.equal(pin.display, false);
+  assert.equal(pin.content, `Original request (verbatim):\n${request.trim()}\n\n` +
+    "The recent transcript kept after the compaction summary overrides any stale 'Next Steps' or status claims in that summary.");
+  await run("Next turn");
+  assert.ok(requests.at(-1)!.includes("Original request (verbatim)"), "later requests replay the pin");
 });
 
 test("split JSON whitespace escapes never re-arm the idle watchdog with the degeneracy guard off", { timeout: 10_000 }, async (t) => {
