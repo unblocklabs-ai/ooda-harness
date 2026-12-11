@@ -196,8 +196,8 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
   function mayHaveStaleBlock(ctx: WakeContext, caller: ObjectiveCaller): boolean {
     if (deps.db.listObjectives({ conversationId: ctx.conversationId, limit: 1 }).length) return true;
     const since = Date.now() - RECENT_CLOSE_MS;
-    // Newest-updated first; a recent close is near the top.
-    return deps.db.listObjectives({ statuses: ["achieved", "cancelled"], limit: 200 })
+    // Newest-updated first; a recent close is near the top (and `some` stops there). No cap: never miss one.
+    return deps.db.listObjectives({ statuses: ["achieved", "cancelled"] })
       .some((objective) => (objective.closedAt ?? 0) >= since && isSamePrincipal(caller, objective));
   }
 
@@ -205,7 +205,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
 
   return {
     id: OBJECTIVES_WAKE_ID,
-    kind: "retrieval",
+    // Not optional retrieval: a child-completion wake is exactly when an objective just changed, so it must run there too.
     lanes: ["user", "cli", "heartbeat", "cron"],
     confirm: dedupe.confirm,
     forget: dedupe.forget,

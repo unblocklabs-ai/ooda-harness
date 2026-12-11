@@ -241,7 +241,7 @@ export class ObjectiveSteward {
     if (!mutated) return false;
     // Check the latest recorded note: if an external writer mutated the objective after this Steward acted,
     // the latest note belongs to someone else (not this Steward turn or its attempt).
-    const latest = this.options.db.listObjectiveNotes(objective.objectiveId, 50).at(-1);
+    const latest = this.options.db.listObjectiveNotes(objective.objectiveId, 1).at(-1);
     if (latest && stewardConversationId && latest.conversationId === stewardConversationId && latest.createdAt >= claim.lastProgressAt) {
       return false;
     }
@@ -459,7 +459,7 @@ export class ObjectiveSteward {
     const { db } = this.options;
     const run = objective.latestRunId ? db.getChildRun(objective.latestRunId) : undefined;
     if (run && (run.status === "running" || (run.endedAt ?? 0) > since)) return false;
-    return !db.listObjectiveNotes(objective.objectiveId, 50).some(({ author, kind, createdAt }) =>
+    return !db.listObjectiveNotes(objective.objectiveId).some(({ author, kind, createdAt }) =>
       createdAt > since && (author !== HARNESS_AUTHOR || kind === "signal_wake"));
   }
 
@@ -723,7 +723,7 @@ export class ObjectiveSteward {
       // A Steward turn that achieved the objective itself may still report that completion.
       if (!objective || !claim) return false;
       const achievedBySelf = objective.status === "achieved" && stewardConversationId !== null
-        && db.listObjectiveNotes(objective.objectiveId, 50)
+        && db.listObjectiveNotes(objective.objectiveId)
           .some(({ conversationId, createdAt }) => conversationId === stewardConversationId && createdAt >= claim.lastProgressAt);
       if (objective.status === "cancelled" || (objective.status === "achieved" && !achievedBySelf)
         || objective.parkedAt !== null || !this.liveAuthority(objective)

@@ -2035,7 +2035,16 @@ test("the builtin heartbeat skips its model turn while instructions, routing, an
   await writeFile(file, "Check the queue and the inbox");
   assert.equal((await fire()).status, "ok");
   assert.equal(f.requests.length, 2, "edited instructions run again");
+  // Observed state is part of "unchanged": a sensor's world-state change runs the heartbeat again.
+  f.db.recordWorldState({ key: "inbox", value: { unread: 1 }, status: "ok", summary: null, audience: { scope: "owner" } }, null, 0);
+  assert.equal((await fire()).status, "ok");
+  assert.equal((await fire()).status, "skipped");
+  // A recurring check of unobserved state never halts: past skipUnchangedMaxSec it runs anyway.
+  f.cfg.cron.heartbeat.skipUnchangedMaxSec = 0.001;
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal((await fire()).status, "ok");
+  assert.equal(f.requests.length, 4);
   f.cfg.cron.heartbeat.skipUnchanged = false;
   assert.equal((await fire()).status, "ok");
-  assert.equal(f.requests.length, 3, "skipUnchanged: false always runs");
+  assert.equal(f.requests.length, 5, "skipUnchanged: false always runs");
 });

@@ -285,13 +285,17 @@ test("after restart a follow-up prompt never revives a finished worker", { timeo
 test("child caps and guards narrow through three descendants and a restart wake resolves the original sender again", { timeout: 7000 }, async (t) => {
   const { cfg, startable } = await fixture(t);
   cfg.identities = { files: [], owner: ["slack:TTEST:UOWNER"] };
-  cfg.toolPolicies = { team: { allow: ["sessions_spawn", "spawn_orchestrator", "read_probe", "write_probe", "worker_probe"], guard: ["read_probe"] } };
+  cfg.toolPolicies = {
+    team: { allow: ["sessions_spawn", "spawn_orchestrator", "read_probe", "write_probe", "worker_probe", "extra_probe"], guard: ["read_probe"] },
+    orch: { allow: ["sessions_spawn", "read_probe", "write_probe", "worker_probe"] },
+  };
   cfg.toolAccess = [{ who: ["slack:TTEST:UOWNER"], policy: "team" }];
-  cfg.subagents.profiles.orchestrator = { toolPolicy: "none", toolsGuard: ["write_probe"] };
+  // A scoped orchestrator applies its profile's toolPolicy (drops extra_probe) and toolsGuard, like a worker profile.
+  cfg.subagents.profiles.orchestrator = { toolPolicy: "orch", toolsGuard: ["write_probe"] };
   cfg.subagents.profiles.worker = { toolsAllow: ["sessions_spawn", "read_probe", "worker_probe"], toolsGuard: ["worker_probe"] };
   const guarded: Array<[string, string]> = [];
   const registerProbes = (daemon: OodaDaemon) => {
-    for (const name of ["read_probe", "write_probe", "worker_probe", "other_probe"]) {
+    for (const name of ["read_probe", "write_probe", "worker_probe", "other_probe", "extra_probe"]) {
       daemon.tools.register({ name, label: name, description: name, parameters: { type: "object", properties: {} },
         async execute() { return { content: [{ type: "text", text: name }] }; } });
     }
@@ -348,7 +352,7 @@ test("child caps and guards narrow through three descendants and a restart wake 
   assert.deepEqual(new Set(childCaps.get("worker")), new Set(["sessions_spawn", "read_probe", "worker_probe"]));
   assert.deepEqual(new Set(childCaps.get("grandchild")), new Set(["read_probe", "worker_probe"]));
   assert.deepEqual(guarded, [
-    [main.sessionId, "read_probe"], [childSessions.get(orch), "read_probe"],
+    [main.sessionId, "read_probe"], [childSessions.get(orch), "read_probe"], [childSessions.get(orch), "write_probe"],
     [childSessions.get("worker"), "read_probe"], [childSessions.get("worker"), "worker_probe"],
     [childSessions.get("grandchild"), "read_probe"], [childSessions.get("grandchild"), "worker_probe"],
   ]);

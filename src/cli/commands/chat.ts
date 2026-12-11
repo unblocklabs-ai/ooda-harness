@@ -32,7 +32,15 @@ export async function chat(args: string[], { configPath: configPathArg, json }: 
     if (json) printJson(result, false);
     else if (!result.noReply) process.stdout.write(result.text + (result.text.endsWith("\n") ? "" : "\n"));
   };
-  if (remote) return print(remote);
+  if (remote) {
+    if (!json) print(remote);
+    // Mouth → Orchestrator over the daemon: wait for child completions, as the in-process path below does.
+    const replies = config.subagents.cliOrchestration === true ? (await unixRequest<{ replies: TurnResult[] }>(
+      socketPath(config), "/v1/cli/settle", { sessionId: remote.sessionId }))?.replies ?? [] : [];
+    if (json) print(replies.at(-1) ?? remote);
+    else for (const reply of replies) print(reply);
+    return;
+  }
 
   const replies: TurnResult[] = [];
   const daemon = new OodaDaemon(config, { configPath, localOnly: true, onCliWake: (reply) => { replies.push(reply); } });

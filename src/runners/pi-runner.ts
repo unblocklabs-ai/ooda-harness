@@ -422,7 +422,8 @@ export class PiRunner implements OodaRunner {
     };
     try {
       const provider = req.provider ?? settings.provider;
-      const sessionHeader = settings.providers[provider]?.sessionHeader ?? (provider === "codex-lb" ? "session_id" : false);
+      const sessionHeader = settings.providers[provider]?.sessionHeader
+        ?? (provider === "codex-lb" || provider.startsWith("codex-lb-") ? "session_id" : false);
       // A forked child replays its parent's exact prefix: route it to the upstream that holds that warm cache,
       // and inherit its sticky pruning/eviction decisions so the projected prefix stays byte-identical.
       const forkRoot = req.cacheAffinitySessionId ?? this.db.piForkRoot(req.sessionId);

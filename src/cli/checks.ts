@@ -56,9 +56,14 @@ export async function doctorReport(configPath: string, preflight: boolean) {
   catch { /* The config-valid check reports parse and read failures. */ }
 
   const plugins = config?.plugins.filter((plugin) => plugin.enabled !== false) ?? [];
+  // The runner plugin's own `config.command` wins over the legacy runtime.*Cli setting (as the daemon resolves it).
+  const pluginCommand = (id: string) => {
+    const command = plugins.find((plugin) => plugin.id === id)?.config?.command;
+    return typeof command === "string" && command.trim() ? command : undefined;
+  };
   const binaries = {
-    claude: preflight ? null : checkBin(config?.runtime.claudeCli.command ?? "claude"),
-    codex: preflight ? null : checkBin(config?.runtime.codexCli.command ?? "codex"),
+    claude: preflight ? null : checkBin(pluginCommand("ooda-runner-claude") ?? config?.runtime.claudeCli.command ?? "claude"),
+    codex: preflight ? null : checkBin(pluginCommand("ooda-runner-codex") ?? config?.runtime.codexCli.command ?? "codex"),
     chrome: preflight ? null : checkBin("google-chrome-stable") ?? checkBin("google-chrome") ?? checkBin("chromium")
       ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
   };

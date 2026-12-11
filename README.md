@@ -110,7 +110,8 @@ that database before starting `0.0.3` and migrating it.
   Use `spawn_orchestrator` for background user work. It forks the current Pi conversation by default;
   pass `focus` to narrow the handoff or `fork: false` with an objective for a fresh session.
   CLI turns skip that hop and work directly (with `sessions_spawn`/`subagents`) unless
-  `subagents.cliOrchestration` is `true`.
+  `subagents.cliOrchestration` is `true`; then `ooda chat` (in-process or against a running daemon)
+  waits for the orchestrator and prints its completion replies.
 - `prompt.style` replaces the built-in reply style; `""` turns it off.
   `OODA_PROMPT_STYLE`, even when empty, overrides the file.
   `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off.

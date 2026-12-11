@@ -23,6 +23,7 @@ import {
 } from "../src/core/engine.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { piProviderFailure } from "../src/runners/pi-runner.ts";
+import { TOOL_WHISPERER_WAKE_ID } from "../src/tools/whisperer.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { responsesServer, type ResponsesReply } from "./helpers/responses-server.ts";
 
@@ -459,7 +460,7 @@ const timeoutAt = (stage: TypedRunnerFailure["stage"]): TypedRunnerFailure =>
 
 test("P0 #4: a pre-submit CLI outage on the last candidate is promoted; a post-submit one keeps the opaque barrier", { timeout: 30_000 }, async (t) => {
   const cli = new MockCli();
-  const { engine, db, start } = await fixture(t);
+  const { engine, db, start, healthEvents } = await fixture(t);
   engine.registerRunner(cli);
   await start();
   cli.script = (req) => cliAborted(req, timeoutAt("connect"));
@@ -475,6 +476,68 @@ test("P0 #4: a pre-submit CLI outage on the last candidate is promoted; a post-s
   assert.equal(postSubmit.aborted, true);
   assert.equal(isEffectBarrierTripped(postSubmit), true, "the CLI received the prompt: its outcome is unknowable");
   assert.deepEqual(db.listTurnRecoveries({ sessionId: postSubmit.sessionId }), [], "never queued for replay");
+  // The post-submit idle stall still counts against the route (healthAlerts), not as a success.
+  assert.deepEqual(healthEvents.map(({ scopeKey, ok }) => [scopeKey, ok]), [["runner:claude-cli", false], ["runner:claude-cli", false]]);
+  assert.equal(db.getRouteHealth("runner:claude-cli")?.failureCount, 2);
+});
+
+test("a fallback's non-retryable failure keeps the primary's durable retry; a recovery wakes only retries that can use it", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, () => poolDown);
+  const cli = new MockCli();
+  const { engine, db, start } = await fixture(t, (cfg) => {
+    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "claude-cli" }];
+  });
+  engine.registerRunner(cli);
+  await start();
+  cli.script = () => {
+    throw new OodaRunnerError({ kind: "auth_invalid", stage: "preflight", scope: "credential", retryable: false, message: "auth_invalid" });
+  };
+  const ask = (sessionKey: string, extra = {}) => engine.runTurn({ sessionKey, principal: human, lane: "user", prompt: "Hi", durableRetry: true, ...extra })
+    .then(() => undefined, (error: unknown) => turnRecoveryFromError(error));
+  const chained = await ask("retry:chain");
+  assert.equal(cli.requests.length, 1, "the CLI fallback was tried");
+  assert.deepEqual([chained?.state, chained?.reason], ["pending", "pool_unavailable"], "expired CLI auth never cancels the Pi retry");
+  const piOnly = (await ask("retry:pi-only", { fallbacks: [] }))!;
+  assert.equal(piOnly.state, "pending");
+
+  // The CLI recovers on an unrelated turn: only the retry whose chain includes it wakes early.
+  cli.script = undefined;
+  await engine.runTurn({ sessionKey: "cli:ok", principal: owner, prompt: "Hi", runner: "claude-cli" });
+  assert.ok(db.getTurnRecovery(chained!.eventId)!.nextAt! <= Date.now());
+  assert.equal(db.getTurnRecovery(piOnly.eventId)!.nextAt, piOnly.nextAt, "a Pi-only retry keeps its own backoff");
+});
+
+test("tool-whisperer codemode hints reach a Pi attempt but never a claude-cli fallback", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, () => poolDown);
+  const cli = new MockCli();
+  const { engine, start } = await fixture(t, (cfg) => {
+    cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
+    cfg.runtime.fallbacks = [{ runner: "claude-cli" }];
+  });
+  engine.registerRunner(cli);
+  // Stand-in for the daemon's whisperer (which needs a scorer): the engine filters by contributor id per route.
+  (engine as unknown as { contributors: Map<string, unknown> }).contributors.set(TOOL_WHISPERER_WAKE_ID, {
+    id: TOOL_WHISPERER_WAKE_ID, contribute: async () => ({ contextBlocks: ["<relevant_tools>tools.lookup()</relevant_tools>"] }),
+  });
+  await start();
+  const result = await engine.runTurn({ sessionKey: "whisper:fallback", principal: owner, prompt: "Hi" });
+  assert.equal(result.runner, "claude-cli");
+  assert.match(wire(primary.requests), /relevant_tools/, "the Pi attempt got the hint");
+  assert.ok(!cli.requests[0].wakeContextBlocks?.some((block) => block.includes("relevant_tools")), "the CLI fallback did not");
+});
+
+test("a global runtime.timeoutSec surfaces as a timeout error, never a silent abort", { timeout: 30_000 }, async (t) => {
+  const cli = new MockCli();
+  const { cfg, engine, start } = await fixture(t);
+  engine.registerRunner(cli);
+  await start();
+  cfg.runtime.timeoutSec = 0.05;
+  cli.script = (req) => new Promise((resolve) => req.signal!.addEventListener("abort", () => resolve({
+    runId: req.runId, sessionId: req.sessionId, runner: "claude-cli", model: "cli-default", text: "", durationMs: 1, aborted: true,
+  }), { once: true }));
+  await assert.rejects(engine.runTurn({ sessionKey: "timeout:global", principal: owner, prompt: "Slow", runner: "claude-cli" }),
+    /Agent turn timed out after 0.05s/);
 });
 
 test("P0 #4: Claude marks submission at prompt write; a Codex init timeout is a typed connect timeout", { timeout: 20_000 }, async (t) => {

@@ -334,6 +334,16 @@ test("Attention Gate: fails open to note, clamps open when allowOpen=false, hono
   const slow = await triage(() => new Promise((resolve) => setTimeout(() => resolve({ action: "wake", objectiveId: goal.objectiveId, confidence: 0.9 }), 150)));
   assert.equal(slow.disposition, "woken", "timeoutMs 0 waits for a slow gate");
   assert.ok(f.notes(goal.objectiveId).some(({ kind }) => kind === "signal_wake"));
+  // minConfidence is symmetric: a low-confidence `ignore` drops nothing either.
+  const shaky = await triage(async () => ({ action: "ignore", confidence: 0.2 }));
+  assert.deepEqual([shaky.disposition, shaky.dispositionMeta?.reason], ["noted", "low_confidence"]);
+  assert.equal((await triage(async () => ({ action: "ignore", confidence: 0.9 }))).disposition, "ignored");
+  // `gate` (like signals/watches/sensors/situation) hot-reloads instead of waiting for a restart.
+  await writeFile(join(f.cfg.agent.workspace, "ooda.json"), JSON.stringify({ ...f.cfg, gate: { ...f.cfg.gate, minConfidence: 0.95 } }));
+  const reload = await f.daemon.reloadConfig();
+  assert.deepEqual(reload.restartRequired.filter((section) => ["signals", "watches", "sensors", "gate", "situation"].includes(section)), []);
+  const stricter = await triage(async () => ({ action: "ignore", confidence: 0.9 }));
+  assert.deepEqual([stricter.disposition, stricter.dispositionMeta?.reason], ["noted", "low_confidence"]);
   f.daemon.cfg.gate.timeoutMs = 20;
   const hung = await triage(() => new Promise(() => {}));
   assert.deepEqual([hung.disposition, hung.dispositionMeta?.reason], ["noted", "fail_open"]);

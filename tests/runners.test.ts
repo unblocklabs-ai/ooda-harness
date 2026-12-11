@@ -2080,7 +2080,9 @@ test("internal wakes verify completion and need an explicit objective to fork", 
   const toolErrors: (string | undefined)[] = [];
   let completionUser: string | undefined;
   configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
-    const user = JSON.stringify(input.findLast(({ role }) => role === "user"));
+    // A completion wake also carries the (now-changed) <open_objectives> block as its own user-role context.
+    const user = JSON.stringify(input.findLast(({ role, content }) =>
+      role === "user" && !JSON.stringify(content).includes("<open_objectives>")));
     const system = JSON.stringify(input.filter(({ role }) => role === "system" || role === "developer"));
     if (user.includes("Internal child completion:")) {
       completionUser = user;

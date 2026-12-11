@@ -63,7 +63,7 @@ test("a failed fleet prompt fetch is never frozen into a session snapshot", asyn
   assert.equal(snapshots.has("a"), true);
 });
 
-async function piDaemon(t: TestContext) {
+async function piDaemon(t: TestContext, provider = "codex-lb", sessionHeader?: string | false) {
   const dir = await mkdtemp(join(tmpdir(), "ooda-v029-daemon-"));
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace: dir, stateDir: dir, skillsDirs: [], systemPrompt: "Base" });
@@ -74,7 +74,9 @@ async function piDaemon(t: TestContext) {
     return "ok";
   });
   cfg.runtime.model = "fixture-v029";
-  cfg.runtime.providers["codex-lb"] = { api: "openai-responses", baseUrl, apiKey: "fixture", models: [{ id: cfg.runtime.model }] };
+  cfg.runtime.provider = provider;
+  cfg.runtime.providers[provider] = { api: "openai-responses", baseUrl, apiKey: "fixture", models: [{ id: cfg.runtime.model }],
+    ...(sessionHeader !== undefined && { sessionHeader }) };
   const configPath = join(dir, "ooda.json");
   await writeFile(configPath, JSON.stringify(cfg));
   const daemon = new OodaDaemon(cfg, { localOnly: true, configPath });
@@ -136,4 +138,13 @@ test("Pi sends the cache-affinity session id upstream, defaulting to the session
   assert.equal(wire.at(-1)?.sessionHeader, own.sessionId);
   await engine.runTurn({ sessionKey: "affinity-fork", principal, prompt: "hi", cacheAffinitySessionId: "root-session" });
   assert.equal(wire.at(-1)?.sessionHeader, "root-session");
+});
+
+test("every codex-lb-* alias gets the session header by default; an explicit sessionHeader (even false) wins", { timeout: 20_000 }, async (t) => {
+  for (const [provider, sessionHeader, sent] of [["codex-lb-v1", undefined, true], ["openai-proxy", undefined, false],
+    ["codex-lb-v1", false, false]] as const) {
+    const { wire, engine } = await piDaemon(t, provider, sessionHeader);
+    const { sessionId } = await engine.runTurn({ sessionKey: `header:${provider}`, principal, prompt: "hi" });
+    assert.equal(wire.at(-1)?.sessionHeader, sent ? sessionId : undefined, `${provider} (sessionHeader: ${sessionHeader})`);
+  }
 });
