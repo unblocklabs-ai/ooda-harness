@@ -57,7 +57,7 @@ Only when both calls pass is the raw output saved locally and replaced by the ex
 | `thresholdChars` | `12000` | Shield eligible output above this size; `0` disables shielding. |
 | `logIntentThresholdChars` | `6000` | Lower threshold for log-like calls: a test/build runner, `process` with an action in `processLogActions` (also via Codemode `tools.process`), or `process` without a command. `0` turns it off. |
 | `processLogActions` | `["log", "poll"]` | `process` actions treated as log polls. |
-| `maxRemoteChars` | `0` | Never send output larger than this off-host; `0` is unlimited. The legacy `maxChars` key is read as this. |
+| `maxRemoteChars` | `180000` | Larger output is spilled to disk and only its head + tail (this many chars, sized for d1.2-ultra's 64K-token window) is sent off-host; if extraction fails, the model gets a bounded head + tail excerpt plus the spill path. `0` is unlimited. The legacy `maxChars` key is read as this. |
 | `maxQueryChars` | `0` | Bound (head + tail) on the call text quoted in both requests; `0` is unlimited. |
 | `minAdequacy` | `0.5` | Minimum adequacy probability to replace the output (calibrated for the bundled rubric). |
 | `contextLines` | `3` | Lines kept around each span; `0` keeps only matched lines. |

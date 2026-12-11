@@ -5,7 +5,10 @@ import { TurnNotAdmittedError, type OodaEngine } from "../core/engine.ts";
 import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
-import { objectiveStatuses, orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolCallContext, type ToolExecutionResult } from "../types.ts";
+import {
+  objectiveStatuses, orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolAvailabilityContext,
+  type ToolCallContext, type ToolExecutionResult,
+} from "../types.ts";
 import type { SubagentManager } from "./manager.ts";
 import { orchestratorTools } from "./tool-names.ts";
 
@@ -207,6 +210,14 @@ export function createSubagentAndSessionTools(
     return db.getSession(ctx.sessionId);
   }
 
+  const subagentsEnabled = () => cfg.subagents.enabled !== false;
+  // Mirrors the engine's spawn_orchestrator gate: a CLI main turn delegates only when Mouth → Orchestrator is opted
+  // into and can report back. Without spawn_orchestrator, its control tools have nothing to control.
+  const orchestrationAvailable = ({ lane, principal }: ToolAvailabilityContext) => subagentsEnabled() &&
+    (principal.medium !== "cli" || lane === "subagent" ||
+      ((lane === "user" || lane === "cli") && cfg.subagents.cliOrchestration === true && engine.hasCompletionSink(principal)));
+  const orchestratorControl = (control: HarnessTool): HarnessTool => ({ ...control, isAvailable: orchestrationAvailable });
+
   return [
     tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to narrow a Pi conversation fork. Supply an objective when starting fresh from an internal wake or without a user request.", Type.Object({
       fork: Type.Optional(Type.Boolean({ default: true })),
@@ -239,26 +250,26 @@ export function createSubagentAndSessionTools(
       stewardOrigin?.onSpawned?.();
       return result({ runId, childSessionId, status, ...(objectiveId && { objectiveId }) });
     }, Type.Object({ ...childRef, objectiveId: objectiveIdField })),
-    tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({
+    orchestratorControl(tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({
       runId: Type.Optional(text),
     }), ({ runId }, ctx) => result({ orchestrators: subagents.getStatus(ctx.sessionId, runId) }), Type.Object({
       orchestrators: Type.Array(Type.Object({
         ...summaryFields, childCounts: Type.Object({ running: count, completed: count, failed: count, killed: count }),
         workers: Type.Array(childSummary),
       })),
-    })),
-    tool(names.message, "Accept a correction into the orchestrator mailbox, or return its outcome if it already finished. Queued does not mean read.", Type.Object({
+    }))),
+    orchestratorControl(tool(names.message, "Accept a correction into the orchestrator mailbox, or return its outcome if it already finished. Queued does not mean read.", Type.Object({
       runId: text, message: text,
-    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true, ctx)), messageReceipt),
-    tool(names.terminate, "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
+    }), async ({ runId, message }, ctx) => result(await subagents.message(runId, message, ctx.sessionId, true, ctx)), messageReceipt)),
+    orchestratorControl(tool(names.terminate, "Cancel your orchestrator and all its active or queued descendants.", Type.Object({
       runId: text, reason: Type.Optional(text),
     }), ({ runId, reason }, ctx) => result({
       terminated: true, killedCount: subagents.terminate(ctx.sessionId, runId, reason, ctx),
-    }), Type.Object({ terminated: Type.Literal(true), killedCount: count })),
-    tool(names.resolve, "Clear one of your orchestrators from the unresolved ledger without stopping or restarting it.", Type.Object({
+    }), Type.Object({ terminated: Type.Literal(true), killedCount: count }))),
+    orchestratorControl(tool(names.resolve, "Clear one of your orchestrators from the unresolved ledger without stopping or restarting it.", Type.Object({
       runId: text, resolution: Type.Optional(orchestratorResolutionSchema), note: Type.Optional(Type.String()),
     }), ({ runId, resolution, note }, ctx) => result(subagents.resolve(ctx.sessionId, runId, resolution ?? "dismissed", note, ctx)),
-    Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText })),
+    Type.Object({ resolved: Type.Literal(true), runId: text, resolution: orchestratorResolutionSchema, note: nullableText }))),
     tool(names.progress, "Update live progress without waking your parent.", Type.Object({
       phase: text, summary: text,
     }), ({ phase, summary }, ctx) => {
@@ -266,7 +277,7 @@ export function createSubagentAndSessionTools(
       subagents.reportProgress(ctx.sessionId, phase, summary);
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })),
-    tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
+    { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
       task: Type.String({ description: "The worker's slice: the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it. Without fork: true it must be self-contained (the worker sees nothing else from this conversation)." }),
       fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
       label: Type.Optional(text), model: Type.Optional(text),
@@ -282,8 +293,8 @@ export function createSubagentAndSessionTools(
         parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });
       return result({ runId, childSessionId, status, forked: telemetry?.forked === true });
-    }, Type.Object({ ...childRef, forked: Type.Boolean() })),
-    tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
+    }, Type.Object({ ...childRef, forked: Type.Boolean() })), isAvailable: subagentsEnabled },
+    { ...tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
       action: literals(["list", "status", "wait", "steer", "kill"]),
       runId: Type.Optional(text), text: Type.Optional(text),
       interrupt: Type.Optional(Type.Boolean({ description: "Steer only: urgent correction. Abort the child's in-flight model response and resume it with this text right away, skipping any not-yet-started mutating tool call. Default false: let the current step and its tools finish first." })),
@@ -337,7 +348,7 @@ export function createSubagentAndSessionTools(
         ...summaryFields, objectiveId: objectiveIdField, objectiveStatus: Type.Optional(Type.Enum(objectiveStatuses)),
         blockerSummary: Type.Optional(nullableText), unblockHint: Type.Optional(nullableText),
       }))), stillRunning: Type.Optional(Type.Array(runningSummary)),
-    })),
+    })), isAvailable: subagentsEnabled },
     tool(names.sessions, "List recent sessions and whether a turn is active.", Type.Object({
       channel: Type.Optional(text), limit,
     }), ({ channel, limit }, ctx) => {

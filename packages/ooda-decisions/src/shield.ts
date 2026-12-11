@@ -66,8 +66,12 @@ const shieldOptions = z.object({
   thresholdChars: count.default(12_000),
   /** Lower threshold for log-like calls (test/build runners, `process` log polls); `0` = off. */
   logIntentThresholdChars: count.default(6_000),
-  /** Never send outputs larger than this off-host (`0` = unlimited). Formerly `maxChars`. */
-  maxRemoteChars: count.default(0),
+  /**
+   * Larger outputs are spilled to disk and only their head + tail (this many chars) is sent off-host, so they fit d1's
+   * context window; if extraction then fails, the model gets a bounded head + tail excerpt plus the spill path.
+   * The default fits d1.2-ultra's 64K-token window. `0` = unlimited. Formerly `maxChars`.
+   */
+  maxRemoteChars: count.default(180_000),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
   maxQueryChars: count.default(0),
   minAdequacy: ratio.default(0.5),
@@ -270,21 +274,35 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
 /**
  * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
  * only when every step passes. Never throws: any failure, low adequacy, or an insufficiently smaller preview returns
- * the raw output unchanged.
+ * the raw output unchanged, except past `maxRemoteChars`, which returns a spilled, bounded head + tail excerpt.
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean): Promise<ShieldResult> {
   const { toolName } = input;
   const { contextLines } = config;
   const raw = input.text;
-  const passthrough: ShieldResult = { text: raw, strategy: "passthrough" };
-  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || !runner || input.signal?.aborted ||
-      raw.length <= shieldThreshold(config, input) || (config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars) ||
-      isReadIntent(config, input)) return passthrough;
-  // Offsets address `text`; only its same-length mask leaves the host.
-  const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(raw, config.unwrapFields) : raw;
+  const threshold = shieldThreshold(config, input);
+  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
+    return { text: raw, strategy: "passthrough" };
+  }
+  const oversized = config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars;
+  // Fail-open fallback: the raw output, or for an oversized one, a spilled head + tail excerpt of threshold size.
+  const passthrough = async (): Promise<ShieldResult> => {
+    if (!oversized) return { text: raw, strategy: "passthrough" };
+    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
+    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
+    return {
+      text: `${boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`)}\n\n${spillPath
+        ? `[Full raw output saved to ${spillPath} (${raw.length} chars)]` : `[Output truncated from ${raw.length} chars]`}`,
+      strategy: "passthrough", ...(spillPath && { spillPath }),
+    };
+  };
+  if (!runner || (!oversized && isReadIntent(config, input))) return passthrough();
+  // Offsets address `text`; only its same-length mask leaves the host. An oversized output sends its head + tail.
+  const source = oversized ? boundHeadTail(raw, config.maxRemoteChars) : raw;
+  const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(source, config.unwrapFields) : source;
   const starts = lineStarts(text);
-  if (starts.length <= 1 + 2 * contextLines) return passthrough;
+  if (starts.length <= 1 + 2 * contextLines) return passthrough();
   try {
     const masked = maskSecretText(text);
     const request = boundHeadTail(maskSecretText(input.focus?.trim() || input.hint?.trim() ||
@@ -298,21 +316,21 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
         }
         if (config.anchorTailLines) ranges.push([Math.max(0, starts.length - config.anchorTailLines), starts.length - 1]);
         const preview = renderLines(text, starts, ranges, contextLines);
-        if (!preview || (config.maxExtractedRatio > 0 && preview.length >= raw.length * config.maxExtractedRatio)) return;
+        if (!preview || (config.maxExtractedRatio > 0 && preview.length >= source.length * config.maxExtractedRatio)) return;
         const extracted = renderLines(masked, starts, ranges, contextLines);
         const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
         return adequacy >= config.minAdequacy ? { preview, adequacy } : undefined;
       });
-    if (!gated) return passthrough;
+    if (!gated) return passthrough();
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
     const spillPath = await spill(input, config.spillDir, canPublish).finally(release);
-    if (!spillPath) return passthrough;
+    if (!spillPath) return passthrough();
     const { preview, adequacy } = gated;
     return {
       text: `${preview}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
       strategy: "d1", spillPath, adequacy,
     };
   } catch {
-    return passthrough;
+    return passthrough();
   }
 }

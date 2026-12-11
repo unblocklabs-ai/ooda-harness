@@ -343,6 +343,19 @@ test("read_file streams bounded reads without reading whole multi-MB files and e
     assert.equal(bounded.structuredContent?.content, "line-content-padding\nline-content-padding");
   }
 
+  // 2b. Ranged reads scan past readFileMaxBytes to deep lines; the limit applies to the returned slice.
+  {
+    const { workspace, call } = await fixture(t, { readFileMaxBytes: 1_024 });
+    const body = Array.from({ length: 2_000 }, (_, i) => `line ${i + 1}`).join("\n") + "\n"; // ~17 KB
+    await writeFile(join(workspace, "deep.txt"), body, "utf8");
+    const deep = await call("read_file", { path: "deep.txt", startLine: 1_990, endLine: 1_991 });
+    assert.equal(deep.isError, undefined, JSON.stringify(deep.content));
+    assert.equal(deep.structuredContent?.content, "line 1990\nline 1991");
+    const tooWide = await call("read_file", { path: "deep.txt", startLine: 10, maxChars: 0 });
+    assert.equal(tooWide.isError, true);
+    assert.match(String(tooWide.structuredContent?.error), /Requested lines exceed readFileMaxBytes/);
+  }
+
   {
     const { workspace, call } = await fixture(t, { readFileMaxBytes: 0, readFileMaxChars: 0 });
     const body = "z".repeat(5_000);
@@ -471,7 +484,7 @@ test("read_file handles missing files, directories, and AbortSignal cancellation
 test("process run and log report truncated and droppedChars accurately", async (t) => {
   const nodeBin = JSON.stringify(process.execPath);
 
-  // 1. Output exceeding processRetentionChars reports truncated: true and exact droppedChars.
+  // 1. Output exceeding processRetentionChars reports truncated: true and exact droppedChars, and spills in full.
   {
     const { call } = await fixture(t, { processRetentionChars: 50 });
     const res = await call("process", { action: "run", command: `${nodeBin} -e 'process.stdout.write("A".repeat(120))'` });
@@ -480,8 +493,11 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal(res.structuredContent?.droppedChars, 70);
     assert.equal((res.structuredContent?.output as string).length, 50);
     assert.equal(res.structuredContent?.output, "A".repeat(50));
+    const fullOutputPath = res.structuredContent?.fullOutputPath as string;
+    assert.equal(await fs.readFile(fullOutputPath, "utf8"), "A".repeat(120));
     // The model sees raw output under one compact status line, never a JSON-escaped envelope.
-    assert.equal((res.content[0] as { type: "text"; text: string }).text, `[exit 0, truncated 70 chars]\n${"A".repeat(50)}`);
+    assert.equal((res.content[0] as { type: "text"; text: string }).text,
+      `[exit 0, truncated 70 chars; full output: ${fullOutputPath}]\n${"A".repeat(50)}`);
   }
 
   // 2. Output within processRetentionChars reports truncated: false and omits droppedChars.
@@ -495,21 +511,13 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal((res.content[0] as { type: "text"; text: string }).text, "hello world");
   }
 
-  // 2b. run honors tailChars (0 = all retained output) and rejects an invalid one.
+  // 2b. run ignores a legacy tailChars: the full retained output always reaches Shield.
   {
     const { call } = await fixture(t, { processRetentionChars: 50 });
     const command = `${nodeBin} -e 'process.stdout.write("x".repeat(80) + "\\nline \\"two\\"\\n")'`;
-    const tailed = await call("process", { action: "run", command, tailChars: 11 });
-    assert.equal(tailed.structuredContent?.output, "line \"two\"\n");
-    assert.equal(tailed.structuredContent?.truncated, true);
-    assert.equal(tailed.structuredContent?.droppedChars, 42 + 39);
-    assert.equal((tailed.content[0] as { type: "text"; text: string }).text, "[exit 0, truncated 81 chars]\nline \"two\"\n");
-    const all = await call("process", { action: "run", command, tailChars: 0 });
-    assert.equal((all.structuredContent?.output as string).length, 50);
-    assert.equal(all.structuredContent?.droppedChars, 42);
-    const failed = await call("process", { action: "run", command: "printf oops >&2; exit 3", tailChars: 1.5 });
-    assert.equal(failed.isError, true);
-    assert.match((failed.content[0] as { type: "text"; text: string }).text, /tailChars must be a non-negative integer/);
+    const legacy = await call("process", { action: "run", command, tailChars: 11 });
+    assert.equal((legacy.structuredContent?.output as string).length, 50);
+    assert.equal(legacy.structuredContent?.droppedChars, 42);
     const exited = await call("process", { action: "run", command: "printf oops >&2; exit 3" });
     assert.equal((exited.content[0] as { type: "text"; text: string }).text, "[exit 3]\noops");
     assert.equal(((await call("process", { action: "run", command: "true" })).content[0] as { text: string }).text, "(no output)");
@@ -547,7 +555,10 @@ test("process run and log report truncated and droppedChars accurately", async (
     assert.equal(tailed.structuredContent?.truncated, true);
     assert.equal(tailed.structuredContent?.droppedChars, 75);
     assert.equal((tailed.structuredContent?.output as string).length, 25);
-    assert.equal((tailed.content[0] as { type: "text"; text: string }).text, `[process ${id} exit 0, truncated 75 chars]\n${"X".repeat(25)}`);
+    const fullOutputPath = tailed.structuredContent?.fullOutputPath as string;
+    assert.equal(await fs.readFile(fullOutputPath, "utf8"), "X".repeat(100));
+    assert.equal((tailed.content[0] as { type: "text"; text: string }).text,
+      `[process ${id} exit 0, truncated 75 chars; full output: ${fullOutputPath}]\n${"X".repeat(25)}`);
   }
 });
 
@@ -621,13 +632,10 @@ test("process wait awaits completion or times out cleanly without killing, and s
   assert.equal(finished.structuredContent?.timedOut, false);
   assert.equal(finished.structuredContent?.output, "BOOTING\nFINISHED\n");
 
-  // Unknown id, invalid tailChars, and caller abort fail cleanly.
+  // Unknown id and caller abort fail cleanly.
   const unknown = await call("process", { action: "wait", id: "no-such-proc" });
   assert.equal(unknown.isError, true);
   assert.match((unknown.content[0] as { text: string }).text, /Process not found: no-such-proc/);
-  const badTail = await call("process", { action: "wait", id: "slow-job", tailChars: -5 });
-  assert.equal(badTail.isError, true);
-  assert.match((badTail.content[0] as { text: string }).text, /tailChars must be a non-negative integer/);
 
   await call("process", { action: "start", id: "abort-job", command: "sleep 10" });
   const ac = new AbortController();
@@ -638,41 +646,27 @@ test("process wait awaits completion or times out cleanly without killing, and s
   await call("process", { action: "kill", id: "abort-job" });
 });
 
-test("process head+tail truncation preserves summary header and tail across run, log, and wait while omitting tailChars keeps full output", async (t) => {
+test("process run and wait return full retained output (legacy tailChars ignored) while log keeps head + tail", async (t) => {
   const nodeBin = JSON.stringify(process.execPath);
   const { call } = await fixture(t, { processRetentionChars: 10000, processLogTailChars: 120 });
 
   const emitCmd = `${nodeBin} -e 'process.stdout.write("SUMMARY_HEAD_MARKER\\n" + "M".repeat(400) + "\\nFINAL_TAIL_MARKER\\n")'`;
   const totalLen = "SUMMARY_HEAD_MARKER\n".length + 400 + "\nFINAL_TAIL_MARKER\n".length;
 
-  // 1. Omitting tailChars on run returns full retained output (for d1 Shield extraction).
-  const fullRun = await call("process", { action: "run", command: emitCmd });
-  assert.equal(fullRun.structuredContent?.truncated, false);
-  assert.equal((fullRun.structuredContent?.output as string).length, totalLen);
+  // 1. run returns full retained output for d1 Shield, even when a legacy caller passes tailChars.
+  for (const params of [{}, { tailChars: 120 }]) {
+    const fullRun = await call("process", { action: "run", command: emitCmd, ...params });
+    assert.equal(fullRun.structuredContent?.truncated, false);
+    assert.equal((fullRun.structuredContent?.output as string).length, totalLen);
+  }
 
-  // 2. Explicit tailChars on run preserves both head and tail with an explicit truncation marker.
-  const slicedRun = await call("process", { action: "run", command: emitCmd, tailChars: 120 });
-  const runOut = slicedRun.structuredContent?.output as string;
-  assert.equal(slicedRun.structuredContent?.truncated, true);
-  assert.ok(runOut.length <= 120, `expected <= 120, got ${runOut.length}`);
-  assert.ok(runOut.startsWith("SUMMARY_HEAD_MARKER"), runOut);
-  assert.ok(runOut.endsWith("FINAL_TAIL_MARKER\n"), runOut);
-  assert.match(runOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
-  assert.equal(slicedRun.structuredContent?.droppedChars, totalLen - (runOut.length - runOut.match(/\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/)![0].length));
-
-  // 3. Background start + wait (full by default) + wait(tailChars) + log (uses processLogTailChars=120).
+  // 2. Background start + wait (full, legacy tailChars ignored) + log (uses processLogTailChars=120).
   await call("process", { action: "start", id: "head-tail-job", command: emitCmd });
-  const fullWait = await call("process", { action: "wait", id: "head-tail-job" });
-  assert.equal(fullWait.structuredContent?.truncated, false);
-  assert.equal((fullWait.structuredContent?.output as string).length, totalLen);
-
-  const slicedWait = await call("process", { action: "wait", id: "head-tail-job", tailChars: 120 });
-  const waitOut = slicedWait.structuredContent?.output as string;
-  assert.equal(slicedWait.structuredContent?.truncated, true);
-  assert.ok(waitOut.length <= 120);
-  assert.ok(waitOut.startsWith("SUMMARY_HEAD_MARKER"), waitOut);
-  assert.ok(waitOut.endsWith("FINAL_TAIL_MARKER\n"), waitOut);
-  assert.match(waitOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+  for (const params of [{}, { tailChars: 120 }]) {
+    const fullWait = await call("process", { action: "wait", id: "head-tail-job", ...params });
+    assert.equal(fullWait.structuredContent?.truncated, false);
+    assert.equal((fullWait.structuredContent?.output as string).length, totalLen);
+  }
 
   const slicedLog = await call("process", { action: "log", id: "head-tail-job" });
   const logOut = slicedLog.structuredContent?.output as string;
@@ -681,4 +675,24 @@ test("process head+tail truncation preserves summary header and tail across run,
   assert.ok(logOut.startsWith("SUMMARY_HEAD_MARKER"), logOut);
   assert.ok(logOut.endsWith("FINAL_TAIL_MARKER\n"), logOut);
   assert.match(logOut, /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+});
+
+test("process never advertises tailChars and strips harness API keys from child shells", async (t) => {
+  const { call } = await fixture(t);
+  const tools = createBuiltinTools(defaultConfig(), new ProcessManager());
+  const schema = tools.find(({ name }) => name === "process")!.parameters as { properties: Record<string, unknown> };
+  assert.equal("tailChars" in schema.properties, false);
+
+  const saved = { CODEX_LB_API_KEY: process.env.CODEX_LB_API_KEY, OODA_KEEP_ME: process.env.OODA_KEEP_ME };
+  t.after(() => {
+    for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value;
+  });
+  Object.assign(process.env, { CODEX_LB_API_KEY: "sk-harness-secret", OODA_KEEP_ME: "kept" });
+  const run = await call("process", { action: "run", command: "env" });
+  assert.doesNotMatch(String(run.structuredContent?.output), /^CODEX_LB_API_KEY=|sk-harness-secret/m);
+  assert.match(String(run.structuredContent?.output), /OODA_KEEP_ME=kept/);
+  await call("process", { action: "start", id: "env-job", command: "env" });
+  const waited = await call("process", { action: "wait", id: "env-job", timeoutSec: 5 });
+  assert.doesNotMatch(String(waited.structuredContent?.output), /sk-harness-secret/);
+  assert.match(String(waited.structuredContent?.output), /OODA_KEEP_ME=kept/);
 });

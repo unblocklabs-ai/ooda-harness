@@ -8,20 +8,22 @@ import { expandHome } from "../config.ts";
 import { isPathInside } from "../core/paths.ts";
 import { trackPending } from "../core/queue.ts";
 import type { PluginSkillDir } from "../plugins/loader.ts";
+import { piSpillPathSync } from "../runners/pi-spills.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
 import { jsonResult, PROCESS_ACTIONS, processResultText, toolFailure as failure } from "./params.ts";
-import { appendProcessOutput, deadline, runShell, sliceProcessOutput, terminateProcessGroup } from "./shell.ts";
+import {
+  appendProcessOutput, closeProcessOutput, deadline, runShell, sanitizedChildEnv, sliceProcessOutput, terminateProcessGroup,
+  type ProcessOutput,
+} from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
 
-interface ManagedProcess {
+interface ManagedProcess extends ProcessOutput {
   id: string;
   command: string;
   pid: number | undefined;
   startedAt: number;
   exitedAt: number | null;
   exitCode: number | null;
-  output: string;
-  droppedChars: number;
   child: ChildProcess;
   closed: Promise<void>;
   killGraceMs: number;
@@ -116,14 +118,13 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Omit tailChars on \"run\" or \"wait\" for full output and Shield extraction; when tailChars is set (or on \"log\"), oversized output keeps head + tail.",
+        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Do not truncate output yourself (head/tail/cut) to save context: the harness extracts what matters from large outputs and saves the full raw output to disk. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
       parameters: {
         type: "object", required: ["action"], properties: {
           action: { type: "string", enum: [...PROCESS_ACTIONS] },
           id: { type: "string", description: "Process ID (optional custom ID on start; required on wait, log, write, kill)." },
           command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string" },
-          tailChars: { type: "number", description: "Max output characters (0 = unlimited). When exceeded, keeps head + tail. Omit on run/wait for full output." },
           timeoutSec: { type: "number", minimum: 0, description: "Timeout in seconds for run/wait (0 = unlimited)." },
         },
       },
@@ -133,7 +134,7 @@ export class ProcessManager {
           pid: { type: "integer" }, cwd: { type: "string" }, command: { type: "string" }, running: { type: "boolean" },
           exitCode: { type: ["integer", "null"] }, signal: { type: ["string", "null"] },
           timedOut: { type: "boolean" }, output: { type: "string" },
-          truncated: { type: "boolean" }, droppedChars: { type: "integer" },
+          truncated: { type: "boolean" }, droppedChars: { type: "integer" }, fullOutputPath: { type: "string" },
           processes: { type: "array", items: { type: "object" } },
         },
       },
@@ -145,25 +146,19 @@ export class ProcessManager {
           if (!command) return failure("command is required");
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
           const cwd = givenCwd ? path.resolve(ctx.workspace, expandHome(givenCwd)) : ctx.workspace;
+          // Past retention, the full output streams to a spill file the result points to.
+          const spill = () => piSpillPathSync(cfg.agent.stateDir, ctx.sessionId);
           if (action === "run") {
-            const tailChars = parseOptionalTailChars(params.tailChars);
-            if (tailChars === null) {
-              return failure("tailChars must be a non-negative integer");
-            }
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
             const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
             try {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal,
-                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs }));
-              const { exitCode, signal, output: retained, truncated: clipped, droppedChars: retainedDropped } = await running;
-              // Omit tailChars (or pass 0) for full retained output so d1 Shield can inspect it; when set, keep head + tail.
-              const { output, droppedChars: sliceDropped } = tailChars
-                ? sliceProcessOutput(retained, tailChars)
-                : { output: retained, droppedChars: 0 };
-              const droppedChars = retainedDropped + sliceDropped;
+                { maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill }));
+              // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
+              const { exitCode, signal, output, truncated, droppedChars, fullOutputPath } = await running;
               const details = {
-                exitCode, signal, timedOut: timer.timedOut(), output, truncated: clipped || sliceDropped > 0,
-                ...(droppedChars > 0 && { droppedChars }),
+                exitCode, signal, timedOut: timer.timedOut(), output, truncated,
+                ...(droppedChars > 0 && { droppedChars }), ...(fullOutputPath && { fullOutputPath }),
               };
               // Raw text for the model (no JSON escaping of the output); scripts get `structuredContent`.
               return { content: [{ type: "text", text: processResultText({ action, ...details }) }],
@@ -179,7 +174,7 @@ export class ProcessManager {
           }
           if (!fs.existsSync(cwd)) return failure(`Working directory does not exist: ${cwd}`);
           const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;
-          const child = spawn("bash", ["-lc", command], { cwd, env: process.env, detached: process.platform !== "win32" });
+          const child = spawn("bash", ["-lc", command], { cwd, env: sanitizedChildEnv(), detached: process.platform !== "win32" });
           let close!: () => void;
           const closed = new Promise<void>((resolve) => { close = resolve; });
           const rec: ManagedProcess = {
@@ -195,7 +190,7 @@ export class ProcessManager {
             closed,
             killGraceMs: cfg.tools.killGraceMs,
           };
-          const appendOutput = (text: string) => appendProcessOutput(rec, text, cfg.tools.processRetentionChars);
+          const appendOutput = (text: string) => appendProcessOutput(rec, text, cfg.tools.processRetentionChars, spill);
           child.stdout.setEncoding("utf8").on("data", appendOutput);
           child.stderr.setEncoding("utf8").on("data", appendOutput);
           const spawnError = new Promise<Error | undefined>((resolve) => {
@@ -210,12 +205,14 @@ export class ProcessManager {
             // A shell can exit while a redirected background descendant still owns its group.
             rec.exitedAt = Date.now();
             rec.exitCode = code ?? -1;
+            closeProcessOutput(rec);
             void stopProcess(rec, rec.killGraceMs, true)
               .catch((err: unknown) => appendOutput(`\n[process] ${String(err)}\n`)).finally(close);
           });
           processes.set(id, rec);
           const error = await spawnError;
           if (error) {
+            closeProcessOutput(rec);
             processes.delete(id);
             return failure(`Process failed to start: ${error.message}`);
           }
@@ -242,10 +239,6 @@ export class ProcessManager {
           return failure(`Process not found: ${id}`);
         }
         if (action === "wait") {
-          const tailChars = parseOptionalTailChars(params.tailChars);
-          if (tailChars === null) {
-            return failure("tailChars must be a non-negative integer");
-          }
           const timeoutSec = typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec;
           if (!Number.isFinite(timeoutSec) || timeoutSec < 0) {
             return failure("timeoutSec must be a non-negative number");
@@ -281,14 +274,11 @@ export class ProcessManager {
           }
           const running = rec.exitedAt === null;
           timedOut = running && timedOut;
-          const { output: snippet, droppedChars: sliceDropped } = tailChars
-            ? sliceProcessOutput(rec.output, tailChars)
-            : { output: rec.output, droppedChars: 0 };
-          const droppedChars = rec.droppedChars + sliceDropped;
-          const truncated = droppedChars > 0;
+          // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
+          const { droppedChars, fullOutputPath } = rec;
           const details = {
-            id: rec.id, running, exitCode: rec.exitCode, timedOut, output: snippet, truncated,
-            ...(droppedChars > 0 && { droppedChars }),
+            id: rec.id, running, exitCode: rec.exitCode, timedOut, output: rec.output, truncated: droppedChars > 0,
+            ...(droppedChars > 0 && { droppedChars }), ...(fullOutputPath && { fullOutputPath }),
           };
           return {
             content: [{ type: "text", text: processResultText({ action, ...details }) }],
@@ -307,7 +297,7 @@ export class ProcessManager {
           const truncated = droppedChars > 0;
           const details = {
             id: rec.id, running: rec.exitedAt === null, exitCode: rec.exitCode, output: snippet, truncated,
-            ...(droppedChars > 0 && { droppedChars }),
+            ...(droppedChars > 0 && { droppedChars }), ...(rec.fullOutputPath && { fullOutputPath: rec.fullOutputPath }),
           };
           return { content: [{ type: "text", text: processResultText({ action, ...details }) }],
             details, structuredContent: { action, ...details, status: details.running ? "running" : "exited" } };

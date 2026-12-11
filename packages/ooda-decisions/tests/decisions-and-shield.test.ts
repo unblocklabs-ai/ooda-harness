@@ -330,6 +330,24 @@ test("shield bypasses protected tools, nesting, threshold, disabled modes, abort
   assert.deepEqual(await readdir(stateDir), []);
 });
 
+test("an oversized output fails open to a bounded, spilled head + tail excerpt; maxRemoteChars 0 = unlimited", async t => {
+  const stateDir = await testDir(t);
+  const raw = filler(3_000); // ~250K chars, past the 180K default
+  let sent = 0;
+  const failing: ShieldRunner = { async extract(text) { sent = text.length; throw new Error("context window exceeded"); }, async adequacy() { return 1; } };
+  const input = { stateDir, sessionId: "huge", toolName: "process", text: raw };
+  const result = await shieldToolOutput(input, {}, failing);
+  assert.ok(sent > 0 && sent < 180_100, `sent ${sent} chars`);
+  assert.equal(result.strategy, "passthrough");
+  assert.ok(result.text.length < 12_500, `excerpt is ${result.text.length} chars`);
+  assert.ok(result.text.startsWith(raw.slice(0, 200)) && result.text.includes(raw.slice(-200)));
+  assert.ok(result.text.endsWith(`[Full raw output saved to ${result.spillPath} (${raw.length} chars)]`), result.text.slice(-300));
+  assert.equal(await readFile(result.spillPath!, "utf8"), raw);
+
+  assert.deepEqual(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0 }, failing), { text: raw, strategy: "passthrough" });
+  assert.equal(sent, raw.length);
+});
+
 test("shield extracts verbatim line-expanded spans, gates adequacy, and spills the raw output", async t => {
   const stateDir = await testDir(t);
   const failure = "FAIL render layout 🧪\r\nAssertionError: expected exact spacing\r\n    at layout.test.ts:21:4\r\n";
@@ -653,7 +671,7 @@ test("plugin registers no shield transform without credentials", async () => {
   assert.equal(registered, false);
 });
 
-test("shield skips oversized and single-line outputs without RPCs, and reconciles code-point spans", async t => {
+test("shield skips single-line outputs without RPCs, sends oversized ones head + tail, and reconciles code-point spans", async t => {
   const stateDir = await testDir(t);
   const needle = "FAIL: billing mismatch";
   const server = await mockHttp(t, ({ path, body }) => {
@@ -671,9 +689,14 @@ test("shield skips oversized and single-line outputs without RPCs, and reconcile
   const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
   const singleLine = "x".repeat(15_000);
   assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }), { text: singleLine, strategy: "passthrough" });
+  assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
   const oversized = filler(600);
-  assert.deepEqual(await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized }), { text: oversized, strategy: "passthrough" });
-  assert.equal(server.requests.length, 0, "single-line and >maxRemoteChars outputs must never hit the network");
+  const bounded = await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized });
+  // d1 finds nothing to extract here, so the model gets a bounded excerpt pointing at the full spilled output.
+  assert.ok(bounded.text.length < oversized.length / 2 && bounded.text.includes("[Full raw output saved to"));
+  assert.equal(await readFile(bounded.spillPath!, "utf8"), oversized);
+  assert.ok(server.requests.length && server.requests.every(({ body }) => String(body.state).length < 40_100), "only head + tail leaves the host");
+  server.requests.length = 0;
 
   const emojiLog = `🚀🔥✨\n${filler(150)}${needle}\n${filler(150)}`;
   const shielded = await shield({ stateDir, sessionId: "emoji", toolName: "process", text: emojiLog, hint: "run tests" });
@@ -1116,7 +1139,7 @@ test("v0.0.28 shield defaults are calibrated and every pattern is configurable",
   assert.equal(config.logIntentThresholdChars, 6_000);
   assert.equal(config.minAdequacy, 0.5);
   assert.equal(config.anchorTailLines, 30);
-  assert.equal(config.maxRemoteChars, 0);
+  assert.equal(config.maxRemoteChars, 180_000);
   assert.equal(config.maxQueryChars, 0);
   assert.equal(config.skipReadIntents, true);
   assert.equal(resolveOutputShieldConfig({ maxChars: 9 }).maxRemoteChars, 9, "legacy maxChars maps to maxRemoteChars");

@@ -81,6 +81,7 @@ test("TrustedReceipt counts tool facts deterministically and precedes the worker
     await f.call(req, "read_file", { path: "a.txt" });
     await f.call(req, "write_file", { path: "out/b.txt", content: "beta" });
     await f.call(req, "edit_file", { path: "./out/b.txt", oldText: "beta", newText: "gamma" });
+    await f.call(req, "write_file", { path: "a.txt", content: "replaced" });
     await f.call(req, "process", { action: "run", command: "exit 3" });
     await f.call(req, "read_file", { path: "missing.txt" });
     f.daemon.subagents.noteModelRequest(req.sessionId);
@@ -90,9 +91,10 @@ test("TrustedReceipt counts tool facts deterministically and precedes the worker
   await waitForChild(f.daemon.subagents, child.runId);
   const stored = f.daemon.subagents.get(child.runId)!;
   assert.deepEqual(stored.telemetry?.harnessFacts, {
-    turns: 2, toolsOk: 4, toolsErr: 1, lastExitCode: 3, filesReadCount: 1, filesEdited: ["out/b.txt"], shellOk: 0,
+    turns: 2, toolsOk: 5, toolsErr: 1, lastExitCode: 3, filesReadCount: 1, filesEdited: ["out/b.txt", "a.txt"], shellOk: 0,
+    filesOverwritten: ["a.txt"],
   });
-  const receipt = "TrustedReceipt: turns=2 toolsOk=4 toolsErr=1 lastExit=3 filesRead=1 filesEdited=1 [out/b.txt]";
+  const receipt = "TrustedReceipt: turns=2 toolsOk=5 toolsErr=1 lastExit=3 filesRead=1 filesEdited=2 [out/b.txt, a.txt] filesOverwritten=1 [a.txt]";
   const [row] = f.daemon.subagents.listStatus(f.parent.sessionId).children;
   assert.equal(row.trustedReceipt, receipt);
   assert.ok(Object.keys(row).indexOf("trustedReceipt") < Object.keys(row).indexOf("resultText"), "receipt is printed above the prose");

@@ -18,10 +18,10 @@ export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
 /** The model-facing text of `process` run/log/wait results: raw output under at most one compact status line. */
 export function processResultText(details: {
   action: string; id?: string; running?: boolean; exitCode: number | null; signal?: string | null;
-  timedOut?: boolean; output: string; truncated?: boolean; droppedChars?: number;
+  timedOut?: boolean; output: string; truncated?: boolean; droppedChars?: number; fullOutputPath?: string;
 }): string {
-  const { action, exitCode, signal, timedOut, output, truncated, droppedChars } = details;
-  const clipped = truncated ? `truncated ${droppedChars ?? 0} chars` : "";
+  const { action, exitCode, signal, timedOut, output, truncated, droppedChars, fullOutputPath } = details;
+  const clipped = truncated ? `truncated ${droppedChars ?? 0} chars${fullOutputPath ? `; full output: ${fullOutputPath}` : ""}` : "";
   if (action === "log" || action === "wait") {
     const state = details.running ? "running" : `exit ${exitCode}`;
     const status = [state, timedOut && "timedOut", clipped].filter(Boolean).join(", ");

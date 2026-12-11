@@ -149,8 +149,11 @@ that database before starting `0.0.3` and migrating it.
   `sessions_send` on a leaf worker with no live sibling) the tool is withheld from declarations, codemode, and hints.
   Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
 - `process` `run`/`log` show the model raw output (with one compact `[exit 1]`-style status line when the run failed,
-  timed out, or was truncated); codemode scripts still get the structured result. `run` honors `tailChars` like `log`
-  (0 = all retained output). In codemode, a printed `read_file` or `process` result renders the same raw way.
+  timed out, or was truncated); codemode scripts still get the structured result. `run`/`wait` always return all
+  retained output (so d1 Shield sees it) and ignore a legacy `tailChars`; `log` keeps `tools.processLogTailChars`.
+  Output past `tools.processRetentionChars` streams in full to a spill file named in the status line. Child shells never
+  inherit the harness's `CODEX_LB_API_KEY` / d1 keys. In codemode, a printed `read_file` or `process` result renders the
+  same raw way, and `Error` values serialize as `{ name, message }`.
 - Inline `data:<mime>;base64,` payloads of at least `tools.inlineBase64MaxChars` characters (default 2048; 0 = unlimited)
   in tool or script text are replaced by a pointer to a spill of the full output under `agent.stateDir`; image parts are kept.
 - `subagents.ledger` tracks depth-one orchestrators. Restart notices and sweeps share the reminder cooldown.

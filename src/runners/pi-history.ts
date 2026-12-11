@@ -45,11 +45,26 @@ export function terminalAssistantText({ content, stopReason }: AssistantMessage)
 type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
 
 const pinnedTools = [
-  ["process", 'tools.process({ action: "run" | "start" | "wait" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, tailChars?, timeoutSec? })'],
+  ["process", 'tools.process({ action: "run" | "start" | "wait" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, timeoutSec? })'],
   ["write_file", "tools.write_file({ path: string, content: string, createDirs?: boolean })"],
   ["edit_file", "tools.edit_file({ path: string, oldText?: string, newText?: string, replaceAll?: boolean, edits?: Array<{ oldText: string, newText: string, replaceAll?: boolean }> })"],
 ] as const;
 export const pinnedToolNames: ReadonlySet<string> = new Set(pinnedTools.map(([name]) => name));
+
+/**
+ * One line run before the model's script (and one closing line after it). QuickJS `Error` fields are non-enumerable,
+ * so `{ reason }` from `Promise.allSettled`, a caught error, or `JSON.stringify(err)` would otherwise serialize as `{}`.
+ * The return value, `JSON.stringify`, and `text()` render errors as `{ name, message }` plus own enumerable fields.
+ */
+const CODEMODE_ERROR_JSON_PRELUDE = "const __oodaJson = globalThis.JSON, __oodaText = globalThis.text;" +
+  " const __oodaError = (key, value) => value instanceof Error ? { ...value, name: value.name, message: value.message } : value;" +
+  " const __oodaPlain = (value) => { const json = __oodaJson.stringify(value, __oodaError); return json === undefined ? undefined : __oodaJson.parse(json); };" +
+  " const JSON = Object.freeze({ parse: __oodaJson.parse, stringify: (value, replacer, space) => __oodaJson.stringify(value," +
+  " typeof replacer === \"function\" ? function (key, item) { return replacer.call(this, key, __oodaError(key, item)); }" +
+  " : Array.isArray(replacer) ? replacer : __oodaError, space) });" +
+  " const text = (value) => __oodaText(value !== null && typeof value === \"object\" ? __oodaPlain(value) : value);" +
+  " return __oodaPlain(await (async () => {";
+const CODEMODE_ERROR_JSON_SUFFIX = "})());";
 
 const PI_RECEIVED_ARGUMENTS = "\n\nReceived arguments:\n";
 
@@ -318,9 +333,10 @@ export function codemodeExtension(
             beforeExecute();
             // The same deadline covers both profile admission and Pi's worker pool.
             const directive = JSON.stringify({ max_output_tokens: budget });
-            // The directive replaces the model's own @options line, or else is one extra line above its code.
-            const shift = code.startsWith("\n") ? 0 : 1;
-            const script = `// @options: ${directive}${shift ? "\n" : ""}${code}`;
+            // The directive replaces the model's own @options line, or else is one extra line above its code; the
+            // Error-serialization prelude adds one more line, and its closing suffix follows the model's last line.
+            const shift = code.startsWith("\n") ? 1 : 2;
+            const script = `// @options: ${directive}\n${CODEMODE_ERROR_JSON_PRELUDE}${shift === 2 ? "\n" : ""}${code}\n${CODEMODE_ERROR_JSON_SUFFIX}`;
             // Scripts see (in ALL_TOOLS, searchTools, describeTool, describeNamespace) and call only the
             // tools the run allows now, so a tool revoked mid-run cannot be discovered from a script.
             // Copy the descriptors: Pi's context getters must stay lazy.
@@ -427,8 +443,13 @@ function withSyntaxErrorHint<T>(output: AgentToolResult<T>, script: string, shif
   if (index < 0) return output;
   const part = output.content[index] as { type: "text"; text: string };
   const at = part.text.lastIndexOf(SCRIPT_ERROR) + SCRIPT_ERROR.length;
-  const error = part.text.slice(at).replace(/\bcodemode\.js:(\d+)/g, (match, line: string) =>
-    Number(line) > shift ? `codemode.js:${Number(line) - shift}` : match);
+  // Runtime frames on the injected wrapper lines (above or below the model's code) are dropped.
+  const lastLine = script.split("\n").length - 1;
+  const error = part.text.slice(at)
+    .replace(/\n[ \t]+at [^\n]*\(codemode\.js:(\d+)(?::\d+)?\)(?=\n|$)/g, (frame, line: string) =>
+      Number(line) > shift && Number(line) <= lastLine ? frame : "")
+    .replace(/\bcodemode\.js:(\d+)/g, (match, line: string) =>
+      Number(line) > shift ? `codemode.js:${Number(line) - shift}` : match);
   let hint = "";
   if (error.startsWith("SyntaxError")) {
     // A parse failure's first frame is the script itself; a runtime one (JSON.parse) is called from it.

@@ -275,6 +275,31 @@ test("a codemode SyntaxError carries a line-accurate, actionable hint without ch
   assert.ok(longHint.length < scripts.at(-1)!.length, longHint);
 });
 
+test("codemode Error values serialize as { name, message } in return values, JSON.stringify, and text()", { timeout: 15_000 }, async (t) => {
+  const { cfg, daemon, engine } = await fixture(t);
+  cfg.runtime.codemode.mode = "only";
+  const code = [
+    'const settled = await Promise.allSettled([Promise.reject(new TypeError("bad input")), Promise.resolve(1)]);',
+    'text(new Error("printed"));',
+    'return { settled, json: JSON.stringify({ err: new RangeError("ranged") }) };',
+  ].join("\n");
+  const wire: WireRequest[] = [];
+  configureProvider(cfg, await endpoint(t, (request) => {
+    wire.push(request);
+    return wire.length === 1 ? { name: "codemode", args: { code } } : "Done";
+  }));
+  await daemon.start();
+  await engine.runTurn({ sessionKey: "wave2:errors", principal, prompt: "Run script" });
+  const output = lastOutput(wire[1]);
+  assert.match(output, /^Script completed\n/);
+  assert.ok(output.includes('{"name":"Error","message":"printed"}'), output);
+  const value = JSON.parse(output.slice(output.lastIndexOf("\n{") + 1));
+  assert.deepEqual(value.settled, [
+    { status: "rejected", reason: { name: "TypeError", message: "bad input" } }, { status: "fulfilled", value: 1 },
+  ]);
+  assert.equal(value.json, '{"err":{"name":"RangeError","message":"ranged"}}');
+});
+
 test("ToolRegistry reports field paths and schema expectations, never argument values, and only after authorization", async () => {
   const registry = new ToolRegistry(defaultConfig());
   const executed: unknown[] = [];

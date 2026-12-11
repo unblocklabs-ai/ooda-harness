@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, mkdirSync } from "node:fs";
 import { lstat, mkdir, open, readdir, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -8,8 +8,17 @@ import { MAX_TIMER_MS } from "../core/timer.ts";
 const root = (stateDir: string) => join(stateDir, "codemode-output");
 const spillName = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.txt$/u;
 
+const sessionDir = (stateDir: string, sessionId: string) => join(root(stateDir), `session-${encodeURIComponent(sessionId)}`);
+
+/** A fresh spill file path (directory created), for writers that stream; pruned with the other spills. */
+export function piSpillPathSync(stateDir: string, sessionId: string): string {
+  const dir = sessionDir(stateDir, sessionId);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return join(dir, `${randomUUID()}.txt`);
+}
+
 export async function savePiSpill(stateDir: string, sessionId: string, input: { text: string } | { source: string }) {
-  const dir = join(root(stateDir), `session-${encodeURIComponent(sessionId)}`);
+  const dir = sessionDir(stateDir, sessionId);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const path = join(dir, `${randomUUID()}.txt`);
   const file = await open(path, "wx", 0o600);

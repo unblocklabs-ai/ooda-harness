@@ -28,14 +28,14 @@ test("write_file creates parent directories and publishes literal UTF-8 by repla
   const target = join(workspace, path);
   const content = '<script>const template = `hello ${name}`;</script>\r\n<p>☃ & "$&"</p>\r\n';
   const written = await call("write_file", { path, content });
-  assert.deepEqual(written.structuredContent, { ok: true, path: target, bytes: Buffer.byteLength(content), lines: 2 });
+  assert.deepEqual(written.structuredContent, { ok: true, path: target, bytes: Buffer.byteLength(content), lines: 2, overwrote: false });
   assert.deepEqual(await readFile(target), Buffer.from(content));
 
   // A hard link still points at the old inode after an atomic replacement.
   const old = join(workspace, "old.html");
   await link(target, old);
   assert.deepEqual((await call("write_file", { path: target, content: "" })).structuredContent,
-    { ok: true, path: target, bytes: 0, lines: 0 });
+    { ok: true, path: target, bytes: 0, lines: 0, overwrote: true });
   assert.equal(await readFile(target, "utf8"), "");
   assert.equal(await readFile(old, "utf8"), content);
   assert.deepEqual(await readdir(join(workspace, "nested/site")), ["index.html"]);

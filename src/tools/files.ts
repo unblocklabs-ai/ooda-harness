@@ -119,7 +119,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
       label: "Read File",
       readOnly: true,
       description:
-        "Read a UTF-8 text file (optionally sliced by 1-based startLine/endLine and maxChars, with 0 = unlimited) or a local image file (PNG, JPEG, WebP, GIF detected by magic bytes) directly as an image content block. Text is returned raw; partial reads start with a one-line `[path lines a-b/total]` header (with nextStartLine when truncated). Relative paths use the workspace.",
+        "Read a UTF-8 text file (optionally sliced by 1-based startLine/endLine and maxChars, with 0 = unlimited) or a local image file (PNG, JPEG, WebP, GIF detected by magic bytes) directly as an image content block. Prefer this over cat/sed/head in process; use startLine/endLine for any part of a large file. Text is returned raw; partial reads start with a one-line `[path lines a-b/total]` header (with nextStartLine when truncated). Relative paths use the workspace.",
       parameters: {
         type: "object",
         required: ["path"],
@@ -277,6 +277,17 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             };
             return jsonResult(meta, { structuredContent: meta, isError: true });
           };
+          // A ranged read may scan past readFileMaxBytes to reach its lines; the limit applies to the returned slice.
+          const scanMaxBytes = hasRange ? 0 : maxBytes;
+          const rangeExceeded = (sliceBytes: number) => {
+            const meta = {
+              path: file,
+              kind: "text" as const,
+              bytes: info.size,
+              error: `Requested lines exceed readFileMaxBytes limit: ${file} (${sliceBytes}+ bytes > ${maxBytes} bytes). Narrow startLine/endLine, pass maxChars, or increase tools.readFileMaxBytes.`,
+            };
+            return jsonResult(meta, { structuredContent: meta, isError: true });
+          };
 
           if (isUnbounded && maxBytes > 0 && info.size > maxBytes) {
             if (headerBytes === MAGIC_HEADER_BYTES && info.size > MAGIC_HEADER_BYTES) {
@@ -367,11 +378,13 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             } catch {
               return binaryResult(info.size);
             }
+            // UTF-16 code units never outnumber UTF-8 bytes, so this stops an oversized slice early.
+            if (hasRange && maxBytes > 0 && collectedLen > maxBytes) return rangeExceeded(collectedLen);
             if (eofReached || (doneCollecting && (totalBytesRead >= BINARY_SNIFF_BYTES ||
-                (maxBytes > 0 && totalBytesRead >= maxBytes)))) break;
+                (scanMaxBytes > 0 && totalBytesRead >= scanMaxBytes)))) break;
             ctx.signal?.throwIfAborted();
 
-            const available = maxBytes > 0 ? maxBytes - totalBytesRead : Infinity;
+            const available = scanMaxBytes > 0 ? scanMaxBytes - totalBytesRead : Infinity;
             const probing = available <= 0;
             const chunkSize = totalBytesRead < BINARY_SNIFF_BYTES ? BINARY_SNIFF_BYTES - totalBytesRead : STREAM_CHUNK_BYTES;
             const chunkLimit = probing ? 1 : Math.min(chunkSize, available);
@@ -387,6 +400,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
 
           const totalLines = eofReached ? (atLineStart ? currentLine - 1 : currentLine) : undefined;
           const content = collected.join("");
+          if (hasRange && maxBytes > 0 && Buffer.byteLength(content) > maxBytes) return rangeExceeded(Buffer.byteLength(content));
           let startLine: number;
           let endLine: number;
           if (lastIncludedLine > 0) {
@@ -425,12 +439,13 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
     {
       name: "write_file",
       label: "Write File",
-      description: "Atomically write literal UTF-8 content to a file. Relative paths use the workspace; parent directories are created by default.",
+      description: "Atomically write literal UTF-8 content to a file, replacing any existing content. To change part of an existing file, use edit_file instead of rewriting it whole. Relative paths use the workspace; parent directories are created by default.",
       parameters: { type: "object", required: ["path", "content"], properties: {
         path: { type: "string", minLength: 1 }, content: { type: "string" }, createDirs: { type: "boolean", default: true },
       } },
-      outputSchema: { type: "object", required: ["ok", "path", "bytes", "lines"], properties: {
+      outputSchema: { type: "object", required: ["ok", "path", "bytes", "lines", "overwrote"], properties: {
         ok: { type: "boolean" }, path: { type: "string" }, bytes: { type: "integer" }, lines: { type: "integer" },
+        overwrote: { type: "boolean" },
       } },
       async execute(params, ctx) {
         const file = path.resolve(ctx.workspace, expandHome(String(params.path)));
@@ -447,7 +462,8 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
             }
             throw cause;
           }
-          const result = { ok: true, path: file, bytes: data.length, lines: countLines(content) };
+          // `mode` is the existing file's: defined exactly when this write replaced one.
+          const result = { ok: true, path: file, bytes: data.length, lines: countLines(content), overwrote: mode !== undefined };
           return jsonResult(result, { structuredContent: result });
         });
       },
@@ -456,7 +472,7 @@ export function createFileTools(options?: FileToolsOptions): HarnessTool[] {
       name: "edit_file",
       label: "Edit File",
       description:
-        "Atomically replace exact literal text in a UTF-8 file. Pass oldText/newText for a single edit, or edits: [{ oldText, newText, replaceAll? }] to apply multiple non-overlapping edits against the original file in one atomic write. Multiple matches require replaceAll: true.",
+        "Atomically replace exact literal text in a UTF-8 file; prefer this over write_file or sed for changing existing files. Pass oldText/newText for a single edit, or edits: [{ oldText, newText, replaceAll? }] to apply multiple non-overlapping edits against the original file in one atomic write. Multiple matches require replaceAll: true.",
       parameters: {
         type: "object",
         required: ["path"],

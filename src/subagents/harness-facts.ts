@@ -3,12 +3,16 @@ import type { ToolExecutionResult, WorkerAuditFlag, WorkerHarnessFacts, WorkerHe
 import type { OodaConfig } from "../types.ts";
 
 type Monitor = OodaConfig["subagents"]["monitor"];
+/** SDK harness facts plus the existing files `write_file` replaced whole (a subset of filesEdited, omitted when none). */
+export type HarnessFacts = WorkerHarnessFacts & { filesOverwritten?: string[] };
 
 /** In-memory harness telemetry for one live session's current run: counted from tool execution, never the model. */
 export interface SessionFacts {
   runId?: string;
   filesRead: Set<string>;
   filesEdited: Set<string>;
+  /** Existing files that `write_file` replaced whole (also in filesEdited). */
+  filesOverwritten: Set<string>;
   toolOkCount: number;
   toolErrCount: number;
   /** `process` commands that exited 0 (direct or inside codemode). */
@@ -32,7 +36,7 @@ export interface SessionFacts {
 }
 
 export function createFacts(runId?: string): SessionFacts {
-  return { runId, filesRead: new Set(), filesEdited: new Set(), toolOkCount: 0, toolErrCount: 0, shellOk: 0, lastExitCode: null,
+  return { runId, filesRead: new Set(), filesEdited: new Set(), filesOverwritten: new Set(), toolOkCount: 0, toolErrCount: 0, shellOk: 0, lastExitCode: null,
     turns: 0, pollStreak: 0, lastPollOutput: new Map(), consecErr: 0, lastErrorText: null, steps: [], pendingText: "", steerEpoch: 0, emittedBadges: new Set() };
 }
 
@@ -89,6 +93,9 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
     const file = normalizePath(params.path, workspace);
     if (file && name === "read_file") facts.filesRead.add(file);
     if (file && (name === "write_file" || name === "edit_file")) facts.filesEdited.add(file);
+    if (file && name === "write_file" && (result.structuredContent ?? result.details as Record<string, unknown> | undefined)?.overwrote === true) {
+      facts.filesOverwritten.add(file);
+    }
   }
   if (isPoll(name, params)) {
     const isLog = name === "process" && params.action === "log" && !failed;
@@ -111,18 +118,20 @@ export function observeTool(facts: SessionFacts, name: string, params: Record<st
   pushStep(facts, { role: "tool", toolName: name, ...(failed && { isError: true }), text: output }, monitor);
 }
 
-export function harnessFacts(facts: SessionFacts): WorkerHarnessFacts {
+export function harnessFacts(facts: SessionFacts): HarnessFacts {
   return { turns: facts.turns, toolsOk: facts.toolOkCount, toolsErr: facts.toolErrCount, lastExitCode: facts.lastExitCode,
-    filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited], shellOk: facts.shellOk };
+    filesReadCount: facts.filesRead.size, filesEdited: [...facts.filesEdited], shellOk: facts.shellOk,
+    ...(facts.filesOverwritten.size && { filesOverwritten: [...facts.filesOverwritten] }) };
 }
 
 /** One line of harness-counted facts (plus audit flags) to show above a worker's own prose summary. */
-export function trustedReceipt(facts: WorkerHarnessFacts | undefined, flags?: WorkerAuditFlag[]): string | undefined {
+export function trustedReceipt(facts: HarnessFacts | undefined, flags?: WorkerAuditFlag[]): string | undefined {
   if (!facts) return;
   const edited = facts.filesEdited.length ? ` [${facts.filesEdited.join(", ")}]` : "";
   return [`TrustedReceipt: turns=${facts.turns} toolsOk=${facts.toolsOk} toolsErr=${facts.toolsErr}`
     + ` lastExit=${facts.lastExitCode ?? "none"} filesRead=${facts.filesReadCount} filesEdited=${facts.filesEdited.length}${edited}`
-    + (facts.shellOk ? ` shellOk=${facts.shellOk}` : ""),
+    + (facts.shellOk ? ` shellOk=${facts.shellOk}` : "")
+    + (facts.filesOverwritten?.length ? ` filesOverwritten=${facts.filesOverwritten.length} [${facts.filesOverwritten.join(", ")}]` : ""),
   ...(flags ?? []).map(({ kind, confidence }) => `[Audit flag: ${kind} (${confidence.toFixed(2)})]`)].join(" ");
 }
 

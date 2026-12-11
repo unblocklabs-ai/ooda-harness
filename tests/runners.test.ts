@@ -2049,7 +2049,7 @@ test("Pi codemode forks retain the current request after recovery and omit inter
   assert.ok(childEntries.some((entry) => (entry as { id: string }).id === edit));
 });
 
-test("CLI main turns act directly unless subagents.cliOrchestration opts into the orchestrator hop", { timeout: 10_000 }, async (t) => {
+test("CLI main turns act directly (no orchestrator controls) unless subagents.cliOrchestration opts in; disabled subagents hide spawn tools", { timeout: 10_000 }, async (t) => {
   const { cfg, engine, start } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
   cfg.runtime.codemode.mode = "off";
   const seen: { tools: string[]; system: string }[] = [];
@@ -2063,8 +2063,15 @@ test("CLI main turns act directly unless subagents.cliOrchestration opts into th
   await engine.runTurn({ ...cli, sessionKey: "cli:direct" });
   cfg.subagents.cliOrchestration = true;
   await engine.runTurn({ ...cli, sessionKey: "cli:orchestrated" });
-  const [direct, orchestrated] = seen;
-  for (const name of ["sessions_spawn", "subagents"]) assert.ok(direct.tools.includes(name) && orchestrated.tools.includes(name), name);
+  cfg.subagents.enabled = false;
+  await engine.runTurn({ ...cli, sessionKey: "cli:disabled" });
+  const [direct, orchestrated, disabled] = seen;
+  for (const name of ["sessions_spawn", "subagents"]) {
+    assert.ok(direct.tools.includes(name) && orchestrated.tools.includes(name) && !disabled.tools.includes(name), name);
+  }
+  for (const name of ["orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]) {
+    assert.ok(!direct.tools.includes(name) && orchestrated.tools.includes(name), name);
+  }
   assert.ok(!direct.tools.includes("spawn_orchestrator"));
   assert.doesNotMatch(direct.system, /call spawn_orchestrator directly right away/);
   assert.ok(orchestrated.tools.includes("spawn_orchestrator"));
