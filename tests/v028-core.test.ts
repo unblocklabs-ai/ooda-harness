@@ -14,17 +14,22 @@ test("v0.0.28 defaults: unlimited codemode output, raised check-in, debounces, a
   assert.equal(cfg.subagents.defaultWaitCheckInSec, 900);
   assert.equal(cfg.subagents.completionDebounceMs, 2000);
   assert.equal(cfg.cron.heartbeat.skipUnchanged, false);
-  assert.deepEqual(cfg.runtime.compaction, { thresholdTokens: 150_000, keepRecentTokens: 20_000 });
+  assert.deepEqual(cfg.runtime.compaction, { thresholdRatio: 0.8, thresholdTokens: 0, keepRecentTokens: 20_000 });
   assert.deepEqual(cfg.runtime.toolResultPruning, { enabled: true, minAgeTurns: 6, minChars: 2000, cacheTtlSec: 300 });
   assert.equal(cfg.runtime.cacheWarming, "off");
 
-  // Reserve = window - threshold (floor 16,384); a window at or below the threshold keeps Pi's default reserve.
-  assert.deepEqual(piSessionSettings(cfg.runtime, 500_000),
-    { compaction: { reserveTokens: 350_000, keepRecentTokens: 20_000 }, cacheWarming: "off" });
-  assert.deepEqual(piSessionSettings(cfg.runtime, 160_000),
-    { compaction: { reserveTokens: 16_384, keepRecentTokens: 20_000 }, cacheWarming: "off" });
-  assert.deepEqual(piSessionSettings(cfg.runtime, 128_000), { compaction: { keepRecentTokens: 20_000 }, cacheWarming: "off" });
-  assert.deepEqual(piSessionSettings({ compaction: { thresholdTokens: 0, keepRecentTokens: 0 }, cacheWarming: "idle" }, 500_000),
+  const reserve = (window: number) => piSessionSettings(cfg.runtime, window).compaction?.reserveTokens;
+  assert.deepEqual(piSessionSettings(cfg.runtime, 200_000),
+    { compaction: { reserveTokens: 40_000, keepRecentTokens: 20_000 }, cacheWarming: "off" });
+  assert.equal(reserve(500_000), 100_000);
+  assert.equal(reserve(1_048_576), 209_716);
+  cfg.runtime.compaction.thresholdTokens = 150_000;
+  assert.equal(reserve(500_000), 350_000);
+  assert.equal(reserve(128_000), 25_600);
+  cfg.runtime.compaction.thresholdRatio = 0;
+  assert.equal(reserve(160_000), 16_384);
+  assert.equal(reserve(128_000), undefined);
+  assert.deepEqual(piSessionSettings({ compaction: { thresholdTokens: 0, thresholdRatio: 0, keepRecentTokens: 0 }, cacheWarming: "idle" }, 500_000),
     { cacheWarming: "idle" });
 });
 

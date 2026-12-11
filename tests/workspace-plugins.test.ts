@@ -900,6 +900,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
 
 test("process run returns exit and output in one call and reports timeouts", { timeout: 5000 }, async (t) => {
   const { cfg, dir, context } = await fixture(t);
+  cfg.tools.processRunTimeoutSec = 0.5;
   const daemon = new OodaDaemon(cfg);
   t.after(() => daemon.stop());
   await daemon.start();
@@ -914,11 +915,13 @@ test("process run returns exit and output in one call and reports timeouts", { t
   assert.deepEqual(await run({ command: 'printf "%s" "$(basename "$PWD")"; exit 7', timeoutSec: 0 }), [`[exit 7]\n${path.basename(dir)}`, {
     exitCode: 7, signal: null, timedOut: false, output: path.basename(dir), truncated: false,
   }]);
-  cfg.tools.processRunTimeoutSec = 0.5;
   cfg.tools.killGraceMs = 25;
-  assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), ["[timedOut, signal SIGKILL]\nstarted", {
-    exitCode: null, signal: "SIGKILL", timedOut: true, output: "started", truncated: false,
-  }]);
+  const schema = daemon.tools.list(["process"])[0].parameters;
+  assert.match(schema.properties?.timeoutSec.description ?? "", /0\.5s.*0 = unlimited/);
+  assert.deepEqual(await run({ command: "trap '' TERM; printf started >&2; exec sleep 3" }), [
+    '[timedOut after 0.5s, signal SIGKILL — retry with higher timeoutSec (0 = unlimited) or action: "start" + "wait"]\nstarted',
+    { exitCode: null, signal: "SIGKILL", timedOut: true, timeoutSec: 0.5, output: "started", truncated: false },
+  ]);
 });
 
 test("web_fetch preserves article headers, transforms HTTP errors, and times out reading the body", { timeout: 5000 }, async (t) => {

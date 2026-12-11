@@ -118,14 +118,14 @@ export class ProcessManager {
       name: "process",
       label: "Process Manager",
       description:
-        "Run a shell command and wait for its result (run), or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
+        "Run a shell command and wait for its result, or start (optional custom id), wait for completion (wait), inspect (log), write to, list, or kill background processes. Prefer action: \"wait\" over polling \"log\" for background jobs. Use read_file to read files and edit_file to change existing ones instead of cat/sed/heredocs.",
       parameters: {
-        type: "object", required: ["action"], properties: {
-          action: { type: "string", enum: [...PROCESS_ACTIONS] },
+        type: "object", properties: {
+          action: { type: "string", enum: [...PROCESS_ACTIONS, ""], description: 'Defaults to "run" with command and no id.' },
           id: { type: "string", description: "Process ID (optional custom ID on start; required on wait, log, write, kill)." },
           command: { type: "string" }, cwd: { type: "string" },
           input: { type: "string", description: "Stdin input for run, or text to write to a running process on write." },
-          timeoutSec: { type: "number", minimum: 0, description: "Timeout in seconds for run/wait (0 = unlimited)." },
+          timeoutSec: { type: "number", minimum: 0, description: `Timeout for run/wait in seconds (default: ${cfg.tools.processRunTimeoutSec}s; 0 = unlimited).` },
         },
       },
       outputSchema: {
@@ -133,16 +133,19 @@ export class ProcessManager {
           action: { type: "string" }, id: { type: "string" }, status: { type: "string" },
           pid: { type: "integer" }, cwd: { type: "string" }, command: { type: "string" }, running: { type: "boolean" },
           exitCode: { type: ["integer", "null"] }, signal: { type: ["string", "null"] },
-          timedOut: { type: "boolean" }, output: { type: "string" },
+          timedOut: { type: "boolean" }, timeoutSec: { type: "number" }, output: { type: "string" },
           truncated: { type: "boolean" }, droppedChars: { type: "integer" }, fullOutputPath: { type: "string" },
           processes: { type: "array", items: { type: "object" } },
         },
       },
       execute: async (params, ctx) => {
-        const action = String(params.action);
+        const command = typeof params.command === "string" ? params.command.trim() : "";
+        let id = String(params.id ?? "").trim();
+        const action = String(params.action ?? "") || (command && !id ? "run" : undefined);
+        if (!action) return failure("action is required unless command is provided without id");
+        const timeoutSec = typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec;
         if (action === "run" || action === "start") {
           if (this.shutdown.signal.aborted) return failure("Process manager is stopping");
-          const command = String(params.command ?? "").trim();
           if (!command) return failure("command is required");
           const givenCwd = typeof params.cwd === "string" && params.cwd.trim() ? params.cwd : undefined;
           const cwd = givenCwd ? path.resolve(ctx.workspace, expandHome(givenCwd)) : ctx.workspace;
@@ -150,7 +153,7 @@ export class ProcessManager {
           const spill = () => piSpillPathSync(cfg.agent.stateDir, ctx.sessionId);
           if (action === "run") {
             const parents = ctx.signal ? [this.shutdown.signal, ctx.signal] : [this.shutdown.signal];
-            const timer = deadline(typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec, "Process", ...parents);
+            const timer = deadline(timeoutSec, "Process", ...parents);
             try {
               const running = trackPending(this.foreground, runShell(command, cwd, timer.signal, {
                 maxOutputChars: cfg.tools.processRetentionChars, killGraceMs: cfg.tools.killGraceMs, spill,
@@ -158,8 +161,9 @@ export class ProcessManager {
               }));
               // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
               const { exitCode, signal, output, truncated, droppedChars, fullOutputPath } = await running;
+              const timedOut = timer.timedOut();
               const details = {
-                exitCode, signal, timedOut: timer.timedOut(), output, truncated,
+                exitCode, signal, timedOut, ...(timedOut && { timeoutSec }), output, truncated,
                 ...(droppedChars > 0 && { droppedChars }), ...(fullOutputPath && { fullOutputPath }),
               };
               // Raw text for the model (no JSON escaping of the output); scripts get `structuredContent`.
@@ -169,13 +173,12 @@ export class ProcessManager {
               timer.clear();
             }
           }
-          const requestedId = typeof params.id === "string" ? params.id.trim() : "";
-          const existing = requestedId ? processes.get(requestedId) : undefined;
+          const existing = processes.get(id);
           if (existing && existing.exitedAt === null) {
-            return failure(`Process id already in use: ${requestedId}`);
+            return failure(`Process id already in use: ${id}`);
           }
           if (!fs.existsSync(cwd)) return failure(`Working directory does not exist: ${cwd}`);
-          const id = requestedId || `proc_${++this.seq}_${Date.now().toString(36)}`;
+          id ||= `proc_${++this.seq}_${Date.now().toString(36)}`;
           const child = spawn("bash", ["-lc", command], { cwd, env: sanitizedChildEnv(cfg.tools.childEnvStrip), detached: process.platform !== "win32" });
           let close!: () => void;
           const closed = new Promise<void>((resolve) => { close = resolve; });
@@ -235,13 +238,11 @@ export class ProcessManager {
           }));
           return jsonResult(list, { structuredContent: { action, processes: list }, pretty: true });
         }
-        const id = String(params.id ?? "").trim();
         const rec = processes.get(id);
         if (!rec) {
           return failure(`Process not found: ${id}`);
         }
         if (action === "wait") {
-          const timeoutSec = typeof params.timeoutSec === "number" ? params.timeoutSec : cfg.tools.processRunTimeoutSec;
           if (!Number.isFinite(timeoutSec) || timeoutSec < 0) {
             return failure("timeoutSec must be a non-negative number");
           }
@@ -279,7 +280,8 @@ export class ProcessManager {
           // Full retained output (never sliced by a caller's tailChars) so d1 Shield sees all of it.
           const { droppedChars, fullOutputPath } = rec;
           const details = {
-            id: rec.id, command: rec.command, running, exitCode: rec.exitCode, timedOut, output: rec.output, truncated: droppedChars > 0,
+            id: rec.id, command: rec.command, running, exitCode: rec.exitCode, timedOut, ...(timedOut && { timeoutSec }),
+            output: rec.output, truncated: droppedChars > 0,
             ...(droppedChars > 0 && { droppedChars }), ...(fullOutputPath && { fullOutputPath }),
           };
           return {

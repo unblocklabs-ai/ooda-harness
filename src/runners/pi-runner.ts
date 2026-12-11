@@ -292,14 +292,13 @@ function enqueueTextSteer(turn: ActiveTurn, session: AgentSession, text: string)
   session.agent.steer(message);
 }
 
-/**
- * Pi session settings: compact near `runtime.compaction.thresholdTokens` instead of at the window edge
- * (Pi reserve = contextWindow - threshold, floor 16,384; 0 = Pi default), and never spend requests on idle cache warming.
- */
+/** Use the earlier enabled compaction trigger, preserving Pi's minimum reserve. */
 export function piSessionSettings(runtime: Pick<OodaConfig["runtime"], "compaction" | "cacheWarming">, contextWindow: number) {
-  const { thresholdTokens = 0, keepRecentTokens = 0 } = runtime.compaction ?? {};
+  const { thresholdRatio = 0, thresholdTokens = 0, keepRecentTokens = 0 } = runtime.compaction ?? {};
+  const relative = thresholdRatio > 0 ? Math.floor(contextWindow * thresholdRatio) : 0;
+  const threshold = relative && thresholdTokens ? Math.min(relative, thresholdTokens) : relative || thresholdTokens;
   const compaction = {
-    ...(thresholdTokens > 0 && contextWindow > thresholdTokens && { reserveTokens: Math.max(16_384, contextWindow - thresholdTokens) }),
+    ...(threshold > 0 && contextWindow > threshold && { reserveTokens: Math.max(16_384, contextWindow - threshold) }),
     ...(keepRecentTokens > 0 && { keepRecentTokens }),
   };
   return { ...(Object.keys(compaction).length > 0 && { compaction }), cacheWarming: runtime.cacheWarming ?? "off" };

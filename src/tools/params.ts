@@ -18,10 +18,17 @@ export function jsonResult(value: Record<string, unknown> | unknown[], opts?: {
 /** The model-facing text of `process` run/log/wait results: raw output under at most one compact status line. */
 export function processResultText(details: {
   action: string; id?: string; running?: boolean; exitCode: number | null; signal?: string | null;
-  timedOut?: boolean; output: string; truncated?: boolean; droppedChars?: number; fullOutputPath?: string;
+  timedOut?: boolean; timeoutSec?: number; output: string; truncated?: boolean; droppedChars?: number; fullOutputPath?: string;
 }): string {
   const { action, exitCode, signal, timedOut, output, truncated, droppedChars, fullOutputPath } = details;
   const clipped = truncated ? `truncated ${droppedChars ?? 0} chars${fullOutputPath ? `; full output: ${fullOutputPath}` : ""}` : "";
+  if (timedOut && details.timeoutSec !== undefined) {
+    const state = action === "wait" ? `process ${details.id} running` : signal && `signal ${signal}`;
+    const status = [`timedOut after ${details.timeoutSec}s`, state, clipped].filter(Boolean).join(", ");
+    const hint = action === "wait" ? 'retry "wait" with higher timeoutSec (0 = unlimited)'
+      : 'retry with higher timeoutSec (0 = unlimited) or action: "start" + "wait"';
+    return `[${status} — ${hint}]\n${output}`;
+  }
   if (action === "log" || action === "wait") {
     const state = details.running ? "running" : `exit ${exitCode}`;
     const status = [state, timedOut && "timedOut", clipped].filter(Boolean).join(", ");

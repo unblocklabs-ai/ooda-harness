@@ -154,7 +154,7 @@ export function defaultConfig(): OodaConfig {
         spillRetentionSec: defaultCodemodeSpillRetentionSec,
         directTools: [...codemodeDirectTools] },
       toolWhisperer: { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 200 },
-      compaction: { thresholdTokens: 150_000, keepRecentTokens: 20_000 },
+      compaction: { thresholdRatio: 0.8, thresholdTokens: 0, keepRecentTokens: 20_000 },
       cacheWarming: "off",
       toolResultPruning: { enabled: true, minAgeTurns: 6, minChars: 2000, cacheTtlSec: 300 },
       providers: {
@@ -513,7 +513,9 @@ const reloadableSchemas = {
       enabled: Type.Boolean(), minScore: Type.Number({ minimum: 0, maximum: 1 }), maxTools: nonnegativeInt,
       timeoutMs: nonnegativeInt, maxDescriptionChars: nonnegativeInt, lanes: Type.Optional(Type.Array(turnLane)),
     }, { additionalProperties: false }),
-    compaction: Type.Optional(Type.Object({ thresholdTokens: nonnegativeInt, keepRecentTokens: nonnegativeInt }, { additionalProperties: false })),
+    compaction: Type.Optional(Type.Object({
+      thresholdRatio: Type.Number({ minimum: 0, maximum: 1 }), thresholdTokens: nonnegativeInt, keepRecentTokens: nonnegativeInt,
+    }, { additionalProperties: false })),
     cacheWarming: Type.Optional(literals(["off", "streaming", "idle"])),
     toolResultPruning: Type.Optional(Type.Object({
       enabled: Type.Boolean(), minAgeTurns: nonnegativeInt, minChars: nonnegativeInt, cacheTtlSec: seconds,

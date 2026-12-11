@@ -25,7 +25,7 @@ export interface ShieldInput {
 
 export interface ShieldResult {
   text: string;
-  /** `spill`: an output past `maxInlineChars` that d1 could not shield, cut to a head + tail excerpt of its spill file. */
+  /** `spill`: a short-line or oversized output cut to a head + tail excerpt of its spill file. */
   strategy: "passthrough" | "d1" | "spill";
   spillPath?: string;
   adequacy?: number;
@@ -312,8 +312,8 @@ export async function shieldToolOutput(input: ShieldInput, overrides?: Partial<O
 /**
  * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
  * only when every step passes. Never throws: any failure, low adequacy, or an insufficiently smaller preview returns
- * the raw output unchanged (with a `reason`), except past `maxInlineChars`, which returns a spilled, bounded head + tail
- * excerpt (`strategy: "spill"`) — or the raw output if that spill fails.
+ * the raw output unchanged, except for oversized outputs or too few lines to extract. Those spill locally when
+ * inline limits are enabled, falling back to the raw output if the spill fails.
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean): Promise<ShieldResult> {
@@ -325,9 +325,8 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
     return { text: raw, strategy: "passthrough" };
   }
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
-  // Fail-open fallback: the raw output, or for an oversized one, a spilled head + tail excerpt of threshold size.
-  const passthrough = async (reason: string): Promise<ShieldResult> => {
-    if (!oversized) return { text: raw, strategy: "passthrough", reason };
+  const passthrough = async (reason: string, spillLocally = oversized): Promise<ShieldResult> => {
+    if (!spillLocally) return { text: raw, strategy: "passthrough", reason };
     const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
     const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
     // Never drop output the agent cannot re-read: without a spill file, keep all of it.
@@ -343,7 +342,8 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   const source = config.maxRemoteChars > 0 && raw.length > config.maxRemoteChars ? boundHeadTail(raw, config.maxRemoteChars) : raw;
   const text = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(source, config.unwrapFields) : source;
   const starts = lineStarts(text);
-  if (starts.length <= 1 + 2 * contextLines) return passthrough("short-lines");
+  // Too few lines for extraction can still mean a huge blob. Spill it locally without calling d1.
+  if (starts.length <= 1 + 2 * contextLines) return passthrough("short-lines", config.maxInlineChars > 0);
   let timedOut = false;
   try {
     const masked = maskSecretText(text);

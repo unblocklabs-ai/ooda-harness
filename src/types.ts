@@ -30,8 +30,8 @@ export interface ToolWhispererConfig {
 }
 
 export interface CompactionConfig {
-  /** Compact once context passes this many tokens (Pi reserve = contextWindow - threshold, floor 16,384). 0 = Pi default. */
-  thresholdTokens: number;
+  thresholdRatio: number; // Fraction of the context window (0..1); 0 = off
+  thresholdTokens: number; // Absolute ceiling; 0 = off. Both off use Pi's reserve.
   keepRecentTokens: number; // 0 = Pi default
 }
 

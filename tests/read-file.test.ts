@@ -481,6 +481,20 @@ test("read_file handles missing files, directories, and AbortSignal cancellation
   assert.match(JSON.stringify(aborted.content), /cancelled by test/);
 });
 
+test("process infers run only for an unambiguous command", async (t) => {
+  const { call } = await fixture(t);
+  for (const params of [{ command: "printf ok" }, { command: "printf ok", action: "", id: "" }]) {
+    const result = await call("process", params);
+    assert.equal(result.structuredContent?.action, "run");
+    assert.equal(result.structuredContent.output, "ok");
+  }
+  for (const params of [{}, { command: "  " }, { command: "true", id: "job" }, { command: "true", action: "typo" }]) {
+    const result = await call("process", params);
+    assert.equal(result.isError, true);
+    assert.match((result.content[0] as { text: string }).text, /action/);
+  }
+});
+
 test("process run and log report truncated and droppedChars accurately", async (t) => {
   const nodeBin = JSON.stringify(process.execPath);
 
@@ -623,7 +637,7 @@ test("process wait awaits completion or times out cleanly without killing, and s
   assert.equal(timed.structuredContent?.running, true);
   assert.equal(timed.structuredContent?.exitCode, null);
   assert.equal(timed.structuredContent?.timedOut, true);
-  assert.match((timed.content[0] as { text: string }).text, /^\[process slow-job running, timedOut\]\n/);
+  assert.match((timed.content[0] as { text: string }).text, /^\[timedOut after 0\.05s, process slow-job running .*wait.*timeoutSec/);
 
   // Second wait with timeoutSec: 0 (unlimited) completes cleanly.
   const finished = await call("process", { action: "wait", id: "slow-job", timeoutSec: 0 });

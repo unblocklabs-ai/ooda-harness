@@ -19,7 +19,7 @@
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
     "thinkingLevelByLane": { "heartbeat": "low", "cron": "low" },
-    "compaction": { "thresholdTokens": 150000, "keepRecentTokens": 20000 },
+    "compaction": { "thresholdRatio": 0.8, "thresholdTokens": 0, "keepRecentTokens": 20000 },
     "cacheWarming": "off",
     "toolResultPruning": { "enabled": true, "minAgeTurns": 6, "minChars": 2000, "cacheTtlSec": 300 },
     "codemode": {

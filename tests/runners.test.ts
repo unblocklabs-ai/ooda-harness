@@ -24,6 +24,7 @@ import { clampThinkingLevel, getSupportedThinkingLevels, type AssistantMessage }
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { startMcpBridge, wireTools } from "../packages/ooda-runner-claude/src/mcp-bridge.ts";
+import { encodePng } from "../packages/ooda-macos/src/vnc.ts";
 import { canonicalJson, redactSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import { buildRunnerPrompt, recordHostToolCall, RunnerTurnSlots, wireToolNames } from "@unblocklabs/ooda-sdk/runner";
 import { controlBundlePayloads, isControlBundle } from "@unblocklabs/ooda-sdk/control-bundle";
@@ -2820,20 +2821,18 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   assert.equal(empty.text, "No tools");
 });
 
-test("Pi projects recent screenshots, suppresses consecutive duplicates and retains original SQLite bytes", { timeout: 10_000 }, async (t) => {
+test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and retains original SQLite bytes", { timeout: 10_000 }, async (t) => {
+  const images = await Promise.all([0, 1, 1, 2].map(async shade => {
+    const png = await encodePng(Buffer.alloc(1920 * 1080 * 4, Buffer.from([shade, shade, shade, 255])), 1920, 1080);
+    return png.toString("base64");
+  }));
   for (const maxRetainedImages of [2, 0]) await t.test(`maxRetainedImages=${maxRetainedImages}`, async (t) => {
-    const { cfg, db, engine, tools, start } = await fixture(t, "pi");
-    const images = ["old", "same", "same", "new"].map((s) => Buffer.from(s).toString("base64"));
+    const { cfg, db, dir, engine, start } = await fixture(t, "pi");
+    for (const [i, data] of images.entries()) await writeFile(join(dir, `${i}.png`), data, "base64");
     const wire: PiFixtureRequest["input"][] = [];
-    tools.register({
-      name: "screenshot", label: "Screenshot", description: "Capture a frame", parameters: { type: "object" },
-      async execute({ index }) {
-        return { content: [{ type: "image", mimeType: "image/png", data: images[Number(index)] }] };
-      },
-    });
     configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
       wire.push(input);
-      return wire.length <= images.length ? { name: "screenshot", args: { index: wire.length - 1 } } : "Done";
+      return wire.length <= images.length ? { name: "read_file", args: { path: `${wire.length - 1}.png` } } : "Done";
     }));
     cfg.runtime.providers[cfg.runtime.provider].models[0].input = ["text", "image"];
     cfg.runtime.maxRetainedImages = maxRetainedImages;
@@ -2853,7 +2852,7 @@ test("Pi projects recent screenshots, suppresses consecutive duplicates and reta
     if (maxRetainedImages) assert.match(payload, /Earlier image omitted from context from tool call/);
     const sql = new DatabaseSync(db.dbPath, { readOnly: true });
     try {
-      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[0].data') AS data FROM pi_entries
+      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[1].data') AS data FROM pi_entries
         WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult' ORDER BY entry_seq`)
         .all(sessionId).map(({ data }) => data), images);
     } finally { sql.close(); }
@@ -3025,7 +3024,7 @@ test("Pi pins nested process and file tools under a tight budget and spills over
   const run = (sessionKey: string) => engine.runTurn({ sessionKey, principal, prompt: "Inspect the result" });
   const compact = await run("pi:compact");
   const description = wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "";
-  assert.match(description, /Pinned: tools\.process\(\{ action: "run" \| "start" \| "wait" \|/);
+  assert.match(description, /Pinned: tools\.process\(\{ action\?: "run" \| "start" \| "wait" \|/);
   assert.match(description, /tools\.write_file\(\{ path: string, content: string, createDirs\?: boolean \}\)/);
   assert.match(description, /tools\.edit_file\(\{ path: string, oldText\?: string, newText\?: string, replaceAll\?: boolean, edits\?: Array<\{ oldText: string, newText: string, replaceAll\?: boolean \}> \}\)/);
   assert.equal(await readFile(join(dir, "fixture.txt"), "utf8"), "After");

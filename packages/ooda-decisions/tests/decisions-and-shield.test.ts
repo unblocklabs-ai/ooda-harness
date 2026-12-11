@@ -725,7 +725,7 @@ test("plugin registers no shield transform without credentials", async () => {
   assert.equal(registered, false);
 });
 
-test("shield skips single-line outputs without RPCs, sends oversized ones head + tail, and reconciles code-point spans", async t => {
+test("shield spills single-line outputs without RPCs, sends oversized ones head + tail, and reconciles code-point spans", async t => {
   const stateDir = await testDir(t);
   const needle = "FAIL: billing mismatch";
   const server = await mockHttp(t, ({ path, body }) => {
@@ -742,9 +742,14 @@ test("shield skips single-line outputs without RPCs, sends oversized ones head +
   // `maxChars` is the legacy name of `maxRemoteChars`, and unset `maxInlineChars` inherits it (including 0 = unlimited).
   assert.equal(resolveOutputShieldConfig({ maxRemoteChars: 0 }).maxInlineChars, 0);
   const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
-  const singleLine = "x".repeat(15_000);
-  assert.deepEqual(await shield({ stateDir, sessionId: "one", toolName: "process", text: singleLine }),
-    { text: singleLine, strategy: "passthrough", reason: "short-lines" });
+  const singleLine = `HEAD${"x".repeat(15_000)}TAIL`;
+  const input = { stateDir, sessionId: "one", toolName: "process", text: singleLine };
+  const local = await shield(input);
+  assert.equal(local.strategy, "spill");
+  assert.equal(local.reason, "short-lines");
+  assert.ok(local.text.length < singleLine.length && local.text.startsWith("HEAD") && local.text.includes("TAIL"));
+  assert.equal(await readFile(local.spillPath!, "utf8"), singleLine);
+  assert.equal((await shieldToolOutput(input, { maxInlineChars: 0 }, approve)).text, singleLine);
   assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
   const oversized = filler(600);
   const bounded = await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized });
@@ -1263,9 +1268,9 @@ test("codemode JSON-escaped output is unwrapped before line counting and span ex
   const [preview] = result.text.split("\n\n[Full raw output");
   assert.equal(preview, `[lines 124-126]\n${failure.trimEnd()}`, "quotes real lines of the unwrapped output");
   assert.equal(await readFile(result.spillPath!, "utf8"), raw, "the spill keeps the raw packed output");
-  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "codemode", text: raw }, { ...config, unwrapCodemodeJson: false }, runner)).strategy,
-    "passthrough");
-  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "process", text: raw }, config, runner)).strategy, "passthrough",
+  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "codemode", text: raw }, { ...config, unwrapCodemodeJson: false }, runner)).reason,
+    "short-lines");
+  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "process", text: raw }, config, runner)).reason, "short-lines",
     "only Codemode output is unwrapped");
 });
 

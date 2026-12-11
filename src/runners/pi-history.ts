@@ -45,7 +45,7 @@ export function terminalAssistantText({ content, stopReason }: AssistantMessage)
 type CodemodeAdmission = (signal?: AbortSignal) => Promise<() => void>;
 
 const pinnedTools = [
-  ["process", 'tools.process({ action: "run" | "start" | "wait" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, timeoutSec? })'],
+  ["process", 'tools.process({ action?: "run" | "start" | "wait" | "list" | "log" | "write" | "kill", command?, id?, cwd?, input?, timeoutSec? })'],
   ["write_file", "tools.write_file({ path: string, content: string, createDirs?: boolean })"],
   ["edit_file", "tools.edit_file({ path: string, oldText?: string, newText?: string, replaceAll?: boolean, edits?: Array<{ oldText: string, newText: string, replaceAll?: boolean }> })"],
 ] as const;
@@ -388,16 +388,16 @@ function unwrapToolEnvelope(line: string): string | undefined {
     (totalLines === undefined || typeof totalLines === "number") && (nextStartLine === undefined || typeof nextStartLine === "number")) {
     return readFileRangeHeader({ path, startLine, endLine, totalLines, truncated, nextStartLine }) + content;
   }
-  const { action, id, running, exitCode, signal, timedOut, output, droppedChars, fullOutputPath } = value;
+  const { action, id, running, exitCode, signal, timedOut, timeoutSec, output, droppedChars, fullOutputPath } = value;
   if ((action === "run" || action === "log" || action === "wait") && typeof output === "string" && output.includes("\n") &&
     (exitCode === null || typeof exitCode === "number") && typeof truncated === "boolean" &&
-    (droppedChars === undefined || typeof droppedChars === "number") &&
+    (timeoutSec === undefined || typeof timeoutSec === "number") && (droppedChars === undefined || typeof droppedChars === "number") &&
     (fullOutputPath === undefined || typeof fullOutputPath === "string") &&
     (action === "run"
       ? (signal === null || typeof signal === "string") && typeof timedOut === "boolean"
       : typeof id === "string" && typeof running === "boolean" && (action !== "wait" || typeof timedOut === "boolean"))) {
     return processResultText({ action, id: id as string | undefined, running: running as boolean | undefined, exitCode,
-      signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, output, truncated, droppedChars, fullOutputPath });
+      signal: signal as string | null | undefined, timedOut: timedOut as boolean | undefined, timeoutSec, output, truncated, droppedChars, fullOutputPath });
   }
 }
 
