@@ -6,13 +6,18 @@ import { setTimeout as delay } from "node:timers/promises";
 import { ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, type AttentionGateCapability, type AttentionGateRequest, type ObjectiveOutcomeJudge, type OodaPluginApi } from "@unblocklabs/ooda-sdk";
 import plugin, { createAttentionGate, createObjectiveJudge } from "../dist/index.js";
 
-const model = "liquid/d1.2-ultra";
+const model = "liquid/d1.3-ultra";
 /** A well-formed choice answer: every label the request asked about gets a probability. */
 const choice = (body: Record<string, any>, name: string, value: string, confidence: number) => {
   const labels = Object.keys(body.questions[name].criteria);
   const rest = (1 - confidence) / (labels.length - 1);
   return { [name]: { type: "choice", choice: value, confidence, probabilities: Object.fromEntries(labels.map((label) => [label, label === value ? confidence : rest])) } };
 };
+
+/** The gate's action answer, plus its target answer when the same request asked for one. */
+const gateAnswers = (body: Record<string, any>, action: string, confidence: number, target = "candidate_1") => ({
+  ...choice(body, "action", action, confidence), ...("target" in body.questions ? choice(body, "target", target, 0.8) : {}),
+});
 
 async function mockHttp(t: TestContext, reply: (body: Record<string, any>, path: string) => { status?: number; body?: unknown; delayMs?: number }) {
   const bodies: Array<Record<string, any>> = [];
@@ -47,9 +52,7 @@ const request = (over: Partial<AttentionGateRequest> = {}): AttentionGateRequest
 const ctx = () => ({ signal: new AbortController().signal });
 
 test("attention gate registers, redacts credentials, resolves wake to a validated candidate, and clamps open", async (t) => {
-  const server = await mockHttp(t, (body) => "target" in body.questions
-    ? { body: { model, answers: choice(body, "target", "candidate_1", 0.8) } }
-    : { body: { model, answers: choice(body, "action", body.state[0].kind === "x.open" ? "open" : "wake", 0.95) } });
+  const server = await mockHttp(t, (body) => ({ body: { model, answers: gateAnswers(body, body.state[0].kind === "x.open" ? "open" : "wake", 0.95) } }));
   const capabilities = new Map<string, unknown>();
   await plugin.register({ host: { pluginConfig: { ...server.config, exposeTools: false, shield: { enabled: false } },
     registerCapability: (name: string, impl: unknown) => capabilities.set(name, impl) } as unknown as OodaPluginApi["host"],
@@ -58,6 +61,8 @@ test("attention gate registers, redacts credentials, resolves wake to a validate
   assert.equal(typeof gate, "function");
   assert.deepEqual(await gate(request(), ctx()), { action: "wake", objectiveId: "o1", confidence: 0.8 });
   assert.equal(server.bodies[0]!.model, model);
+  assert.equal(server.bodies.length, 1, "action and target share one round trip over the same state");
+  assert.deepEqual(Object.keys(server.bodies[0]!.questions), ["action", "target"]);
   assert.doesNotMatch(JSON.stringify(server.bodies), /sk-live-SECRET|mock-key-123456/, "credentials never reach the model");
   assert.match(JSON.stringify(server.bodies[0]), /candidate_1/);
   assert.doesNotMatch(JSON.stringify(server.bodies[0]), /"o1"/, "objective ids are replaced by labels");
@@ -66,12 +71,15 @@ test("attention gate registers, redacts credentials, resolves wake to a validate
   assert.deepEqual(await gate(open, ctx()), { action: "note", confidence: 0.95, reason: "open_not_allowed" });
   assert.deepEqual(await gate({ ...open, allowOpen: true }, ctx()), { action: "open", confidence: 0.95 });
   assert.deepEqual(await gate({ ...request(), candidates: [] }, ctx()), { action: "note", confidence: 0, reason: "no_candidate" });
+  const single = server.bodies.length;
+  assert.deepEqual(await gate({ ...request(), candidates: request().candidates.slice(1) }, ctx()), { action: "wake", objectiveId: "o2", confidence: 0.95 });
+  assert.deepEqual(Object.keys(server.bodies[single]!.questions), ["action"], "one candidate needs no target question");
 });
 
 test("attention gate fails open to note, and timeoutMs 0 is unlimited (never the library's 1.5 s / 60 s caps)", async (t) => {
   const down = await mockHttp(t, () => ({ status: 500 }));
   assert.deepEqual(await createAttentionGate(down.config)(request(), ctx()), { action: "note", confidence: 0, reason: "gate_unavailable" });
-  const slow = await mockHttp(t, (body) => ({ delayMs: 1_700, body: { model, answers: choice(body, "action", "ignore", 0.9) } }));
+  const slow = await mockHttp(t, (body) => ({ delayMs: 1_700, body: { model, answers: gateAnswers(body, "ignore", 0.9) } }));
   assert.deepEqual(await createAttentionGate({ ...slow.config, timeoutMs: 0 })(request(), ctx()), { action: "ignore", confidence: 0.9 });
   const capped = await createAttentionGate({ ...slow.config, timeoutMs: 100 })(request(), ctx());
   assert.equal(capped?.action, "note", "a finite budget still fails open");
@@ -98,7 +106,7 @@ test("attention gate and objective judge honor the configured decision and extra
   const server = await mockHttp(t, (body, path) => ({ body: { model: body.model, answers: path.endsWith("/v1/extractions")
     ? { blockerSummary: { type: "text", value: "offline" }, waitingOn: { type: "text", value: null }, unblockHint: { type: "text", value: null } }
     : "outcome" in body.questions ? choice(body, "outcome", "blocked", 0.9)
-    : "blockerKind" in body.questions ? choice(body, "blockerKind", "external_state", 0.9) : choice(body, "action", "ignore", 0.9) } }));
+    : "blockerKind" in body.questions ? choice(body, "blockerKind", "external_state", 0.9) : gateAnswers(body, "ignore", 0.9) } }));
   const capabilities = new Map<string, unknown>();
   await plugin.register({ host: { pluginConfig: { ...server.config, model: "liquid/d1.3-ultra", extractionModel: "liquid/x1", exposeTools: false,
     shield: { enabled: false }, toolWhisperer: { enabled: false } }, registerCapability: (name: string, impl: unknown) => capabilities.set(name, impl) } as unknown as OodaPluginApi["host"],

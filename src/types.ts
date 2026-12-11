@@ -573,6 +573,22 @@ export interface OodaConfig {
   sensors: ObserveConfig["sensors"];
   gate: ObserveConfig["gate"];
   situation: ObserveConfig["situation"];
+  completionGate: CompletionGateConfig;
+}
+
+/** Turn completion gate (`ooda.turnCompletionGate.v1`): one d1 check when a work turn wants to end. */
+export interface CompletionGateConfig {
+  enabled: boolean;
+  /** Lanes whose turns are gated (any TurnLane may opt in). */
+  lanes: TurnLane[];
+  /** Turns with fewer top-level tool calls are plain chat and skip the gate (`0` = check every turn). */
+  minToolCalls: number;
+  /** Calibrated probability threshold for not-achieved, gave-up-early, unverified-claim, and external-blocker. */
+  minConfidence: number;
+  /** Continuations per turn (`0` = unlimited; a bounce that runs no new tool calls always releases). */
+  maxBounces: number;
+  /** Deadline for each gate call (`0` = unlimited). */
+  timeoutMs: number;
 }
 
 export const cronScheduleKinds = ["cron", "every", "at"] as const;

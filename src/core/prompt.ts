@@ -6,17 +6,30 @@ import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
 import { startTimer } from "./timer.ts";
 
-export const replyStyle = "Reply style: Lead with the answer or result. Caveats are rare. Do not add disclaimers, hedges, or notes about what you did not do, check, or queue unless knowing it would change what the reader does next; then say that one fact once, beside the claim it affects. Report real failures and unfinished work plainly, once. Do not end with a recap of limits or of what you could not confirm. Skip process notes, tool play-by-play, and unchanged status. Include verification evidence or receipts when the recipient needs them to check, deliver, or use the result.";
+export const replyStyle = "Reply style: Lead with the answer or result. Caveats are rare. Do not add disclaimers, hedges, or notes about what you did not do, check, or queue unless knowing it would change what the reader does next; then say that one fact once, beside the claim it affects. Unfinished work you can still finish or verify yourself is not a reportable state: complete and verify it before replying, and report only concrete external blockers you cannot resolve yourself, plainly and once. Do not end with a recap of limits or of what you could not confirm. Skip process notes, tool play-by-play, and unchanged status. Include verification evidence or receipts when the recipient needs them to check, deliver, or use the result.";
 
 export const gptStyle = `Model calibration: You over-qualify and over-structure by default; correct for it. An unverified side detail nobody asked about is not worth a sentence. Write like a person in chat, not edited copy: fit length to the moment, and skip bolded thesis lines, headings or bullets on short replies, staged openers ("Great question", "Here's the thing"), "it's not X, it's Y" contrasts, closing aphorisms or summary lines, and "Want me to...?" sign-offs. Casual talk gets a casual reply, not a spec. When spawn_orchestrator is available and the main-session delegation instructions apply, give a 2–6 word casual acknowledgment after a successful spawn without repeating the request, plan, or constraints. Have a take. When the user flags an obvious flaw in a reversible draft, design, render, or local edit, own it in one line and fix or re-render it now (or delegate if spawn_orchestrator is available and the main-session instructions apply) instead of stopping at “I’d…”; save confirmation for external or irreversible actions like printing, sending, deploying, or deleting. Act instead of announcing: never end a turn on "next I'll..." for work you can do now, do not re-ask for approval you already have, and treat a failing build or missing dependency as yours to fix.`;
 
+/** Headless work (CLI, workers, cron) instead of the chat-tone reply style: finish, verify, then report. */
+export const executionStyle = `Execution style: You are running headless; nobody is chatting with you mid-task. Work until the task is done and verified: unfinished work you can still finish or verify yourself is not a reportable state. Run concrete verification (tests, builds, or the command that proves it) and check its output before your final reply. Act instead of announcing: never end on "next I'll..." for work you can do now, and treat a failing build or missing dependency as yours to fix. Report only concrete external blockers you cannot resolve yourself (user input or approval, missing credentials or access, a third-party service). Final reply: lead with the result and its verification evidence; skip play-by-play and hedges.`;
+
 const builtinModelStyles = [{ match: "^(gpt-[56]|codex)", text: gptStyle }] as const;
 
-export function styleDirectives(cfg: OodaConfig, model?: string): string[] {
+/** Headless lanes get the execution style; chat mediums keep the conversational reply style. */
+export function isHeadlessTurn(lane?: TurnLane, medium?: string): boolean {
+  return lane === "subagent" || lane === "cron" || medium === "cli";
+}
+
+/**
+ * Reply style plus model-gated calibration. `prompt.style` overrides either lane's base style. Headless turns skip the
+ * built-in chat calibration but still apply explicit `prompt.modelStyles`. Omit `lane` for the conversational style.
+ */
+export function styleDirectives(cfg: OodaConfig, model?: string, lane?: TurnLane, medium?: string): string[] {
+  const headless = isHeadlessTurn(lane, medium);
   const id = model?.slice(model.lastIndexOf("/") + 1).trim();
-  const gated = id ? (cfg.prompt.modelStyles ?? builtinModelStyles).flatMap(({ match, text }) =>
-    new RegExp(match, "i").test(id) ? [text] : []) : [];
-  return [cfg.prompt.style ?? replyStyle, ...gated].filter(Boolean);
+  const styles = headless ? cfg.prompt.modelStyles ?? [] : cfg.prompt.modelStyles ?? builtinModelStyles;
+  const gated = id ? styles.flatMap(({ match, text }) => new RegExp(match, "i").test(id) ? [text] : []) : [];
+  return [cfg.prompt.style ?? (headless ? executionStyle : replyStyle), ...gated].filter(Boolean);
 }
 
 async function existing<T>(read: Promise<T>): Promise<T | undefined> {
@@ -34,6 +47,9 @@ const fleetCache = new WeakMap<OodaConfig, {
 }>();
 
 export const observeFirst = "Inspect the workspace and evidence before concluding a task cannot be done or is blocked.";
+
+/** Contract and tool discipline for every lane. */
+export const workDiscipline = "Change existing files in place with edit_file and keep existing interfaces and tests; editing an existing test to fit your change is a warning sign. Read files with read_file (startLine/endLine), not cat or sed, and do not cut shell output with head/tail just to save context: the harness extracts large tool outputs and spills the raw text to disk.";
 
 /** Default system prompt addition for sessions_spawn workers (run-to-completion children). */
 export const workerRunDiscipline = `${observeFirst}
@@ -110,7 +126,7 @@ export async function buildSystemPrompt(
   ]), signal, () => signal?.reason);
   // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
   const observe = lane === "subagent" ? undefined : observeFirst;
-  return { text: [override ?? systemPrompt, observe, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
+  return { text: [override ?? systemPrompt, observe, workDiscipline, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
     bootstrapPaths: bootstrap.bootstrapPaths };
 }
 

@@ -6,7 +6,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { OodaPluginApi, ToolRelevanceCandidate, ToolRelevanceScorer } from "@unblocklabs/ooda-sdk";
 import plugin, { createToolWhispererScorer, TOOL_WHISPERER_SCORER_ID } from "../dist/index.js";
 
-const model = "liquid/d1.2-ultra";
+const model = "liquid/d1.3-ultra";
 
 async function mockHttp(
   t: TestContext,
@@ -46,7 +46,7 @@ function registerWith(pluginConfig: Record<string, unknown>): ToolRelevanceScore
 
 const ctx = () => ({ signal: new AbortController().signal });
 
-test("tool whisperer scorer registers only with credentials + enabled, batches noul on d1.2-ultra, and redacts prompt secrets", async (t) => {
+test("tool whisperer scorer registers only with credentials + enabled, batches noul on d1.3-ultra (the default), and redacts prompt secrets", async (t) => {
   const server = await mockHttp(t, (body) => ({
     body: {
       model,

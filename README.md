@@ -112,12 +112,29 @@ that database before starting `0.0.3` and migrating it.
   CLI turns skip that hop and work directly (with `sessions_spawn`/`subagents`) unless
   `subagents.cliOrchestration` is `true`; then `ooda chat` (in-process or against a running daemon)
   waits for the orchestrator and prints its completion replies.
-- `prompt.style` replaces the built-in reply style; `""` turns it off.
+- Reply style is lane-aware. Chat mediums get the conversational reply style and the built-in GPT-5/6 and Codex
+  calibration. Headless turns (the `cli` medium, `subagent` and `cron` lanes) get a short execution style instead:
+  finish and verify the work, report only external blockers. A forked run keeps its parent's style, so its cached
+  prefix stays identical. Every lane's core prompt asks for in-place edits that keep existing interfaces and tests,
+  `read_file` over `cat`/`sed`, and no `head`/`tail` slicing just to save context (Shield extracts and spills).
+- `prompt.style` replaces the built-in reply or execution style; `""` turns it off.
   `OODA_PROMPT_STYLE`, even when empty, overrides the file.
-  `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off.
+  `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off. Headless turns
+  apply only explicit `modelStyles`.
   Each `{ "match": "regex", "text": "instruction" }` uses a case-insensitive regex on the model ID
   after the last `/`. All matches append in order. Omit either key to inherit its built-in.
   Both settings hot-reload and apply after profile and wake instructions.
+- `completionGate` checks a work turn once when it wants to end, through the `ooda.turnCompletionGate.v1`
+  capability (registered by `ooda-decisions`). One d1 call weighs the outcome, an external blocker, giving up early,
+  and unverified claims. If the work is unfinished and nothing external blocks it, the same Pi session continues with
+  one short tail message (the cached prefix is untouched). Otherwise the turn is released.
+  Defaults: `enabled: true`, `lanes: ["user", "cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
+  tool-less turns), `minConfidence: 0.65`, `maxBounces: 2` (`0` = unlimited), `timeoutMs: 15000` (`0` = unlimited).
+  Plain chat, a delegation acknowledgement, and a bounce that ran no new tool calls are released with no d1 call.
+  Any gate failure releases. A child's verdict replaces its separate completion audit, and an achieved or incomplete
+  verdict replaces its objective-judge call. When `objectives.enabled`, a user or cron turn released as blocked or
+  incomplete opens an Objective (unless its conversation already has one), so the Steward follows up.
+  Hot-reloads.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 900 (0 disables the timer).

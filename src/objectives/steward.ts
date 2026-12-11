@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import {
   redactSecretText, startTimer,
   type MediumDeliveryTarget, type ObjectiveJudgeResult, type ObjectiveOutcomeJudge, type OodaLogger, type RunnerTurnResult,
+  type TurnCompletionGateVerdict,
 } from "@unblocklabs/ooda-sdk";
 import { findSubagentProfile } from "../config.ts";
 import type { DispatchTurnInput } from "../core/engine.ts";
@@ -102,6 +103,8 @@ export interface JudgeTerminalRunInput {
   lastPhase: string | null;
   progressNote: string | null;
   declaredOutcome: ObjectiveOutcomeDeclaration | null | undefined;
+  /** The run's completion-gate verdict: an achieved/incomplete outcome it agrees with stands in for the judge call. */
+  gate?: TurnCompletionGateVerdict;
 }
 
 export interface ObjectiveSweepResult {
@@ -323,6 +326,9 @@ export class ObjectiveSteward {
       || objective.status === "achieved" || objective.status === "cancelled") return null;
     const judge = this.options.getJudgeCapability();
     if (!judge) return this.applyDeclaredAchievement(input);
+    // A blocked outcome still needs the judge's blocker kind and extraction.
+    const { gate, declaredOutcome } = input;
+    const reuse = gate && gate.outcome !== "blocked" && (!declaredOutcome || declaredOutcome.outcome === gate.outcome);
     const redact = this.options.redact ?? ((text: string) => redactSecretText(text));
     const evidence = input.resultText ?? (input.progressNote ? `[last phase: ${input.lastPhase ?? "unknown"}] ${input.progressNote}` : null);
     const signals = [this.abort.signal];
@@ -330,14 +336,15 @@ export class ObjectiveSteward {
     const signal = AbortSignal.any(signals);
     let raw: ObjectiveJudgeResult | null;
     try {
-      raw = await abortable(judge({
-        objectiveId: objective.objectiveId, title: redact(objective.title), objective: redact(objective.objective),
-        runId: input.runId, runStatus: input.runStatus,
-        resultText: evidence === null ? null : headTail(redact(evidence), steward.judgeMaxTextChars ?? 0),
-        error: input.error === null ? null : headTail(redact(input.error), steward.judgeMaxTextChars ?? 0),
-        declaredOutcome: input.declaredOutcome?.outcome ?? null,
-        declaredBlockerSummary: input.declaredOutcome?.blockerSummary ? redact(input.declaredOutcome.blockerSummary) : null,
-      }, { signal }), signal);
+      raw = reuse ? { outcome: gate.outcome, confidence: gate.outcome === "achieved" ? 1 - gate.notAchievedProb : gate.notAchievedProb }
+        : await abortable(judge({
+          objectiveId: objective.objectiveId, title: redact(objective.title), objective: redact(objective.objective),
+          runId: input.runId, runStatus: input.runStatus,
+          resultText: evidence === null ? null : headTail(redact(evidence), steward.judgeMaxTextChars ?? 0),
+          error: input.error === null ? null : headTail(redact(input.error), steward.judgeMaxTextChars ?? 0),
+          declaredOutcome: input.declaredOutcome?.outcome ?? null,
+          declaredBlockerSummary: input.declaredOutcome?.blockerSummary ? redact(input.declaredOutcome.blockerSummary) : null,
+        }, { signal }), signal);
     } catch (err) {
       if (this.abort.signal.aborted) return null;
       this.log.warn("[objective judge] unavailable; falling back to the declared outcome",

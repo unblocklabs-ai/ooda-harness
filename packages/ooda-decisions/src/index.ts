@@ -7,7 +7,7 @@ import {
 } from "@unblocklabs/decisions";
 import {
   ATTENTION_GATE_CAPABILITY, defineOodaPlugin, maskSecretText, MAX_TIMER_MS, OBJECTIVE_JUDGE_CAPABILITY, textResult, withTimeoutSignal,
-  WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
+  TURN_COMPLETION_GATE_CAPABILITY, WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
 } from "@unblocklabs/ooda-sdk";
 import type { JsonSchemaObject, OodaPluginApi, OodaTool, ToolExecutionResult, ToolResultTransform } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
@@ -19,6 +19,7 @@ import {
 import { createObjectiveJudge, objectiveJudgeOptions, type ObjectiveJudgeConfig } from "./objective-judge.js";
 import { createToolGuard, toolGuardOptions, type ToolGuardConfig } from "./tool-guard.js";
 import { createAttentionGate } from "./attention-gate.js";
+import { completionGateOptions, createTurnCompletionGate, type CompletionGateConfig } from "./completion-gate.js";
 import { createToolWhispererScorer, toolWhispererOptions, type ToolWhispererScorerConfig } from "./tool-whisperer.js";
 import { extractExcerpts, scopedDecisionClient } from "./client.js";
 import {
@@ -27,6 +28,8 @@ import {
 } from "./worker-supervision.js";
 export { createAttentionGate } from "./attention-gate.js";
 export { createObjectiveJudge } from "./objective-judge.js";
+export { createTurnCompletionGate } from "./completion-gate.js";
+export type { CompletionGateConfig } from "./completion-gate.js";
 export { createToolWhispererScorer, TOOL_WHISPERER_SCORER_ID } from "./tool-whisperer.js";
 export type { ObjectiveJudgeConfig } from "./objective-judge.js";
 export type { ToolGuardConfig } from "./tool-guard.js";
@@ -59,6 +62,8 @@ export interface OodaDecisionsConfig {
   completionAudit?: Partial<CompletionAuditConfig>;
   /** Sparse async rabbit-hole check on running workers (one 3-way choice call). */
   workerMonitor?: Partial<WorkerMonitorConfig>;
+  /** `ooda.turnCompletionGate.v1`: one batched call per work turn deciding release vs. bounce. */
+  completionGate?: Partial<CompletionGateConfig>;
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
@@ -84,6 +89,7 @@ const configOptions = z.object({
   toolWhisperer: toolWhispererOptions.default(() => toolWhispererOptions.parse({})),
   completionAudit: completionAuditOptions.default(() => completionAuditOptions.parse({})),
   workerMonitor: workerMonitorOptions.default(() => workerMonitorOptions.parse({})),
+  completionGate: completionGateOptions.default(() => completionGateOptions.parse({})),
   preDispatchRetryAfterOrigins: z.array(z.string()).optional(),
 });
 
@@ -278,7 +284,7 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
     async extract(text, { toolName, request }, signal) {
       const state = maskKey(text, extraction.apiKey);
       return extractExcerpts(scopedDecisionClient(extraction, signal), state,
-        extractPrompt(toolName, maskKey(request, extraction.apiKey)), signal);
+        extractPrompt(toolName, maskKey(request, extraction.apiKey)), signal, shield.maxSpans);
     },
     async adequacy(text, { toolName, request, extracted }, signal) {
       const mask = (value: string) => maskKey(value, decision.apiKey);
@@ -468,6 +474,9 @@ export default defineOodaPlugin({
     // Worker supervision hooks sit on child lifecycles: register them only when d1 can actually answer.
     if (options.completionAudit.enabled && hasCredentials) {
       api.host.registerCapability?.(WORKER_COMPLETION_AUDITOR_CAPABILITY, createCompletionAuditor(decisionConfig, options.completionAudit));
+    }
+    if (options.completionGate.enabled && hasCredentials) {
+      api.host.registerCapability?.(TURN_COMPLETION_GATE_CAPABILITY, createTurnCompletionGate(decisionConfig, options.completionGate));
     }
     if (options.workerMonitor.enabled && hasCredentials) {
       api.host.registerCapability?.(WORKER_HEALTH_MONITOR_CAPABILITY, createWorkerMonitor(decisionConfig, options.workerMonitor));

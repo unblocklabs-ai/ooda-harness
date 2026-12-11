@@ -69,11 +69,13 @@ const shieldOptions = z.object({
   /**
    * Larger outputs are spilled to disk and only their head + tail (this many chars) is sent off-host, so they fit d1's
    * context window; if extraction then fails, the model gets a bounded head + tail excerpt plus the spill path.
-   * The default fits d1.2-ultra's 64K-token window. `0` = unlimited. Formerly `maxChars`.
+   * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
    */
   maxRemoteChars: count.default(180_000),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
   maxQueryChars: count.default(0),
+  /** Verbatim passages extraction may return (Liquid's range is 1..64; `0` sends no `max`, i.e. Liquid's default of 16). */
+  maxSpans: z.number().int().min(0).max(64).default(32),
   minAdequacy: ratio.default(0.5),
   contextLines: count.default(3),
   maxExtractedRatio: ratio.default(0.85),

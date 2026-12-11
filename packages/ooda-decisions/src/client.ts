@@ -24,8 +24,11 @@ export function scopedDecisionClient(config: DecisionModelConfig, signal: AbortS
   });
 }
 
-/** One `/v1/extractions` list field of verbatim passages, reconciled to valid `[start, end)` offsets into `text`. */
-export async function extractExcerpts(client: DecisionClient, text: string, instructions: string, signal: AbortSignal) {
-  const { answers } = await client.extract(text, { excerpts: listField({ items: "text", instructions }) }, { signal });
+/**
+ * One `/v1/extractions` list field of verbatim passages, reconciled to valid `[start, end)` offsets into `text`.
+ * `max` caps the passages returned (Liquid allows 1..64 and defaults to 16); `0`/omitted sends no `max`.
+ */
+export async function extractExcerpts(client: DecisionClient, text: string, instructions: string, signal: AbortSignal, max = 0) {
+  const { answers } = await client.extract(text, { excerpts: listField({ items: "text", instructions, ...(max ? { max } : {}) }) }, { signal });
   return reconcileSpans(text, answers.excerpts.spans, answers.excerpts.value);
 }

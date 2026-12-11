@@ -629,6 +629,8 @@ export interface RunnerTurnRequest {
   nativeHandleId?: string | null;
   coveredThroughSeq?: number;
   allowedToolNames?: string[];
+  /** What this turn must accomplish, for the completion gate (a spawned run's objective; defaults to the prompt). */
+  objective?: string;
   signal?: AbortSignal;
   onEvent?: (event: TurnEvent) => void;
 }
@@ -660,6 +662,8 @@ export interface RunnerTurnResult {
     cacheWriteTokens?: number;
     cacheReadIncludedInInput?: boolean;
   };
+  /** The completion gate's final verdict for this turn, when it ran, so callers need not judge it again. */
+  completionGateVerdict?: TurnCompletionGateVerdict;
 }
 
 export interface RunnerCapabilities {
@@ -1038,6 +1042,8 @@ export interface WorkerHarnessFacts {
   filesEdited: string[];
   /** `process` commands (direct or inside codemode) that exited 0; shell commands can read, edit, and test files too. */
   shellOk?: number;
+  /** Existing files `write_file` replaced whole instead of editing in place (a subset of filesEdited). */
+  filesOverwritten?: string[];
 }
 
 /** Capability a plugin registers to audit a worker's completion claim against its harness facts. */
@@ -1075,6 +1081,38 @@ export interface WorkerHealthMonitor {
   /** Resolve `null` to abstain (including below the plugin's confidence floor). Must honor `ctx.signal`. */
   check(input: WorkerHealthInput, ctx: { signal: AbortSignal }): Promise<WorkerHealthResult | null>;
 }
+
+// ---------------------------------------------------------------------------
+// Turn completion gate capability (root and child work turns)
+// ---------------------------------------------------------------------------
+/** Capability a plugin registers to judge, once per work turn, whether the agent may stop or should keep going. */
+export const TURN_COMPLETION_GATE_CAPABILITY = "ooda.turnCompletionGate.v1" as const;
+export interface TurnCompletionGateInput {
+  /** What the turn had to accomplish: a spawned run's objective or task, else the user's request. */
+  objective: string;
+  /** The agent's final reply for the turn. */
+  finalText: string;
+  harnessFacts: WorkerHarnessFacts;
+  lane: TurnLane;
+  /** Calibrated probability threshold for every signal; omitted uses the plugin's default. */
+  minConfidence?: number;
+}
+export interface TurnCompletionGateResult {
+  /** `bounce`: unfinished work the agent can still do itself. `release`: done, or blocked on something external. */
+  verdict: "release" | "bounce";
+  outcome: ObjectiveJudgeOutcome;
+  /** `1 - P(achieved)`: the calibrated signal (a 3-way choice's own confidence collapses when blocked/incomplete split). */
+  notAchievedProb: number;
+  /** P(the remaining work waits on something outside the agent's control). */
+  externalBlockerProb: number;
+  /** Audit flags at or above the threshold. */
+  flags: WorkerAuditFlag[];
+  reason?: string;
+}
+/** The runner's final verdict: the gate's result plus how many times it bounced the turn. */
+export type TurnCompletionGateVerdict = TurnCompletionGateResult & { bounces: number };
+/** Resolve `null` to abstain (the turn is released). Must honor `ctx.signal`; the host fails open on any error. */
+export type TurnCompletionGate = (input: TurnCompletionGateInput, ctx: { signal: AbortSignal }) => Promise<TurnCompletionGateResult | null>;
 
 // ---------------------------------------------------------------------------
 // Observe / delta(Env): Signal Bus, Typed Watch predicates, world state, sensors (SDK 1.8)

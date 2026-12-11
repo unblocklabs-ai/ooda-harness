@@ -11,14 +11,14 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import { AgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type AgentSessionEvent, type FileEntry } from "@earendil-works/pi-coding-agent";
-import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnEvent } from "@unblocklabs/ooda-sdk";
+import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnCompletionGate, TurnCompletionGateResult, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, gptStyle, observeFirst, replyStyle, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
-import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker } from "../src/runners/pi-runner.ts";
+import { isProviderProgress, StreamDegeneracyError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, withNestedImages } from "../src/runners/pi-history.ts";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { StreamIdleError } from "../src/runners/stream-idle.ts";
@@ -131,6 +131,27 @@ test("reply style gates calibration on the bare model ID and appends all custom 
   assert.deepEqual(styleDirectives(cfg, "gateway/codex-lb/ GPT-6.2-SOL "), ["Base style", "First", "Second"]);
 });
 
+test("reply style is lane-aware: chat mediums keep the reply style, headless CLI/worker/cron lanes get the execution style", () => {
+  const cfg = defaultConfig();
+  const gpt = "codex-lb/gpt-6.2-sol";
+  assert.deepEqual(styleDirectives(cfg, gpt, "user", "slack"), [replyStyle, gptStyle]);
+  assert.deepEqual(styleDirectives(cfg, gpt, "cli", "slack"), [replyStyle, gptStyle], "a Slack-bound CLI-lane turn is still chat");
+  for (const [lane, medium] of [["cli", "cli"], ["user", "cli"], ["subagent", "subagent"], ["cron", "slack"]] as const) {
+    assert.deepEqual(styleDirectives(cfg, gpt, lane, medium), [executionStyle], `${lane}/${medium}`);
+  }
+  for (const chatTone of ["Write like a person in chat", "Casual talk gets a casual reply"]) {
+    assert.ok(!styleDirectives(cfg, gpt, "subagent").join("\n").includes(chatTone));
+  }
+  assert.match(replyStyle, /Unfinished work you can still finish or verify yourself is not a reportable state/);
+  assert.doesNotMatch(replyStyle, /Report real failures and unfinished work plainly/);
+  assert.match(workDiscipline, /edit_file.*existing test to fit your change is a warning sign.*read_file \(startLine\/endLine\).*head\/tail/);
+  // Explicit overrides still win on headless lanes.
+  cfg.prompt.style = "Operator style";
+  cfg.prompt.modelStyles = [{ match: "^gpt", text: "Operator GPT calibration" }];
+  assert.deepEqual(styleDirectives(cfg, gpt, "subagent"), ["Operator style", "Operator GPT calibration"]);
+  assert.deepEqual(styleDirectives(cfg, gpt, "user", "slack"), ["Operator style", "Operator GPT calibration"]);
+});
+
 test("reply style config preserves opt-outs and env precedence, and rejects invalid match patterns", (t) => {
   const previous = process.env.OODA_PROMPT_STYLE;
   t.after(() => { if (previous === undefined) delete process.env.OODA_PROMPT_STYLE; else process.env.OODA_PROMPT_STYLE = previous; });
@@ -167,7 +188,7 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base instructions" });
   cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
-  const publicPrompt = `Base instructions\n\n${observeFirst}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
+  const publicPrompt = `Base instructions\n\n${observeFirst}\n\n${workDiscipline}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
   for (const chatType of ["channel", "group"] as const) {
     assert.equal((await buildSystemPrompt(cfg, { medium: "slack", chatType })).text, publicPrompt);
   }
@@ -177,9 +198,9 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
   cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
   assert.equal((await buildSystemPrompt(cfg, principal, "Turn override")).text,
-    `Turn override\n\n${observeFirst}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
+    `Turn override\n\n${observeFirst}\n\n${workDiscipline}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
   cfg.agent.bootstrapFiles = [];
-  assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}`);
+  assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}\n\n${workDiscipline}`);
 });
 
 test("aborting the first fleet prompt caller leaves the shared fetch alive for another turn", { timeout: 5000 }, async (t) => {
@@ -520,7 +541,7 @@ for await (const line of input) {
   if (m.type === 'control_request') {
     assert.equal(m.request.subtype, 'initialize');
     const persona = resumed ? 'Updated persona' : 'Original persona';
-    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\n' + persona + '\n\n' + ${JSON.stringify(replyStyle)});
+    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\n' + persona + '\n\n' + ${JSON.stringify(replyStyle)});
     send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   } else if (m.type === 'user') {
     const context = 'recalled memory\n\n';
@@ -979,7 +1000,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
       assert.equal(lookup.inputSchema.properties.key.type, 'string');
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nOriginal persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\nOriginal persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
       assert.equal(params.config.project_doc_max_bytes, 0);
       writeFileSync('persisted-tool', tool);
       reply(id, { thread: { id: threadId } });
@@ -988,7 +1009,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(initialized);
       assert.equal(params.threadId, threadId);
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nUpdated persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\nUpdated persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
       if (readFileSync('persisted-tool', 'utf8') === 'missing') {
         send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } });
         break;
@@ -1158,7 +1179,7 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   await assert.rejects(runner.runTurn({
     ...input, agentId: cfg.agent.id, sessionId, runId: "resume-check", conversationId: "conversation",
     lane: "api", contextStrategy: "append", prompt: "next", nativeHandleId: first.nativeHandleId,
-    systemPrompt: `test instructions\n\n${observeFirst}\n\n## SOUL.md\n\nUpdated persona\n\n` + replyStyle + "\n\n" + gptStyle, wakeContextBlocks: [],
+    systemPrompt: `test instructions\n\n${observeFirst}\n\n${workDiscipline}\n\n## SOUL.md\n\nUpdated persona\n\n` + replyStyle + "\n\n" + gptStyle, wakeContextBlocks: [],
   }), { code: "MISSING_NATIVE_HANDLE" });
 });
 
@@ -4611,7 +4632,9 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         assert.match(user, /Use a worker/);
         assert.doesNotMatch(raw, /Please delegate the work/);
         assert.match(systemPrompt, /OODA Loop Orchestrator/);
-        assert.ok(systemPrompt.includes("\n\n" + replyStyle));
+        // Subagent lanes get the headless execution style, not the chat reply style.
+        assert.ok(systemPrompt.includes("\n\n" + executionStyle));
+        assert.ok(!systemPrompt.includes(replyStyle));
         assert.deepEqual(declared, ["codemode", "lookup", "report_outcome", "report_progress", "sessions_spawn", "subagents"]);
         assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.write_file\(/);
         const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
@@ -4626,7 +4649,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         return "orchestrator receipt verified";
       }
       assert.equal(model, workerModel);
-      assert.ok(systemPrompt.includes([workerPolicy, replyStyle, gptStyle].join("\n\n")));
+      assert.ok(systemPrompt.includes([workerPolicy, executionStyle].join("\n\n")));
+      assert.ok(!systemPrompt.includes(gptStyle), "headless lanes skip the built-in chat calibration");
       assert.deepEqual(declared, leaf ? ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "skills_read", "write_file"]
         : ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "sessions_spawn", "skills_read", "subagents", "write_file"]);
       if (output) {
@@ -4815,4 +4839,91 @@ test("Pi interrupt steering skips a not-yet-started mutating call; a read-only c
   assert.equal(effects, 0);
   assert.match(finalInput, /Tool skipped for an urgent correction/);
   assert.match(finalInput, new RegExp(correction));
+});
+
+// --- Turn completion gate (ooda.turnCompletionGate.v1) on the real Pi loop ---
+
+const gateResult = (over: Partial<TurnCompletionGateResult> = {}): TurnCompletionGateResult =>
+  ({ verdict: "release", outcome: "achieved", notAchievedProb: 0.05, externalBlockerProb: 0.02, flags: [], ...over });
+const gateBounce = gateResult({ verdict: "bounce", outcome: "incomplete", notAchievedProb: 0.9, reason: "not_achieved=0.90" });
+
+function scriptGate(engine: { getRunner(id?: string): unknown }, verdicts: Array<TurnCompletionGateResult | null>) {
+  const seen: Parameters<TurnCompletionGate>[0][] = [];
+  (engine.getRunner("pi") as PiRunner).completionGate = () => async (input) => { seen.push(input); return verdicts.shift() ?? null; };
+  return seen;
+}
+
+test("Pi completion gate continues an unfinished turn in the same session with one tail bounce, and keeps it in history",
+  { timeout: 10_000 }, async (t) => {
+    const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.runtime.codemode.mode = "off";
+    const bodies: PiFixtureRequest[] = [];
+    configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+      bodies.push(body);
+      return [{ name: "lookup", args: { key: "one" } }, "Mostly done.", { name: "lookup", args: { key: "two" } }, "Done and verified."][bodies.length - 1]
+        ?? "Follow-up answer.";
+    }));
+    const seen = scriptGate(engine, [gateBounce, gateResult()]);
+    await start();
+    const events: TurnEvent[] = [];
+    const sessionKey = "pi:completion-gate";
+    const result = await engine.runTurn({ sessionKey, principal, lane: "user", prompt: "Look up two values", onEvent: (event) => events.push(event) });
+    assert.equal(result.text, "Done and verified.");
+    assert.deepEqual(result.completionGateVerdict, { ...gateResult(), bounces: 1 });
+    assert.equal(bodies.length, 4);
+    // A pure tail append: the bounced request starts with the previous request byte for byte (cached prefix intact).
+    assert.deepEqual(bodies[2]!.input.slice(0, bodies[1]!.input.length), bodies[1]!.input);
+    const tail = JSON.stringify(bodies[2]!.input.slice(bodies[1]!.input.length));
+    assert.match(tail, /Mostly done\./);
+    assert.match(tail, /\[Completion check\] This turn is not done yet/);
+    assert.deepEqual(statusTexts(events), ["Completion check: continuing unfinished work..."]);
+    assert.deepEqual(seen.map(({ objective, finalText, lane, harnessFacts }) => [objective, finalText, lane, harnessFacts.toolsOk]),
+      [["Look up two values", "Mostly done.", "user", 1], ["Look up two values", "Done and verified.", "user", 2]]);
+    assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 0, "an achieved turn opens no objective");
+
+    // The bounce is never stripped: the resumed session replays it, and a tool-less follow-up skips the gate.
+    assert.equal((await engine.runTurn({ sessionKey, principal, lane: "user", prompt: "Thanks" })).text, "Follow-up answer.");
+    assert.match(JSON.stringify(bodies[4]!.input), /\[Completion check\]/);
+    assert.equal(seen.length, 2);
+  });
+
+test("Pi completion gate releases when a bounce runs no new tools, and the root turn opens an Objective", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  const bodies: PiFixtureRequest[] = [];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
+    bodies.push(body);
+    return [{ name: "lookup", args: { key: "one" } }, "Mostly done.", "Still mostly done."][bodies.length - 1] ?? "unexpected";
+  }));
+  const seen = scriptGate(engine, [gateBounce, gateBounce]);
+  await start();
+  const result = await engine.runTurn({ sessionKey: "pi:completion-gate-stuck", principal, lane: "user", prompt: "Reconcile the ledger" });
+  assert.equal(result.text, "Still mostly done.");
+  assert.equal(bodies.length, 3);
+  assert.equal(seen.length, 1, "no second d1 call once the bounce made no progress");
+  assert.deepEqual([result.completionGateVerdict?.verdict, result.completionGateVerdict?.outcome, result.completionGateVerdict?.reason],
+    ["release", "incomplete", "no_progress_after_bounce"]);
+  const [objective, ...rest] = db.listObjectives({ statuses: ["open", "blocked"], includeParked: true });
+  assert.equal(rest.length, 0);
+  assert.deepEqual([objective?.objective, objective?.status, objective?.source], ["Reconcile the ledger", "open", "manual"]);
+
+  // The conversation already has an open objective: a second unfinished turn does not duplicate it.
+  scriptGate(engine, [gateResult({ outcome: "blocked", externalBlockerProb: 0.9, notAchievedProb: 0.9 })]);
+  bodies.length = 0;
+  await engine.runTurn({ sessionKey: "pi:completion-gate-stuck", principal, lane: "user", prompt: "Try again" });
+  assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 1);
+});
+
+test("Pi completion gate fails open: with no registered gate or a failing one, the turn ends normally", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  let requests = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Done."));
+  await start();
+  assert.equal((await engine.runTurn({ sessionKey: "pi:gate-none", principal, lane: "user", prompt: "Look it up" })).completionGateVerdict, undefined);
+  (engine.getRunner("pi") as PiRunner).completionGate = () => async () => { throw new Error("d1 down"); };
+  const failed = await engine.runTurn({ sessionKey: "pi:gate-down", principal, lane: "user", prompt: "Look it up" });
+  assert.equal(failed.text, "Done.");
+  assert.equal(failed.completionGateVerdict, undefined);
+  assert.equal(requests, 4);
 });

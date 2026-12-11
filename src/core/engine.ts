@@ -3,7 +3,8 @@ import { isOodaRunnerError, isRecord, OodaRunnerError } from "@unblocklabs/ooda-
 import type {
   CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
   MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
-  ThinkingLevel, ToolCallContext, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution, WakeContributor,
+  ThinkingLevel, ToolCallContext, TurnCompletionGateVerdict, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution,
+  WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { EnqueuePendingDeliveryInput, TurnRecoveryRecord } from "../store/resilience.ts";
@@ -121,6 +122,8 @@ function reportedFailure(result: RunnerTurnResult): TypedRunnerFailure | undefin
 
 type TurnOverrides = {
   provider?: string;
+  /** What the run must accomplish, for the completion gate (defaults to the user's request, then the prompt). */
+  objective?: string;
   systemPromptAddition?: string;
   inheritedSystemPrompt?: AssembledPrompt;
   /** A forked worker re-declares its parent's tools and codemode menu; its own grant still decides what runs. */
@@ -299,6 +302,11 @@ export class OodaEngine {
   readonly hasCompletionSink: (principal: Principal) => boolean;
   /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
   onTurnCommitted?: (sessionId: string, runId: string) => void;
+  /**
+   * A committed user or cron turn the completion gate released as blocked or incomplete (e.g. to open an Objective the
+   * Steward follows up). Runs while the run is still active, so its authority resolves live.
+   */
+  onUnfinishedTurn?: (ctx: ToolCallContext, objective: string, verdict: TurnCompletionGateVerdict) => void;
   /**
    * Whether a human speaking in a conversation may control an objective there; only those objectives treat
    * the message as a check-in reply. Without it, human ingress touches no objective.
@@ -848,11 +856,17 @@ export class OodaEngine {
       // Subagent orchestrators already carry it in their profile prompt.
       const fanOut = !inherited && lane !== "subagent" && allowedToolNames.includes("sessions_spawn")
         && !allowedToolNames.includes(orchestratorTools.spawn);
+      const styles = (attemptModel: string | undefined) => {
+        if (!inherited) return styleDirectives(cfg, attemptModel, lane, principal.medium);
+        // A fork keeps its parent's prefix byte-identical: reuse the style family (headless or chat) the parent used.
+        const headless = styleDirectives(cfg, attemptModel, "subagent");
+        return headless[0] && inherited.additions.includes(headless[0]) ? headless : styleDirectives(cfg, attemptModel);
+      };
       const assemble = (attemptModel: string | undefined): AssembledPrompt => {
         const additions = [
           ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
           input.systemPromptAddition,
-          ...styleDirectives(cfg, attemptModel),
+          ...styles(attemptModel),
         ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
         return {
           text: [base.text, delegate ? mainDelegation : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
@@ -861,6 +875,7 @@ export class OodaEngine {
         };
       };
       const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
+      const gateObjective = input.objective?.trim() || active.cleanUserText.trim();
 
       // Attempts over the candidate list, sharing the outer turn deadline.
       const failedScopes = new Set<string>();
@@ -928,6 +943,7 @@ export class OodaEngine {
               runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
+            ...(gateObjective && { objective: gateObjective }),
             ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
             ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
@@ -1060,6 +1076,11 @@ export class OodaEngine {
       const runner = active.runner;
       if (!result.aborted && this.onTurnCommitted) {
         try { this.onTurnCommitted(sessionId, runId); } catch (err) { console.warn("[turn commit callback]", err); }
+      }
+      const gated = result.completionGateVerdict;
+      if (!result.aborted && gated && gated.outcome !== "achieved" && (lane === "user" || lane === "cron") && this.onUnfinishedTurn) {
+        try { this.onUnfinishedTurn({ ...active.context, runId }, gateObjective || prompt, gated); }
+        catch (err) { console.warn("[unfinished turn callback]", err); }
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
         if (!actions.get(toolCallId)) recordAction({

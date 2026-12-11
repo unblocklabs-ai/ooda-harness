@@ -7,7 +7,7 @@ import type { ImageContent } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
-  ToolCallContext, ToolExecutionResult, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
+  ToolCallContext, ToolExecutionResult, TurnCompletionGate, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
@@ -19,17 +19,19 @@ import { errorMessage } from "../core/errors.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import type { PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
+import { createFacts, harnessFacts, observeTool } from "../subagents/harness-facts.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText, foreignToolContext, messageText,
   mapPiEntryToCanonicalEvents, mergeRecentImages, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
+import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
-const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, filter or project results before text()/return — never dump raw web_search arrays, full pages, or huge logs into the conversation; return only concise extracted fields, top relevant matches, or tools.extract/tools.decide outputs. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
+const codemodePrompt = "For work you handle yourself, prefer codemode for multi-step research, web fetches, parallel lookups, log filtering, and batch tool calls. Use Promise.allSettled for independent calls. Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields, top matches, or tools.extract/tools.decide outputs rather than whole pages. Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk. The QuickJS sandbox has no global URL or URLSearchParams; parse URLs with string or regex helpers.";
 
 const HEX = "0123456789abcdefABCDEF";
 const ESCAPED_HEX_WHITESPACE = new Set(["0020", "0009", "000a", "000d"]);
@@ -252,6 +254,8 @@ export class PiRunner implements OodaRunner {
   onCompaction?: (sessionId: string) => void;
   /** Called once per model request of a session (harness turn counting); must be cheap and never throw into Pi. */
   onModelRequest?: (sessionId: string) => void;
+  /** The registered `ooda.turnCompletionGate.v1`, read when a turn wants to end. */
+  completionGate?: () => TurnCompletionGate | undefined;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
   /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
@@ -740,6 +744,10 @@ export class PiRunner implements OodaRunner {
       if (signal.aborted) return result("");
       signal.addEventListener("abort", abort, { once: true });
       const toolCalls: RunnerRecordedToolCall[] = [];
+      // Harness-counted facts for this turn (root or child), for the completion gate.
+      const facts = createFacts(req.runId);
+      const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
+        objective: req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts), signal });
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
       let terminalText = "";
       let providerError: string | undefined;
@@ -852,6 +860,8 @@ export class PiRunner implements OodaRunner {
       // can recover from separate stalls far apart.
       let stallAttempt = 0;
       const degeneracyLimit = settings.streamDegeneracyMaxWhitespaceChars;
+      // A fresh watchdog for another model run on the attached session (e.g. a completion-gate bounce).
+      let rearmIdle = () => {};
       const attach = (modelSession: AgentSession): void => {
         const prepareRequest = modelSession.agent.prepareRequest;
         modelSession.agent.prepareRequest = (request, runSignal) => {
@@ -872,7 +882,8 @@ export class PiRunner implements OodaRunner {
           idle?.stop(); // Idempotent once the watchdog itself fired.
           stopSession(modelSession);
         };
-        idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, latchStall);
+        rearmIdle = () => { idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, latchStall); };
+        rearmIdle();
         unsubscribe = modelSession.subscribe((event) => {
           // Compaction can start before the next turn_start. These model phases
           // cannot overlap top-level tools, even if Pi missed an end notification.
@@ -983,6 +994,7 @@ export class PiRunner implements OodaRunner {
               providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
               providerAborted = message.stopReason === "aborted";
               terminalText = terminalAssistantText(message);
+              facts.turns++;
               usage.inputTokens += message.usage.input;
               usage.outputTokens += message.usage.output;
               usage.cacheReadTokens += message.usage.cacheRead;
@@ -1023,6 +1035,9 @@ export class PiRunner implements OodaRunner {
                   completedResultKeys.set(event.toolCallId, key);
                 }
               }
+              // Codemode's own call is not a harness tool; its nested calls are counted one by one.
+              if (event.toolName !== "codemode") observeTool(facts, event.toolName, started?.args ?? {},
+                { ...event.result, isError: event.isError } as ToolExecutionResult, workspace, this.cfg.subagents.monitor);
               if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,
                 args: started?.args ?? {}, resultText: summary, isError: event.isError, durationMs });
               req.onEvent?.({
@@ -1057,19 +1072,35 @@ export class PiRunner implements OodaRunner {
       attach(session);
       const prompt = req.parentMailbox?.appendToPrompt(req.prompt) ?? req.prompt;
       let retryCause = "";
+      let bounce: string | undefined;
       for (;;) {
         try {
           if (promptEntryId === undefined) await session.prompt(prompt, { images, expandPromptTemplates: false });
+          // A completion-gate bounce stays in history, so the cached prefix is only ever appended to.
+          else if (bounce !== undefined) {
+            await session.sendCustomMessage({ customType: COMPLETION_GATE_BOUNCE, display: false, content: bounce }, { triggerTurn: true });
+          }
           // Continue from the committed branch. The trigger is audit-only; the context hook strips it.
           else await session.sendCustomMessage({ customType: STALL_RETRY, display: false, content: retryCause }, { triggerTurn: true });
         } catch (err) {
           // Preserve the watchdog error even if Pi throws during cancellation.
           if (turn.terminalCause?.kind !== "stall") throw err;
         } finally {
+          bounce = undefined;
           idle?.stop();
         }
         throwIfPersistenceFailed();
-        if (turn.terminalCause?.kind !== "stall" || signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
+        if (turn.terminalCause?.kind !== "stall") {
+          // A cleanly finished run may still have unfinished work: the completion gate can continue the same session.
+          if (turn.terminalCause || signal.aborted || providerError || providerAborted) break;
+          bounce = await gate.check(terminalText);
+          throwIfPersistenceFailed();
+          if (bounce === undefined || signal.aborted) break;
+          req.onEvent?.({ type: "status", text: "Completion check: continuing unfinished work..." });
+          rearmIdle();
+          continue;
+        }
+        if (signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
         const degenerate = turn.terminalCause.cause instanceof StreamDegeneracyError;
         await aborting;
         throwIfPersistenceFailed();
@@ -1115,6 +1146,7 @@ export class PiRunner implements OodaRunner {
       let deferredCommit: (() => void) | undefined;
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
+        ...(gate.verdict && { completionGateVerdict: gate.verdict }),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted || stall) {
         const turnEntries = entries.slice(beforePrompt).map((entry) => withBoundedToolErrors(withoutNestedRecords(entry), maxToolErrorChars));

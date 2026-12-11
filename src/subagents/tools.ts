@@ -219,9 +219,10 @@ export function createSubagentAndSessionTools(
   const orchestratorControl = (control: HarnessTool): HarnessTool => ({ ...control, isAvailable: orchestrationAvailable });
 
   return [
-    tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to narrow a Pi conversation fork. Supply an objective when starting fresh from an internal wake or without a user request.", Type.Object({
+    tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to narrow a Pi conversation fork. Supply an objective when starting fresh from an internal wake or without a user request; the orchestrator's finished turn is checked against it.", Type.Object({
       fork: Type.Optional(Type.Boolean({ default: true })),
-      focus: Type.Optional(text), objective: Type.Optional(text), objectiveId: objectiveIdField, context: Type.Optional(Type.String()),
+      focus: Type.Optional(text),
+      objective: Type.Optional(Type.String({ minLength: 1, description: "The goal and acceptance criteria the orchestrator owns; its final turn is checked against it." })), objectiveId: objectiveIdField, context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
       constraints: Type.Optional(text),
       profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(Type.Union(thinkingLevelSchema.anyOf, {
@@ -279,6 +280,7 @@ export function createSubagentAndSessionTools(
     }, Type.Object({ reported: Type.Literal(true) })),
     { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
       task: Type.String({ description: "The worker's slice: the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it. Without fork: true it must be self-contained (the worker sees nothing else from this conversation)." }),
+      objective: Type.Optional(Type.String({ minLength: 1, description: "Optional done criteria the worker's final turn is checked against. Defaults to task." })),
       fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
       label: Type.Optional(text), model: Type.Optional(text),
       backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
@@ -286,9 +288,9 @@ export function createSubagentAndSessionTools(
     }), (params, ctx) => {
       if (params.profile === "orchestrator") return fail("Use spawn_orchestrator to start an orchestrator");
       // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
-      const { task, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
+      const { task, objective, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
       const { runId, childSessionId, status, telemetry } = subagents.spawn({
-        task, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
+        task, objective, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
         isOrchestrator: false, parentSessionId: ctx.sessionId, parentRunId: ctx.runId,
         parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
       });

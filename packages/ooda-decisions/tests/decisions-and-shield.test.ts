@@ -17,7 +17,7 @@ import { resolveOutputShieldConfig, shieldToolOutput, type OutputShieldConfig, t
 import { defaultConfig } from "../../../src/config.ts";
 import { ToolRegistry } from "../../../src/tools/registry.ts";
 
-const model = "liquid/d1.2-ultra";
+const model = "liquid/d1.3-ultra";
 const returnedModel = `${model}-20261116`;
 const png = { data: "aW1hZ2U=", mimeType: "image/png" };
 const runContext: ToolCallContext = {
@@ -383,7 +383,8 @@ test("decision and extraction models are configurable at the plugin and shield l
     return server.requests.slice(from).map(r => `${r.path.split("/").at(-1)}=${r.body.model}`);
   };
   assert.deepEqual(await models({}), [`extractions=${model}`, `decisions=${model}`]);
-  assert.deepEqual(await models({ model: "liquid/d1.3-ultra" }), ["extractions=liquid/d1.3-ultra", "decisions=liquid/d1.3-ultra"]);
+  // The default is liquid/d1.3-ultra (above); an explicitly configured d1.2 model is still honored.
+  assert.deepEqual(await models({ model: "liquid/d1.2-ultra" }), ["extractions=liquid/d1.2-ultra", "decisions=liquid/d1.2-ultra"]);
   assert.deepEqual(await models({ model: "m", decisionModel: "d", extractionModel: "e" }), ["extractions=e", "decisions=d"]);
   assert.deepEqual(await models({ extractionModel: "e", shield: { model: "s" } }), ["extractions=s", "decisions=s"]);
   assert.deepEqual(await models({ model: "m", shield: { extractionModel: "se", decisionModel: "sd" } }), ["extractions=se", "decisions=sd"]);
@@ -391,6 +392,20 @@ test("decision and extraction models are configurable at the plugin and shield l
   await tools.get("decide")!.execute({ state: "s", questions: { adequate: { type: "noul", instructions: "ok?" } } }, runContext);
   await tools.get("extract")!.execute({ state: "s", fields: { excerpts: { type: "list" } } }, runContext);
   assert.deepEqual(server.requests.slice(-2).map(r => r.body.model), ["d", "e"]);
+});
+
+test("shield asks extraction for up to maxSpans passages (default 32, 0 sends no max)", async t => {
+  const server = await mockHttp(t, d1Reply());
+  const stateDir = await testDir(t);
+  const max = async (shield?: Partial<OutputShieldConfig>) => {
+    const from = server.requests.length;
+    await createOutputShield({ ...server.config, ...(shield && { shield }) })({ stateDir, sessionId: "s", toolName: "web_fetch", text: filler(180) });
+    return server.requests.slice(from).find(r => r.path.endsWith("/v1/extractions"))!.body.fields.excerpts.max;
+  };
+  assert.equal(await max(), 32, "above Liquid's silent default of 16");
+  assert.equal(await max({ maxSpans: 64 }), 64);
+  assert.equal(await max({ maxSpans: 0 }), undefined);
+  assert.throws(() => resolveOutputShieldConfig({ maxSpans: 65 }));
 });
 
 test("shield fails open to the raw output without a spill on errors, timeouts, low adequacy, bad spans, and large previews", async t => {

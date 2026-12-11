@@ -339,9 +339,14 @@ test("Attention Gate: fails open to note, clamps open when allowOpen=false, hono
   assert.deepEqual([shaky.disposition, shaky.dispositionMeta?.reason], ["noted", "low_confidence"]);
   assert.equal((await triage(async () => ({ action: "ignore", confidence: 0.9 }))).disposition, "ignored");
   // `gate` (like signals/watches/sensors/situation) hot-reloads instead of waiting for a restart.
-  await writeFile(join(f.cfg.agent.workspace, "ooda.json"), JSON.stringify({ ...f.cfg, gate: { ...f.cfg.gate, minConfidence: 0.95 } }));
+  // So does the turn completion gate, which the runner reads on every check.
+  await writeFile(join(f.cfg.agent.workspace, "ooda.json"), JSON.stringify({ ...f.cfg, gate: { ...f.cfg.gate, minConfidence: 0.95 },
+    completionGate: { ...f.cfg.completionGate, lanes: ["user", "subagent"], maxBounces: 0, timeoutMs: 0 } }));
   const reload = await f.daemon.reloadConfig();
-  assert.deepEqual(reload.restartRequired.filter((section) => ["signals", "watches", "sensors", "gate", "situation"].includes(section)), []);
+  assert.deepEqual(reload.restartRequired.filter((section) =>
+    ["signals", "watches", "sensors", "gate", "situation", "completionGate"].includes(section)), []);
+  assert.deepEqual([f.daemon.cfg.completionGate.lanes, f.daemon.cfg.completionGate.maxBounces, f.daemon.cfg.completionGate.timeoutMs],
+    [["user", "subagent"], 0, 0]);
   const stricter = await triage(async () => ({ action: "ignore", confidence: 0.9 }));
   assert.deepEqual([stricter.disposition, stricter.dispositionMeta?.reason], ["noted", "low_confidence"]);
   f.daemon.cfg.gate.timeoutMs = 20;

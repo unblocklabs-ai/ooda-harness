@@ -5,8 +5,8 @@ import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
   ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
-  WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
-  type WorkerCompletionAuditor, type WorkerHealthMonitor,
+  TURN_COMPLETION_GATE_CAPABILITY, WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
+  type TurnCompletionGate, type WorkerCompletionAuditor, type WorkerHealthMonitor,
 } from "@unblocklabs/ooda-sdk";
 import type {
   AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
@@ -35,7 +35,7 @@ import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
-import { isActiveObjective } from "./store/objectives.ts";
+import { HARNESS_AUTHOR, isActiveObjective, originFromConversation } from "./store/objectives.ts";
 import type { EnqueuePendingDeliveryInput, HealthIncidentRecord, PendingDeliveryRecord, TurnRecoveryRecord } from "./store/resilience.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
 import { OBJECTIVE_CONTROL_DENIED, SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
@@ -220,6 +220,7 @@ export class OodaDaemon {
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
+    piRunner.completionGate = () => this.capabilities.get(TURN_COMPLETION_GATE_CAPABILITY)?.impl as TurnCompletionGate | undefined;
     this.tools.observeToolResults((name, params, ctx, result) => this.subagents.observeToolResult(name, params, ctx, result));
     this.subagents.completionAuditor = () =>
       this.capabilities.get(WORKER_COMPLETION_AUDITOR_CAPABILITY)?.impl as WorkerCompletionAuditor | undefined;
@@ -249,6 +250,25 @@ export class OodaDaemon {
       stewardScope: this.steward.stewardScope,
     };
     this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
+    // A root work turn the completion gate released unfinished becomes an Objective, so the Steward follows up.
+    this.engine.onUnfinishedTurn = (ctx, goal, verdict) => {
+      const { objectives, subagents: { labelMaxWords, labelMaxChars } } = this.cfg;
+      const conversation = this.db.getConversation(ctx.conversationId);
+      if (!objectives.enabled || !conversation || !goal.trim()) return;
+      // One tracked goal per conversation: an open objective here already has the Steward's attention.
+      if (this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, conversationId: ctx.conversationId }).length) return;
+      const caller = objectiveCallerFromContext(objectiveDeps, ctx);
+      if (caller.stewardObjectiveIds) return;
+      const words = goal.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
+      const title = words.slice(0, labelMaxWords || undefined).join(" ").slice(0, labelMaxChars || undefined) || "Unfinished request";
+      const now = Date.now();
+      this.db.createObjective({
+        source: "manual", title, objective: goal, status: verdict.outcome === "blocked" ? "blocked" : "open",
+        ...originFromConversation(conversation), originPrincipal: ctx.principal,
+        authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
+        nextCheckAt: now + objectives.steward.initialCheckDelaySec * 1000, author: HARNESS_AUTHOR, now,
+      });
+    };
     this.engine.registerWakeContributor(this.objectivesWake);
     this.observe = new ObserveRuntime({
       db: this.db, bus: this.bus, cfg: () => this.cfg, identities: () => this.identities, objectiveDeps,
@@ -291,7 +311,7 @@ export class OodaDaemon {
       },
     }));
     this.subagents.hasJudgeCapability = () => Boolean(this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl);
-    this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome) => {
+    this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome, gate) => {
       void this.steward.judgeTerminalRun({
         runId: child.runId,
         objectiveId: objective.objectiveId,
@@ -302,6 +322,7 @@ export class OodaDaemon {
         lastPhase: child.telemetry?.phase ?? null,
         progressNote: child.telemetry?.progressNote ?? null,
         declaredOutcome,
+        gate,
       });
     };
     this.subagents.assertObjectiveControl = (ctx, objective) => {
@@ -888,6 +909,7 @@ export class OodaDaemon {
       service: next.service, update: next.update, objectives: next.objectives,
       // Observe consumers (bus, watches, gate, sensors, situation) read the live config; sensors re-reconcile on wake.
       signals: next.signals, watches: next.watches, sensors: next.sensors, gate: next.gate, situation: next.situation,
+      completionGate: next.completionGate,
       controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };

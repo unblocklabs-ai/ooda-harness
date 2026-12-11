@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Principal } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
-import { observeFirst, SessionPromptSnapshots } from "../src/core/prompt.ts";
+import { observeFirst, workDiscipline, SessionPromptSnapshots } from "../src/core/prompt.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { PiRunner } from "../src/runners/pi-runner.ts";
 import { responsesServer } from "./helpers/responses-server.ts";
@@ -26,7 +26,7 @@ test("SessionPromptSnapshots freeze each session's bootstrap prefix until forgot
   await writeFile(join(workspace, "SOUL.md"), "Persona v1");
   const snapshots = new SessionPromptSnapshots();
   const first = await snapshots.build("a", cfg, principal);
-  assert.equal(first.text, `Base\n\n${observeFirst}\n\n` + "## SOUL.md\n\nPersona v1");
+  assert.equal(first.text, `Base\n\n${observeFirst}\n\n${workDiscipline}\n\n` + "## SOUL.md\n\nPersona v1");
   assert.deepEqual(first.bootstrapPaths, ["SOUL.md"]);
 
   await writeFile(join(workspace, "SOUL.md"), "Persona v2");
@@ -37,7 +37,7 @@ test("SessionPromptSnapshots freeze each session's bootstrap prefix until forgot
   assert.equal((await snapshots.build("a", cfg, principal)).text, first.text);
   // A config change to the prompt's inputs is never masked by an old snapshot.
   cfg.agent.systemPrompt = "Base v2";
-  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base v2\n\n${observeFirst}\n\n` + "## SOUL.md\n\nPersona v2");
+  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base v2\n\n${observeFirst}\n\n${workDiscipline}\n\n` + "## SOUL.md\n\nPersona v2");
   cfg.agent.systemPrompt = "Base";
 
   snapshots.forget("a");
@@ -56,10 +56,10 @@ test("a failed fleet prompt fetch is never frozen into a session snapshot", asyn
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base", fleetPromptUrl: "http://127.0.0.1:9/unreachable" });
   cfg.prompt.fleetErrorBackoffMs = 0;
   const snapshots = new SessionPromptSnapshots();
-  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base\n\n${observeFirst}`);
+  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base\n\n${observeFirst}\n\n${workDiscipline}`);
   assert.equal(snapshots.has("a"), false);
   cfg.agent.fleetPromptUrl = "data:text/plain,Fleet rules";
-  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base\n\n${observeFirst}\n\nFleet rules`);
+  assert.equal((await snapshots.build("a", cfg, principal)).text, `Base\n\n${observeFirst}\n\n${workDiscipline}\n\nFleet rules`);
   assert.equal(snapshots.has("a"), true);
 });
 

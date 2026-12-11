@@ -26,18 +26,20 @@ export function createAttentionGate(config: DecisionModelConfig): AttentionGateC
           objectives: candidates.map((c, index) => ({ label: labels[index], title: clean(c.title), goal: clean(c.objective),
             status: c.status, blocker: clean(c.blockerSummary), waitingOn: clean(c.waitingOn) })),
         }];
-        const { answers } = await client.decide(state, actions, { signal });
+        // Several candidates: ask action and target together, in one round trip over the same state.
+        const { answers } = candidates.length > 1 ? await client.decide(state, { ...actions,
+          target: choice("If this change wakes a listed objective, which one can now make progress?",
+            Object.fromEntries(labels.map((label, i) => [label, clean(candidates[i]!.title) ?? label]))),
+        }, { signal }) : await client.decide(state, actions, { signal });
         const { choice: action, confidence } = answers.action;
         if (action === "open" && !allowOpen) return { action: "note", confidence, reason: "open_not_allowed" };
         if (action !== "wake") return { action, confidence };
         if (!candidates.length) return { action: "note", confidence: 0, reason: "no_candidate" };
         if (candidates.length === 1) return { action, objectiveId: candidates[0]!.objectiveId, confidence };
-        const target = (await client.decide(state, {
-          target: choice("Which listed objective can now make progress?", Object.fromEntries(labels.map((label, i) => [label, clean(candidates[i]!.title) ?? label]))),
-        }, { signal })).answers.target;
-        const index = labels.indexOf(target.choice);
+        const picked = "target" in answers ? answers.target : undefined;
+        const index = picked ? labels.indexOf(picked.choice) : -1;
         return index < 0 ? { action: "note", confidence: 0, reason: "no_candidate" }
-          : { action, objectiveId: candidates[index]!.objectiveId, confidence: Math.min(confidence, target.confidence) };
+          : { action, objectiveId: candidates[index]!.objectiveId, confidence: Math.min(confidence, picked!.confidence) };
       });
     } catch {
       ctx.signal.throwIfAborted();

@@ -275,6 +275,8 @@ export function defaultConfig(): OodaConfig {
     sensors: { enabled: true, defaultIntervalSec: 60, defaultMaxBackoffSec: 3600, defaultTimeoutMs: 10_000, builtin: [] },
     gate: { enabled: true, allowOpen: false, minConfidence: 0.7, timeoutMs: 10_000, maxCandidates: 12, cooldownSec: 60 },
     situation: { enabled: true, maxItems: 0, maxChars: 4000, surpriseWindowSec: 86_400 },
+    completionGate: { enabled: true, lanes: ["user", "cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65,
+      maxBounces: 2, timeoutMs: 15_000 },
   };
 }
 
@@ -609,6 +611,9 @@ const reloadableSchemas = {
   gate: Type.Object({ enabled: Type.Boolean(), allowOpen: Type.Boolean(), minConfidence: Type.Number({ minimum: 0, maximum: 1 }),
     timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }), maxCandidates: nonnegativeInt, cooldownSec: seconds }),
   situation: Type.Object({ enabled: Type.Boolean(), maxItems: nonnegativeInt, maxChars: nonnegativeInt, surpriseWindowSec: seconds }),
+  completionGate: Type.Object({ enabled: Type.Boolean(), lanes: Type.Array(turnLane), minToolCalls: nonnegativeInt,
+    minConfidence: Type.Number({ minimum: 0, maximum: 1 }), maxBounces: nonnegativeInt,
+    timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }) }),
 } satisfies Record<keyof OodaConfig, TSchema>;
 
 const configSchema = Type.Object(reloadableSchemas);

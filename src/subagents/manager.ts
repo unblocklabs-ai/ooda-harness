@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   raceAbort, startTimer, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
-  type WorkerAuditFlag, type WorkerCompletionAuditor, type WorkerHealthMonitor,
+  type TurnCompletionGateVerdict, type WorkerAuditFlag, type WorkerCompletionAuditor, type WorkerHealthMonitor,
 } from "@unblocklabs/ooda-sdk";
 import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
@@ -140,6 +140,8 @@ interface ChildWork {
   facts: SessionFacts;
   actualRunner?: string;
   auditFlags?: WorkerAuditFlag[];
+  /** The completion gate's verdict on the child's turn, when it ran: reused instead of a second audit or judge call. */
+  gateVerdict?: TurnCompletionGateVerdict;
   done: Promise<ChildRunRecord>;
   resolve: (child: ChildRunRecord) => void;
   reject: (err: unknown) => void;
@@ -205,7 +207,8 @@ export class SubagentManager {
   /** Optional d1 hooks, read live so a plugin reload takes effect. Both fail open. */
   completionAuditor?: () => WorkerCompletionAuditor | undefined;
   workerMonitor?: () => WorkerHealthMonitor | undefined;
-  onChildTerminalForJudge?: (child: ChildRunRecord, objective: ObjectiveRecord, declaration: ObjectiveOutcomeDeclaration | undefined) => void | Promise<void>;
+  onChildTerminalForJudge?: (child: ChildRunRecord, objective: ObjectiveRecord, declaration: ObjectiveOutcomeDeclaration | undefined,
+    gate?: TurnCompletionGateVerdict) => void | Promise<void>;
   assertObjectiveControl?: (ctx: ToolCallContext, objective: ObjectiveRecord) => void;
   resolveStewardOrigin?: (ctx: ToolCallContext, objectiveId?: string) => StewardOrigin | undefined;
   /** Live check that an outcome judge is registered; without it a declared achievement closes the objective directly. */
@@ -550,6 +553,7 @@ export class SubagentManager {
       ...(forked && forkTurnOptions(prompt)),
       ...(forked && parentRoute && { inheritedToolSurface: parentRoute.tools }),
       sessionKey: session.sessionKey, lane: "subagent", prompt: objectiveBlock + (forked ? handoff : task), runner: backend, model: model ?? undefined,
+      objective: objectiveText || task,
       ...(objectiveBlock && { cleanUserText: steward || fromInternalWake ? "" : task }),
       provider: provider ?? route?.provider, thinkingLevel: thinkingLevel ?? route?.thinkingLevel,
       ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
@@ -1385,6 +1389,7 @@ export class SubagentManager {
       const result = await this.engine.runTurn(work.turn).finally(() => { work.activeTurnRunId = undefined; });
       turnRunId = result.runId;
       work.actualRunner = result.runner;
+      work.gateVerdict = result.completionGateVerdict;
       outcome = result.aborted ? { status: "failed", error: "Agent turn aborted" }
         : { status: "completed", resultText: result.text };
     } catch (err) {
@@ -1392,7 +1397,9 @@ export class SubagentManager {
     }
     if (outcome.status === "completed" && work.state.kind === "executing") {
       work.facts.monitorAlert = undefined;
-      if (!work.telemetry.isOrchestrator && this.factsObserved(work)) {
+      // The completion gate already asked the audit questions on this run's final turn.
+      if (work.gateVerdict) work.auditFlags = work.gateVerdict.flags.length ? work.gateVerdict.flags : undefined;
+      else if (!work.telemetry.isOrchestrator && this.factsObserved(work)) {
         work.auditFlags = await this.audit(work, outcome.resultText ?? null);
       }
     }
@@ -1458,7 +1465,7 @@ export class SubagentManager {
     const { child: stored, objective } = terminal;
     this.declaredOutcomes.delete(stored.runId);
     if (objective && judge && stored.status !== "killed" && stored.status !== "interrupted") {
-      void Promise.resolve().then(() => judge(stored, objective, declaredOutcome))
+      void Promise.resolve().then(() => judge(stored, objective, declaredOutcome, work.gateVerdict))
         .catch((err: unknown) => console.error(`[objective judge] ${stored.runId}:`, errorMessage(err)));
     }
     this.work.delete(child.runId);

@@ -323,6 +323,32 @@ test("completion auditor flags land on the receipt, wait, list, and the parent's
   assert.equal(inputs.length, 3);
 });
 
+test("a child's completion-gate verdict replaces the separate audit call, and spawned work carries its objective", async (t) => {
+  const f = await fixture(t);
+  let audited = 0;
+  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, (async () => { audited++; return { flags: [] }; }) satisfies WorkerCompletionAuditor);
+  const objectives: Array<string | undefined> = [];
+  f.setResponse((req) => {
+    objectives.push(req.objective);
+    return { text: "Done.", completionGateVerdict: { verdict: "release", outcome: "incomplete", notAchievedProb: 0.8,
+      externalBlockerProb: 0.1, flags: [{ kind: "gave_up_early", confidence: 0.77 }], reason: "max_bounces", bounces: 2 } };
+  });
+  const gated = f.spawnWorker("Fix the parser");
+  await waitForChild(f.daemon.subagents, gated.runId);
+  assert.equal(audited, 0, "no second d1 call");
+  assert.deepEqual(f.daemon.subagents.get(gated.runId)?.telemetry?.auditFlags, [{ kind: "gave_up_early", confidence: 0.77 }]);
+  const explicit = f.daemon.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: owner, task: "Fix the parser",
+    objective: "All parser tests pass", profile: "worker", wakeOnComplete: false });
+  await waitForChild(f.daemon.subagents, explicit.runId);
+  assert.deepEqual(objectives, ["Fix the parser", "All parser tests pass"]);
+
+  // Without a gate verdict (e.g. a non-Pi runner), the auditor still runs.
+  f.setResponse(() => "Done.");
+  const fallback = f.spawnWorker("Fix the lexer");
+  await waitForChild(f.daemon.subagents, fallback.runId);
+  assert.equal(audited, 1);
+});
+
 // --- 3. Async worker health monitor -------------------------------------------------------------------------------
 
 test("worker monitor fires sparsely and async, announces a rabbit hole once per steer epoch, and clears it on steer, routine, and finish", async (t) => {
