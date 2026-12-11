@@ -391,8 +391,10 @@ export interface CronConfig {
     file: string;
     targetChannel: string | null;
     targetMedium: string | null;
-    /** Skip the model turn when HEARTBEAT.md and open work are unchanged since the last successful heartbeat. */
+    /** Skip the model turn when HEARTBEAT.md, open work, and sensor world state are unchanged since the last successful heartbeat. */
     skipUnchanged?: boolean;
+    /** With `skipUnchanged`: still run at least this often, so recurring checks of unobserved state never stop (0 = never force). */
+    skipUnchangedMaxSec?: number;
   };
 }
 

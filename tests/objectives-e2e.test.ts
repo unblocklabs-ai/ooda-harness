@@ -1003,11 +1003,17 @@ test("gate 5: a blocked objective resurfaces in wake and a follow-up resumes it 
   assert.equal(objective(id).status, "blocked");
   await daemon.subagents.settleSession(daemon.db.getSessionByKey(sessionKeyOf(owner))!.sessionId);
 
+  // The child-completion wake (when the objective just changed) carries the block; dedupe keeps it in replayed context.
+  const sessionId = daemon.db.getSessionByKey(sessionKeyOf(owner))!.sessionId;
+  const latestBlock = () => harness.turns.filter((turn) => turn.sessionId === sessionId)
+    .flatMap((turn) => turn.wakeContextBlocks.filter((text) => text.includes("<open_objectives>"))).at(-1) ?? "";
+  assert.ok(harness.turns.some((turn) => turn.sessionId === sessionId && turn.prompt.includes("Internal child completion")
+    && turn.wakeContextBlocks.some((text) => text.includes("<open_objectives>"))), "the completion wake sees open objectives");
   let resumed!: ToolResult;
   let wakeSawBlocker = false;
   const reply = await userTurn(owner, "btw the instagram_post tool is live now, is it in TOOLS.md?", async (req, call) => {
     if (req.lane !== "user" || !req.prompt.startsWith("btw")) return;
-    const block = req.wakeContextBlocks.find((text) => text.includes("<open_objectives>")) ?? "";
+    const block = latestBlock();
     wakeSawBlocker = block.includes(id) && block.includes("No Instagram API access") && block.includes("blocked");
     resumed = await call("spawn_orchestrator", { objectiveId: id, fork: false });
     return "Yes, it's listed; resuming the Instagram report now.";

@@ -15,6 +15,7 @@ import { loadIdentities, rawPrincipal } from "../identities.ts";
 import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
+import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ForkToolSurface, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
 import { bootstrapForLane, mainDelegation, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
@@ -815,9 +816,9 @@ export class OodaEngine {
       const inherited = input.inheritedSystemPrompt;
       // The sender authorizes the turn; the conversation limits what it can see.
       const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
-      const contributorsPromise = Promise.all([...this.contributors.values()]
-        .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"))
-        .map((item) => wake(item, wakeContext)));
+      const wakeContributors = [...this.contributors.values()]
+        .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"));
+      const contributorsPromise = Promise.all(wakeContributors.map((item) => wake(item, wakeContext)));
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
@@ -865,6 +866,8 @@ export class OodaEngine {
       const failedScopes = new Set<string>();
       let lastError: unknown;
       let lastFailure: TypedRunnerFailure | undefined;
+      /** First retryable outage in the chain: a later route's non-retryable failure (e.g. expired auth) never cancels the retry. */
+      let retryableFailure: TypedRunnerFailure | undefined;
       let lastScope: string | undefined;
       let lastTarget: FallbackTarget | undefined;
       let deferredCommit: (() => void) | undefined;
@@ -919,7 +922,10 @@ export class OodaEngine {
             ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
             provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? laneThinkingLevel(cfg.runtime, lane),
             autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
-            systemPrompt: systemPrompt.text, wakeContextBlocks: contributions.flatMap((item) => item?.contextBlocks ?? []),
+            systemPrompt: systemPrompt.text,
+            // Wake context is built once, before routing: `tools.<name>()` codemode hints only apply to a Pi attempt.
+            wakeContextBlocks: contributions.flatMap((item, index) =>
+              runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
             ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
@@ -971,7 +977,9 @@ export class OodaEngine {
             && (returned.stage === "preflight" || returned.stage === "connect")) {
             throw new OodaRunnerError(returned);
           }
-          if (!attemptResult.aborted) this.recordRouteSuccess(scopeKey, target);
+          // A post-submission outage (e.g. a CLI idle stall) still commits, but counts against the route's health.
+          if (returned) this.recordRouteFailure(scopeKey, target, returned);
+          else if (!attemptResult.aborted) this.recordRouteSuccess(scopeKey, target);
           next = "commit";
         } catch (err) {
           lastError = err;
@@ -992,6 +1000,7 @@ export class OodaEngine {
             }
             if (!signal.aborted) this.recordRouteFailure(scopeKey, target, failure);
             lastFailure = failure;
+            if (!retryableFailure && isRetryableTurnFailure(failure)) retryableFailure = failure;
             lastScope = scopeKey;
             lastTarget = target;
             failedScopes.add(scopeKey);
@@ -1034,8 +1043,9 @@ export class OodaEngine {
       }
       if (result === undefined) {
         // Every eligible route failed (or none could run): one durable retry, or the last failure stands.
-        const recovery = retryEligible && lastFailure && canReplay()
-          ? this.enqueueTurnRecovery({ eventId: ingress.eventId, sessionId, failure: lastFailure,
+        const retryFailure = lastFailure && !isRetryableTurnFailure(lastFailure) ? retryableFailure ?? lastFailure : lastFailure;
+        const recovery = retryEligible && retryFailure && canReplay()
+          ? this.enqueueTurnRecovery({ eventId: ingress.eventId, sessionId, failure: retryFailure,
             admission: input.recovery ? undefined : this.recoveryAdmission(input, { sessionId, sessionKey, conversationId, lane,
               principal: storedPrincipal, chain, allowedToolNames }) })
           : null;
@@ -1063,7 +1073,8 @@ export class OodaEngine {
         cacheReadIncludedInInput: result.usage?.cacheReadIncludedInInput,
         durationMs: result.durationMs, timestampMs: Date.now(),
       });
-      if (input.timeoutSec !== undefined && signal.reason === timeoutError) throw timeoutError;
+      // Per-turn and global (`runtime.timeoutSec`) deadlines alike surface as a timeout, never a silent abort.
+      if (signal.reason === timeoutError) throw timeoutError;
       return result;
     } catch (err) {
       error = errorMessage(err);
@@ -1154,9 +1165,19 @@ export class OodaEngine {
   private recordRouteSuccess(scopeKey: string, target: FallbackTarget): void {
     let recovered = false;
     try {
-      if (this.db.getRouteHealth(scopeKey)?.failureCount) recovered = this.db.recordRouteSuccess(scopeKey).recovered;
+      if (this.db.getRouteHealth(scopeKey)?.failureCount) {
+        recovered = this.db.recordRouteSuccess(scopeKey, Date.now(), (record) => this.recoveryUsesRoute(record, scopeKey)).recovered;
+      }
     } catch (err) { console.warn("[route health] could not record success", { scopeKey, error: errorMessage(err) }); }
     this.emitRouteHealth({ scopeKey, component: routeComponent(target), ok: true, target, ...(recovered && { recovered: true }) });
+  }
+
+  /** Whether a queued retry's admitted chain includes this route: only those wake early when it recovers. */
+  private recoveryUsesRoute(record: TurnRecoveryRecord, scopeKey: string): boolean {
+    const admission = parseTurnRecoveryAdmission(record.admission);
+    if (!admission) return false;
+    const primary = this.primaryTarget(admission.runner, admission.provider, admission.model, admission.model);
+    return [primary, ...admission.fallbacks].some((target) => routeScopeKey(this.cfg, target) === scopeKey);
   }
 
   private recordRouteFailure(scopeKey: string, target: FallbackTarget, failure: TypedRunnerFailure): void {

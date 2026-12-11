@@ -439,16 +439,17 @@ export class SubagentManager {
       frozen.capToolNames), stewardCeiling.capToolNames);
     const parentGuardTools = parentGrant && unionTools(parentGrant.guarded, callerGrant?.guarded, inherited.guardToolNames,
       frozen.guardToolNames, stewardCeiling.guardToolNames);
-    const profileAuthority: ToolAuthority | undefined = isOrchestrator || profile?.toolPolicy === undefined ? undefined
+    // Profile tool policy applies to scoped orchestrators and workers alike (as the unscoped path already does).
+    const profileAuthority: ToolAuthority | undefined = profile?.toolPolicy === undefined ? undefined
       : { principal: authority.principal, lane: "subagent", policyName: profile.toolPolicy };
     const profileGrant = profileAuthority && this.engine.resolveToolAuthority(profileAuthority);
-    const profileAllow = isOrchestrator || !profile?.toolsAllow ? undefined : this.engine.expandToolSelectors(profile.toolsAllow);
-    const profileDeny = isOrchestrator || !profile?.toolsDeny ? undefined : this.engine.expandToolSelectors(profile.toolsDeny);
+    const profileAllow = profile?.toolsAllow ? this.engine.expandToolSelectors(profile.toolsAllow) : undefined;
+    const profileDeny = profile?.toolsDeny ? this.engine.expandToolSelectors(profile.toolsDeny) : undefined;
     const leafWorker = isLeafWorker(this.cfg, { isOrchestrator, profile: input.profile ?? null });
     const toolCap = parentToolCap && intersectTools(intersectTools(parentToolCap, profileAllow), profileGrant?.allowed)
       .filter((name) => !orchestratorLifecycleTools.has(name) && !profileDeny?.has(name) && !(leafWorker && workerSpawnTools.includes(name)));
     const guardTools = parentGrant && unionTools(parentGuardTools, profileGrant?.guarded,
-      !isOrchestrator && profile?.toolsGuard ? this.engine.expandToolSelectors(profile.toolsGuard) : undefined);
+      profile?.toolsGuard ? this.engine.expandToolSelectors(profile.toolsGuard) : undefined);
     const objectiveText = input.objective?.trim();
     if (isOrchestrator && fromInternalWake && !resumed && !objectiveText) {
       throw new Error("An explicit objective is required when spawning an orchestrator from an internal wake");

@@ -44,6 +44,8 @@ export interface ApiStatusProvider {
   /** Observe Signal Bus; reads come straight from the store. */
   signals?: Pick<SignalBus, "emitSync">;
   invokePluginRpc?(pluginId: string, method: string, params: unknown, requestSignal?: AbortSignal): Promise<{ result: unknown } | undefined>;
+  /** `subagents.cliOrchestration`: wait for a CLI session's children, then return their buffered wake replies. */
+  settleCliSession?(sessionId: string): Promise<unknown[]>;
 }
 
 const ledgerResolutionInput = Type.Object({
@@ -362,6 +364,11 @@ export class LocalApiServer {
       this.sendJson(res, result.ok ? 200 : 409, result);
     } },
     "POST /v1/turns": { handle: (context) => this.runTurn(context) },
+    "POST /v1/cli/settle": { access: "unix", handle: async ({ req }) => {
+      const sessionId = String((await this.readJsonBody(req)).sessionId ?? "");
+      if (!sessionId) throw new HttpError(400, "sessionId is required");
+      return { replies: await this.statusProvider.settleCliSession?.(sessionId) ?? [] };
+    } },
     "POST /v1/plugins/:id/rpc/:method": { handle: (context) => this.callPluginRpc(context) },
     "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(serializeCronJob) },
     "GET /v1/cron/runs": { access: "unix", handle: ({ url }) => this.db.listCronRuns(url.searchParams.get("jobId") ?? undefined, queryLimit(url)) },

@@ -1482,7 +1482,9 @@ export class StateDb {
   getRouteHealth(scopeKey: string) { return resilience.getRouteHealth(this.db, scopeKey); }
   listRouteHealth(opts?: { unhealthyOnly?: boolean }) { return resilience.listRouteHealth(this.db, opts); }
   recordRouteFailure(input: resilience.RouteFailureInput) { return this.write(() => resilience.recordRouteFailure(this.db, input)); }
-  recordRouteSuccess(scopeKey: string, now = Date.now()) { return this.write(() => resilience.recordRouteSuccess(this.db, scopeKey, now)); }
+  recordRouteSuccess(scopeKey: string, now = Date.now(), expedite?: Parameters<typeof resilience.recordRouteSuccess>[3]) {
+    return this.write(() => resilience.recordRouteSuccess(this.db, scopeKey, now, expedite));
+  }
 
   scheduleTurnRecovery(input: resilience.ScheduleTurnRecoveryInput) { return this.write(() => resilience.scheduleTurnRecovery(this.db, input)); }
   getTurnRecovery(eventId: string) { return resilience.getTurnRecovery(this.db, eventId); }

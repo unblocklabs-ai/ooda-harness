@@ -158,8 +158,8 @@ export class CronScheduler {
   private pollTimer?: ReturnType<typeof setInterval>;
   private cancelHeartbeat?: () => void;
   private lastHeartbeatMissedSlots: number | null = null;
-  /** Instructions + open-work fingerprint of the last successful builtin heartbeat (`cron.heartbeat.skipUnchanged`). */
-  private lastHeartbeatFingerprint?: string;
+  /** Fingerprint and time of the last successful builtin heartbeat (`cron.heartbeat.skipUnchanged`). */
+  private lastHeartbeat?: { fingerprint: string; at: number };
   private readonly bus?: HarnessEventBus;
   private readonly isQuiescing: () => boolean;
   /** Notified for each objective closed because its cron job was deleted, disabled, opted out, or recovered. */
@@ -717,7 +717,7 @@ export class CronScheduler {
           if (!payload && !gate.hasTrigger) {
             run.status = "skipped";
             run.summary = "No heartbeat instructions";
-          } else if (heartbeatPayload && this.lastHeartbeatFingerprint === this.heartbeatFingerprint(heartbeatPayload)) {
+          } else if (heartbeatPayload && this.heartbeatUnchanged(heartbeatPayload)) {
             run.status = "skipped";
             run.summary = "Heartbeat instructions and open work unchanged since the last successful heartbeat";
           } else {
@@ -773,7 +773,9 @@ export class CronScheduler {
             await this.deliverToChannel?.(job, run, output, this.shutdown.signal, turnRunId);
           }
           run.status = commandError ? "error" : "ok";
-          if (heartbeatPayload && run.status === "ok") this.lastHeartbeatFingerprint = this.heartbeatFingerprint(heartbeatPayload);
+          if (heartbeatPayload && run.status === "ok") {
+            this.lastHeartbeat = { fingerprint: this.heartbeatFingerprint(heartbeatPayload), at: Date.now() };
+          }
         }
       } catch (err) {
         run.status = "error";
@@ -842,15 +844,27 @@ export class CronScheduler {
     return gate;
   }
 
-  /** Heartbeat instructions, routing, and the open work it could act on: active objectives and unresolved orchestrators. */
+  /** Unchanged since the last successful heartbeat, and that run is younger than `skipUnchangedMaxSec` (0 = no max). */
+  private heartbeatUnchanged(payload: string): boolean {
+    const last = this.lastHeartbeat;
+    const maxSec = this.cfg.cron.heartbeat.skipUnchangedMaxSec ?? 0;
+    return last !== undefined && last.fingerprint === this.heartbeatFingerprint(payload)
+      && !(maxSec > 0 && Date.now() - last.at >= maxSec * 1000);
+  }
+
+  /**
+   * Heartbeat instructions, routing, the open work it could act on (active objectives, unresolved orchestrators),
+   * and the sensor-observed world state.
+   */
   private heartbeatFingerprint(payload: string): string {
     const { targetChannel, targetMedium, policyName } = this.cfg.cron.heartbeat;
     const objectives = this.db.listObjectives({ statuses: ["open", "blocked"] })
       .map(({ objectiveId, status, lastProgressAt, blockerKind, parkedAt }) => [objectiveId, status, lastProgressAt, blockerKind, parkedAt]);
     const ledger = this.db.listOrchestratorLedger({ unresolvedOnly: true, limit: 0 })
       .map(({ runId, status, wakeDelivered }) => [runId, status, wakeDelivered]);
+    const world = this.db.listWorldState().map(({ key, stateHash, status }) => [key, stateHash, status]);
     return createHash("sha256")
-      .update(JSON.stringify([payload, [targetChannel, targetMedium, policyName ?? null], objectives, ledger])).digest("hex");
+      .update(JSON.stringify([payload, [targetChannel, targetMedium, policyName ?? null], objectives, ledger, world])).digest("hex");
   }
 
   private heartbeatPath(): string {

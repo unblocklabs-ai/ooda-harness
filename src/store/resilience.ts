@@ -100,17 +100,24 @@ export function recordRouteFailure(db: DatabaseSync, input: RouteFailureInput): 
 }
 
 /**
- * A route answered: reset it. A recovery (it had failures) also makes every pending durable retry due now, so
- * queued turns resume immediately instead of sleeping out their backoff.
+ * A route answered: reset it. A recovery (it had failures) also makes pending durable retries due now, so queued
+ * turns resume immediately instead of sleeping out their backoff. `expedite` limits that to retries that can use
+ * this route; others keep their own backoff (e.g. another route's Retry-After). Omitted: every pending retry.
  */
-export function recordRouteSuccess(db: DatabaseSync, scopeKey: string, now: number): { record: RouteHealthRecord; recovered: boolean } {
+export function recordRouteSuccess(db: DatabaseSync, scopeKey: string, now: number,
+  expedite?: (record: TurnRecoveryRecord) => boolean): { record: RouteHealthRecord; recovered: boolean } {
   const recovered = (getRouteHealth(db, scopeKey)?.failureCount ?? 0) > 0;
   const row = db.prepare(`INSERT INTO route_health (scope_key, failure_count, last_success_at, updated_at) VALUES (?, 0, ?, ?)
     ON CONFLICT(scope_key) DO UPDATE SET reason = NULL, failure_count = 0, first_failure_at = NULL, not_before = NULL,
       last_success_at = excluded.last_success_at, updated_at = excluded.updated_at
     RETURNING *`).get(scopeKey, now, now);
-  if (recovered) {
+  if (recovered && !expedite) {
     db.prepare("UPDATE turn_recovery SET next_at = ?, updated_at = ? WHERE state = 'pending' AND next_at > ?").run(now, now, now);
+  } else if (recovered) {
+    const due = db.prepare("UPDATE turn_recovery SET next_at = ?, updated_at = ? WHERE event_id = ? AND state = 'pending' AND next_at > ?");
+    for (const record of listTurnRecoveries(db, { states: ["pending"] })) {
+      if ((record.nextAt ?? 0) > now && expedite!(record)) due.run(now, now, record.eventId, now);
+    }
   }
   return { record: mapRouteHealth(row!), recovered };
 }

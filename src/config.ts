@@ -222,6 +222,7 @@ export function defaultConfig(): OodaConfig {
         targetChannel: null,
         targetMedium: null,
         skipUnchanged: false,
+        skipUnchangedMaxSec: 21_600,
       },
     },
     subagents: {
@@ -260,7 +261,8 @@ export function defaultConfig(): OodaConfig {
       enabled: true,
       cron: { mode: "on_failure" },
       wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10, maxObjectiveChars: 0 },
-      judge: { enabled: true, minConfidence: 0.7, timeoutMs: 3000 },
+      // ooda-decisions runs 2+ sequential d1 calls (15 s each by default); 0 = unlimited.
+      judge: { enabled: true, minConfidence: 0.7, timeoutMs: 15_000 },
       steward: {
         enabled: true, intervalSec: 900, minRecheckSec: 300, initialCheckDelaySec: 900, maxBackoffSec: 43_200,
         profile: "orchestrator", thinkingLevel: "high", maxAutoAttempts: 3, maxNotesPerObjective: 8,
@@ -566,7 +568,7 @@ const reloadableSchemas = {
     triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, policyName: Type.Optional(nonempty),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty),
-      skipUnchanged: Type.Optional(Type.Boolean()) }) }),
+      skipUnchanged: Type.Optional(Type.Boolean()), skipUnchangedMaxSec: Type.Optional(seconds) }) }),
   subagents: Type.Object({ enabled: Type.Boolean(), notifyOnRestartInterrupt: Type.Boolean(), maxConcurrent: Type.Integer({ minimum: 0 }),
     defaultBackend: nullableString, defaultModel: nullableString, maxDepth: nonnegativeInt,
     defaultWaitCheckInSec: seconds, completionDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
@@ -869,6 +871,11 @@ export function validateFallbackTargets(cfg: Pick<OodaConfig, "runtime">, target
 /** Cross-field validation that the per-section schemas cannot express. */
 function validateConfig(cfg: OodaConfig): void {
   validateFallbackTargets(cfg, cfg.runtime.fallbacks, "runtime.fallbacks");
+  // Otherwise every announcing heartbeat fails at runtime ("Cron announcement requires a medium and channel").
+  const { targetChannel, targetMedium } = cfg.cron.heartbeat;
+  if (targetChannel?.trim() && !targetMedium?.trim()) {
+    throw new Error("cron.heartbeat.targetMedium is required when cron.heartbeat.targetChannel is set");
+  }
   for (const [name, profile] of Object.entries(cfg.subagents.profiles)) {
     validateFallbackTargets(cfg, profile.fallbacks, `subagents.profiles.${name}.fallbacks`);
   }

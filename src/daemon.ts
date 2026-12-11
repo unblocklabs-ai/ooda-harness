@@ -148,6 +148,8 @@ export class OodaDaemon {
   private readonly services = new Map<string, OodaService>();
   private stopStartingService?: () => Promise<void>;
   private readonly cleanups: (() => Promise<void>)[] = [];
+  /** Daemon-backed `ooda chat` under `subagents.cliOrchestration`: child-completion replies awaiting the CLI. */
+  private readonly cliWakeReplies = new Map<string, RunnerTurnResult[]>();
   private readonly reloadHandlers = new Map<string, Set<Reload>>();
   private reloadTail: Promise<unknown> = Promise.resolve();
   private activeReloads = 0;
@@ -184,7 +186,10 @@ export class OodaDaemon {
     this.db = new StateDb(stateDbPath(cfg), this.bus, { deferMigrate: true });
     this.transcripts = new OodaTranscriptReader(this.db.dbPath, cfg.agent.id, this.bus);
     this.tools = new ToolRegistry(cfg);
-    const cliWake = options.localOnly ? options.onCliWake : undefined;
+    // A resident daemon is a CLI completion sink only under `subagents.cliOrchestration`; `ooda chat` collects
+    // the buffered replies through `settleCliSession`. Otherwise CLI turns act directly, as before.
+    const cliWake = options.localOnly ? options.onCliWake
+      : cfg.subagents.cliOrchestration === true ? (reply: RunnerTurnResult) => this.bufferCliWake(reply) : undefined;
     this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools,
       ({ medium, channelId }) => medium === "cli" ? cliWake !== undefined
         : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium), this.policyResolver());
@@ -363,12 +368,28 @@ export class OodaDaemon {
       } },
       objectives: this.objectivesOperatorApi(),
       getStatus: () => this.status(),
+      settleCliSession: (sessionId) => this.settleCliSession(sessionId),
       getPublicStatus: () => ({ ok: true, agent: this.cfg.agent.id, version: getPackageVersion(), pid: process.pid,
         uptimeSec: Math.floor((Date.now() - this.startedAt) / 1000) }),
       toolCatalog: () => this.tools.catalog(),
       invokePluginRpc: (pluginId, method, params, requestSignal) => this.invokePluginRpc(pluginId, method, params, requestSignal),
     });
     this.wireChildObservations();
+  }
+
+  private bufferCliWake(reply: RunnerTurnResult): void {
+    const replies = this.cliWakeReplies.get(reply.sessionId) ?? [];
+    replies.push(reply);
+    this.cliWakeReplies.set(reply.sessionId, replies);
+  }
+
+  /** Wait for a CLI session's children (and their wakes) to settle, then hand over the buffered wake replies. */
+  async settleCliSession(sessionId: string): Promise<RunnerTurnResult[]> {
+    if (this.options.localOnly || this.bootConfig.subagents.cliOrchestration !== true) return [];
+    await this.subagents.settleSession(sessionId);
+    const replies = this.cliWakeReplies.get(sessionId) ?? [];
+    this.cliWakeReplies.delete(sessionId);
+    return replies;
   }
 
   private policyResolver(cfg = this.cfg, identities = this.identities): ToolPolicyResolver {
@@ -865,6 +886,8 @@ export class OodaDaemon {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
       runtime: next.runtime, prompt: next.prompt, permissions: next.permissions, tools: next.tools, plugins,
       service: next.service, update: next.update, objectives: next.objectives,
+      // Observe consumers (bus, watches, gate, sensors, situation) read the live config; sensors re-reconcile on wake.
+      signals: next.signals, watches: next.watches, sensors: next.sensors, gate: next.gate, situation: next.situation,
       controlBundle: next.controlBundle, identities: next.identities, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
@@ -901,7 +924,9 @@ export class OodaDaemon {
     }
     const afterReload = { ...applied, api: bootConfig.api, cron: bootConfig.cron, subagents: bootConfig.subagents };
     const restartRequired = (Object.keys(afterReload) as (keyof OodaConfig)[]).filter((section) =>
-      (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section]));
+      (section === "plugins" && failedPlugins.length > 0) || !isDeepStrictEqual(afterReload[section], next[section])
+      // Plugins receive the Signal Bus handle only at load: enabling signals live still needs a restart for them.
+      || (section === "signals" && !bootConfig.signals.enabled && next.signals.enabled));
     const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
     const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
       || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
@@ -915,6 +940,9 @@ export class OodaDaemon {
     for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
     if (stewardChanged && this.started && !this.options.localOnly) this.steward.restart();
+    // Apply observe edits now (both no-ops until started): sensors re-read definitions, watches/gate drain any backlog.
+    this.observe.sensors.wake();
+    this.observe.watches.pump();
     this.restartRequired = restartRequired;
     this.failedPlugins = failedPlugins;
     this.watchConfig();

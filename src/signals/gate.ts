@@ -123,11 +123,12 @@ export class AttentionGate {
     const reason = typeof decision?.reason === "string" ? decision.reason.trim() : "";
     const meta = { tier: 2, proposed: decision?.action ?? null, confidence, ...(reason && { gateReason: reason }) };
     const action = decision?.action;
-    if (action === "ignore") return this.settle(signal, "ignored", meta);
-    if (action !== "wake" && action !== "open" && action !== "escalate") {
+    if (action !== "ignore" && action !== "wake" && action !== "open" && action !== "escalate") {
       return this.settle(signal, "noted", { ...meta, reason: decision ? "note" : "fail_open" });
     }
+    // Symmetric: a low-confidence `ignore` drops nothing either; it fails open to `note` like any other action.
     if (confidence < cfg.gate.minConfidence) return this.settle(signal, "noted", { ...meta, reason: "low_confidence" });
+    if (action === "ignore") return this.settle(signal, "ignored", meta);
     if (action === "wake") {
       const target = candidates.find(({ objectiveId }) => objectiveId === decision!.objectiveId);
       if (!target) return this.settle(signal, "noted", { ...meta, reason: "unknown_candidate" });
