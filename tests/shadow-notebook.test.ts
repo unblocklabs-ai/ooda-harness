@@ -94,7 +94,7 @@ test("lazy catch-up masks inputs, excludes thinking and wake context, and distin
   assert.match(calls[1], /record 1.*New Turn 2/s);
 });
 
-test("incremental rollup folds only aged turns; cuts inside the digest use verbatim history", async t => {
+test("incremental rollup folds only aged turns; cuts inside the digest keep the digest instead of dumping raw turns", async t => {
   const { manager, session, calls, compact } = fixture(t);
   session.compaction!.shadowNotebook = { rollupThresholdTokens: 1, keepRecentTurns: 1 };
   manager.schedule(session, branch(3), 12000);
@@ -104,10 +104,10 @@ test("incremental rollup folds only aged turns; cuts inside the digest use verba
   assert.match(calls[5], /digest 4.*record 3/);
   assert.doesNotMatch(calls[5], /record [125]/);
   assert.match((await compact(branch(4)))!.compaction.summary, /digest 6.*record 5/s);
-  const rewind = (await compact(branch(4), "a3"))!.compaction;
-  assert.equal(rewind.firstKeptEntryId, "a3");
-  assert.match(rewind.summary, /record 1.*record 2/s);
-  assert.doesNotMatch(rewind.summary, /digest|record [35]/);
+  const earlyCut = (await compact(branch(4), "a3"))!.compaction;
+  assert.equal(earlyCut.firstKeptEntryId, "a3");
+  assert.match(earlyCut.summary, /digest 6.*override any overlap/s);
+  assert.doesNotMatch(earlyCut.summary, /record 1|record 2/);
 });
 
 test("SQLite reload resumes with the same cache key; replacing a branch cannot replay stale findings", async t => {
@@ -152,4 +152,42 @@ test("a stalled single flight respects the cutover deadline and abort; archive c
   manager.abortSession(session.sessionId);
   assert.equal(requests, 1);
   assert.equal(cancelled, true);
+});
+
+test("follow-up user steers are attached to the responding turn and cli lane is eligible by default", async t => {
+  const { manager, session, calls } = fixture(t);
+  session.lane = "cli";
+  const entries: SessionEntry[] = [
+    user("initial objective"),
+    entry("a1", assistant("first try")),
+    entry("u2", { role: "user", content: "switch to strict mode; api_key=sk-secret-value-1234567890", timestamp: 0 }),
+    entry("a2", assistant("switched")),
+  ];
+  manager.schedule(session, entries, 12000);
+  await tick();
+  assert.equal(calls.length, 2);
+  assert.doesNotMatch(calls[0], /User \/ Steer Message/);
+  assert.match(calls[1], /\[User \/ Steer Message\].*switch to strict mode/s);
+  assert.doesNotMatch(calls[1], /sk-secret-value/);
+});
+
+test("per-request timeout unwedges stalled scribe calls and length-stopped text is kept", async t => {
+  const { session, manager, compact } = fixture(t);
+  let calls = 0;
+  session.compaction!.shadowNotebook = { requestTimeoutMs: 25, catchupTimeoutMs: 100 };
+  session.complete = async (_, { signal }) => {
+    calls++;
+    if (calls === 1) {
+      return new Promise((_, reject) => {
+        signal!.addEventListener("abort", () => reject(signal!.reason));
+      });
+    }
+    return { ...assistant("partial but usable"), stopReason: "length" };
+  };
+  manager.schedule(session, branch(1), 12000);
+  await new Promise((r) => setTimeout(r, 60));
+  // Worker must have timed out cleanly rather than staying wedged; next compaction succeeds with length-stopped output.
+  const res = await compact(branch(1));
+  assert.equal(calls, 2);
+  assert.match(res!.compaction.summary, /partial but usable/);
 });

@@ -528,6 +528,7 @@ const reloadableSchemas = {
         maxVisibleChars: Type.Optional(nonnegativeInt),
         maxOutputTokens: Type.Optional(nonnegativeInt),
         maxRollupOutputTokens: Type.Optional(nonnegativeInt),
+        requestTimeoutMs: Type.Optional(nonnegativeInt),
         catchupTimeoutMs: Type.Optional(nonnegativeInt),
       }, { additionalProperties: false })),
       thresholdRatio: Type.Number({ minimum: 0, maximum: 1 }), thresholdTokens: nonnegativeInt, keepRecentTokens: nonnegativeInt,

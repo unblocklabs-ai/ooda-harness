@@ -7,7 +7,7 @@ import type { NotebookEntry, NotebookMeta, StateDb } from "../store/db.ts";
 import type { CompactionConfig, ShadowNotebookConfig } from "../types.ts";
 
 const SYSTEM_PROMPT = `You are an asynchronous OODA Lab Notebook Scribe watching an agent work one turn at a time.
-You are given Turn 0 (the verbatim objective), your prior Lab Notebook entries for Turns 1..k-1, and the raw observation of Turn k (tool calls, visible text, and tool outputs; hidden reasoning is unavailable).
+You are given Turn 0 (the verbatim objective), your prior Lab Notebook entries for Turns 1..k-1, and the raw observation of Turn k (any new user/steer messages, tool calls, visible text, and tool outputs; hidden reasoning is unavailable).
 
 Write ONLY the concise entry for Turn k in this exact format:
 ### Turn k — <3-8 word title>
@@ -58,6 +58,7 @@ export interface NotebookSession {
 interface Turn {
   id: string;
   seq: number;
+  userMessages: string[];
   message: AssistantMessage;
   results: Map<string, ToolResultMessage>;
 }
@@ -68,12 +69,19 @@ function body(content: string | (AssistantMessage | ToolResultMessage)["content"
 
 function extract(entries: SessionEntry[], objective?: string) {
   const turns: Turn[] = [];
+  const pendingUsers: string[] = [];
   // Only native messages participate: custom wake blocks, pins and compactions are not observations.
   for (const [index, entry] of entries.entries()) {
     if (entry.type !== "message") continue;
     const m = entry.message;
-    if (m.role === "user") objective ||= body(m.content);
-    if (m.role === "assistant") turns.push({ id: entry.id, seq: index + 1, message: m, results: new Map() });
+    if (m.role === "user") {
+      const text = body(m.content).trim();
+      if (!objective && turns.length === 0) objective = text;
+      else if (text) pendingUsers.push(text);
+    }
+    if (m.role === "assistant") {
+      turns.push({ id: entry.id, seq: index + 1, userMessages: pendingUsers.splice(0), message: m, results: new Map() });
+    }
     if (m.role === "toolResult") turns.at(-1)?.results.set(m.toolCallId, m);
   }
   return { turns, objective: maskSecretText(objective ?? "") };
@@ -89,6 +97,9 @@ function clip(raw: string, limit: number, label: string, note = "") {
 
 function observation(turn: Turn, number: number, cfg: ShadowNotebookConfig) {
   const parts = [`# New Turn ${number} (seq=${turn.seq}) — Raw Observation`];
+  if (turn.userMessages.length) {
+    parts.push("[User / Steer Message]\n" + clip(turn.userMessages.join("\n\n"), cfg.maxVisibleChars ?? 4000, "user message"));
+  }
   const visible = clip(body(turn.message.content), cfg.maxVisibleChars ?? 4000, "assistant text");
   if (visible) parts.push("[Assistant visible text]\n" + visible);
   let i = 0;
@@ -123,7 +134,7 @@ function eligible(session: NotebookSession, tokens: number) {
   if (session.compaction?.strategy !== "shadow-notebook") return;
   const cfg = session.compaction.shadowNotebook ?? {};
   if ((cfg.requireCodemode ?? true) && !session.codemodeEnabled) return;
-  if (!(cfg.lanes ?? ["subagent", "user", "cron"]).includes(session.lane)) return;
+  if (!(cfg.lanes ?? ["subagent", "user", "cli", "cron"]).includes(session.lane)) return;
   if (tokens >= (cfg.minSessionTokens ?? 12000)) return cfg;
 }
 
@@ -133,11 +144,16 @@ function matches(entry: NotebookEntry | undefined, turn: Turn, index: number) {
   return entry?.entry_id === turn.id && entry.entry_seq === turn.seq && entry.turn_no === index + 1;
 }
 
-function render(meta: NotebookMeta, entries: NotebookEntry[]) {
-  // A rewind can cut inside the digest. Folded entries remain available on disk.
+function render(meta: NotebookMeta, fullEntries: NotebookEntry[], cutoffCount = fullEntries.length) {
+  // Validate the digest against the full on-branch entries so ordinary cuts that keep >keepRecentTurns
+  // small turns still preserve the rollup digest instead of falling back to every raw entry verbatim.
   const through = meta.digest_through_turn;
-  const useDigest = through > 0 && entries[through - 1]?.entry_seq === meta.digest_through_seq;
-  return [useDigest ? meta.digest_text : "", ...entries.slice(useDigest ? through : 0).map(e => e.entry_text)]
+  const useDigest = through > 0 && fullEntries[through - 1]?.entry_seq === meta.digest_through_seq;
+  if (!useDigest) return fullEntries.slice(0, cutoffCount).map(e => e.entry_text).filter(Boolean).join("\n\n");
+  if (through <= cutoffCount) {
+    return [meta.digest_text, ...fullEntries.slice(through, cutoffCount).map(e => e.entry_text)].filter(Boolean).join("\n\n");
+  }
+  return [meta.digest_text, `Note: digest covers through Turn ${through}; verbatim turns kept below override any overlap.`]
     .filter(Boolean).join("\n\n");
 }
 
@@ -213,12 +229,18 @@ export class ShadowNotebookManager {
     const ask = async (systemPrompt: string, text: string, limit: number) => {
       signal.throwIfAborted();
       const reasoning = cfg.reasoningEffort ?? "low";
+      const reqTimeout = cfg.requestTimeoutMs ?? 60_000;
+      const reqSignal = reqTimeout > 0 ? AbortSignal.any([signal, AbortSignal.timeout(reqTimeout)]) : signal;
       const reply = await session.complete({ systemPrompt, messages: [
         { role: "user", content: maskSecretText(`# Turn 0 — Objective\n${meta.objective}\n\n${text}`), timestamp: 0 },
-      ] }, { sessionId: meta.cache_key, signal, ...(limit && { maxTokens: limit }),
+      ] }, { sessionId: meta.cache_key, signal: reqSignal, ...(limit && { maxTokens: limit }),
         ...(reasoning !== "none" && { reasoning }) });
       signal.throwIfAborted();
       const output = maskSecretText(body(reply.content)).trim();
+      if (reply.stopReason === "length" && output) {
+        console.warn("[shadow-notebook] response hit maxTokens; keeping partial output", id);
+        return output;
+      }
       if (reply.stopReason !== "stop" || !output) throw new Error(`incomplete response (${reply.stopReason})`);
       return output;
     };
@@ -263,7 +285,7 @@ export class ShadowNotebookManager {
       if (!last) throw new Error("empty prefix");
       const covered = () => {
         const entries = this.db.notebookEntries(id);
-        if (turns.every((t, i) => matches(entries[i], t, i))) return entries.slice(0, turns.length);
+        if (turns.every((t, i) => matches(entries[i], t, i))) return entries;
       };
       let entries = covered();
       if (!entries) {
@@ -280,7 +302,7 @@ export class ShadowNotebookManager {
       signal.throwIfAborted();
       const meta = this.db.notebookMeta(id);
       if (!entries || !meta) throw new Error("missing coverage");
-      const notebook = render(meta, entries);
+      const notebook = render(meta, entries, turns.length);
       if (!notebook.trim()) throw new Error("empty notebook");
       const summary = `Original request (verbatim):\n${meta.objective}\n\n# Shadow Lab Notebook (${turns.length} turns logged prior to compaction)\n\n${notebook}`;
       return { compaction: { summary, firstKeptEntryId, tokensBefore } };

@@ -677,14 +677,24 @@ export class PiRunner implements OodaRunner {
           };
         });
         const compaction = settings.compaction;
-        const notebook: NotebookSession | undefined = compaction?.strategy === "shadow-notebook" ? {
+        const notebook: NotebookSession | undefined = !situated && compaction?.strategy === "shadow-notebook" ? {
           sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, turnObjective, compaction,
           complete: (context, options) => {
             const cfg = compaction.shadowNotebook;
+            const targetModel = cfg?.model ?? "gpt-6.1-terra";
             const targetProvider = cfg?.provider ?? provider;
-            const target = registry.find(targetProvider, cfg?.model ?? "gpt-6.1-terra");
-            if (!target) throw new Error("unknown notebook model");
-            const header = affinityHeader(targetProvider);
+            let resolvedProvider = targetProvider;
+            let target = registry.find(targetProvider, targetModel);
+            if (!target && !cfg?.provider && settings.provider !== targetProvider) {
+              target = registry.find(settings.provider, targetModel);
+              if (target) resolvedProvider = settings.provider;
+            }
+            if (!target && settings.providers[resolvedProvider]) {
+              const template = registry.getAll().find((m) => m.provider === resolvedProvider);
+              if (template) target = { ...template, id: targetModel, name: targetModel, reasoning: (cfg?.reasoningEffort ?? "low") !== "none" };
+            }
+            if (!target) throw new Error(`unknown notebook model: ${resolvedProvider}/${targetModel}`);
+            const header = affinityHeader(resolvedProvider);
             return runtime.completeSimple(target, context, header && options.sessionId
               ? { ...options, headers: { [header]: options.sessionId } } : options);
           },

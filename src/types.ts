@@ -43,6 +43,7 @@ export interface ShadowNotebookConfig {
   maxVisibleChars?: number;
   maxOutputTokens?: number;
   maxRollupOutputTokens?: number;
+  requestTimeoutMs?: number; // 0 = unlimited
   catchupTimeoutMs?: number;
 }
 
