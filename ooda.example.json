@@ -19,7 +19,15 @@
     "shutdownTimeoutMs": 15000,
     "foreignContext": { "maxChars": 4096, "maxExcerptChars": 1024, "maxLabelChars": 96 },
     "thinkingLevelByLane": { "heartbeat": "low", "cron": "low" },
-    "compaction": { "thresholdRatio": 0.8, "thresholdTokens": 0, "keepRecentTokens": 20000 },
+    "compaction": {
+      "strategy": "pi", "thresholdRatio": 0.8, "thresholdTokens": 0, "keepRecentTokens": 20000,
+      "shadowNotebook": {
+        "requireCodemode": true, "lanes": ["subagent", "user", "cron"], "minSessionTokens": 12000,
+        "model": "gpt-6.1-terra", "reasoningEffort": "low", "rollupThresholdTokens": 12000, "keepRecentTurns": 20,
+        "maxArgsChars": 6000, "maxResultChars": 12000, "maxVisibleChars": 4000,
+        "maxOutputTokens": 1600, "maxRollupOutputTokens": 3500, "catchupTimeoutMs": 15000
+      }
+    },
     "cacheWarming": "off",
     "toolResultPruning": { "enabled": true, "minAgeTurns": 6, "minChars": 2000, "cacheTtlSec": 300 },
     "codemode": {

@@ -4184,6 +4184,28 @@ test("Pi persists wake context only for private audiences and replays it only to
   });
 });
 
+test("Pi commits a shadow notebook through the native compaction hook and keeps the request pin", async (t) => {
+  const inMemory = SettingsManager.inMemory;
+  t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>
+    inMemory({ ...settings, compaction: { enabled: true, reserveTokens: 128, keepRecentTokens: 40 } }));
+  const { cfg, db, engine, start } = await fixture(t, "pi");
+  Object.assign(cfg.runtime.compaction!, { strategy: "shadow-notebook",
+    shadowNotebook: { model: "fixture-model", minSessionTokens: 0, requireCodemode: false } });
+  let replies = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+    if (JSON.stringify(input).includes("Raw Observation")) return "### Turn 1 — verified old history";
+    return { text: "reply", inputTokens: ++replies === 1 ? 10 : 1000 };
+  }));
+  cfg.runtime.providers["idle-fixture"].models[0].contextWindow = 1024;
+  await start();
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "pi:notebook", principal, lane: "user", prompt });
+  const { sessionId } = await run("Original request");
+  await run("Current request " + "context ".repeat(100));
+  const entries = db.loadPiSession(sessionId)!.entries as { type: string; summary?: string; customType?: string }[];
+  assert.match(entries.find(e => e.type === "compaction")?.summary ?? "", /Shadow Lab Notebook.*verified old history/s);
+  assert.ok(entries.some(e => e.customType === "ooda-compaction-pin"));
+});
+
 test("Pi keeps persisted wake context out of compaction summaries", { timeout: 12_000 }, async (t) => {
   const inMemory = SettingsManager.inMemory;
   t.mock.method(SettingsManager, "inMemory", (settings?: Parameters<typeof inMemory>[0]) =>

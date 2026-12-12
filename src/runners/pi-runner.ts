@@ -27,6 +27,7 @@ import { boundedErrorResult, codemodeExtension, collapseToolErrors, contentText,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
+import { ShadowNotebookManager, type NotebookSession } from "./shadow-notebook.ts";
 
 const WAKE_CONTEXT = "ooda-context";
 const RECOVERED_TOOLS = "ooda-recovered-tools";
@@ -334,17 +335,24 @@ export class PiRunner implements OodaRunner {
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
   private readonly tools: ToolRegistry;
+  private readonly notebooks: ShadowNotebookManager;
 
   constructor(cfg: OodaConfig, db: StateDb, tools: ToolRegistry) {
     this.cfg = cfg;
     this.db = db;
     this.tools = tools;
+    this.notebooks = new ShadowNotebookManager(db);
   }
 
   get defaultModel(): string { return this.cfg.runtime.model; }
 
   /** Drop per-session projection state when the session archives, ends, or compacts. */
   forgetSession(sessionId: string): void {
+    this.notebooks.abortSession(sessionId);
+    this.clearProjection(sessionId);
+  }
+
+  private clearProjection(sessionId: string): void {
     this.prunedToolResults.delete(sessionId);
     this.evictedImages.delete(sessionId);
   }
@@ -468,13 +476,15 @@ export class PiRunner implements OodaRunner {
     };
     try {
       const provider = req.provider ?? settings.provider;
-      const sessionHeader = settings.providers[provider]?.sessionHeader
-        ?? (provider === "codex-lb" || provider.startsWith("codex-lb-") ? "session_id" : false);
+      const affinityHeader = (id: string) => settings.providers[id]?.sessionHeader
+        ?? (id === "codex-lb" || id.startsWith("codex-lb-") ? "session_id" : false);
+      const sessionHeader = affinityHeader(provider);
       // A forked child replays its parent's exact prefix: route it to the upstream that holds that warm cache,
       // and inherit its sticky pruning/eviction decisions so the projected prefix stays byte-identical.
       const forkRoot = req.cacheAffinitySessionId ?? this.db.piForkRoot(req.sessionId);
       const cacheAffinity = sessionHeader ? forkRoot : req.sessionId;
-      const model = new ModelRegistry(runtime).find(provider, modelId);
+      const registry = new ModelRegistry(runtime);
+      const model = registry.find(provider, modelId);
       if (!model) {
         throw piRunnerError({ kind: "candidate_unavailable", stage: "preflight", scope: "model", retryable: false,
           message: "candidate_unavailable [unknown_pi_model]", code: "unknown_pi_model" }, `Unknown Pi model: ${provider}/${modelId}`);
@@ -666,12 +676,37 @@ export class PiRunner implements OodaRunner {
             ...(bounded.content && structuredContent !== undefined && { structuredContent }),
           };
         });
+        const compaction = settings.compaction;
+        const notebook: NotebookSession | undefined = compaction?.strategy === "shadow-notebook" ? {
+          sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, turnObjective, compaction,
+          complete: (context, options) => {
+            const cfg = compaction.shadowNotebook;
+            const targetProvider = cfg?.provider ?? provider;
+            const target = registry.find(targetProvider, cfg?.model ?? "gpt-6.1-terra");
+            if (!target) throw new Error("unknown notebook model");
+            const header = affinityHeader(targetProvider);
+            return runtime.completeSimple(target, context, header && options.sessionId
+              ? { ...options, headers: { [header]: options.sessionId } } : options);
+          },
+        } : undefined;
+        if (notebook) {
+          const schedule = () => {
+            if (own !== epoch || signal.aborted) return;
+            try {
+              this.notebooks.schedule(notebook, sessionManager.getBranch(), session?.getContextUsage()?.tokens ?? 0);
+            } catch { console.warn("[shadow-notebook] could not read branch", req.sessionId); }
+          };
+          pi.on("turn_end", schedule);
+          pi.on("agent_end", schedule);
+        }
         // Wake context is retrieval output for one turn's audience. Keep it out of compaction
         // summaries, which would otherwise carry it to other principals and into forks.
-        pi.on("session_before_compact", ({ preparation }) => {
+        pi.on("session_before_compact", (event) => {
+          const { preparation } = event;
           for (const messages of [preparation.messagesToSummarize, preparation.turnPrefixMessages]) {
             for (let i = messages.length - 1; i >= 0; i--) if (isWakeContext(messages[i])) messages.splice(i, 1);
           }
+          if (notebook) return this.notebooks.prepareCompactionSummary(notebook, event);
         });
         // A summary's "Next Steps" can go stale or paraphrase the ask: pin the verbatim request right after compaction
         // directly on the session tree so the very next LLM call (T+1) sees it, even during mid-run auto-compaction.
@@ -989,7 +1024,7 @@ export class PiRunner implements OodaRunner {
               // Compaction drops wake context from the summary: dedupe must re-emit full blocks next turn.
               this.resetWakeContext(req.sessionId);
               // The compacted prefix is new: sticky pruning/eviction state no longer protects any cached bytes.
-              this.forgetSession(req.sessionId);
+              this.clearProjection(req.sessionId);
               try { this.onCompaction?.(req.sessionId); }
               catch (err) { console.warn("[pi] compaction callback failed", { sessionId: req.sessionId, error: errorMessage(err) }); }
               if (agentStarted) idle?.touch();
@@ -1325,6 +1360,7 @@ export class PiRunner implements OodaRunner {
 
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.notebooks.stop();
     const turns = [...this.active.values()];
     for (const turn of turns) turn.controller.abort();
     await Promise.allSettled(turns.map((turn) => turn.done));

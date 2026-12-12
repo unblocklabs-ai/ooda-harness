@@ -36,6 +36,29 @@ export type * from "./resilience.ts";
 export { SignalInputError, type SensorStateRecord, type WatchRecord, type WorldStateInput } from "./signals.ts";
 export const CURRENT_SCHEMA_VERSION = 1;
 
+const notebookSchema = `
+  CREATE TABLE IF NOT EXISTS shadow_notebook_meta (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(session_id) ON DELETE CASCADE,
+    cache_key TEXT NOT NULL, objective TEXT NOT NULL, digest_text TEXT NOT NULL DEFAULT '',
+    digest_through_seq INTEGER NOT NULL DEFAULT 0, digest_through_turn INTEGER NOT NULL DEFAULT 0,
+    digest_tokens INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS shadow_notebook_entries (
+    session_id TEXT NOT NULL REFERENCES shadow_notebook_meta(session_id) ON DELETE CASCADE,
+    entry_id TEXT NOT NULL, entry_seq INTEGER NOT NULL, turn_no INTEGER NOT NULL,
+    entry_text TEXT NOT NULL, tokens INTEGER NOT NULL, created_at INTEGER NOT NULL,
+    PRIMARY KEY (session_id, entry_id)
+  );`;
+
+export interface NotebookMeta {
+  cache_key: string; objective: string; digest_text: string;
+  digest_through_seq: number; digest_through_turn: number; digest_tokens: number;
+}
+
+export interface NotebookEntry {
+  entry_id: string; entry_seq: number; turn_no: number; entry_text: string; tokens: number;
+}
+
 /** SQL predicate (on `sessions`): a root a human converses in, not a background (cron/heartbeat/Steward/system) root. */
 const HUMAN_ROOT_SQL = `lane NOT IN ('cron', 'heartbeat')
   AND session_key NOT GLOB 'cron:*' AND session_key NOT GLOB 'heartbeat:*' AND session_key NOT GLOB 'steward:*'
@@ -127,7 +150,7 @@ function canonicalSchema() {
     };
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
-      group(observeAdditiveSchema, {})];
+      group(observeAdditiveSchema, {}), group(notebookSchema, {})];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -395,6 +418,7 @@ export class StateDb {
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
     // Observe (v0.0.24): signals, cursors, watches, world state, sensors, and their objective triggers.
     this.db.exec(observeAdditiveSchema);
+    this.db.exec(notebookSchema);
   }
 
   private addMissingColumns(table: string, definitions: readonly (readonly [string, string])[]) {
@@ -539,6 +563,33 @@ export class StateDb {
   }
   listSessions(limit = 50, medium?: string) { return listSessions(this.db, { limit, medium }); }
   countSessions(): number { return Number(this.db.prepare("SELECT COUNT(*) AS count FROM sessions").get()?.count); }
+
+  notebookMeta(id: string): NotebookMeta | undefined {
+    return this.db.prepare("SELECT * FROM shadow_notebook_meta WHERE session_id = ?").get(id) as NotebookMeta | undefined;
+  }
+
+  saveNotebookMeta(id: string, meta: NotebookMeta): void {
+    this.db.prepare(`INSERT INTO shadow_notebook_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET objective = excluded.objective, digest_text = excluded.digest_text,
+        digest_through_seq = excluded.digest_through_seq, digest_through_turn = excluded.digest_through_turn,
+        digest_tokens = excluded.digest_tokens, updated_at = excluded.updated_at`)
+      .run(id, meta.cache_key, meta.objective, meta.digest_text, meta.digest_through_seq, meta.digest_through_turn,
+        meta.digest_tokens, Date.now());
+  }
+
+  notebookEntries(id: string): NotebookEntry[] {
+    return this.db.prepare("SELECT * FROM shadow_notebook_entries WHERE session_id = ? ORDER BY entry_seq")
+      .all(id) as unknown as NotebookEntry[];
+  }
+
+  saveNotebookEntry(id: string, entry: NotebookEntry): void {
+    this.db.prepare(`INSERT OR REPLACE INTO shadow_notebook_entries VALUES (?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, entry.entry_id, entry.entry_seq, entry.turn_no, entry.entry_text, entry.tokens, Date.now());
+  }
+
+  deleteNotebookSuffix(id: string, keepTurns: number): void {
+    this.db.prepare("DELETE FROM shadow_notebook_entries WHERE session_id = ? AND turn_no > ?").run(id, keepTurns);
+  }
 
   ensureSession(input: SessionInput, parentSessionId?: string | null) {
     return this.write(() => this.getOrCreateSession(input, parentSessionId));

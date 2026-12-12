@@ -29,7 +29,26 @@ export interface ToolWhispererConfig {
   lanes?: TurnLane[]; // absent = all active lanes
 }
 
+export interface ShadowNotebookConfig {
+  requireCodemode?: boolean;
+  lanes?: TurnLane[];
+  provider?: string;
+  model?: string;
+  reasoningEffort?: "none" | "low" | "medium" | "high" | "xhigh";
+  minSessionTokens?: number;
+  rollupThresholdTokens?: number;
+  keepRecentTurns?: number;
+  maxArgsChars?: number;
+  maxResultChars?: number;
+  maxVisibleChars?: number;
+  maxOutputTokens?: number;
+  maxRollupOutputTokens?: number;
+  catchupTimeoutMs?: number;
+}
+
 export interface CompactionConfig {
+  strategy?: "pi" | "shadow-notebook"; // Absent = Pi's built-in compaction.
+  shadowNotebook?: ShadowNotebookConfig;
   thresholdRatio: number; // Fraction of the context window (0..1); 0 = off
   thresholdTokens: number; // Absolute ceiling; 0 = off. Both off use Pi's reserve.
   keepRecentTokens: number; // 0 = Pi default
