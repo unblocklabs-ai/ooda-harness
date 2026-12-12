@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-macos",
-  "version": "0.0.41",
+  "version": "0.0.42",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -21,7 +21,7 @@
     "test": "node --test tests/*.test.ts"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "0.0.41"
+    "@unblocklabs/ooda-sdk": "0.0.42"
   },
   "license": "MIT",
   "publishConfig": {
