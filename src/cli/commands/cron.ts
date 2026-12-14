@@ -3,7 +3,7 @@ import { Check } from "typebox/value";
 import { stateDbPath, thinkingLevels } from "../../config.ts";
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { readCronJobs, readCronRuns } from "../../cron/read.ts";
-import { cronJobFields, parseCronJobPatch, serializeCronJob, type CronJobPatch } from "../../cron/schema.ts";
+import { cronJobFields, parseCronJobPatch, serializeConfiguredCronJob, type CronJobPatch } from "../../cron/schema.ts";
 import { OodaDaemon } from "../../daemon.ts";
 import type { CronJob, CronRunRecord } from "../../types.ts";
 import { cronDeliveryModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes } from "../../types.ts";
@@ -88,7 +88,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
   const { config, configPath } = loadConfig(configPathArg);
   if (sub === "list") {
     const remote = await unixRequest<CronJob[]>(socketPath(config), "/v1/cron");
-    const jobs = remote ?? readCronJobs(stateDbPath(config)).map(serializeCronJob);
+    const jobs = remote ?? readCronJobs(stateDbPath(config)).map(job => serializeConfiguredCronJob(config, job));
     return printJson(jobs.map(job => job.scheduleKind === "at" && job.spent === undefined
       ? { ...job, spent: job.enabled && job.nextRunAt == null && job.lastRunAt != null }
       : job));
@@ -112,7 +112,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
       if (policyEnabled && (job || sub === "test")) await daemon.start();
       else if (job || testOptions.persistState) release = daemon.db.acquireDaemonLock();
       if (release) daemon.db.migrate();
-      return printJson(job ? serializeCronJob(daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
+      return printJson(job ? serializeConfiguredCronJob(daemon.cfg, daemon.cron.saveCliJob(job)) : await daemon.cron.testJob(jobId, testOptions));
     } finally { release?.(); }
   } finally {
     await daemon.stop();

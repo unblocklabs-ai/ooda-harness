@@ -23,6 +23,7 @@ import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKi
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
 import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronDelivery, cronDeliveryTarget, cronSessionKey, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
+import { hasCronRoutePin } from "./routing.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
@@ -752,7 +753,7 @@ export class CronScheduler {
               provider: job.provider ?? undefined,
               // A job chain (including []) replaces runtime.fallbacks; a job that pins its route never widens to it.
               ...(job.fallbacks !== undefined && { fallbacks: job.fallbacks }),
-              ...((job.runner != null || job.model != null || job.provider != null) && { explicitPin: true }),
+              ...(hasCronRoutePin(job) && { explicitPin: true }),
               thinkingLevel: job.thinking ?? undefined,
               lane, jobId: job.id,
               timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal,

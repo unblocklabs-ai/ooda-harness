@@ -237,6 +237,14 @@ written, including their `exec` calls. The payload never runs, no announcement i
 sent, and trigger state is written only with `--persist-state`. Use a running
 daemon for plugin destination resolution. `--thinking <level|null>` on `cron add`
 or `cron update` overrides the runtime reasoning level for that job; `null` inherits it.
+
+Cron list and edit responses include `routeDiagnostics` for model-driven jobs
+with route overrides. A runner,
+provider, or model pin does not inherit `runtime.fallbacks`: the response warns when
+there is no job-level override. Use `--fallbacks` with a JSON array to preserve the
+pinned primary and add an independent fallback, or `[]` to opt out explicitly.
+The listed routes are configuration only; availability, tool policy and the no-replay
+barrier can still prevent an attempt.
 Use `--policy <name>` to assign a named tool policy as the local operator. Explicitly assign a policy to legacy jobs you intend to adopt; metadata-only edits do not adopt authority.
 
 ## Plugins

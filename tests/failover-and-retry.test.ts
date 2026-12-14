@@ -22,6 +22,7 @@ import {
   type RouteHealthEvent, type TurnRecoveryDelivery,
 } from "../src/core/engine.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { serializeConfiguredCronJob } from "../src/cron/schema.ts";
 import { piProviderFailure } from "../src/runners/pi-runner.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../src/tools/whisperer.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -322,6 +323,66 @@ test("Pi → claude-cli → Pi preserves the full uncovered history for unrestri
   }
   // Host-verified receipts the CLI recorded under `turn:*` keys are projected back into Pi.
   assert.match(resumed, /cli-receipt-42/, "the CLI's tool receipt reaches Pi");
+});
+
+test("scheduled route pins are visible and an explicit backup takes over on a pre-effect 403", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, () => ({ error: { status: 403, body: { code: "invalid_request_error", message: "Invalid response status" } } }));
+  const backup = await provider(t, () => "isolated backup answer");
+  const { cfg, daemon, start } = await fixture(t, (cfg) => {
+    usePiProviders(cfg, primary.baseUrl, backup.baseUrl);
+    cfg.runtime.providers.alias = { ...cfg.runtime.providers.primary };
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.cron.enabled = false;
+  });
+  await start();
+  const cron = daemon.cron;
+  const job = cron.upsertJob({ scheduleKind: "cron", scheduleExpr: "0 0 * * *", payloadKind: "agentTurn",
+    payloadText: "Reply with the fixture marker", deliveryMode: "none", enabled: false, sessionTarget: "isolated", model: "m" });
+  const routes = () => serializeConfiguredCronJob(cfg, cron.getJob(job.id)!).routeDiagnostics!;
+  assert.deepEqual(routes().routes, [{ runner: "pi", provider: "primary", model: "m" }]);
+  assert.equal(routes().fallbackSource, "pin");
+  assert.match(routes().warning!, /does not inherit/);
+  const suppressed = await cron.runNow(job.id);
+  assert.equal(suppressed.status, "error");
+  assert.match(suppressed.error!, /403/);
+  assert.equal(backup.requests.length, 0);
+  cron.upsertJob({ id: job.id, fallbacks: [] });
+  assert.equal(routes().fallbackSource, "job");
+  assert.equal(routes().warning, undefined);
+  assert.equal(routes().hasIndependentFallback, false);
+  cron.upsertJob({ id: job.id, fallbacks: [{ runner: "pi", provider: "alias", model: "m" }] });
+  assert.equal(routes().routes.length, 2);
+  assert.equal(routes().hasIndependentFallback, false, "aliases on one origin are not independent");
+  cron.upsertJob({ id: job.id, fallbacks: cfg.runtime.fallbacks });
+  assert.equal(routes().hasIndependentFallback, true);
+  assert.equal(routes().warning, undefined);
+  const recovered = await cron.runNow(job.id);
+  assert.equal(recovered.status, "ok");
+  assert.equal(recovered.summary, "isolated backup answer");
+  assert.notEqual(recovered.sessionId, suppressed.sessionId);
+  assert.equal(backup.requests.length, 1);
+  cron.upsertJob({ id: job.id, model: null, fallbacks: null });
+  assert.equal(routes(), undefined, "the job now inherits runtime fallbacks and needs no override diagnostics");
+});
+
+test("an unpinned scheduled turn does not replay a mutating tool after a provider 403", { timeout: 30_000 }, async (t) => {
+  const primary = await provider(t, (body) => JSON.stringify(body.input).includes("function_call_output")
+    ? { error: { status: 403, body: { message: "Invalid response status" } } }
+    : { call: { name: "send_email", args: { to: "fixture@example.invalid" } } });
+  const backup = await provider(t, () => "must not reach backup");
+  const { daemon, start, executed } = await fixture(t, (cfg) => {
+    usePiProviders(cfg, primary.baseUrl, backup.baseUrl);
+    cfg.runtime.fallbacks = [{ runner: "pi", provider: "backup", model: "m" }];
+    cfg.cron.enabled = false;
+  });
+  await start();
+  const job = daemon.cron.upsertJob({ scheduleKind: "cron", scheduleExpr: "0 0 * * *", payloadKind: "agentTurn",
+    payloadText: "Run the fixture tool", deliveryMode: "none", enabled: false, sessionTarget: "isolated" });
+  const run = await daemon.cron.runNow(job.id);
+  assert.equal(run.status, "error");
+  assert.match(run.error!, /403/);
+  assert.deepEqual(executed, ["send_email:fixture@example.invalid"]);
+  assert.equal(backup.requests.length, 0, "the inherited route cannot replay a potentially mutating turn");
 });
 
 test("a restricted non-owner turn never falls back to an unenforced CLI", { timeout: 30_000 }, async (t) => {

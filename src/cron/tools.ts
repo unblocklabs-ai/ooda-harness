@@ -5,7 +5,7 @@ import { errorMessage } from "../core/errors.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
 import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
-import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
+import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeConfiguredCronJob } from "./schema.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
 export const cronToolNames = ["cron", "automations"] as const;
@@ -36,6 +36,7 @@ function result(details: Record<string, unknown>, isError = false) {
 }
 
 export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig): HarnessTool[] {
+  const serializeCronJob = (job: CronJob) => serializeConfiguredCronJob(cfg, job);
   const cron: HarnessTool = {
     name: cronToolNames[0],
     label: "Cron",

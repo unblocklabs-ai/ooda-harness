@@ -8,7 +8,7 @@ import { getPackageVersion, thinkingLevels } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isDuration } from "../core/timer.ts";
-import { cronTestInput, parseCronJobPatch, serializeCronJob } from "../cron/schema.ts";
+import { cronTestInput, parseCronJobPatch, serializeConfiguredCronJob } from "../cron/schema.ts";
 import { DaemonDrainingError, type CronScheduler } from "../cron/scheduler.ts";
 import { rawPrincipal } from "../identities.ts";
 import { objectiveCloseStatuses, type ObjectivesOperatorApi } from "../objectives/tools.ts";
@@ -422,14 +422,14 @@ export class LocalApiServer {
       return { replies: await this.statusProvider.settleCliSession?.(sessionId) ?? [] };
     } },
     "POST /v1/plugins/:id/rpc/:method": { handle: (context) => this.callPluginRpc(context) },
-    "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(serializeCronJob) },
+    "GET /v1/cron": { access: "unix", handle: () => this.cron().listJobs(true).map(job => serializeConfiguredCronJob(this.cfg, job)) },
     "GET /v1/cron/runs": { access: "unix", handle: ({ url }) => this.db.listCronRuns(url.searchParams.get("jobId") ?? undefined, queryLimit(url)) },
     "GET /v1/cron/:id/runs": { access: "unix", handle: ({ id, url }) =>
       this.db.listCronRuns(decodeRouteId(id, "cron job"), queryLimit(url)) },
     "POST /v1/cron/upsert": { access: "unix", handle: async ({ req }) => {
       const cron = this.cron();
       const body = await this.readJsonBody(req);
-      try { return serializeCronJob(cron.saveCliJob(parseCronJobPatch(body))); }
+      try { return serializeConfiguredCronJob(this.cfg, cron.saveCliJob(parseCronJobPatch(body))); }
       catch (err) { throw new HttpError(400, errorMessage(err)); }
     } },
     "POST /v1/cron/run": { access: "unix", handle: async ({ req }) => {

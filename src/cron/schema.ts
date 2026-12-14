@@ -2,8 +2,9 @@ import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
 import { Type, type Static } from "typebox";
 import { Check } from "typebox/value";
 import { fallbackTargetsSchema, literals, thinkingLevelSchema } from "../config.ts";
-import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type Principal } from "../types.ts";
+import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes, type CronJob, type OodaConfig, type Principal } from "../types.ts";
 import type { CronJobInstance } from "./read.ts";
+import { describeCronRouting, hasCronRoutePin } from "./routing.ts";
 
 /** A patch field: `undefined` keeps the previous value; anything else (including a clearing `null`) replaces it. */
 export function keep<T>(next: T | undefined, previous: T): T {
@@ -108,4 +109,9 @@ export function cronSessionKey({ id, instanceId, sessionTarget }: Pick<CronJobIn
 
 export function serializeCronJob({ instanceId: _instanceId, creatorPrincipal: _creatorPrincipal, ...job }: CronJob & { instanceId?: string }) {
   return { ...job, deliveryThreadId: job.deliveryThreadTs };
+}
+
+export function serializeConfiguredCronJob(cfg: Pick<OodaConfig, "runtime">, job: CronJob & { instanceId?: string }) {
+  const routeDiagnostics = hasCronRoutePin(job) || job.fallbacks !== undefined ? describeCronRouting(cfg, job) : undefined;
+  return { ...serializeCronJob(job), ...(routeDiagnostics && { routeDiagnostics }) };
 }
