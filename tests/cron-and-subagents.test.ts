@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,7 @@ import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
+import { emptyChecklist, scratchPath } from "../src/cron/scratch.ts";
 import { CronScheduler } from "../src/cron/scheduler.ts";
 import { createCronTools } from "../src/cron/tools.ts";
 import { loadIdentities } from "../src/identities.ts";
@@ -1190,6 +1191,88 @@ test("command cron gate failures are closed and durable unless explicitly opened
   f.scheduler.upsertJob({ id, triggerOnError: "fail_open", triggerScript: 'throw Error("sensor unavailable")' });
   assert.equal((await f.scheduler.runNow(id)).status, "ok");
   await access(join(f.ctx.workspace, "payload-ran"));
+});
+
+test("scratch distinguishes absent or real work from blank checklist scaffolding", () => {
+  for (const content of ["", "   \n", "# Agenda\n<!-- hidden\ncomment -->\n- [ ]\n+ [x]\n*", "###\n<!-- a --><!-- b -->"]) {
+    assert.equal(emptyChecklist(content), true);
+  }
+  for (const content of [undefined, null, {}, "#issue", "- [ ] check", "<!-- todo --> call", "<!-- unfinished"]) {
+    assert.equal(emptyChecklist(content), false);
+  }
+});
+
+test("only a proven idle scheduled scratch check skips the model, preserving its slot and manual runs", async (t) => {
+  const f = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  f.cfg.cron.pollIntervalMs = 100;
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1s", payloadKind: "agentTurn",
+    payloadText: "Review the checklist", skipIfScratchEmpty: true });
+  assert.equal(f.scheduler.upsertJob({ id: job.id, name: "renamed" }).skipIfScratchEmpty, true);
+  const path = scratchPath(f.cfg.agent.stateDir, job.id);
+  await mkdir(join(f.cfg.agent.stateDir, "cron-scratch"));
+  const idle = { jobId: job.id, createdAt: job.createdAt, observedAt: Date.now(), content: "# Todo\n- [ ]", pendingNotices: false };
+  const publish = (value: unknown) => writeFile(path, JSON.stringify(value), { mode: 0o600 });
+  const preview = async () => (await f.scheduler.testJob(job.id)).wouldSkipForScratch;
+  assert.equal(await preview(), false, "missing");
+  await writeFile(path, "{", { mode: 0o600 });
+  assert.equal(await preview(), false, "invalid");
+  for (const patch of [{ content: null }, { content: undefined }, { content: "- investigate" }, { pendingNotices: true },
+    { pendingNotices: undefined }, { pendingNotices: 0 }, { observedAt: Date.now() - 60_001 }, { observedAt: Date.now() + 1 },
+    { jobId: "other" }, { createdAt: 0 }]) {
+    await publish({ ...idle, ...patch });
+    assert.equal(await preview(), false);
+  }
+  await publish(idle);
+  assert.equal(await preview(), true);
+  const tick = async () => {
+    t.mock.timers.tick(1000);
+    while (f.scheduler.runningCount()) await nextTick();
+    return f.scheduler.listRuns(job.id)[0];
+  };
+  f.scheduler.start();
+  const skipped = await tick();
+  assert.equal(skipped.status, "skipped");
+  assert.match(skipped.summary ?? "", /empty scratch/);
+  assert.equal(skipped.sessionId, null);
+  assert.equal(f.scheduler.getJob(job.id)?.nextRunAt, job.nextRunAt! + 1000);
+  assert.equal(f.requests.length, 0);
+  assert.equal(f.deliveries.length, 0);
+  assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
+  await publish({ ...idle, pendingNotices: true });
+  assert.equal((await tick()).status, "ok");
+  await publish({ ...idle, content: "- inspect" });
+  assert.equal((await tick()).status, "ok");
+  await publish(idle);
+  f.db.emitSignal({ source: "test", kind: "cron.run", gate: "skip" }, 1024);
+  assert.equal(await preview(), true, "passive receipts do not defeat future skips");
+  f.db.emitSignal({ source: "test", kind: "notice", gate: "force" }, 1024);
+  assert.equal(await preview(), false, "pending native wake");
+  f.scheduler.upsertJob({ id: job.id, skipIfScratchEmpty: false });
+  assert.equal((await tick()).status, "ok");
+  assert.equal(f.requests.length, 4);
+  assert.throws(() => f.scheduler.upsertJob({ id: job.id, payloadKind: "command", skipIfScratchEmpty: true }), /recurring/);
+  assert.throws(() => f.scheduler.upsertJob({ id: job.id, scheduleKind: "at", skipIfScratchEmpty: true }), /recurring/);
+  assert.throws(() => f.scheduler.upsertJob({ id: job.id, triggerScript: "return {fire:true}", skipIfScratchEmpty: true }), /triggerScript/);
+});
+
+test("existing versioned databases add opt-in scratch gating without enabling legacy jobs", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-scratch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const filename = join(dir, "ooda.db");
+  new StateDb(filename).close();
+  const old = new DatabaseSync(filename);
+  old.exec("ALTER TABLE cron_jobs DROP COLUMN skip_if_scratch_empty");
+  old.exec("INSERT INTO cron_jobs (id,name,enabled,schedule_kind,schedule_expr,timezone,payload_kind,payload_text,session_target,delivery_mode,created_at,updated_at) VALUES ('legacy','test',1,'every','1h','UTC','agentTurn','test','isolated','none',1,1)");
+  old.close();
+  for (const expected of [undefined, true]) {
+    const db = new StateDb(filename);
+    try {
+      const job = db.getCronJob("legacy")!;
+      assert.equal(job.skipIfScratchEmpty, expected);
+      db.upsertCronJob({ ...job, skipIfScratchEmpty: true });
+    } finally { db.close(); }
+  }
 });
 
 test("cron trigger skips without waking, persists state, and wakes with its reason or error", { timeout: 5000 }, async (t) => {

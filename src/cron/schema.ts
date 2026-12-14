@@ -36,6 +36,7 @@ export const cronJobFields = Type.Partial(Type.Object({
   timezone: text,
   payloadKind: literals(cronPayloadKinds),
   payloadText: Type.String(),
+  skipIfScratchEmpty: Type.Boolean({ description: "Skip scheduled agent turns only with fresh, explicitly empty scratch and no pending notices." }),
   trigger,
   triggerScript: trigger,
   triggerState: Type.Union([Type.Record(Type.String(), Type.Unknown()), Type.Null()]),

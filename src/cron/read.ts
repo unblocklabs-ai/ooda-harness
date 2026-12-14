@@ -118,6 +118,7 @@ export function readCronJob(row: Row, mode?: "live"): CronJob | CronJobInstance 
     name: String(row.name), enabled: Number(row.enabled) === 1,
     scheduleKind: enumValue("schedule_kind") as CronJob["scheduleKind"], scheduleExpr: String(row.schedule_expr),
     timezone: String(row.timezone), payloadKind: enumValue("payload_kind") as CronJob["payloadKind"], payloadText: String(row.payload_text),
+    ...(row.skip_if_scratch_empty != null && { skipIfScratchEmpty: row.skip_if_scratch_empty === 1 }),
     triggerScript: textOrNull(row.trigger_script),
     ...(row.trigger_on_error === "fail_open" || row.trigger_on_error === "fail_closed" ? { triggerOnError: row.trigger_on_error } : {}),
     triggerState: row.trigger_state_json == null ? null : JSON.parse(String(row.trigger_state_json)),

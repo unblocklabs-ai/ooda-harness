@@ -23,6 +23,7 @@ import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKi
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
 import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronDelivery, cronDeliveryTarget, cronSessionKey, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, type CronJobPatch, type CronTestOptions } from "./schema.ts";
+import { shouldSkipScratch } from "./scratch.ts";
 import { runTrigger, validateTriggerScript } from "./trigger.ts";
 
 type Deliver = (job: CronJob, run: CronRunRecord, text: string, signal: AbortSignal, turnRunId?: string) => Promise<void>;
@@ -372,6 +373,10 @@ export class CronScheduler {
     const deliveryChannel = keep(input.deliveryChannel, previous?.deliveryChannel ?? null);
     const deliveryMedium = keep(input.deliveryMedium, previous?.deliveryMedium ?? null);
     const sameTarget = deliveryChannel === previous?.deliveryChannel && deliveryMedium === previous?.deliveryMedium;
+    const skipIfScratchEmpty = input.skipIfScratchEmpty ?? previous?.skipIfScratchEmpty;
+    if (skipIfScratchEmpty && (payloadKind !== "agentTurn" || scheduleKind === "at")) {
+      throw new Error("skipIfScratchEmpty requires a recurring agentTurn");
+    }
     const triggerOnError = input.triggerOnError ?? previous?.triggerOnError;
     const objectiveMode = input.objectiveMode ?? previous?.objectiveMode;
     const policyName = keep(input.policyName, previous?.policyName) ?? undefined;
@@ -387,6 +392,7 @@ export class CronScheduler {
       timezone: input.timezone ?? previous?.timezone ?? this.cfg.agent.timezone,
       payloadText: input.payloadText ?? previous?.payloadText ?? "",
       triggerScript: keep(input.triggerScript, previous?.triggerScript ?? null),
+      ...(skipIfScratchEmpty !== undefined && { skipIfScratchEmpty }),
       ...(triggerOnError !== undefined && { triggerOnError }),
       ...(objectiveMode !== undefined && { objectiveMode }),
       triggerState: keep(input.triggerState, previous?.triggerState ?? null),
@@ -422,6 +428,9 @@ export class CronScheduler {
     if ((job.payloadKind === "command" || job.triggerScript != null) && (!previous || input.payloadKind !== undefined ||
       input.payloadText !== undefined || input.triggerScript !== undefined || input.policyName !== undefined)) {
       this.assertProcess(job, this.jobPolicy(job));
+    }
+    if (job.skipIfScratchEmpty && job.triggerScript != null) {
+      throw new Error("skipIfScratchEmpty cannot override a triggerScript");
     }
     if (input.triggerScript != null) validateTriggerScript(input.triggerScript);
     if (input.fallbacks != null) validateFallbackTargets(this.cfg, input.fallbacks, "cron job fallbacks");
@@ -481,6 +490,7 @@ export class CronScheduler {
     return trackPending(this.operations, (async () => ({
       jobId,
       gate: await this.evaluateCronTrigger(job, persistState, randomUUID(), caller),
+      ...(job.skipIfScratchEmpty && { wouldSkipForScratch: await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db) }),
       delivery: await this.previewDelivery(job, sampleText),
     }))());
   }
@@ -693,6 +703,9 @@ export class CronScheduler {
         if (!gate.fire) {
           run.status = gate.error === null ? "skipped" : "error";
           run.summary = gate.error === null ? "Trigger did not fire" : "Trigger failed; payload was not run";
+        } else if (slot && job.skipIfScratchEmpty && await shouldSkipScratch(this.cfg.agent.stateDir, job, this.db)) {
+          run.status = "skipped";
+          run.summary = "Explicitly empty scratch; no pending notices";
         } else if (job.payloadKind === "command") {
           const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
           try {

@@ -2134,13 +2134,15 @@ test("CLI uses resident Unix IPC and backs up its live database", { timeout: 30_
   assert.equal(daemon.cron.listRuns(job.id)[0]?.id, run.id);
   // These calls must enter the resident scheduler instead of opening a second writer.
   const writes = t.mock.method(daemon.cron, "upsertJob");
-  const added = JSON.parse((await cli("cron", "add", "--payload", "Don't execute", "--thinking", "high",
+  const added = JSON.parse((await cli("cron", "add", "--payload", "Don't execute", "--thinking", "high", "--skip-if-scratch-empty", "true",
     "--delivery", "announce", "--medium", "fixture", "--channel", "room", "--thread-id", "old-thread")).stdout);
   assert.equal(added.thinking, "high");
   await cli("cron", "update", added.id, "--thinking", "xhigh", "--channel", "different-room");
   assert.equal(daemon.cron.getJob(added.id)?.thinking, "xhigh");
+  assert.equal(daemon.cron.getJob(added.id)?.skipIfScratchEmpty, true);
   assert.equal(daemon.cron.getJob(added.id)?.deliveryThreadTs, null);
-  await cli("cron", "update", added.id, "--thinking", "null", "--channel", "room", "--thread-id", "new-thread");
+  await cli("cron", "update", added.id, "--thinking", "null", "--channel", "room", "--thread-id", "new-thread", "--skip-if-scratch-empty", "false");
+  assert.equal(daemon.cron.getJob(added.id)?.skipIfScratchEmpty, false);
   assert.equal(daemon.cron.getJob(added.id)?.thinking, null);
   assert.equal(daemon.cron.getJob(added.id)?.deliveryThreadTs, "new-thread");
   assert.equal(writes.mock.callCount(), 3);

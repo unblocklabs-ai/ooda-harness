@@ -403,6 +403,7 @@ export class StateDb {
     for (const [table, column] of Object.entries(cronOwnershipColumns)) {
       this.addMissingColumns(table, [[column, "TEXT"]]);
     }
+    this.addMissingColumns("cron_jobs", [["skip_if_scratch_empty", "INTEGER"]]);
     this.addMissingColumns("cron_jobs", cronAuthorityColumns.map((name) => [name, "TEXT"]));
     // Older run rows have no provable owner, even when their timestamp overlaps a current job.
     this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
@@ -1258,6 +1259,7 @@ export class StateDb {
       next_run_at: job.nextRunAt,
       last_status: job.lastStatus,
       last_error: job.lastError,
+      skip_if_scratch_empty: job.skipIfScratchEmpty == null ? null : Number(job.skipIfScratchEmpty),
       trigger_script: job.triggerScript ?? null,
       trigger_on_error: job.triggerOnError ?? null,
       trigger_state_json: job.triggerState == null ? null : JSON.stringify(job.triggerState),
@@ -1302,6 +1304,7 @@ export class StateDb {
             THEN NULL ELSE excluded.next_run_at END,
           last_status = excluded.last_status,
           last_error = excluded.last_error,
+          skip_if_scratch_empty = excluded.skip_if_scratch_empty,
           trigger_script = excluded.trigger_script,
           trigger_on_error = excluded.trigger_on_error,
           trigger_state_json = excluded.trigger_state_json,
@@ -1732,6 +1735,10 @@ export class StateDb {
   getSignalCursor(consumer: string) { return signals.getSignalCursor(this.db, consumer); }
   ackSignalCursor(consumer: string, seq: number, now = Date.now()) { this.write(() => signals.ackSignalCursor(this.db, consumer, seq, now)); }
   listSignalCursors() { return signals.listSignalCursors(this.db); }
+  hasPendingWakeSignal(now: number): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM signals WHERE disposition = 'pending' AND gate <> 'skip'
+      AND (expires_at IS NULL OR expires_at > ?) LIMIT 1`).get(now);
+  }
   countSignalsByDisposition() { return signals.countSignalsByDisposition(this.db); }
 
   createWatch(input: signals.CreateWatchInput, limits: Parameters<typeof signals.createWatch>[3], now = Date.now()) {

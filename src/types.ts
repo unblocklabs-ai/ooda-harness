@@ -650,6 +650,7 @@ export interface CronJobSpec {
   timezone?: string;
   payloadKind: CronPayloadKind;
   payloadText: string;
+  skipIfScratchEmpty?: boolean;
   triggerScript?: string | null;
   triggerOnError?: CronTriggerErrorMode;
   triggerState?: Record<string, unknown> | null;

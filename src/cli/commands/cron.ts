@@ -30,6 +30,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
   const edit = editing ? parseArgs({ ...parser, options: {
     name: string, kind: string, expr: string, "payload-kind": string, payload: string,
       delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
+    "skip-if-scratch-empty": string,
     trigger: string, "trigger-script": string, "trigger-on-error": string, timeout: string, "timeout-sec": string,
     timezone: string, "session-target": string, runner: string, provider: string, model: string, fallbacks: string, policy: string,
     enabled: { type: "boolean" }, disabled: { type: "boolean" },
@@ -75,6 +76,8 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     payloadKind: cliChoice("payload-kind", values["payload-kind"], cronPayloadKinds), payloadText: values.payload,
     deliveryMode: cliChoice("delivery", values.delivery, cronDeliveryModes), deliveryMedium: nullable(values.medium),
     deliveryChannel: nullable(values.channel), deliveryThreadId: nullable(values["thread-id"]), deliveryThreadTs: nullable(values["thread-ts"]),
+    skipIfScratchEmpty: values["skip-if-scratch-empty"] === undefined ? undefined
+      : cliChoice("skip-if-scratch-empty", values["skip-if-scratch-empty"], ["true", "false"] as const) === "true",
     trigger: nullable(values.trigger), triggerScript: nullable(values["trigger-script"]),
     triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
     timeoutSec,
