@@ -25,13 +25,13 @@ const REMEDIATION_GUIDANCE: Readonly<Record<Exclude<CompletionGateRemediationMod
  * The turn handed its work off: a successful spawn_orchestrator, it ended right after a successful spawn, or it spawned
  * and its children are still running (it never waited for them).
  */
-export function onlyDelegated(calls: readonly RunnerRecordedToolCall[], childrenRunning = false): boolean {
+function onlyDelegated(calls: readonly RunnerRecordedToolCall[], childrenRunning = false): boolean {
   const ok = calls.filter(({ isError }) => !isError);
   return ok.some(({ toolName }) => toolName === orchestratorTools.spawn) || delegationTools.has(ok.at(-1)?.toolName ?? "")
     || (childrenRunning && ok.some(({ toolName }) => delegationTools.has(toolName)));
 }
 
-export function completionBounceText(result: TurnCompletionGateResult, minConfidence: number): string {
+function completionBounceText(result: TurnCompletionGateResult, minConfidence: number): string {
   const reasons = [
     result.notAchievedProb >= minConfidence && "a requirement of the objective still looks unfinished or unverified",
     result.flags.some(({ kind }) => kind === "gave_up_early") && "it looks like you stopped early, without enough inspection",

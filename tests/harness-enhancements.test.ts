@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { loadConfig } from "../src/config.ts";
-import { completionBounceText, completionGateRun, type CompletionGateLogEntry } from "../src/runners/completion-gate.ts";
+import { completionGateRun, type CompletionGateLogEntry } from "../src/runners/completion-gate.ts";
 import { createBuiltinTools, ProcessManager } from "../src/tools/builtins.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
 
@@ -152,30 +152,35 @@ test("completionGateRun emits structured onCheck telemetry and uses targeted rem
   assert.equal(logs.at(-1)?.verdict, "skip");
   assert.equal(logs.at(-1)?.reason, "chat");
 
-  // 2) Targeted bounce text from d1 remediation choice
-  const bounceGate = completionGateRun({
-    config: () => cfg,
-    gate: () => async () => ({
-      verdict: "bounce",
-      outcome: "incomplete",
-      notAchievedProb: 0.85,
-      externalBlockerProb: 0.05,
-      flags: [],
-      remediation: { choice: "opt_in_default_broken", confidence: 0.91 },
-      reason: "not_achieved=0.85 remediation:opt_in_default_broken=0.91",
-    }),
-    lane: "cli",
-    objective: "Fix idle watermark bug",
-    toolCalls: [{ toolCallId: "tc-1", toolName: "edit_file", args: {}, resultText: "ok", isError: false, durationMs: 10 }],
-    facts: () => facts,
-    signal: new AbortController().signal,
-    onCheck: (e) => logs.push(e),
-  });
-  const bounceText = await bounceGate.check("Callers can opt into idle_timeout");
-  assert.ok(bounceText);
-  assert.match(bounceText, /opt-in parameter, flag, or new API/);
-  assert.equal(logs.at(-1)?.verdict, "bounce");
-  assert.equal(logs.at(-1)?.remediation, "opt_in_default_broken");
+  // 2) Targeted bounce text from each d1 remediation choice
+  for (const [choice, guidance] of [
+    ["opt_in_default_broken", /opt-in parameter, flag, or new API/],
+    ["premature_infeasible", /re-check unused inputs, constraints, and assumptions once/],
+  ] as const) {
+    const bounceGate = completionGateRun({
+      config: () => cfg,
+      gate: () => async () => ({
+        verdict: "bounce",
+        outcome: "incomplete",
+        notAchievedProb: 0.85,
+        externalBlockerProb: 0.05,
+        flags: [],
+        remediation: { choice, confidence: 0.91 },
+        reason: `not_achieved=0.85 remediation:${choice}=0.91`,
+      }),
+      lane: "cli",
+      objective: "Fix idle watermark bug",
+      toolCalls: [{ toolCallId: "tc-1", toolName: "edit_file", args: {}, resultText: "ok", isError: false, durationMs: 10 }],
+      facts: () => facts,
+      signal: new AbortController().signal,
+      onCheck: (e) => logs.push(e),
+    });
+    const bounceText = await bounceGate.check("Callers can opt into idle_timeout");
+    assert.ok(bounceText);
+    assert.match(bounceText, guidance);
+    assert.equal(logs.at(-1)?.verdict, "bounce");
+    assert.equal(logs.at(-1)?.remediation, choice);
+  }
 
   // 3) Timeout vs error telemetry distinction
   const timeoutGate = completionGateRun({
@@ -193,15 +198,4 @@ test("completionGateRun emits structured onCheck telemetry and uses targeted rem
   assert.equal(await timeoutGate.check("done"), undefined);
   assert.equal(logs.at(-1)?.verdict, "unavailable");
   assert.equal(logs.at(-1)?.reason, "gate_timeout");
-
-  // 4) Direct completionBounceText check for premature_infeasible
-  const infeas = completionBounceText({
-    verdict: "bounce",
-    outcome: "incomplete",
-    notAchievedProb: 0.8,
-    externalBlockerProb: 0.1,
-    flags: [],
-    remediation: { choice: "premature_infeasible", confidence: 0.85 },
-  }, 0.65);
-  assert.match(infeas, /re-check unused inputs, constraints, and assumptions once/);
 });

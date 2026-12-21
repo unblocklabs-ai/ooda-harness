@@ -5287,8 +5287,8 @@ test("Pi completion gate releases when a bounce runs no new tools, and the root 
   assert.equal(result.text, "Still mostly done.");
   assert.equal(bodies.length, 3);
   assert.equal(seen.length, 1, "no second d1 call once the bounce made no progress");
-  assert.deepEqual([result.completionGateVerdict?.verdict, result.completionGateVerdict?.outcome, result.completionGateVerdict?.reason],
-    ["release", "incomplete", "no_progress_after_bounce"]);
+  assert.deepEqual([result.completionGateVerdict?.verdict, result.completionGateVerdict?.outcome, result.completionGateVerdict?.reason,
+    result.completionGateVerdict?.bounces], ["release", "incomplete", "no_progress_after_bounce", 1]);
   const [objective, ...rest] = db.listObjectives({ statuses: ["open", "blocked"], includeParked: true });
   assert.equal(rest.length, 0);
   assert.deepEqual([objective?.objective, objective?.status, objective?.source], ["Reconcile the ledger", "open", "manual"]);
