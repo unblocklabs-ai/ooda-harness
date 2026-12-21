@@ -208,3 +208,71 @@ test("shield defaults escalation to gpt-6.1-terra (low) on /decisions endpoints,
     apiKey: "sk-legacy",
   }));
 });
+
+test("shield escalation requests shield_distill JSON, renders it as plain text with the [process] header, and retries prose on HTTP 400", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-shield-distill-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const header = "[process green-cdal exit 1]";
+  const raw = [header, ...Array.from({ length: 150 }, (_, i) => `PASSED tests/test_mod.py::test_${i}`), "FAILED src/a.py:12 test_x - assert 1 == 2"].join("\n");
+  const distilled = {
+    status: "exit 1: 1 failed, 150 passed",
+    summary: "One assertion failure in test_x.",
+    items: [{ kind: "failure", location: "src/a.py:12", detail: "assert 1 == 2" }, { kind: "result", location: "", detail: "150 passed" }],
+    noise_omitted: "150 PASSED lines",
+  };
+  const reply = (text: string) => ({ body: { model: "gpt-6.1-terra", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text }] }] } });
+  const run = async (responses: (b: Record<string, any>) => { status?: number; body?: unknown }) => {
+    const server = await mockCodexLb(t, {
+      extractions: (b) => ({ body: { model: b.model, answers: { excerpts: { type: "list", value: ["x"], spans: [[30, 31]], confidences: [0.5] } } } }),
+      decisions: (b) => ({ body: { model: b.model, answers: { adequate: { type: "noul", noul: 0.1 } } } }),
+      responses,
+    });
+    const shield = createOutputShield({ endpoint: server.endpoint, apiKey: "sk-x", shield: { thresholdChars: 1000 } });
+    const out = await shield({ text: raw, toolName: "process", hint: "pytest -q", stateDir: dir, sessionId: "d" });
+    return { out, esc: server.hits.filter((h) => h.path.endsWith("/responses")) };
+  };
+
+  const structured = await run(() => reply(JSON.stringify(distilled)));
+  assert.equal(structured.out.strategy, "escalated");
+  assert.equal(structured.esc[0].body.text.format.type, "json_schema");
+  assert.equal(structured.esc[0].body.text.format.name, "shield_distill");
+  assert.equal(structured.esc[0].body.text.format.strict, true);
+  assert.deepEqual(structured.esc[0].body.text.format.schema.required, ["status", "summary", "items", "noise_omitted"]);
+  assert.match(JSON.stringify(structured.esc[0].body.input), /never restate, echo, or comment on the task/);
+  assert.equal(structured.out.text.split("\n\n[Full raw output")[0], [
+    header, "exit 1: 1 failed, 150 passed", "One assertion failure in test_x.",
+    "- [failure] src/a.py:12: assert 1 == 2", "- [result] 150 passed", "[omitted: 150 PASSED lines]",
+  ].join("\n"));
+
+  const fallback = await run((b) => b.text?.format ? { status: 400, body: { error: "json_schema unsupported" } } : reply("1 failed: src/a.py:12 assert 1 == 2"));
+  assert.equal(fallback.esc.length, 2, "one prose retry after HTTP 400");
+  assert.equal(fallback.esc[1].body.text?.format, undefined);
+  assert.equal(fallback.out.strategy, "escalated");
+  assert.match(fallback.out.text, /^\[process green-cdal exit 1\]\n1 failed: src\/a\.py:12 assert 1 == 2\n/);
+});
+
+test("shield strips ANSI before d1 (passthrough without remote calls when that alone fits) and pins the [process] header line", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-shield-ansi-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sent: string[] = [];
+  const runner = {
+    extract: async (text: string) => { sent.push(text); const at = text.indexOf("row 100"); return [[at, at + 7]] as const; },
+    adequacy: async (text: string) => { sent.push(text); return 0.9; },
+  };
+  const colored = (i: number) => `\x1b[32mrow ${i}\x1b[0m \x1b]8;;https://x.test\x07link\x1b]8;;\x07 ok`;
+
+  const small = Array.from({ length: 60 }, (_, i) => colored(i)).join("\n");
+  const plain = await shieldToolOutput({ text: small, toolName: "process", hint: "ls", stateDir: dir, sessionId: "a" }, { thresholdChars: 1000 }, runner);
+  assert.ok(small.length > 1000);
+  assert.deepEqual([plain.strategy, plain.reason, sent.length], ["passthrough", "ansi-stripped", 0]);
+  assert.equal(plain.text, small.replace(/\x1b\[[0-9;]*m|\x1b\]8;;[^\x07]*\x07/gu, ""));
+
+  const raw = ["[process green-cdal exit 0]", ...Array.from({ length: 200 }, (_, i) => colored(i))].join("\n");
+  const out = await shieldToolOutput({ text: raw, toolName: "process", hint: "ls", stateDir: dir, sessionId: "a" },
+    { thresholdChars: 1000, anchorPattern: "", anchorTailLines: 0, contextLines: 1 }, runner);
+  assert.equal(out.strategy, "d1");
+  assert.ok(sent.every((text) => !text.includes("\x1b")), "no ANSI leaves the host");
+  assert.match(out.text, /^\[lines 1-2\]\n\[process green-cdal exit 0\]\n/u, "line 0 survives even though d1 only quoted row 100");
+  assert.doesNotMatch(out.text, /\x1b/u);
+  assert.equal(await readFile(out.spillPath!, "utf8"), raw, "spill keeps the untouched raw output");
+});

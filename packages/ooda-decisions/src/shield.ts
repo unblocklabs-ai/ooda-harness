@@ -64,7 +64,7 @@ export interface ShieldRunner {
 /** Deliberate file/source/data reads; a preview would drop what the agent asked to see. */
 export const DEFAULT_READ_INTENT_PATTERN = String.raw`(^|[;&|(\x60{\s'])(cat\s+(?!>|<<)|sed\s+-n\s|head\s+-n?\s*\d+\s+(?!\S*\.log\b)|nl\s+-ba\b|jq\s+-[cr]*\s*'\.'|jq\s+-c\b|python3?\s+-m\s+json\.tool\b)|tools\.(read_file|web_fetch|sessions_history)\b|\bgit\s+(show\b|diff\b(?!\s+--check))`;
 /** A test/build/lint runner at command position. A pipe needs trailing whitespace, so `grep -E "a|pytest"` is not a run. */
-export const DEFAULT_RUNNER_PATTERN = String.raw`(^|[;&\x60(]\s*|\|\s+)(\w+=\S*\s+)*(\S*\/)?(pytest|python3?\s+-m\s+pytest|make|npm\s+(run|test)|pnpm|yarn|cargo|go\s+test|tsc|jest|vitest|ruff|mypy|verilator|gradle|mvn)\b`;
+export const DEFAULT_RUNNER_PATTERN = String.raw`(^|[;&\x60(]\s*|\|\s+)(\w+=\S*\s+)*(\S*\/)?(pytest|python3?\s+-m\s+pytest|make|npm\s+(run|test)|pnpm|yarn|cargo|go\s+(test|build)|tsc|jest|vitest|ruff|mypy|verilator|gradle|mvn|mix|dune|credo|black|golangci-lint|eslint|biome)\b`;
 /** Lines always kept in a preview, matched case-insensitively one line at a time. */
 export const DEFAULT_ANCHOR_PATTERN = String.raw`\b(error|errors|fail(ed|ure|ures)?|traceback|exception|warning|not found|no such file|cannot|denied|assert(ion)?error)\b|^E\s{2,}|exit (code|status) [1-9]`;
 
@@ -80,7 +80,7 @@ const shieldOptions = z.object({
   enabled: z.boolean().default(true),
   thresholdChars: count.default(12_000),
   /** Lower threshold for log-like calls (test/build runners, `process` log polls); `0` = off. */
-  logIntentThresholdChars: count.default(6_000),
+  logIntentThresholdChars: count.default(4_000),
   /**
    * Only the head + tail (this many chars) of a larger output is sent off-host, so it fits d1's context window.
    * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
@@ -433,6 +433,11 @@ function stripInlineBase64DataUris(text: string): string {
   return changed ? out + text.slice(cursor) : text;
 }
 
+/** Strips CSI/OSC terminal escape sequences (colors, cursor moves, hyperlinks). */
+function stripAnsi(text: string): string {
+  return text.includes("\x1b") ? text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/gu, "") : text;
+}
+
 const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview"]);
 
 /**
@@ -450,11 +455,14 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
     return { text: raw, strategy: "passthrough" };
   }
-  // If mirrored envelope fields (e.g. structuredContent.output) still carry raw inline base64 data URIs,
-  // strip them before deciding whether remote d1/escalation extraction is even needed.
-  const sanitized = stripInlineBase64DataUris(raw);
-  if (sanitized !== raw && sanitized.length <= threshold) {
-    return { text: raw, strategy: "passthrough", reason: "inline-base64" };
+  // Strip ANSI escapes and oversized inline base64 data URIs (e.g. mirrored in structuredContent.output) before deciding
+  // whether remote d1/escalation is needed. The spill file always keeps the untouched raw output.
+  const plain = stripAnsi(raw);
+  const sanitized = stripInlineBase64DataUris(plain);
+  if (sanitized.length <= threshold) {
+    return sanitized === plain
+      ? { text: sanitized, strategy: "passthrough", reason: "ansi-stripped" }
+      : { text: raw, strategy: "passthrough", reason: "inline-base64" };
   }
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
   const shouldFallbackSpill = (reason: string) =>
@@ -515,6 +523,8 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
       () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
       async (signal): Promise<{ preview: string; adequacy: number } | { reason: ShieldEscalationReason; adequacy?: number }> => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
+        // Never let extraction drop a `[process … exit N]` status header.
+        if (/^\[(?:process|exit) /u.test(text)) ranges.push([0, 0]);
         const anchor = compiledShield(config).anchorRe;
         if (anchor) for (let line = 0; line < starts.length; line++) {
           if (anchor.test(masked.slice(starts[line], starts[line + 1] ?? masked.length).replace(/(?:\r\n|\n|\r)$/u, ""))) ranges.push([line, line]);

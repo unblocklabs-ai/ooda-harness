@@ -13,7 +13,7 @@ import {
   type ToolExecutionResult, type ToolResultTransform,
 } from "@unblocklabs/ooda-sdk";
 import plugin, { createOutputShield, type OodaDecisionsConfig } from "../dist/index.js";
-import { resolveOutputShieldConfig, shieldToolOutput, type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldRunner } from "../dist/shield.js";
+import { hasLogIntent, resolveOutputShieldConfig, shieldToolOutput, type OutputShieldConfig, type ShieldInput, type ShieldResult, type ShieldRunner } from "../dist/shield.js";
 import { defaultConfig } from "../../../src/config.ts";
 import { ToolRegistry } from "../../../src/tools/registry.ts";
 
@@ -1200,7 +1200,7 @@ function recordingRunner(needle?: string, adequacy = 0.9) {
 test("v0.0.28 shield defaults are calibrated and every pattern is configurable", () => {
   const config = resolveOutputShieldConfig({});
   assert.equal(config.thresholdChars, 12_000);
-  assert.equal(config.logIntentThresholdChars, 6_000);
+  assert.equal(config.logIntentThresholdChars, 4_000);
   assert.equal(config.minAdequacy, 0.5);
   assert.equal(config.anchorTailLines, 30);
   assert.equal(config.maxRemoteChars, 180_000);
@@ -1229,6 +1229,15 @@ test("log-like calls use logIntentThresholdChars; other calls keep thresholdChar
   assert.equal(await strategy({ params: { action: "log" } }, { logIntentThresholdChars: 0 }), "passthrough");
   assert.equal(await strategy({ params: { action: "log" } }, { processLogActions: [] }), "d1", "still a process call with no command");
   assert.equal(await strategy({ params: { action: "log" } }, { thresholdChars: 0 }), "passthrough", "0 disables the shield entirely");
+});
+
+test("default runner pattern recognizes Elixir, OCaml, Go, Python, and JS lint/build runners", () => {
+  const config = resolveOutputShieldConfig({});
+  for (const hint of ["mix test", "dune runtest", "golangci-lint run ./...", "black --check .", "mix credo --strict",
+    "credo", "go build ./...", "./node_modules/.bin/eslint src", "cd web && biome check ."]) {
+    assert.equal(hasLogIntent(config, { toolName: "exec", hint }), true, hint);
+  }
+  assert.equal(hasLogIntent(config, { toolName: "exec", hint: "ls mixins/" }), false);
 });
 
 test("skipReadIntents passes deliberate reads through without IO, vetoed by an anchored test/build runner", async t => {
@@ -1352,7 +1361,7 @@ test("tuned prompts, error/tail anchors, and minAdequacy 0.50 shape the preview 
 test("shieldTransform composes Task goal + Command from ctx.objective while keeping focus precedence, maxGoalChars, and hint-only intent rules", async t => {
   const stateDir = await testDir(t);
   const raw = filler(180);
-  const logRange = filler(100); // ~8k: between logIntentThresholdChars (6k) and thresholdChars (12k)
+  const logRange = filler(100); // ~8k: between logIntentThresholdChars (4k) and thresholdChars (12k)
   const server = await mockHttp(t, d1Reply());
   const run = async (
     params: Record<string, unknown>,
