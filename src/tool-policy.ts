@@ -20,6 +20,8 @@ function clampGuarded(grant: Pick<RunToolGrant, "allowed" | "guarded">): void {
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
 const wildcardAllow: readonly string[] = ["*"];
 const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
+// A policy selector only: Responses executes this tool, never the local tool registry.
+export const hostedVideoTool = "video_read";
 const toolName = /^[A-Za-z0-9_-]{1,64}$/;
 const namespace = /^[A-Za-z0-9_-]+__\*$/;
 const provenance = /^(plugin|mcp):([A-Za-z0-9_.-]+)$/;
@@ -230,16 +232,23 @@ export class ToolPolicyResolver {
     return this.identities.enrichPrincipal(principal);
   }
 
+  private policyCatalog(lane: TurnLane = "user"): ToolCatalogEntry[] {
+    const catalog = this.catalog();
+    if (lane !== "user" || !Object.values(this.cfg.runtime.providers).some((provider) => provider.videoRead === "server")
+      || catalog.some(({ name }) => name === hostedVideoTool)) return catalog;
+    return [...catalog, { name: hostedVideoTool, pluginId: "core" }];
+  }
+
   resolveProfile(name: string, grant: RunToolGrant): RunToolGrant {
     const profile = findSubagentProfile(this.cfg, name);
-    return profile ? applyToolProfile(this.cfg, profile, grant, this.catalog()) : grant;
+    return profile ? applyToolProfile(this.cfg, profile, grant, this.policyCatalog()) : grant;
   }
 
   expandToolSelectors(selectors: readonly string[]): Set<string> {
     const compiled = compileSelectors(selectors);
     if (!compiled) return new Set();
     const out = new Set<string>();
-    for (const tool of this.catalog()) {
+    for (const tool of this.policyCatalog()) {
       if (matchesCompiled(compiled, tool)) out.add(tool.name);
     }
     return out;
@@ -256,7 +265,7 @@ export class ToolPolicyResolver {
     principal: Principal, lane: TurnLane, { policyName, jobId }: { policyName?: string; jobId?: string } = {},
   ): RunToolGrant {
     const { cfg } = this;
-    const tools = this.catalog().filter((tool) => matchesJobScope(tool, jobId));
+    const tools = this.policyCatalog(lane).filter((tool) => matchesJobScope(tool, jobId));
     const access = classifyPrincipal(cfg, principal);
     const denied = access === "denied";
     const local = lane === "cli" && principal.medium === "cli";
@@ -293,7 +302,7 @@ export class ToolPolicyResolver {
   }
 
   validateCatalog(degradedNamespaces: Iterable<string | { namespace: string; toolPrefix?: string }> = []): void {
-    const names = new Set(this.catalog().map(({ name }) => name));
+    const names = new Set([hostedVideoTool, ...this.catalog().map(({ name }) => name)]);
     const prefixes = Array.from(degradedNamespaces, ns => typeof ns === "string" ? ns + "__" : ns.toolPrefix ?? ns.namespace + "__");
     for (const { path, selector } of exactDenySelectors(this.cfg)) {
       if (!names.has(selector) && !prefixes.some(p => selector.length > p.length && selector.startsWith(p))) {
@@ -343,7 +352,7 @@ export class ToolPolicyResolver {
     checkIdentity("permissions.admin", cfg.permissions.admin);
     checkIdentity("permissions.deny", cfg.permissions.deny);
     for (const [name, list] of Object.entries(cfg.permissions.cron)) checkIdentity(`permissions.cron.${name}`, list);
-    const catalogNames = new Set(catalog.map(({ name }) => name));
+    const catalogNames = new Set([hostedVideoTool, ...catalog.map(({ name }) => name)]);
     for (const { path, selectors, deny } of toolSelectors(cfg)) {
       if (catalogComplete && deny) continue;
       for (const selector of selectors) {
