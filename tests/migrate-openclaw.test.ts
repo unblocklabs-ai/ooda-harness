@@ -257,3 +257,16 @@ test("--update-existing clears a removed trigger and delivery thread", (t) => {
   assert.deepEqual(run("migrate", "openclaw", "--apply", "--update-existing", ...owner).out.applied.updated, ["t"]);
   assert.deepEqual([job().triggerScript, job().triggerState, job().deliveryChannel, job().deliveryThreadTs], [null, null, "C42", null]);
 });
+
+test("skipIfScratchEmpty imports only onto a recurring, untriggered agent turn", (t) => {
+  const gated = { kind: "agentTurn", message: "check", skipIfScratchEmpty: true };
+  const { dbPath, run } = home(t, { jobs: [agentJob("hb", { payload: gated }),
+    agentJob("once", { schedule: { kind: "at", at: "2030-01-01T09:00:00Z" }, payload: gated })] });
+  const { out } = run("migrate", "openclaw", "--apply", ...owner);
+  assert.deepEqual(out.applied.imported.sort(), ["hb", "once"]);
+  const jobs = Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, job]));
+  assert.deepEqual([jobs.hb.skipIfScratchEmpty, jobs.once.skipIfScratchEmpty], [true, undefined]);
+  const notes = (id: string) => out.cronAudit.find((job: { id: string }) => job.id === id).notes.join("\n");
+  assert.match(notes("hb"), /live producer/);
+  assert.match(notes("once"), /skipIfScratchEmpty dropped/);
+});

@@ -162,6 +162,13 @@ function mapOpenClawJob(job: Raw, ownerMedium: string | undefined, slackEnabled:
     const state = obj(job.state).triggerState;
     if (state && typeof state === "object" && !Array.isArray(state)) input.triggerState = state;
   } else input.triggerState = null;
+  // Opt-in idle gate: kept only where OODA honors it. It never skips without a live scratch producer (README).
+  if (typeof payload.skipIfScratchEmpty === "boolean") {
+    if (input.payloadKind === "agentTurn" && input.scheduleKind !== "at" && input.triggerScript == null) {
+      input.skipIfScratchEmpty = payload.skipIfScratchEmpty;
+      if (payload.skipIfScratchEmpty) notes.push("skipIfScratchEmpty kept; idle slots skip only while a live producer publishes cron-scratch snapshots");
+    } else if (payload.skipIfScratchEmpty) notes.push("payload.skipIfScratchEmpty dropped (only a recurring agent turn without a trigger can skip)");
+  }
   if (job.failureAlert) notes.push("failureAlert dropped (OODA reports failures through objectives and owner delivery)");
   if (job.deleteAfterRun) notes.push("deleteAfterRun dropped (OODA keeps spent one-shot jobs)");
   Object.assign(input, mapDelivery(obj(job.delivery), ownerMedium, slackEnabled, notes),

@@ -415,6 +415,10 @@ export interface CronConfig {
   pollIntervalMs: number;
   triggerTimeoutSec: number; // 0 = unlimited
   commandMaxOutputChars: number; // 0 = unlimited
+  /** `skipIfScratchEmpty`: a snapshot older than this runs the turn normally (0 = no age limit). */
+  scratchMaxAgeSec: number;
+  /** `skipIfScratchEmpty`: a larger snapshot runs the turn normally (0 = unlimited). */
+  scratchMaxBytes: number;
   /**
    * A scheduled agent turn (or heartbeat) that fails on a retryable provider outage before any effect barrier is held
    * and re-run in the same slot (paced by `core/outage.ts`) instead of settling as an error.
@@ -681,6 +685,7 @@ export interface CronJobSpec {
   timezone?: string;
   payloadKind: CronPayloadKind;
   payloadText: string;
+  skipIfScratchEmpty?: boolean;
   triggerScript?: string | null;
   triggerOnError?: CronTriggerErrorMode;
   triggerState?: Record<string, unknown> | null;

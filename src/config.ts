@@ -224,6 +224,8 @@ export function defaultConfig(): OodaConfig {
       pollIntervalMs: 5000,
       triggerTimeoutSec: 60,
       commandMaxOutputChars: 0,
+      scratchMaxAgeSec: 60,
+      scratchMaxBytes: 512 * 1024,
       outageRetry: { enabled: true, maxRetries: 0, maxHoldSec: 3600 },
       heartbeat: {
         enabled: true,
@@ -620,7 +622,8 @@ const reloadableSchemas = {
   service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt }),
   update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt, keepDbBackups: Type.Optional(nonnegativeInt) }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
-    triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, policyName: Type.Optional(nonempty),
+    triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, scratchMaxAgeSec: seconds, scratchMaxBytes: nonnegativeInt,
+    policyName: Type.Optional(nonempty),
     outageRetry: Type.Object({ enabled: Type.Boolean(), maxRetries: nonnegativeInt, maxHoldSec: seconds }, { additionalProperties: false }),
     heartbeat: Type.Object({ enabled: Type.Boolean(), everySec: seconds, file: nonempty,
       targetChannel: nullableString, targetMedium: nullableString, policyName: Type.Optional(nonempty),
