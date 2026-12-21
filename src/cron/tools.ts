@@ -4,8 +4,8 @@ import { canManageAllCrons, canManageCron, canRunCommandCron, literals } from ".
 import { errorMessage } from "../core/errors.ts";
 import { rawPrincipal, verifiedHandle } from "../identities.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure as denied, toolParameters } from "../tools/params.ts";
-import type { HarnessTool, OodaConfig } from "../types.ts";
-import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeCronJob } from "./schema.ts";
+import type { CronJob, HarnessTool, OodaConfig } from "../types.ts";
+import { CRON_DELIVERY_SCOPE_DENIED, CRON_SESSION_SCOPE_DENIED, cronJobFields, cronSessionKey, cronTestInput, isScopedCronSession, keep, matchesCronOrigin, normalizeCronJobPatch, serializeConfiguredCronJob } from "./schema.ts";
 import type { CronJobInstance } from "./read.ts";
 import type { CronScheduler } from "./scheduler.ts";
 
@@ -45,6 +45,7 @@ const stewardCronActions = new Set(["get", "runs", "test", "run"]);
  */
 export function createCronTools(scheduler: CronScheduler, cfg: OodaConfig,
   stewardCronJobs?: (sessionKey: string) => readonly { cronJobId: string; cronJobInstanceId: string }[]): HarnessTool[] {
+  const serializeCronJob = (job: CronJob & { instanceId?: string }) => serializeConfiguredCronJob(cfg, job);
   const cron: HarnessTool = {
     name: cronToolNames[0],
     label: "Cron",
