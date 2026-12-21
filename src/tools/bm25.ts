@@ -22,13 +22,6 @@ export interface Bm25Match {
   exact: boolean;
 }
 
-export interface Bm25Options {
-  k1?: number;
-  b?: number;
-  nameWeight?: number;
-  namespaceWeight?: number;
-}
-
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
 
 const STOP_WORDS = new Set([
@@ -36,12 +29,12 @@ const STOP_WORDS = new Set([
   "in", "is", "it", "of", "on", "or", "that", "the", "this", "to", "with",
 ]);
 
-const DEFAULT_K1 = 1.2;
-const DEFAULT_B = 0.75;
+const K1 = 1.2;
+const B = 0.75;
 /** Exceeds max description term weight (`k1 + 1 = 2.2`) so a name hit beats any description repetition. */
-const DEFAULT_NAME_WEIGHT = 3.0;
+const NAME_WEIGHT = 3.0;
 /** Exceeds a single average-length description hit (~1.0) while remaining below direct name matches. */
-const DEFAULT_NAMESPACE_WEIGHT = 1.5;
+const NAMESPACE_WEIGHT = 1.5;
 
 /** Lightweight singularizer so `invoices` matches `invoice` and `searches` matches `search`. */
 function stem(term: string): string {
@@ -146,91 +139,69 @@ function indexDocument(doc: Bm25Document): IndexedDocument {
   return indexed;
 }
 
-export class Bm25Ranker {
-  private readonly k1: number;
-  private readonly b: number;
-  private readonly nameWeight: number;
-  private readonly namespaceWeight: number;
+/** Ranks `documents` against `query`, returning every positive match; callers filter before applying any top-K. */
+export function rankToolsBm25(query: string, documents: readonly Bm25Document[]): Bm25Match[] {
+  const queryTerms = new Set(tokenize(query));
+  if (queryTerms.size === 0 || documents.length === 0) return [];
 
-  constructor(options: Bm25Options = {}) {
-    this.k1 = options.k1 ?? DEFAULT_K1;
-    this.b = options.b ?? DEFAULT_B;
-    this.nameWeight = options.nameWeight ?? DEFAULT_NAME_WEIGHT;
-    this.namespaceWeight = options.namespaceWeight ?? DEFAULT_NAMESPACE_WEIGHT;
-  }
+  const indexed = documents.map(indexDocument);
+  const totalLength = indexed.reduce((sum, doc) => sum + doc.descriptionLength, 0);
+  const averageLength = totalLength / indexed.length || 1;
 
-  /**
-   * Ranks `documents` against `query`. `limit <= 0` (or omitted) returns all positive matches.
-   */
-  rank(query: string, documents: readonly Bm25Document[], limit = 0): Bm25Match[] {
-    const queryTerms = new Set(tokenize(query));
-    if (queryTerms.size === 0 || documents.length === 0) return [];
-
-    const indexed = documents.map(indexDocument);
-    const totalLength = indexed.reduce((sum, doc) => sum + doc.descriptionLength, 0);
-    const averageLength = totalLength / indexed.length || 1;
-
-    const idf = new Map<string, number>();
-    for (const term of queryTerms) {
-      let frequency = 0;
-      for (const doc of indexed) {
-        if (doc.nameTerms.has(term) || doc.namespaceTerms.has(term) || doc.descriptionCounts.has(term)) {
-          frequency += 1;
-        }
-      }
-      const termIdf = Math.log(1 + (indexed.length - frequency + 0.5) / (frequency + 0.5));
-      idf.set(term, termIdf);
-    }
-
-    const exactQuery = normalizeName(query);
-    const queryIdentifiers = extractNormalizedIdentifiers(query);
-    const matches: Bm25Match[] = [];
-
+  const idf = new Map<string, number>();
+  for (const term of queryTerms) {
+    let frequency = 0;
     for (const doc of indexed) {
-      const norm = this.k1 * (1 - this.b + (this.b * doc.descriptionLength) / averageLength);
-      let score = 0;
-      let covered = 0;
-
-      for (const term of queryTerms) {
-        const count = doc.descriptionCounts.get(term) ?? 0;
-        const descWeight = count > 0 ? (count * (this.k1 + 1)) / (count + norm) : 0;
-        const weight =
-          (doc.nameTerms.has(term) ? this.nameWeight : 0)
-          + (doc.namespaceTerms.has(term) ? this.namespaceWeight : 0)
-          + descWeight;
-        if (weight > 0) covered += 1;
-        score += (idf.get(term) ?? 0) * weight;
+      if (doc.nameTerms.has(term) || doc.namespaceTerms.has(term) || doc.descriptionCounts.has(term)) {
+        frequency += 1;
       }
+    }
+    const termIdf = Math.log(1 + (indexed.length - frequency + 0.5) / (frequency + 0.5));
+    idf.set(term, termIdf);
+  }
 
-      if (score <= 0) continue;
-      if (doc.localNameTerms.length > 0 && doc.localNameTerms.every((term) => queryTerms.has(term))) {
-        let localBonus = 0;
-        for (const term of doc.localNameTerms) localBonus += idf.get(term) ?? 0;
-        score += localBonus;
-      }
+  const exactQuery = normalizeName(query);
+  const queryIdentifiers = extractNormalizedIdentifiers(query);
+  const matches: Bm25Match[] = [];
 
-      matches.push({
-        name: doc.name,
-        score,
-        covered,
-        exact: isExactNameMatch(exactQuery, queryIdentifiers, doc),
-      });
+  for (const doc of indexed) {
+    const norm = K1 * (1 - B + (B * doc.descriptionLength) / averageLength);
+    let score = 0;
+    let covered = 0;
+
+    for (const term of queryTerms) {
+      const count = doc.descriptionCounts.get(term) ?? 0;
+      const descWeight = count > 0 ? (count * (K1 + 1)) / (count + norm) : 0;
+      const weight =
+        (doc.nameTerms.has(term) ? NAME_WEIGHT : 0)
+        + (doc.namespaceTerms.has(term) ? NAMESPACE_WEIGHT : 0)
+        + descWeight;
+      if (weight > 0) covered += 1;
+      score += (idf.get(term) ?? 0) * weight;
     }
 
-    matches.sort(
-      (a, b) =>
-        Number(b.exact) - Number(a.exact)
-        || b.covered - a.covered
-        || b.score - a.score
-        || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
-    );
+    if (score <= 0) continue;
+    if (doc.localNameTerms.length > 0 && doc.localNameTerms.every((term) => queryTerms.has(term))) {
+      let localBonus = 0;
+      for (const term of doc.localNameTerms) localBonus += idf.get(term) ?? 0;
+      score += localBonus;
+    }
 
-    return limit > 0 ? matches.slice(0, limit) : matches;
+    matches.push({
+      name: doc.name,
+      score,
+      covered,
+      exact: isExactNameMatch(exactQuery, queryIdentifiers, doc),
+    });
   }
-}
 
-const defaultRanker = new Bm25Ranker();
+  matches.sort(
+    (a, b) =>
+      Number(b.exact) - Number(a.exact)
+      || b.covered - a.covered
+      || b.score - a.score
+      || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
 
-export function rankToolsBm25(query: string, documents: readonly Bm25Document[], limit = 0): Bm25Match[] {
-  return defaultRanker.rank(query, documents, limit);
+  return matches;
 }

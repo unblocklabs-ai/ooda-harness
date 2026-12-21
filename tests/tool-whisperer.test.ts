@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -10,8 +9,9 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
-import { Bm25Ranker, rankToolsBm25, tokenize } from "../src/tools/bm25.ts";
+import { rankToolsBm25, tokenize } from "../src/tools/bm25.ts";
 import type { OodaConfig } from "../src/types.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
 
 const PLUGIN_ID = "whisperer-fixture";
 const owner: Principal = { medium: "api", chatType: "internal", userId: "U-owner", senderVerified: true };
@@ -25,32 +25,6 @@ type WireRequest = {
   tools?: Array<{ name: string }>;
   input: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
 };
-
-async function responsesServer(t: TestContext, onRequest: (req: WireRequest) => void) {
-  let id = 0;
-  const server = createServer(async (req, res) => {
-    req.setEncoding("utf8");
-    let body = "";
-    for await (const chunk of req) body += chunk;
-    onRequest(JSON.parse(body));
-    const n = ++id;
-    const item = { type: "message", id: `msg_${n}`, role: "assistant", status: "completed",
-      content: [{ type: "output_text", text: "done", annotations: [] }] };
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    emit("response.created", { response: { id: `resp_${n}`, status: "in_progress" } });
-    emit("response.output_item.added", { output_index: 0, item: { ...item, content: [] } });
-    emit("response.output_text.delta", { output_index: 0, delta: "done" });
-    emit("response.output_item.done", { output_index: 0, item });
-    emit("response.completed", { response: { id: `resp_${n}`, status: "completed", output: [item], usage: { input_tokens: 10, output_tokens: 5 } } });
-    res.end();
-  });
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
-  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
-  const addr = server.address();
-  assert.ok(addr && typeof addr !== "string");
-  return `http://127.0.0.1:${addr.port}`;
-}
 
 function makeTool(name: string, description: string, outputSchema?: OodaTool["outputSchema"]): OodaTool {
   return {
@@ -109,8 +83,7 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
   assert.ok(OODA_PLUGIN_API_MINOR >= 9);
   assert.equal(SDK_MINOR_VERSION, OODA_PLUGIN_API_MINOR);
 
-  const wireRequests: WireRequest[] = [];
-  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
   const seenInputs: ToolRelevanceInput[] = [];
   let turnScores = [
     { name: "stripe_invoices", score: 0.92 },
@@ -218,8 +191,7 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
 });
 
 test("tool whisperer skips non-pi runners and respects codemode overrides, maxTools/timeoutMs=0, lane filter, fail-open, and dispose", async (t) => {
-  const wireRequests: WireRequest[] = [];
-  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
   const nonPiTurns: RunnerTurnRequest[] = [];
   let scorerImpl: ToolRelevanceScorer["score"] = async ({ candidates }) =>
     candidates.map((c) => ({ name: c.name, score: 0.8 }));
@@ -317,19 +289,22 @@ test("tool whisperer skips non-pi runners and respects codemode overrides, maxTo
   await run("s6", "throws cleanly", { codemodeOverride: { mode: "only" } });
   assert.equal(lastRelevantBlock(), "");
 
-  // 8. Whitespace prompt & lane filter skip cleanly.
-  called = false;
-  scorerImpl = async () => { called = true; return [{ name: "alpha_tool", score: 0.9 }]; };
+  // 8. Whitespace prompt & lane filter each skip an otherwise-eligible codemode "only" turn.
+  let calls = 0;
+  scorerImpl = async () => { calls += 1; return [{ name: "alpha_tool", score: 0.9 }]; };
   await run("s7", "   \n  ", { codemodeOverride: { mode: "only" } });
+  assert.equal(calls, 0, "whitespace prompt skipped");
   cfg.runtime.toolWhisperer.lanes = ["cron"];
   await run("s8", "user turn filtered by lanes", { codemodeOverride: { mode: "only" } });
-  assert.equal(called, false);
+  assert.equal(calls, 0, "lane filter skipped");
   cfg.runtime.toolWhisperer.lanes = undefined;
 
-  // 9. Disposing scorer unregisters it.
+  // 9. Disposing scorer unregisters it: it fires before dispose, then never again.
+  await run("s9", "before dispose", { codemodeOverride: { mode: "only" } });
+  assert.equal(calls, 1, "positive control: scorer fires before dispose");
   disposeScorer?.();
-  await run("s9", "after dispose", { codemodeOverride: { mode: "only" } });
-  assert.equal(called, false);
+  await run("s10", "after dispose", { codemodeOverride: { mode: "only" } });
+  assert.equal(calls, 1, "disposed scorer no longer fires");
 });
 
 test("runtime.toolWhisperer config defaults and validation", () => {
@@ -355,8 +330,7 @@ test("runtime.toolWhisperer config defaults and validation", () => {
 });
 
 test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/hidden tools unless another domain is hinted", async (t) => {
-  const wireRequests: WireRequest[] = [];
-  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
   let scorerCalls = 0;
 
   const { daemon, cfg } = await createDaemonFixture(
@@ -436,7 +410,7 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
   await daemon.engine.runTurn({
     sessionKey: "api:fast-basic-direct",
     lane: "api",
-    prompt: "Use read_file on spec.md then email it to the customer",
+    prompt: "Use read_file on spec.md",
     principal: owner,
     policyName: "scoped",
   });
@@ -462,8 +436,7 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
 });
 
 test("tool whisperer BM25 fallback triggers on scorer error/timeout, stays off by default, and never overrides clean d1 rejection", async (t) => {
-  const wireRequests: WireRequest[] = [];
-  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
   let scorerImpl: ToolRelevanceScorer["score"] = async () => [];
 
   const { daemon, cfg } = await createDaemonFixture(
@@ -540,8 +513,7 @@ test("tool whisperer BM25 fallback triggers on scorer error/timeout, stays off b
 });
 
 test("tool whisperer runs BM25 fallback with no scorer registered and enforces topK, minScore, runAllows, and alreadyEmitted", async (t) => {
-  const wireRequests: WireRequest[] = [];
-  const baseUrl = await responsesServer(t, (req) => wireRequests.push(req));
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
 
   const { daemon, cfg } = await createDaemonFixture(
     t,
@@ -647,7 +619,7 @@ test("multi-field BM25 ranker tokenizes identifiers, weights name and namespace 
   assert.equal(nsRanked[0]?.name, "create_issue");
 
   // Exact name match beats namespace-only match and description overlap.
-  const nameVsNs = new Bm25Ranker().rank("github issues", [
+  const nameVsNs = rankToolsBm25("github issues", [
     { name: "repo_helper", namespace: "github", description: "General helper for issues and pull requests" },
     { name: "github_issues", namespace: "github", description: "Manage tracker items" },
     { name: "plain_notes", namespace: "notes", description: "Notes about github issues" },
@@ -666,10 +638,6 @@ test("multi-field BM25 ranker tokenizes identifiers, weights name and namespace 
   assert.deepEqual(tiedA, ["alpha_sync", "mid_sync", "zeta_sync"]);
   assert.deepEqual(tiedB, tiedA);
 
-  // Limit handling: 0 = unlimited, positive slices deterministically.
-  assert.equal(rankToolsBm25("synchronize remote records", docsA, 0).length, 3);
-  assert.deepEqual(rankToolsBm25("synchronize remote records", docsA, 2).map((m) => m.name), ["alpha_sync", "mid_sync"]);
-
   // Adding unrelated query terms must not inflate a matched tool's full-name bonus score.
   const shortScore = rankToolsBm25("stripe invoices", [{ name: "stripe_invoices", description: "Fetch invoices" }])[0]!.score;
   const paddedScore = rankToolsBm25(
@@ -680,13 +648,20 @@ test("multi-field BM25 ranker tokenizes identifiers, weights name and namespace 
 });
 
 test("BM25 per-document cache recomputes corpus-dependent IDF and averageLength per authorized candidate slice", () => {
+  // Description lengths (stop words removed): target 4, distractor 3, unrelated 3, longUnrelated 6.
   const target = { name: "audit_ledger", namespace: "finance", description: "Inspect ledger entries and anomalies" };
   const distractor = { name: "ledger_export", namespace: "finance", description: "Export ledger reports" };
   const unrelated = { name: "weather_now", namespace: "misc", description: "Current temperature forecast" };
-  const ranker = new Bm25Ranker();
-  // First call caches target & distractor; in slice1 "ledger" appears in 2/2 docs (lower IDF).
-  const slice1 = ranker.rank("ledger", [target, distractor]);
-  // Second call reuses cached IndexedDocument for target, but in slice2 "ledger" appears in 1/2 docs (higher IDF).
-  const slice2 = ranker.rank("ledger", [target, unrelated]);
-  assert.ok(slice2[0]!.score > slice1[0]!.score, "IDF must reflect the current authorized candidate slice, not a prior corpus");
+  const longUnrelated = { name: "weather_hourly", namespace: "misc", description: "Current temperature forecast with hourly humidity readings" };
+  const targetScore = (slice: Parameters<typeof rankToolsBm25>[1]) =>
+    rankToolsBm25("ledger", slice).find((match) => match.name === "audit_ledger")!.score;
+  // Same cached target in every slice. "ledger" in 2/2 docs (avg length 3.5).
+  const shared = targetScore([target, distractor]);
+  // Only document frequency changes: "ledger" in 1/2 docs, avg length still 3.5 -> higher IDF.
+  const rarer = targetScore([target, unrelated]);
+  // Only average length changes: still 1/2 docs, avg length 5 -> target is relatively shorter.
+  const longerCorpus = targetScore([target, longUnrelated]);
+  assert.ok(rarer > shared, "IDF must reflect the current authorized candidate slice, not a prior corpus");
+  assert.ok(longerCorpus > rarer, "averageLength must reflect the current authorized candidate slice, not a prior corpus");
+  assert.equal(targetScore([target, distractor]), shared, "re-ranking the first slice reproduces its score");
 });
