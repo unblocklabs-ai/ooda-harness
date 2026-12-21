@@ -1908,23 +1908,77 @@ type VideoWire = {
   input: { role?: string; type?: string; content?: unknown }[];
 };
 
-for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-model", "symlink", "unrelated-error", "over-limit", "no-expiry"] as const) {
-  test(`Pi hosted video_read: ${mode}`, async (t) => {
+// One boolean per Responses request: whether we expect a hosted reference and tool on the wire.
+const videoCases = [
+  { mode: "hosted", native: [true, true] },
+  { mode: "eviction", native: [true, true] },
+  { mode: "unsupported", native: [true, false], fallback: true,
+    rejection: { status: 400, message: "Unsupported tool type: video_read", param: "tools[1].type" } },
+  { mode: "forbidden", native: [true, false], fallback: true,
+    rejection: { status: 403, message: "video_read is not enabled for this project", param: "tools[1].type" } },
+  { mode: "bad-reference", native: [true, false], fallback: true,
+    rejection: { status: 400, message: "Invalid input_video_reference: file-fixture not found", param: "input[1].content[1].file_id" } },
+  { mode: "sse-unsupported", native: [true, false], fallback: true,
+    rejection: { status: 200, message: "The video_read tool is not available for this model" } },
+  { mode: "late-rejection", native: [true], failure: /Unsupported tool type/,
+    rejection: { status: 200, message: "Unsupported tool type: video_read" } },
+  { mode: "unrelated-sse", native: [true], failure: /Unexpected response/,
+    rejection: { status: 200, message: "Unexpected response for file-fixture" } },
+  { mode: "no-files", native: [false], fallback: true, failedUpload: true },
+  { mode: "disabled", native: [false] },
+  { mode: "other-model", native: [false] },
+  { mode: "symlink", native: [false], fallback: true },
+  { mode: "unrelated-error", native: [true], failure: /Invalid value for max_output_tokens/,
+    rejection: { status: 400, message: "Invalid value for max_output_tokens; tools include video_read; file-fixture", param: "max_output_tokens" } },
+  { mode: "incidental-mention", native: [true], failure: /Invalid value for max_output_tokens/,
+    rejection: { status: 400, message: "Invalid value for max_output_tokens; tools include video_read" } },
+  { mode: "over-limit", native: [false], fallback: true },
+  { mode: "no-expiry", native: [true] },
+  { mode: "slow-delete", native: [true] },
+  { mode: "unmatched", native: [false], policy: "none" },
+  { mode: "limited", native: [false], policy: "lookup-only" },
+  { mode: "explicit", native: [true], policy: "with-video" },
+  { mode: "guarded", native: [false], policy: "guarded" },
+  { mode: "denied", native: [false], policy: "deny-video" },
+  { mode: "capped", native: [false], policy: "with-video" },
+];
+for (const { mode, native: expected, fallback, failedUpload, policy, rejection, failure } of videoCases) {
+  test(`Pi hosted video_read: ${mode}`, { timeout: 15_000 }, async (t) => {
     const { cfg, db, dir, engine, calls, start } = await fixture(t, "pi");
     cfg.runtime.model = mode === "other-model" ? "gpt-6.1-terra" : mode === "no-expiry" ? "gpt-6.3-astra-2026-12-01" : "gpt-6.3-astra";
     cfg.runtime.cacheWarming = "streaming";
+    const mixedMedia = mode === "hosted" || mode === "eviction";
+    if (mode === "eviction") cfg.runtime.maxRetainedImages = cfg.runtime.maxWarmImages = 1;
+    if (policy) {
+      cfg.toolPolicies = {
+        "lookup-only": { allow: ["lookup"] }, "with-video": { allow: ["lookup", "video_read"] },
+        guarded: { allow: ["*"], guard: ["video_read"] }, "deny-video": { allow: ["*"], deny: ["video_read"] },
+      };
+      cfg.toolAccess = policy === "none" ? [] : [{ who: ["*"], policy }];
+    }
     const files: { method?: string; url?: string; auth?: string; project?: string; form?: FormData }[] = [];
+    let markDeleting!: () => void, releaseDelete!: () => void;
+    const deleting = new Promise<void>((resolve) => { markDeleting = resolve; });
+    const deleteGate = new Promise<void>((resolve) => { releaseDelete = resolve; });
+    if (mode === "slow-delete") cfg.runtime.timeoutSec = 2;
     let responses = 0;
     const endpoint = await responsesServer<VideoWire>(t, (body) => {
       responses++;
       const native = body.tools?.some(({ type }) => type === "video_read");
-      if (mode === "unsupported" && native) return { error: { status: 400,
-        body: { error: { message: "Unsupported tool type: video_read", param: "tools[1].type" } } } };
-      if (mode === "unrelated-error") return { error: { status: 400, body: { error: { message: "Invalid max_output_tokens" } } } };
-      if (mode === "hosted" && responses === 1) return { call: { name: "lookup", args: { key: "seen" } } };
+      if (native && rejection) {
+        const { status, ...error } = rejection;
+        if (status !== 200) return { error: { status, body: { error } } };
+        const failed = { type: "response.failed", response: { status: "failed", error: { code: "invalid_request_error", ...error } } };
+        return { events: mode === "late-rejection" ? [
+          { type: "response.output_item.added", output_index: 0, item: { type: "message", id: "msg_partial", role: "assistant", content: [] } },
+          { type: "response.output_text.delta", output_index: 0, delta: "Already visible" },
+          failed,
+        ] : [failed] };
+      }
+      if (mixedMedia && responses === 1) return { call: { name: "lookup", args: { key: "seen" } } };
       return "done";
     }, {
-      hostedVideo: mode === "hosted",
+      hostedVideo: mixedMedia,
       async handleRequest(req, res) {
         if (!req.url?.startsWith("/files")) return false;
         const chunks: Buffer[] = [];
@@ -1934,6 +1988,10 @@ for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-mode
         }).formData() : undefined;
         files.push({ method: req.method, url: req.url, auth: req.headers.authorization,
           project: req.headers["openai-project"] as string, form });
+        if (req.method === "DELETE") {
+          markDeleting();
+          if (mode === "slow-delete") await deleteGate;
+        }
         res.writeHead(mode === "no-files" ? 404 : 200, { "content-type": "application/json" });
         res.end(JSON.stringify({ id: "file-fixture" }));
         return true;
@@ -1957,47 +2015,64 @@ for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-mode
       principal: { ...principal, medium: "slack", chatType: "direct" as const },
       prompt: `What changed? [Attached file: ${localPath}]` };
     await start();
-    const png = mode === "hosted" ? [{ mimeType: "image/png", data: (await encodePng(Buffer.from([0, 0, 0, 255]), 1, 1)).toString("base64") }] : undefined;
+    const png = mixedMedia ? await Promise.all((mode === "eviction" ? [0, 255] : [0]).map(async (red) => ({
+      mimeType: "image/png", data: (await encodePng(Buffer.from([red, 0, 0, 255]), 1, 1)).toString("base64"),
+    }))) : undefined;
     const receipt = engine.commitIngress({ ...input, eventKey: "video-ingress", images: png, attachments: [{ localPath, mimeType: "video/mp4" }] });
     const statuses: string[] = [];
     const dispatched = engine.dispatchTurn({ ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId, images: png,
+      ...(mode === "capped" && { capToolNames: ["lookup"] }),
       onEvent: (event) => { if (event.type === "status") statuses.push(event.text); } });
-    if (mode === "unrelated-error") await assert.rejects(dispatched, /Invalid max_output_tokens/);
-    else assert.equal((await dispatched).text, "done");
-    const hasUpload = !["disabled", "other-model", "symlink", "over-limit"].includes(mode);
-    const hasNative = ["hosted", "unsupported", "unrelated-error", "no-expiry"].includes(mode);
-    const didFallback = ["unsupported", "no-files", "symlink", "over-limit"].includes(mode);
-    assert.deepEqual(files.map(({ method, url }) => [method, url]), hasNative ? [["POST", "/files"], ["DELETE", "/files/file-fixture"]]
-      : hasUpload ? [["POST", "/files"]] : []);
+    try {
+      if (failure) {
+        await assert.rejects(dispatched, (err: Error) => {
+          assert.match(err.message, failure);
+          assert.doesNotMatch(err.message, /file-fixture/);
+          return true;
+        });
+        const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+        try {
+          const events = sql.prepare("SELECT payload_json FROM events WHERE session_id = ? AND kind = 'assistant'").all(receipt.sessionId);
+          assert.ok(events.length);
+          assert.doesNotMatch(JSON.stringify(events), /file-fixture/);
+        } finally { sql.close(); }
+      } else assert.equal((await dispatched).text, "done");
+      if (expected[0]) await deleting;
+    } finally {
+      releaseDelete();
+    }
+    assert.deepEqual(files.map(({ method, url }) => [method, url]), expected[0] ? [["POST", "/files"], ["DELETE", "/files/file-fixture"]]
+      : failedUpload ? [["POST", "/files"]] : []);
     for (const { auth, project } of files) {
       assert.equal(auth, "Bearer fixture-video-key");
       assert.equal(project, "test-project");
     }
-    if (hasUpload) {
+    if (files.length) {
       const form = files[0].form!;
       assert.equal(form.get("purpose"), "user_data");
       assert.equal(form.get("expires_after[anchor]"), mode === "no-expiry" ? null : "created_at");
       assert.equal(form.get("expires_after[seconds]"), mode === "no-expiry" ? null : "3600");
       assert.deepEqual(Buffer.from(await (form.get("file") as File).arrayBuffer()), videoBytes);
     }
-    assert.equal(responses, mode === "hosted" || mode === "unsupported" ? 2 : 1);
-    assert.equal(statuses.filter((status) => status.startsWith("Native video reading unavailable")).length, didFallback ? 1 : 0);
+    assert.equal(responses, expected.length);
+    assert.equal(statuses.filter((status) => status.startsWith("Native video reading unavailable")).length, fallback ? 1 : 0);
     for (const [index, request] of endpoint.requests.entries()) {
-      const native = hasNative && (mode !== "unsupported" || index === 0);
+      const native = expected[index];
       assert.deepEqual(request.tools?.filter(({ type }) => type === "video_read") ?? [], native ? [{ type: "video_read", execution: "server" }] : []);
-      assert.ok(request.tools?.some(({ name }) => name === "lookup"));
+      if (policy !== "none") assert.ok(request.tools?.some(({ name }) => name === "lookup"));
       const message = request.input.find(({ role, content }) => role === "user" && JSON.stringify(content).includes("What changed?"));
       assert.ok(message);
       const content = message.content as { type: string }[];
-      if (mode === "hosted") assert.ok(content.some(({ type }) => type === "input_image"));
+      if (mixedMedia) assert.equal(content.filter(({ type }) => type === "input_image").length, 1);
+      if (mode === "eviction") assert.match(JSON.stringify(content), /Earlier image omitted/);
       assert.deepEqual(content.filter(({ type }) => type === "input_video_reference"), native ? [
         { type: "input_video_reference", execution: "server", file_id: "file-fixture" },
       ] : []);
-      if (!native && didFallback) assert.match(JSON.stringify(content), /Native video reading is unavailable.*local attachment paths/);
+      if (!native && fallback) assert.match(JSON.stringify(content), /Native video reading is unavailable.*local attachment paths/);
       assert.doesNotMatch(JSON.stringify(request), /ooda-video-[0-9a-f]{8}-/);
     }
     assert.doesNotMatch(JSON.stringify(db.loadPiSession(receipt.sessionId)), /file-fixture|input_video_reference|ooda-video-[0-9a-f]{8}-/);
-    if (mode === "hosted") {
+    if (mixedMedia) {
       assert.equal(calls.length, 1);
       assert.ok(endpoint.requests[1].input.some(({ type }) => type === "function_call_output"));
       await engine.runTurn({ ...input, prompt: "Did you get that?" });

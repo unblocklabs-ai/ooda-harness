@@ -3,7 +3,8 @@ import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
-import type { Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type Model } from "@earendil-works/pi-ai";
+import { isRecord } from "@unblocklabs/ooda-sdk";
 import type { TurnCommitRequest } from "../store/db.ts";
 import type { CustomProviderConfig } from "../types.ts";
 import { messageText } from "./pi-history.ts";
@@ -36,27 +37,27 @@ async function readMp4(path: string, limit: number): Promise<Buffer<ArrayBuffer>
   }
 }
 
-async function rejectsVideo(response: Response): Promise<boolean> {
-  if (![400, 404, 415, 422].includes(response.status) || !response.body) return false;
-  // Read only a small prefix of a cloned rejection. Pass unrelated errors back to Pi as-is.
-  const reader = response.clone().body!.getReader();
-  const decoder = new TextDecoder();
-  let body = "";
-  let length = 0;
+/** Match the rejected value, not a video identifier elsewhere in the request or a list of supported values. */
+function rejectsVideo(error: unknown): boolean {
+  if (!isRecord(error)) return false;
+  const { param, message, code } = error;
+  if (typeof param === "string" && param && !/^(?:tools|input|video_read|input_video_reference)(?:\[|\.|$)/.test(param)) return false;
+  if (typeof code === "string" && /^(?:invalid|unsupported)_(?:video_read|input_video_reference)$/.test(code)) return true;
+  if (typeof message !== "string") return false;
+  return /\b(?:unsupported|unknown|unrecognized|invalid|does not support)(?: (?:tool|type|value|content|input|reference)){0,3}[:\s'"`]+(?:video_read|input_video_reference)\b/i.test(message)
+    || /\b(?:video_read|input_video_reference)\b['"`]?(?: tool)?(?: is)? (?:not (?:available|enabled|supported|permitted|allowed|found)|unsupported|invalid|expired)\b/i.test(message);
+}
+
+// Pi normalizes HTTP errors to `<provider> API error (status): <body>`. Let the SDK consume the
+// response exactly once; do not clone or buffer successful streams to inspect a possible failure.
+function rejectsHttpVideo(status: number, text: string): boolean {
+  if (![400, 403, 404, 415, 422].includes(status)) return false;
+  const body = text.replace(/^.*? API error \(\d+\):\s*/, "");
+  if (!body.startsWith("{")) return rejectsVideo({ message: body });
   try {
-    while (length < 8192) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      body += decoder.decode(value.subarray(0, 8192 - length), { stream: true });
-      length += value.length;
-    }
+    const parsed: unknown = JSON.parse(body);
+    return rejectsVideo(isRecord(parsed) ? parsed.error ?? parsed : undefined);
   } catch { return false; }
-  finally {
-    // Do not wait for the other tee branch, which the SDK hasn't consumed yet.
-    void reader.cancel().catch(() => {});
-  }
-  return /\b(?:video_read|input_video_reference)\b/i.test(body)
-    && /unsupported|not supported|does not support|not enabled|unknown|unrecognized|invalid (?:value|tool|type)/i.test(body);
 }
 
 type PromptAnchor = { timestamp: number; text: string };
@@ -66,7 +67,7 @@ type WirePart = { type?: string; text?: string };
 /** Turn-local hosted video projection. Neither the references nor the video bytes enter Pi history. */
 export function createHostedVideoRead(
   provider: CustomProviderConfig | undefined, model: Model<string>,
-  attachments: TurnCommitRequest["inboundAttachments"], signal: AbortSignal, onUnavailable: () => void,
+  attachments: TurnCommitRequest["inboundAttachments"], signal: AbortSignal, allowed: () => boolean, onUnavailable: () => void,
 ) {
   // Dated snapshots (e.g. `gpt-6.3-astra-2026-12-01`) share the family's hosted video support.
   if (provider?.videoRead !== "server" || model.api !== "openai-responses" || !/^gpt-6\.3-astra(?:-\d{4}-\d{2}-\d{2})?$/.test(model.id)) return;
@@ -84,6 +85,10 @@ export function createHostedVideoRead(
   const marker = `ooda-video-${randomUUID()}`;
   let disabled = false;
   let preparation: Promise<void> | undefined;
+  const redact = (message: string) => {
+    for (const { id } of uploaded) message = message.replaceAll(id, "[video file]");
+    return message;
+  };
   const disable = () => {
     if (disabled) return;
     disabled = true;
@@ -110,6 +115,8 @@ export function createHostedVideoRead(
       remaining -= video.length;
     }
     for (const [index, video] of videos.entries()) {
+      // A live policy reload may narrow the grant while reading files or posting a prior MP4.
+      if (!allowed()) throw new Error("Hosted video no longer allowed");
       const form = new FormData();
       form.set("purpose", "user_data");
       if (limits.expirySeconds) {
@@ -140,6 +147,7 @@ export function createHostedVideoRead(
     const messages = context.messages.slice();
     messages[index] = { ...message, content: [...content, { type: "text", text: marker }] };
     const send = options?.fetch ?? fetch;
+    let videoStatus = 0;
     // Pi has no VideoContent type. Carry the attachment position through its normal serializer,
     // then replace the marker on the wire only; keep its auth, tools, streaming and usage accounting.
     const videoFetch: typeof fetch = async (url, init) => {
@@ -155,12 +163,13 @@ export function createHostedVideoRead(
         return send(url, { ...init, body: JSON.stringify(payload) });
       };
       const requestUrl = url instanceof Request ? url.url : String(url);
-      if (requestUrl !== responsesUrl || init.method?.toUpperCase() !== "POST") disable();
+      if (requestUrl !== responsesUrl || init.method?.toUpperCase() !== "POST" || !allowed()) disable();
       if (disabled) return sendWithoutVideo();
       // The upload is shared by every request in the turn, so only the turn (not one aborted request) cancels it.
       preparation ??= upload(send, init, AbortSignal.any([signal, ...deadline(limits.uploadTimeoutMs)])).catch(disable);
       await preparation;
       requestSignal.throwIfAborted();
+      if (!allowed()) disable();
       if (disabled) return sendWithoutVideo();
       target.content = [...parts, ...uploaded.map(({ id }) => ({
         type: "input_video_reference", execution: "server", file_id: id,
@@ -168,20 +177,70 @@ export function createHostedVideoRead(
       const response = await send(url, { ...init, redirect: "error", body: JSON.stringify({
         ...payload, tools: [...(payload.tools ?? []), { type: "video_read", execution: "server" }],
       }) });
-      if (!await rejectsVideo(response)) return response;
-      void response.body?.cancel().catch(() => {});
-      requestSignal.throwIfAborted();
-      disable();
-      return sendWithoutVideo();
+      videoStatus = response.status;
+      return response;
     };
-    return stream(requestModel, { ...context, messages }, { ...options, fetch: videoFetch });
+
+    // Observe parsed SSE before Pi flattens errors. Even hosted output items that Pi ignores
+    // can have effects, so only admission/lifecycle events may precede a transparent retry.
+    let replayable = true;
+    let rejected = false;
+    const start = () => stream(requestModel, { ...context, messages }, { ...options, fetch: videoFetch,
+      onProviderStreamEvent(data, model) {
+        if (isRecord(data) && data.type === "response.failed" && isRecord(data.response)) {
+          if (Array.isArray(data.response.output) && data.response.output.length) replayable = false;
+          rejected = rejectsVideo(data.response.error);
+        } else if (isRecord(data) && data.type === "error") {
+          rejected = rejectsVideo(data.error ?? data);
+        } else if (!isRecord(data) || !["response.created", "response.queued", "response.in_progress"].includes(String(data.type))) {
+          replayable = false;
+        }
+        return options?.onProviderStreamEvent?.(data, model);
+      },
+    });
+    const output = createAssistantMessageEventStream();
+    let started = false;
+    // Both attempts form one Pi message. Never journal the rejected attempt or an echoed upload ID.
+    const forward = async (): Promise<void> => {
+      const source = await start();
+      for await (const event of source) {
+        if (event.type === "start") {
+          if (started) continue;
+          started = true;
+        } else if (event.type === "error") {
+          const text = event.error.errorMessage ?? "";
+          if (videoStatus && !disabled && replayable && event.reason === "error" && !signal.aborted && !options?.signal?.aborted
+            && (rejected || rejectsHttpVideo(videoStatus, text))) {
+            disable();
+            return forward();
+          }
+          output.push({ ...event, error: { ...event.error, errorMessage: redact(text) } });
+          return;
+        } else replayable = false;
+        output.push(event);
+      }
+      output.end(await source.result());
+    };
+    // A transport can throw before producing an event (e.g. auth resolution on the retry).
+    // Always settle both the iterator and result(), which the agent loop awaits separately.
+    void forward().catch((error: unknown) => {
+      const reason = signal.aborted || options?.signal?.aborted ? "aborted" : "error";
+      output.push({ type: "error", reason, error: {
+        role: "assistant", content: [], timestamp: Date.now(), api: model.api, provider: model.provider, model: model.id,
+        stopReason: reason, errorMessage: redact(error instanceof Error ? error.message : "Video request failed"),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      } });
+    });
+    return output;
   };
 
-  return { wrap, async close() {
+  return { wrap, async close(shutdown: AbortSignal) {
     await preparation;
-    // The turn's signal may already be aborted. Set a separate short deadline for cleanup; TTL is the crash backstop.
+    // The turn's signal may already be aborted. Deletion has its own deadline and shutdown fence.
+    const cleanup = AbortSignal.any([shutdown, ...deadline(limits.deleteTimeoutMs)]);
     await Promise.allSettled(uploaded.map(async ({ send, headers, id }) => {
-      const response = await send(`${filesUrl}/${id}`, { method: "DELETE", headers, redirect: "error", ...(limits.deleteTimeoutMs && { signal: AbortSignal.timeout(limits.deleteTimeoutMs) }) });
+      const response = await send(`${filesUrl}/${id}`, { method: "DELETE", headers, redirect: "error", signal: cleanup });
       void response.body?.cancel().catch(() => {});
     }));
   } };

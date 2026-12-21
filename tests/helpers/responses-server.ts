@@ -3,8 +3,9 @@ import { createServer, type IncomingHttpHeaders, type IncomingMessage, type Serv
 import type { TestContext } from "node:test";
 
 type Call = { name: string; args: Record<string, unknown> };
-/** One scripted answer: assistant text, one tool call, a parallel batch of calls, or an HTTP error response. */
+/** One scripted answer: assistant text, tool calls, raw SSE events, or an HTTP error response. */
 export type ResponsesReply = string | { call: Call } | { calls: Call[] } |
+  { events: { type: string; [key: string]: unknown }[] } |
   { error: { status: number; body: unknown; headers?: Record<string, string> } };
 
 /**
@@ -32,14 +33,19 @@ export async function responsesServer<Body = { input: unknown[] }>(
       res.end(JSON.stringify(response.error.body));
       return;
     }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+    emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
+    if (typeof response === "object" && "events" in response) {
+      for (const event of response.events) emit(event.type, event);
+      res.end();
+      return;
+    }
     const output = typeof response === "string"
       ? [{ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
         content: [{ type: "output_text", text: response, annotations: [] }] }]
       : ("calls" in response ? response.calls : [response.call]).map(({ name, args }, i) => ({ type: "function_call",
         id: `fc_${i ? `${id}_${i}` : id}`, call_id: `call_${i ? `${id}_${i}` : id}`, name, arguments: JSON.stringify(args), status: "completed" }));
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
     const hosted = options?.hostedVideo ? [
       { type: "video_read_call", id: `vrc_${id}`, call_id: `video_${id}`, execution: "server", status: "completed" },
       { type: "video_read_call_output", id: `vro_${id}`, call_id: `video_${id}`, execution: "server", status: "completed", output: { frames: [] } },

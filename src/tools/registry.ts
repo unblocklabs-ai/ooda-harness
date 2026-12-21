@@ -433,8 +433,9 @@ export class ToolRegistry {
     } catch { /* Metadata-only telemetry must never affect execution. */ }
   }
 
-  runAllows(runId: string, name: string): boolean {
-    return this.runPolicies.get(runId)?.grant.allowed.has(name) ?? true;
+  runAllows(runId: string, name: string, options?: { unguardedOnly?: boolean }): boolean {
+    const grant = this.runPolicies.get(runId)?.grant;
+    return !grant || (grant.allowed.has(name) && !(options?.unguardedOnly && grant.guarded.has(name)));
   }
 
   /**
