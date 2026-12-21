@@ -67,7 +67,12 @@ test("codex idle watchdog pauses through native and host tool calls longer than 
 });
 
 test("codex idle watchdog resumes once tools complete and fires on a later stall", { timeout: 10_000 }, async (t) => {
+  // The completed tool in partialToolCalls proves the timeout fired after the 600ms tool, not during it.
   await assert.rejects(runTurn(t, `
     ev("item/started", { item: cmd }); await sleep(600); ev("item/completed", { item: { ...cmd, status: "completed", exitCode: 0 } });`),
-  (err: { failure?: { code?: string } }) => err.failure?.code === "idle_timeout");
+  (err: { failure?: { code?: string }; partialToolCalls?: { toolCallId: string; isError: boolean }[] }) => {
+    assert.equal(err.failure?.code, "idle_timeout");
+    assert.deepEqual(err.partialToolCalls?.map(({ toolCallId, isError }) => ({ toolCallId, isError })), [{ toolCallId: "cmd-1", isError: false }]);
+    return true;
+  });
 });

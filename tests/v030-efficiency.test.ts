@@ -51,7 +51,8 @@ test("the base64 scrubber fails open when the spill cannot be written", async (t
   assert.equal(warn.mock.callCount(), 1);
 });
 
-test("the registry scrubs direct tool text after transforms, never a codemode script's nested results", async (t) => {
+// Scrub-before-transform ordering is owned by harness-enhancements.test.ts; this guards the returned result.
+test("the registry spills direct tool text but keeps structuredContent, codemode-nested results, and a zero threshold raw", async (t) => {
   const workspace = await tempDir(t);
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace, stateDir: join(workspace, "state") });
