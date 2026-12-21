@@ -964,6 +964,8 @@ export class OodaEngine {
             agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
             prompt: input.parentMailbox?.appendToPrompt(taskPrompt) ?? taskPrompt,
             parentMailbox: input.parentMailbox, images: input.images, principal: { ...active.context.principal },
+            ...(runner.id === "pi" && lane === "user" && humanAuthored && ingress.visibility.attachments?.length
+              && { inboundAttachments: ingress.visibility.attachments }),
             ...(internalWake && { internalWake }),
             ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
             provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? laneThinkingLevel(cfg.runtime, lane),

@@ -26,6 +26,7 @@ import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseToolE
   mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
+import { createHostedVideoRead } from "./openai-video.ts";
 import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
 import { ShadowNotebookManager, type NotebookSession } from "./shadow-notebook.ts";
 
@@ -445,6 +446,7 @@ export class PiRunner implements OodaRunner {
       turn.terminalCause = { kind: "persistence" };
     };
     let idle: ReturnType<typeof createStreamIdleWatchdog> | undefined;
+    let video: ReturnType<typeof createHostedVideoRead>;
     let compacting = false;
     const stopSession = (current: AgentSession): void => {
       current.clearQueue();
@@ -483,7 +485,11 @@ export class PiRunner implements OodaRunner {
       }
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
-      const settingsManager = SettingsManager.inMemory(piSessionSettings(settings, model.contextWindow));
+      video = createHostedVideoRead(settings.providers[provider], model, req.inboundAttachments, signal, () => {
+        req.onEvent?.({ type: "status", text: "Native video reading unavailable; continuing with the local attachment." });
+      });
+      // Cache-warmer requests must never trigger uploads or replay turn-local video references.
+      const settingsManager = SettingsManager.inMemory(piSessionSettings(video ? { ...settings, cacheWarming: "off" } : settings, model.contextWindow));
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
       // A forked worker declares (and lists in codemode) its parent's exact tools, so its prefix stays byte-identical.
       // A tool is callable iff the run allows it: parent-only tools are refused, and child-only ones (e.g.
@@ -1021,6 +1027,7 @@ export class PiRunner implements OodaRunner {
       // A fresh watchdog for another model run on the attached session (e.g. a completion-gate bounce).
       let rearmIdle = () => {};
       const attach = (modelSession: AgentSession): void => {
+        if (video) modelSession.agent.streamFunction = video.wrap(modelSession.agent.streamFunction, () => promptAnchor);
         const prepareRequest = modelSession.agent.prepareRequest;
         modelSession.agent.prepareRequest = (request, runSignal) => {
           flushJournal(false); // A subsequent request means a previously held reply was intermediate.
@@ -1381,7 +1388,7 @@ export class PiRunner implements OodaRunner {
       try {
         if (session) await closeSession(session);
       } finally {
-        await runtime.settleCredentialWrites();
+        await Promise.all([runtime.settleCredentialWrites(), video?.close()]);
       }
     }
   }

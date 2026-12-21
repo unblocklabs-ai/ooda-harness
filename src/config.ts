@@ -566,6 +566,12 @@ const reloadableSchemas = {
       baseUrl: Type.String(),
       api: literals(["openai-responses", "openai-completions", "anthropic-messages", "google-generative-ai"]),
       apiKey: Type.Optional(Type.String()), authHeader: Type.Optional(Type.Boolean()),
+      videoRead: Type.Optional(Type.Literal("server")),
+      videoReadLimits: Type.Optional(Type.Object({
+        maxVideos: Type.Optional(nonnegativeInt), maxTotalBytes: Type.Optional(nonnegativeInt),
+        expirySeconds: Type.Optional(nonnegativeInt), uploadTimeoutMs: Type.Optional(nonnegativeInt),
+        deleteTimeoutMs: Type.Optional(nonnegativeInt),
+      }, { additionalProperties: false })),
       sessionHeader: Type.Optional(Type.Union([Type.String({ pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$" }), Type.Literal(false)])),
       headers: Type.Optional(Type.Record(Type.String(), Type.String())),
       models: Type.Array(Type.Object({

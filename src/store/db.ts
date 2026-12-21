@@ -256,6 +256,8 @@ export function omitImageBlocks(value: unknown): unknown {
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
 export type TurnCommitRequest = RunnerTurnRequest & {
+  /** Structured media owned by this ingress, never paths supplied by prompt text or another turn. */
+  inboundAttachments?: CanonicalEvent["visibility"]["attachments"];
   internalWake?: WakeContext["internalWake"];
   parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & {
     appendToPrompt(prompt: string): string;

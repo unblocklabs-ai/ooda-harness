@@ -1903,6 +1903,110 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
   });
 });
 
+type VideoWire = {
+  tools?: { type: string; name?: string; execution?: string }[];
+  input: { role?: string; type?: string; content?: unknown }[];
+};
+
+for (const mode of ["hosted", "unsupported", "no-files", "disabled", "other-model", "symlink", "unrelated-error", "over-limit", "no-expiry"] as const) {
+  test(`Pi hosted video_read: ${mode}`, async (t) => {
+    const { cfg, db, dir, engine, calls, start } = await fixture(t, "pi");
+    cfg.runtime.model = mode === "other-model" ? "gpt-6.1-terra" : mode === "no-expiry" ? "gpt-6.3-astra-2026-12-01" : "gpt-6.3-astra";
+    cfg.runtime.cacheWarming = "streaming";
+    const files: { method?: string; url?: string; auth?: string; project?: string; form?: FormData }[] = [];
+    let responses = 0;
+    const endpoint = await responsesServer<VideoWire>(t, (body) => {
+      responses++;
+      const native = body.tools?.some(({ type }) => type === "video_read");
+      if (mode === "unsupported" && native) return { error: { status: 400,
+        body: { error: { message: "Unsupported tool type: video_read", param: "tools[1].type" } } } };
+      if (mode === "unrelated-error") return { error: { status: 400, body: { error: { message: "Invalid max_output_tokens" } } } };
+      if (mode === "hosted" && responses === 1) return { call: { name: "lookup", args: { key: "seen" } } };
+      return "done";
+    }, {
+      hostedVideo: mode === "hosted",
+      async handleRequest(req, res) {
+        if (!req.url?.startsWith("/files")) return false;
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const form = req.method === "POST" ? await new Response(Buffer.concat(chunks), {
+          headers: { "content-type": req.headers["content-type"] ?? "" },
+        }).formData() : undefined;
+        files.push({ method: req.method, url: req.url, auth: req.headers.authorization,
+          project: req.headers["openai-project"] as string, form });
+        res.writeHead(mode === "no-files" ? 404 : 200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "file-fixture" }));
+        return true;
+      },
+    });
+    cfg.runtime.providers[cfg.runtime.provider] = {
+      api: "openai-responses", baseUrl: endpoint.baseUrl, apiKey: "fixture-video-key", authHeader: true,
+      headers: { "OpenAI-Project": "test-project" }, models: [{ id: cfg.runtime.model, input: ["text", "image"] }],
+      ...(mode !== "disabled" && { videoRead: "server" as const }),
+      ...(mode === "over-limit" && { videoReadLimits: { maxTotalBytes: 16 } }),
+      ...(mode === "no-expiry" && { videoReadLimits: { expirySeconds: 0, uploadTimeoutMs: 0, deleteTimeoutMs: 0 } }),
+    };
+    const videoBytes = Buffer.from("000000186674797069736f6d0000000069736f6d6d703431", "hex");
+    const path = join(dir, "clip.mp4");
+    await writeFile(path, videoBytes);
+    const link = join(dir, "symlink.mp4");
+    if (mode === "symlink") await symlink(path, link);
+    const localPath = mode === "symlink" ? link : path;
+    // Model prompt still carries the medium's normal local attachment note for a skill fallback.
+    const input = { sessionKey: `pi-video-${mode}`, lane: "user" as const,
+      principal: { ...principal, medium: "slack", chatType: "direct" as const },
+      prompt: `What changed? [Attached file: ${localPath}]` };
+    await start();
+    const png = mode === "hosted" ? [{ mimeType: "image/png", data: (await encodePng(Buffer.from([0, 0, 0, 255]), 1, 1)).toString("base64") }] : undefined;
+    const receipt = engine.commitIngress({ ...input, eventKey: "video-ingress", images: png, attachments: [{ localPath, mimeType: "video/mp4" }] });
+    const statuses: string[] = [];
+    const dispatched = engine.dispatchTurn({ ...input, sessionId: receipt.sessionId, ingressEventId: receipt.eventId, images: png,
+      onEvent: (event) => { if (event.type === "status") statuses.push(event.text); } });
+    if (mode === "unrelated-error") await assert.rejects(dispatched, /Invalid max_output_tokens/);
+    else assert.equal((await dispatched).text, "done");
+    const hasUpload = !["disabled", "other-model", "symlink", "over-limit"].includes(mode);
+    const hasNative = ["hosted", "unsupported", "unrelated-error", "no-expiry"].includes(mode);
+    const didFallback = ["unsupported", "no-files", "symlink", "over-limit"].includes(mode);
+    assert.deepEqual(files.map(({ method, url }) => [method, url]), hasNative ? [["POST", "/files"], ["DELETE", "/files/file-fixture"]]
+      : hasUpload ? [["POST", "/files"]] : []);
+    for (const { auth, project } of files) {
+      assert.equal(auth, "Bearer fixture-video-key");
+      assert.equal(project, "test-project");
+    }
+    if (hasUpload) {
+      const form = files[0].form!;
+      assert.equal(form.get("purpose"), "user_data");
+      assert.equal(form.get("expires_after[anchor]"), mode === "no-expiry" ? null : "created_at");
+      assert.equal(form.get("expires_after[seconds]"), mode === "no-expiry" ? null : "3600");
+      assert.deepEqual(Buffer.from(await (form.get("file") as File).arrayBuffer()), videoBytes);
+    }
+    assert.equal(responses, mode === "hosted" || mode === "unsupported" ? 2 : 1);
+    assert.equal(statuses.filter((status) => status.startsWith("Native video reading unavailable")).length, didFallback ? 1 : 0);
+    for (const [index, request] of endpoint.requests.entries()) {
+      const native = hasNative && (mode !== "unsupported" || index === 0);
+      assert.deepEqual(request.tools?.filter(({ type }) => type === "video_read") ?? [], native ? [{ type: "video_read", execution: "server" }] : []);
+      assert.ok(request.tools?.some(({ name }) => name === "lookup"));
+      const message = request.input.find(({ role, content }) => role === "user" && JSON.stringify(content).includes("What changed?"));
+      assert.ok(message);
+      const content = message.content as { type: string }[];
+      if (mode === "hosted") assert.ok(content.some(({ type }) => type === "input_image"));
+      assert.deepEqual(content.filter(({ type }) => type === "input_video_reference"), native ? [
+        { type: "input_video_reference", execution: "server", file_id: "file-fixture" },
+      ] : []);
+      if (!native && didFallback) assert.match(JSON.stringify(content), /Native video reading is unavailable.*local attachment paths/);
+      assert.doesNotMatch(JSON.stringify(request), /ooda-video-[0-9a-f]{8}-/);
+    }
+    assert.doesNotMatch(JSON.stringify(db.loadPiSession(receipt.sessionId)), /file-fixture|input_video_reference|ooda-video-[0-9a-f]{8}-/);
+    if (mode === "hosted") {
+      assert.equal(calls.length, 1);
+      assert.ok(endpoint.requests[1].input.some(({ type }) => type === "function_call_output"));
+      await engine.runTurn({ ...input, prompt: "Did you get that?" });
+      assert.equal(files.length, 2, "a later turn must not re-upload a stale attachment");
+      assert.doesNotMatch(JSON.stringify(endpoint.requests[2]), /file-fixture|input_video_reference|video_read/);
+    }
+  });
+}
+
 type PiFixtureRequest = {
   model: string;
   reasoning?: { effort?: string; summary?: string };

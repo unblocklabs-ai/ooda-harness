@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createServer, type IncomingHttpHeaders } from "node:http";
+import { createServer, type IncomingHttpHeaders, type IncomingMessage, type ServerResponse } from "node:http";
 import type { TestContext } from "node:test";
 
 type Call = { name: string; args: Record<string, unknown> };
@@ -14,10 +14,12 @@ export type ResponsesReply = string | { call: Call } | { calls: Call[] } |
 export async function responsesServer<Body = { input: unknown[] }>(
   t: TestContext,
   reply: (body: Body, headers: IncomingHttpHeaders) => ResponsesReply | Promise<ResponsesReply>,
+  options?: { handleRequest?: (req: IncomingMessage, res: ServerResponse) => boolean | Promise<boolean>; hostedVideo?: boolean },
 ): Promise<{ baseUrl: string; requests: Body[] }> {
   const requests: Body[] = [];
   let index = 0;
   const server = createServer(async (req, res) => {
+    if (await options?.handleRequest?.(req, res)) return;
     req.setEncoding("utf8");
     let raw = "";
     for await (const chunk of req) raw += chunk;
@@ -38,12 +40,20 @@ export async function responsesServer<Body = { input: unknown[] }>(
     res.writeHead(200, { "content-type": "text/event-stream" });
     const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
     emit("response.created", { response: { id: `response_${id}`, status: "in_progress" } });
-    for (const [output_index, item] of output.entries()) {
-      emit("response.output_item.added", { output_index, item: item.type === "message" ? { ...item, content: [] } : item });
+    const hosted = options?.hostedVideo ? [
+      { type: "video_read_call", id: `vrc_${id}`, call_id: `video_${id}`, execution: "server", status: "completed" },
+      { type: "video_read_call_output", id: `vro_${id}`, call_id: `video_${id}`, execution: "server", status: "completed", output: { frames: [] } },
+    ] : [];
+    for (const [output_index, item] of hosted.entries()) {
+      emit("response.output_item.added", { output_index, item });
+      emit("response.output_item.done", { output_index, item });
     }
-    if (typeof response === "string") emit("response.output_text.delta", { output_index: 0, delta: response });
-    for (const [output_index, item] of output.entries()) emit("response.output_item.done", { output_index, item });
-    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output,
+    for (const [index, item] of output.entries()) {
+      emit("response.output_item.added", { output_index: hosted.length + index, item: item.type === "message" ? { ...item, content: [] } : item });
+    }
+    if (typeof response === "string") emit("response.output_text.delta", { output_index: hosted.length, delta: response });
+    for (const [index, item] of output.entries()) emit("response.output_item.done", { output_index: hosted.length + index, item });
+    emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [...hosted, ...output],
       usage: { input_tokens: 10, output_tokens: 5 } } });
     res.end();
   });
