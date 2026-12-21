@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   choice, classifyDecisionFailure, DecisionError, defaultAmbientEnvKeys, DEFAULT_DECISIONS_ENDPOINT,
-  DEFAULT_DECISIONS_MODEL, noul, score, validateDecisionEndpoint,
+  DEFAULT_DECISIONS_MODEL, deriveResponsesEndpoint, noul, score, validateDecisionEndpoint,
   type DecisionClient, type DecisionModelConfig, type EscalationConfig, type ExtractionAsset, type ExtractionField,
   type QuestionMap,
 } from "@unblocklabs/decisions";
@@ -74,6 +74,10 @@ export interface OodaDecisionsConfig {
   /** Add only origins that guarantee HTTP 503 + Retry-After means no dispatch. */
   preDispatchRetryAfterOrigins?: string[];
 }
+
+const DEFAULT_ESCALATION_MODEL = "gpt-6.1-terra";
+const DEFAULT_ESCALATION_EFFORT = "low";
+const DEFAULT_ESCALATION_TIMEOUT_MS = 30_000;
 
 const maxTimeoutMs = 60_000; // decisions SDK request limit
 const timeout = z.number().int().min(0).max(maxTimeoutMs);
@@ -192,17 +196,19 @@ function setup(config: unknown) {
   const apiKey = options.apiKey?.trim() || undefined;
   const keyFile = apiKey ? undefined : options.apiKeyFile?.trim();
   const rawEsc = options.escalation;
-  const escalation: EscalationConfig | undefined = rawEsc && rawEsc.enabled !== false && rawEsc.model
+  const escalationEnabled = rawEsc?.enabled !== false;
+  const canDeriveResponses = Boolean(rawEsc?.endpoint ?? deriveResponsesEndpoint(endpoint));
+  const escalation: EscalationConfig | undefined = escalationEnabled && (rawEsc?.model || canDeriveResponses)
     ? {
-      model: rawEsc.model,
-      ...(rawEsc.endpoint !== undefined ? { endpoint: rawEsc.endpoint } : {}),
-      ...(rawEsc.api !== undefined ? { api: rawEsc.api } : {}),
-      ...(rawEsc.reasoningEffort !== undefined ? { reasoningEffort: rawEsc.reasoningEffort } : {}),
-      ...(rawEsc.apiKey?.trim() ? { apiKey: rawEsc.apiKey.trim() } : {}),
-      ...(rawEsc.apiKeyFile?.trim() ? { apiKeyFile: expandHome(rawEsc.apiKeyFile.trim()) } : {}),
-      ...(rawEsc.timeoutMs !== undefined ? { timeoutMs: rawEsc.timeoutMs } : {}),
-      ...(rawEsc.maxOutputTokens !== undefined ? { maxOutputTokens: rawEsc.maxOutputTokens } : {}),
-      ...(rawEsc.systemPrompt !== undefined ? { systemPrompt: rawEsc.systemPrompt } : {}),
+      model: rawEsc?.model ?? DEFAULT_ESCALATION_MODEL,
+      ...(rawEsc?.endpoint !== undefined ? { endpoint: rawEsc.endpoint } : {}),
+      ...(rawEsc?.api !== undefined ? { api: rawEsc.api } : {}),
+      reasoningEffort: rawEsc?.reasoningEffort ?? DEFAULT_ESCALATION_EFFORT,
+      ...(rawEsc?.apiKey?.trim() ? { apiKey: rawEsc.apiKey.trim() } : {}),
+      ...(rawEsc?.apiKeyFile?.trim() ? { apiKeyFile: expandHome(rawEsc.apiKeyFile.trim()) } : {}),
+      timeoutMs: rawEsc?.timeoutMs ?? DEFAULT_ESCALATION_TIMEOUT_MS,
+      ...(rawEsc?.maxOutputTokens !== undefined ? { maxOutputTokens: rawEsc.maxOutputTokens } : {}),
+      ...(rawEsc?.systemPrompt !== undefined ? { systemPrompt: rawEsc.systemPrompt } : {}),
     }
     : undefined;
   const decisionConfig = {

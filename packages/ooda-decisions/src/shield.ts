@@ -487,16 +487,16 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   const request = shieldRequest(input, config);
   const tryEscalate = async (reason: ShieldEscalationReason, adequacy?: number): Promise<ShieldResult | undefined> => {
     if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason)) return undefined;
-    // Always spill full raw output to disk first so the agent retains exact ground truth.
-    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
-    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
-    if (!spillPath) return undefined;
     try {
       const escalated = await runner.escalate(masked, { toolName, request, reason, adequacy }, input.signal ?? new AbortController().signal);
       const summary = escalated.text.trim();
       if (!summary || (config.maxExtractedRatio > 0 && summary.length >= raw.length * config.maxExtractedRatio)) {
         return undefined;
       }
+      // Write full raw output to disk only after escalation succeeds so failed escalations never leave orphan spills.
+      const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
+      const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
+      if (!spillPath) return undefined;
       return {
         text: `${summary}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — escalated to ${escalated.model} after d1 ${reason}]`,
         strategy: "escalated",

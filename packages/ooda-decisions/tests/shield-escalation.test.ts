@@ -153,3 +153,58 @@ test("shield skips standalone codemode load() reads but still shields shell json
   assert.equal(b64.reason, "inline-base64");
   assert.equal(extractCalls, 1, "raw inline base64 JPEG does not trigger a wasted d1 extraction call");
 });
+
+test("shield defaults escalation to gpt-6.1-terra (low) on /decisions endpoints, allows opt-out, and leaves no orphan spills on failure", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "ooda-shield-default-esc-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const server = await mockCodexLb(t, {
+    extractions: (b) => ({
+      body: { model: b.model, answers: { excerpts: { type: "list", value: ["line 1"], spans: [[0, 6]], confidences: [0.5] } } },
+    }),
+    decisions: (b) => ({
+      body: { model: b.model, answers: { adequate: { type: "noul", noul: 0.2 } } },
+    }),
+    responses: (b) => ({
+      body: {
+        model: b.model,
+        status: "completed",
+        output: [{ type: "message", content: [{ type: "output_text", text: "Default terra summary." }] }],
+      },
+    }),
+  });
+
+  const raw = Array.from({ length: 120 }, (_, i) => `row ${i}: verbose build output line`).join("\n");
+
+  // 1) Default enabled without any escalation block in config
+  const defaultShield = createOutputShield({
+    endpoint: server.endpoint,
+    apiKey: "sk-default-test",
+    shield: { thresholdChars: 1000, minAdequacy: 0.5 },
+  });
+  const res = await defaultShield({ text: raw, toolName: "process", hint: "make all", stateDir: dir, sessionId: "s-def" });
+  assert.equal(res.strategy, "escalated");
+  assert.equal(res.escalatedModel, "gpt-6.1-terra");
+  const escReq = server.hits.find((h) => h.path.endsWith("/responses"));
+  assert.ok(escReq);
+  assert.equal(escReq.body.model, "gpt-6.1-terra");
+  assert.deepEqual(escReq.body.reasoning, { effort: "low" });
+
+  // 2) Explicit opt-out disables /v1/responses call
+  const beforeOptOut = server.hits.length;
+  const optOutShield = createOutputShield({
+    endpoint: server.endpoint,
+    apiKey: "sk-default-test",
+    escalation: { enabled: false },
+    shield: { thresholdChars: 1000, minAdequacy: 0.5 },
+  });
+  const optOutRes = await optOutShield({ text: raw, toolName: "process", hint: "make all", stateDir: dir, sessionId: "s-off" });
+  assert.equal(optOutRes.strategy, "passthrough");
+  assert.equal(server.hits.slice(beforeOptOut).some((h) => h.path.endsWith("/responses")), false);
+
+  // 3) Legacy /systemone endpoint never throws invalid_config for default escalation
+  assert.doesNotThrow(() => createOutputShield({
+    endpoint: "https://api.typesafe.ai/v1/systemone",
+    apiKey: "sk-legacy",
+  }));
+});

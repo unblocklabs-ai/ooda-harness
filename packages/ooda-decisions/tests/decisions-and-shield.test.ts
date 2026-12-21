@@ -427,7 +427,7 @@ test("shield fails open to the raw output without a spill on errors, timeouts, l
     await t.test(name, async t => {
       const handle = d1Reply(reply);
       const server = await mockHttp(t, async req => { if (name === "timeout") await delay(400); return handle(req); });
-      const result = await createOutputShield({ ...server.config, shield })({ stateDir, sessionId: "fail", toolName: "web_fetch", text });
+      const result = await createOutputShield({ ...server.config, escalation: { enabled: false }, shield })({ stateDir, sessionId: "fail", toolName: "web_fetch", text });
       const { adequacy, ...rest } = result;
       assert.deepEqual(rest, { text, strategy: "passthrough", reason });
       assert.equal(adequacy, reason === "low-adequacy" ? 0.49 : undefined);
@@ -1328,7 +1328,7 @@ test("tuned prompts, error/tail anchors, and minAdequacy 0.50 shape the preview 
   const text = `${filler(150)}E   ModuleNotFoundError: No module named 'PIL'\n${filler(150)}== 1 failed, 12 passed ==\n`;
   const server = await mockHttp(t, d1Reply({ spans: () => [], adequacy: 0.5 }));
   const shield = (shieldConfig: Partial<OutputShieldConfig> = {}) =>
-    createOutputShield({ ...server.config, shield: { contextLines: 0, anchorTailLines: 2, ...shieldConfig } })(
+    createOutputShield({ ...server.config, escalation: { enabled: false }, shield: { contextLines: 0, anchorTailLines: 2, ...shieldConfig } })(
       { stateDir, sessionId: "anchor", toolName: "process", text, hint: "pytest -q" });
   const result = await shield();
   assert.equal(result.strategy, "d1");
