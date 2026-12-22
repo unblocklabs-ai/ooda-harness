@@ -1265,6 +1265,158 @@ test("skipReadIntents passes deliberate reads through without IO, vetoed by an a
   assert.equal(await strategy("cat src/app.ts", "process", {}, { readIntentPattern: "" }), "d1");
 });
 
+const readIntentReason = async (t: TestContext) => {
+  const stateDir = await testDir(t);
+  const text = filler(200);
+  return async (hint: string, toolName = "process", extra: Partial<ShieldInput> = {}, overrides: Partial<OutputShieldConfig> = {}) => {
+    const result = await shieldToolOutput({ stateDir, sessionId: "intent", toolName, text, hint, ...extra }, overrides, approve);
+    return result.reason ?? result.strategy;
+  };
+};
+
+test("the default classifier passes commands whose producer is a deliberate read", async t => {
+  const reason = await readIntentReason(t);
+  for (const read of [
+    "git show HEAD:src/app.ts", "git --no-pager diff", "git -C repo show HEAD", "git -c core.pager=cat --git-dir=x/.git --work-tree x diff",
+    "git diff --stat; git diff -- marimo/a.py; ls .venv/bin", "git diff --stat -p", "git diff -- --check", "git log --oneline -5 && cat a.ts",
+    "nl -ba src/app.ts | head -400", "nl src/app.ts", "cat a.ts | tail -50", "cat a.ts | \\\n  grep foo |\n  sort", "cat < a.ts",
+    `grep -E "error|pytest" build.txt; cat summary.txt`, "cat a.ts; ./make-report", "cat a.ts; pytest-custom", "/bin/cat src/app.ts",
+    "cat a.ts 2>/dev/null", "cat a.ts 2>&1 | head -5", "LC_ALL=C timeout 10 cat a.ts", "command -v pytest; cat a.ts",
+    `for f in a.ts b.ts; do echo "== $f"; sed -n '1,200p' "$f"; done`, "(cd web && cat a.ts)", "bash -lc 'cat a.ts'",
+    "cat a.ts # then pytest", "cat > run.sh <<'EOF'\npytest -q\nEOF\ncat a.ts", "sed -ne '1,5p' a.ts", "jq . a.json", "jq -c '.items[]' a.json",
+  ]) assert.equal(await reason(read), "read-intent", read);
+});
+
+test("the default classifier shields metadata, logs, runners, writes, and quoted text", async t => {
+  const reason = await readIntentReason(t);
+  for (const shielded of [
+    "git show-ref", "git show-branch", "git diff-tree -r HEAD", "git diff-index HEAD", "git diff-files", "git diff HEAD --check", "git diff --stat",
+    "git diff --name-only HEAD~3", "git log -20", "git show-ref | sed -n '1,50p'", "kubectl logs app | sed -n '1,400p'",
+    "kubectl -n prod logs app; cat a.ts", "docker compose -f dev.yml logs web && cat a.ts", "journalctl -u app; cat a.ts",
+    "cat app.ts && git show-ref", "cat a.ts; tail -n 200 build.log", "cat a.ts && npx vitest", "cat a.ts && env pytest",
+    "cat a.ts\npytest -q", "cat a.ts && CI=1 timeout 60 uv run --with x pytest", "cat a.ts && pnpm --filter web exec jest", "cat a.ts && yarn jest",
+    "cat a.ts && python3 -u -m pytest", "cat a.ts && npx @biomejs/biome@1.9 check", "cat a.ts | xargs eslint", `cat a.ts; echo "$(npm test)"`,
+    "cat a.ts; bash -c 'make all'", "if true; then cargo test; fi; cat a.ts",
+    "cat server.log", "cat /var/log/system", "cat < server.log", "head -50  server.log", "head -50 server.LOG", "nl -ba server.log", "sed -n 1,9p server.log",
+    "cat src > out", "cat src >> out", "cat <<EOF\nhello\nEOF", "cat a.sql | psql", "sed -i 's/a/b/' a.ts",
+    "echo 'git show HEAD'", `echo "x; cat a.ts"`, "python3 -m json.tool-extra f",
+  ]) assert.equal(await reason(shielded), "d1", shielded);
+  for (const action of ["poll", "log", "wait"]) {
+    assert.equal(await reason("cat src/app.ts", "process", { params: { action, id: "p1" } }), "d1", `${action} of a recovered cat command`);
+  }
+  assert.equal(await reason("cat src/app.ts", "process", { params: { action: "run", command: "cat src/app.ts" } }), "read-intent");
+});
+
+test("codemode is judged by its read tools and literal process arguments", async t => {
+  const reason = await readIntentReason(t);
+  const read = "const a = await tools.read_file({ path: 'a.ts' }); ";
+  for (const code of [
+    read, `${read}await tools.process({ command: "git grep foo" })`, "text(load('art1'))", "text(load('a')); await tools.web_fetch({ url })",
+    "text(`${await tools.read_file({ path: `${dir}/a.ts` })}`)", `${read}// tools.process({ command: "pytest" })`,
+    `${read}text("run tools.process({ command: 'pytest' }) next")`, `a.replace(/"/g, ""); ${read}`, `${read}await tools.process({ command: "echo pytest" })`,
+    `await tools.process({ command: "sed -n '1,80p' a.ts" })`,
+  ]) assert.equal(await reason(code, "codemode"), "read-intent", code);
+  for (const code of [
+    `${read}await tools.process({ command: "pytest -q" })`, `${read}await tools.process({ command: 'cd web && npx vitest' })`,
+    `${read}await tools.process({ action: "run", command: \`cd \${dir}\nnpm test\` })`, `${read}await tools.process({ "command": "tail -n 50 x.txt" })`,
+    `await tools.web_fetch({ url }); await tools.process({ action: "poll" })`, `${read}await tools.process({ action: 'log', id })`,
+    `${read}await tools.process({ id: f(")"), action: "wait" })`,
+    "text(load('a')); await tools.process({ command: 'ls' })", `text("tools.read_file({})")`, "cat(a.ts)",
+  ]) assert.equal(await reason(code, "codemode"), "d1", code);
+});
+
+test("default runners match exact command tokens, and custom or empty patterns replace the classifier", async t => {
+  const runs = (hint: string, overrides: Partial<OutputShieldConfig> = {}, toolName = "process") =>
+    hasLogIntent(resolveOutputShieldConfig(overrides), { toolName, hint });
+  for (const hint of ["pnpm test", "npm ci", "bun run build", "npm --prefix web test", "cargo +nightly clippy", "/usr/bin/make -C x", "swift build",
+    "bazel test //...", "go vet ./...", "time make"]) assert.equal(runs(hint), true, hint);
+  assert.equal(runs(`await tools.process({ command: "npm test" })`, {}, "codemode"), true);
+  for (const hint of ["make-index", "./pytest-custom", "echo make", "cat Makefile | grep make", "go env", "pip install pytest", "tail -f x.log"]) {
+    assert.equal(runs(hint), false, hint);
+  }
+  assert.equal(runs("deploy now", { runnerPattern: "deploy" }), true);
+  assert.equal(runs("pytest -q", { runnerPattern: "deploy" }), false);
+  assert.equal(runs("pytest -q", { runnerPattern: "" }), false);
+
+  const reason = await readIntentReason(t);
+  assert.equal(await reason("cat a.ts && pytest", "process", {}, { runnerPattern: "" }), "read-intent");
+  assert.equal(await reason("cat a.ts && deploy", "process", {}, { runnerPattern: "deploy" }), "d1");
+  assert.equal(await reason("git show-ref", "process", {}, { readIntentPattern: "show-ref" }), "read-intent");
+  assert.equal(await reason("cat a.ts", "process", {}, { readIntentPattern: "show-ref" }), "d1");
+  assert.equal(await reason("show-ref; pytest", "process", {}, { readIntentPattern: "show-ref" }), "d1", "the runner veto still applies");
+  assert.equal(await reason("git show HEAD", "process", {}, { readIntentPattern: "" }), "d1");
+});
+
+test("shell -c options, expanded heredocs, neutral git checks, and redirected logs are classified by what they show", async t => {
+  const reason = await readIntentReason(t);
+  for (const read of [
+    "bash -o pipefail -c 'cat a'", "bash -euo pipefail -c 'cat a'", "bash +o history -O extglob -lc 'cat a'",
+    "cat > run.sh <<'EOF'\npytest -q\n$(pytest)\nEOF\ncat a", 'cat <<"EOF"\n$(pytest)\nEOF\ncat a', "cat <<\\EOF\n`pytest`\nEOF\ncat a",
+    "cat <<EOF\npytest\n\\$(pytest) \"it's\nEOF\ncat a", "cat \\\n  <<EOF > out\n$(date)\nEOF\ncat a",
+    "git diff --check && git diff -- src/a", "git diff --check && python -m compileall -q src tests && git diff --stat && git diff -- src/sqlfmt/a.py",
+    "cat app.log > copy; cat src.ts", "kubectl logs app &> pod.txt; cat src.ts", "x=$((1 << 2)); cat a",
+  ]) assert.equal(await reason(read), "read-intent", read);
+  for (const shielded of [
+    "bash -o pipefail -c 'pytest'; cat a", "bash -euo pipefail -c 'pytest'; cat a", "bash run.sh -c 'cat a'",
+    "cat <<EOF\n$(pytest)\nEOF\ncat a", "cat <<-EOF\n\t`npm test`\n\tEOF\ncat a", 'cat <<EOF\n"$(echo "$(pytest)")"\nEOF\ncat a',
+    "cat <<EOF\nstray ` tick\nEOF\npytest; cat a", "cat \\\n  <<EOF\n$(pytest)\nEOF\ncat a",
+    "git diff --check", "cat app.log > copy", "cat app.log 2> errors; cat src.ts",
+  ]) assert.equal(await reason(shielded), "d1", shielded);
+});
+
+test("deep nesting and long wrapper chains neither throw nor hide the command", () => {
+  const runs = (hint: string) => hasLogIntent(resolveOutputShieldConfig({}), { toolName: "process", hint });
+  for (const depth of [5_000, 50_000]) {
+    assert.equal(runs(`echo ${"$(echo ".repeat(depth)}$(pytest)${")".repeat(depth)}`), true);
+    assert.equal(runs(`echo ${"$(echo ".repeat(depth)}hi${")".repeat(depth)}; make`), true);
+    assert.equal(runs("$(".repeat(depth)), false);
+    assert.equal(runs(`${"env A=1 ".repeat(depth)}pytest`), true);
+  }
+});
+
+test("only shell tools have their hint read as a command", async t => {
+  const config = resolveOutputShieldConfig({});
+  const reason = await readIntentReason(t);
+  for (const [toolName, hint] of [["web_fetch", "https://example.com/ninja"], ["web_fetch", "https://example.com/make"],
+    ["web_search", "ninja build system"], ["web_search", "nl standings"], ["web_search", "head coach salary"], ["lookup", "cat care"]] as const) {
+    assert.equal(hasLogIntent(config, { toolName, hint }), false, hint);
+    assert.equal(await reason(hint, toolName), "d1", hint);
+  }
+  for (const toolName of ["process", "exec", "bash", "sh", "shell", "run_command"]) {
+    assert.equal(hasLogIntent(config, { toolName, hint: "make" }), true, toolName);
+    assert.equal(await reason("cat a.ts", toolName), "read-intent", toolName);
+  }
+  assert.equal(await reason("nl standings", "web_search", {}, { readIntentPattern: "standings" }), "read-intent", "custom patterns match any tool");
+});
+
+test("codemode process calls are parsed through String.raw, interpolated literals, and quoted keys", async t => {
+  const reason = await readIntentReason(t);
+  const logs = (hint: string, overrides: Partial<OutputShieldConfig> = {}) => hasLogIntent(resolveOutputShieldConfig(overrides), { toolName: "codemode", hint });
+  const read = "await tools.read_file({ path }); ";
+  for (const code of [
+    "await tools.process({ command: String.raw`cat src/a` })", "await tools.process({ command: String.raw`sed -n '/\\(x\\)/p' ${file}` })",
+    `${read}await tools.process({ command: \`echo \${JSON.stringify("a; pytest ")}\` })`,
+    `${read}await tools.process({ command: \`grep \${"pytest"} \${file}\` })`,
+  ]) assert.equal(await reason(code, "codemode"), "read-intent", code);
+  for (const code of [
+    `${read}await tools.process({ command: String.raw\`npm test\` })`, `${read}await tools.process({ command: \`echo \${"a; pytest "}\` })`,
+    `${read}await tools.process({ command: \`cd web && \${ci ? "npm ci" : \`echo \${x}\`}\` })`, `${read}await tools.process({ command: \`\${"npm"} \${"test"}\` })`,
+    `${read}await tools.process({ command: String.raw\`echo \${JSON.stringify(x) + "; pytest"}\` })`,
+  ]) {
+    assert.equal(await reason(code, "codemode"), "d1", code);
+    assert.equal(logs(code), true, code);
+  }
+  // Raw text keeps its backslash, so the shell sees an escaped separator; cooked text loses it.
+  assert.equal(logs("tools.process({ command: String.raw`echo a \\; pytest` })"), false);
+  assert.equal(logs("tools.process({ command: `echo a \\; pytest` })"), true);
+
+  for (const code of [`tools.process({"action":"log",id:"p"})`, "tools.process({action:'wait',id:'p'})", "process({ action: `poll`, id })"]) assert.equal(logs(code), true, code);
+  for (const code of ["// tools.process({action:'log'})\ntools.process({ command: 'ls' })", `text("tools.process({action:'log'})"); tools.process({ action: "list" })`,
+    "tools.process({ command: 'tail -n 9 x.txt' })"]) assert.equal(logs(code), false, code);
+  assert.equal(logs("tools.process({ action: 'tailing' })", { processLogActions: ["tailing"] }), true);
+  assert.equal(logs("tools.process({ action: 'log' })", { processLogActions: ["tailing"] }), false);
+});
+
 test("codemode JSON-escaped output is unwrapped before line counting and span extraction", async t => {
   const stateDir = await testDir(t);
   const failure = "FAIL tests/tax.test.ts\nAssertionError: expected 825 to equal 850\n    at src/tax.ts:142:11\n";

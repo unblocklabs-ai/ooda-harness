@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { maskSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
+import { codemodeIntent, isStandaloneLoad, shellIntent, type CallIntent } from "./command-intent.js";
 import { boundHeadTail, lineStarts, renderLines, spanLines } from "./text.js";
 
 export interface ShieldInput {
@@ -61,9 +62,12 @@ export interface ShieldRunner {
   timeoutMs?: number;
 }
 
-/** Deliberate file/source/data reads; a preview would drop what the agent asked to see. */
+/**
+ * Deliberate file/source/data reads; a preview would drop what the agent asked to see. This default selects the
+ * command-aware classifier in `command-intent.ts`; any other pattern is matched against the call text instead.
+ */
 export const DEFAULT_READ_INTENT_PATTERN = String.raw`(^|[;&|(\x60{\s'])(cat\s+(?!>|<<)|sed\s+-n\s|head\s+-n?\s*\d+\s+(?!\S*\.log\b)|nl\s+-ba\b|jq\s+-[cr]*\s*'\.'|jq\s+-c\b|python3?\s+-m\s+json\.tool\b)|tools\.(read_file|web_fetch|sessions_history)\b|\bgit\s+(show\b|diff\b(?!\s+--check))`;
-/** A test/build/lint runner at command position. A pipe needs trailing whitespace, so `grep -E "a|pytest"` is not a run. */
+/** Test/build/lint runners. This default selects the command-aware classifier; any other pattern is matched against the call text instead. */
 export const DEFAULT_RUNNER_PATTERN = String.raw`(^|[;&\x60(]\s*|\|\s+)(\w+=\S*\s+)*(\S*\/)?(pytest|python3?\s+-m\s+pytest|make|npm\s+(run|test)|pnpm|yarn|cargo|go\s+(test|build)|tsc|jest|vitest|ruff|mypy|verilator|gradle|mvn|mix|dune|credo|black|golangci-lint|eslint|biome)\b`;
 /** Lines always kept in a preview, matched case-insensitively one line at a time. */
 export const DEFAULT_ANCHOR_PATTERN = String.raw`\b(error|errors|fail(ed|ure|ures)?|traceback|exception|warning|not found|no such file|cannot|denied|assert(ion)?error)\b|^E\s{2,}|exit (code|status) [1-9]`;
@@ -211,16 +215,38 @@ function compiledShield(config: OutputShieldConfig): CompiledShieldConfig {
   return compiled;
 }
 
+const isCodemode = (toolName: string) => toolName === "codemode" || toolName === "code_mode";
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["process", "exec", "bash", "sh", "shell", "run_command"]);
+
+/** Judges a shell or Codemode call by its commands; other tools' hints are URLs or queries, not commands. */
+function callIntent(config: OutputShieldConfig, { toolName, hint = "" }: Pick<ShieldInput, "toolName" | "hint">): CallIntent | undefined {
+  if (SHELL_TOOLS.has(toolName)) return shellIntent(hint);
+  if (!isCodemode(toolName)) return;
+  // A nested `wait` returns process output just like the configured log actions.
+  const { processLogActionSet } = compiledShield(config);
+  return codemodeIntent(hint, action => action === "wait" || processLogActionSet.has(action));
+}
+
+function runsTests(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint">): boolean {
+  return config.runnerPattern === DEFAULT_RUNNER_PATTERN
+    ? Boolean(callIntent(config, input)?.runner)
+    : Boolean(compiledShield(config).runnerRe?.test(input.hint ?? ""));
+}
+
+/** A direct `process` call that polls output, whatever command its result names. */
+function isProcessPoll(config: OutputShieldConfig, { toolName, params }: Pick<ShieldInput, "toolName" | "params">): boolean {
+  if (toolName !== "process" || !params) return false;
+  const { action, command } = params;
+  return compiledShield(config).processLogActionSet.has(String(action)) || typeof command !== "string" || !command.trim();
+}
+
 /** A test/build runner, a `process` log poll (direct or via Codemode `tools.process`), or a `process` call with no command. */
 export function hasLogIntent(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): boolean {
-  const compiled = compiledShield(config);
-  const call = input.hint ?? "";
-  if (compiled.runnerRe?.test(call)) return true;
-  const { action, command } = input.params ?? {};
-  if (input.toolName === "process" && input.params) {
-    return compiled.processLogActionSet.has(String(action)) || typeof command !== "string" || !command.trim();
-  }
-  return Boolean(compiled.processLogCallRe?.test(call));
+  if (runsTests(config, input)) return true;
+  if (input.toolName === "process" && input.params) return isProcessPoll(config, input);
+  return config.runnerPattern === DEFAULT_RUNNER_PATTERN
+    ? Boolean(callIntent(config, input)?.poll)
+    : Boolean(compiledShield(config).processLogCallRe?.test(input.hint ?? ""));
 }
 
 /** Size above which an eligible output is shielded for this call. */
@@ -250,18 +276,16 @@ function shieldRequest(
   return boundHeadTail(raw, config.maxQueryChars);
 }
 
-/** Standalone Codemode store `load(...)` without mutating/shell tool calls (never matches `json.load(` in shell). */
-const CODEMODE_LOAD_CALL = /(?<![.\w$])load\s*\(/u;
-const CODEMODE_NON_READ_TOOL = /\btools\.(?!read_file\b|web_fetch\b|sessions_history\b)[a-zA-Z0-9_]+\s*\(/u;
-
-/** A deliberate read without an explicit focus, unless the same call also runs a test/build runner. */
+/** A deliberate read without an explicit focus, unless the same call also runs a test/build runner or prints logs. */
 function isReadIntent(config: OutputShieldConfig, input: ShieldInput): boolean {
-  if (!config.skipReadIntents || input.focus?.trim()) return false;
-  const compiled = compiledShield(config);
-  const call = input.hint ?? "";
-  if (compiled.runnerRe?.test(call)) return false;
-  if (compiled.readIntentRe?.test(call)) return true;
-  return input.toolName === "codemode" && CODEMODE_LOAD_CALL.test(call) && !CODEMODE_NON_READ_TOOL.test(call);
+  if (!config.skipReadIntents || input.focus?.trim() || runsTests(config, input)) return false;
+  if (config.readIntentPattern !== DEFAULT_READ_INTENT_PATTERN) {
+    const call = input.hint ?? "";
+    return Boolean(compiledShield(config).readIntentRe?.test(call)) || (isCodemode(input.toolName) && isStandaloneLoad(call));
+  }
+  if (isProcessPoll(config, input) || (input.toolName === "process" && input.params?.action === "wait")) return false;
+  const intent = callIntent(config, input);
+  return Boolean(intent?.read && !intent.log && !intent.poll);
 }
 
 /**
