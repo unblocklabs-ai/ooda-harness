@@ -1856,12 +1856,17 @@ test("Pi codemode runs permitted structured tools without replaying nested calls
     assert.equal(result.text, "done");
     assert.equal(wire.length, 2);
     const declared = wire[0].body.tools.map(({ name }) => name);
+    const systemText = (wire[0].body.input as Array<{ role?: string; content?: unknown }>)
+      .filter(({ role }) => role === "system" || role === "developer")
+      .map(({ content }) => typeof content === "string" ? content : JSON.stringify(content)).join("\n");
     if (mode === "on") {
       assert.ok(declared.includes("codemode") && declared.includes("facts"));
       assert.ok(!declared.includes("scoped_secret") && !declared.includes("tool_search"));
+      assert.doesNotMatch(systemText, /<codemode>/);
     } else {
       assert.deepEqual(declared, ["subagents", "codemode"]);
-      assert.match(wire[0].body.tools.find(({ name }: { name: string }) => name === "codemode")!.description, /\bfacts\(args:.*query: string/);
+      assert.match(systemText, /<codemode>[\s\S]*\bfacts\(args:[\s\S]*query: string[\s\S]*<\/codemode>/);
+      assert.match(wire[0].body.tools.find(({ name }: { name: string }) => name === "codemode")!.description, /Available in codemode:.*facts/);
     }
     for (const { sessionHeader, body } of wire) {
       assert.equal(sessionHeader, result.sessionId);
@@ -2538,11 +2543,14 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
       assert.ok(parentSystem);
       if (scope === "blue") {
         assert.equal(model, "fixture-blue");
-        const prompt = (items: PiFixtureRequest["input"]) => items.map(({ content }) => content).join("\n\n").split("\n\n<cwd>")[0];
+        const joined = (items: PiFixtureRequest["input"]) => items.map(({ content }) => content).join("\n\n");
+        const prompt = (items: PiFixtureRequest["input"]) => joined(items).split(/\n\n<(?:model|cwd)>/)[0];
         const prefix = prompt(parentSystem);
         assert.match(prefix, /Shared policy[\s\S]*Shared model calibration\n\nMain model calibration/);
         assert.equal(prompt(system).slice(0, prefix.length), prefix);
         assert.match(prompt(system).slice(prefix.length), /^\n\nBlue policy\n\nBlue model calibration\n\n/);
+        assert.match(joined(parentSystem), /<model>[\s\S]*fixture-model[\s\S]*<\/model>/);
+        assert.match(joined(system), /<model>[\s\S]*fixture-blue[\s\S]*<\/model>/);
         assert.match(user, /Only cover the blue slice/);
         assert.match(user, /Use the blue checklist/);
       } else {
@@ -3081,6 +3089,8 @@ test("codemode-only offers direct file and skill tools and keeps large output by
     assert.ok(wire[0].tools.some((tool) => tool.name === name), name);
   }
   const description = wire[0].tools.find(({ name }) => name === "codemode")?.description ?? "";
+  assert.match(description, /Direct tools are also callable in scripts/);
+  assert.match(description, /Available in codemode:/);
   assert.doesNotMatch(description, /Pinned: tools\.process/);
   assert.doesNotMatch(description, /tools\.(?:write_file|edit_file|skills_read)\(/);
   assert.equal(await readFile(join(dir, "direct.txt"), "utf8"), file.replace("keep", "preserve"));

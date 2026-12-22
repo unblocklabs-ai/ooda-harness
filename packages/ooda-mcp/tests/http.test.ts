@@ -200,6 +200,8 @@ test("URL-only HTTP MCP exposes the server's schema and returns objects in Quick
   let codemode: ToolDefinition | undefined;
   await createCodemodeExtension({ mode: "on", models: false })({
     getAllTools: () => [lookup],
+    getPendingNamespaces: () => [],
+    on() {},
     registerTool(tool) { codemode = tool; },
   } as ExtensionAPI);
   assert(codemode);

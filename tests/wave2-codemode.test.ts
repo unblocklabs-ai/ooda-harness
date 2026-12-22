@@ -7,6 +7,7 @@ import test from "node:test";
 import type { TestContext } from "node:test";
 import type { OodaTool, Principal, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
+import { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { codemodePrompt } from "../src/runners/pi-runner.ts";
@@ -18,7 +19,7 @@ import { startMcpBridge } from "../packages/ooda-runner-claude/src/mcp-bridge.ts
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
 
 type WireTool = { name: string; description?: string };
-type WireRequest = { tools?: WireTool[]; input: Array<{ type?: string; output?: string; role?: string }> };
+type WireRequest = { tools?: WireTool[]; input: Array<{ type?: string; output?: string; role?: string; content?: unknown }> };
 type Call = { name: string; args: Record<string, unknown> };
 
 async function fixture(t: TestContext) {
@@ -78,6 +79,13 @@ function configureProvider(cfg: ReturnType<typeof defaultConfig>, baseUrl: strin
 const lastOutput = (request: WireRequest) => request.input.findLast(({ type }) => type === "function_call_output")?.output ?? "";
 const scriptValue = (request: WireRequest) => JSON.parse(lastOutput(request).replace(/^Script completed\nWall time [^\n]+\nOutput:\n/u, ""));
 const codemodeDescription = (request: WireRequest) => request.tools?.find(({ name }) => name === "codemode")?.description ?? "";
+const codemodeCatalog = (request: WireRequest) => {
+  const system = request.input
+    .filter(({ role }) => role === "system" || role === "developer")
+    .map(({ content }) => typeof content === "string" ? content : JSON.stringify(content ?? ""))
+    .join("\n");
+  return /<codemode>\n?([\s\S]*?)\n?<\/codemode>/.exec(system)?.[1] ?? "";
+};
 const toolNames = (request: WireRequest) => (request.tools ?? []).map(({ name }) => name);
 
 /** Scopes API-lane runs to a named policy that allows exactly `allow`. */
@@ -109,11 +117,13 @@ test("codemode namespaces follow tool provenance and discovery never reveals too
     wire.push(request);
     if (wire.length === 1) {
       const description = codemodeDescription(request);
-      for (const heading of ["## mcp:benchmax", "## ooda-browser", "## ooda-macos", "## ooda-secret"]) {
-        assert.ok(description.includes(heading), heading);
+      const catalog = codemodeCatalog(request);
+      for (const heading of ["- mcp:benchmax", "- ooda-browser", "- ooda-macos", "- ooda-secret"]) {
+        assert.ok(catalog.includes(heading), heading);
       }
       // The only core tool, read_file, is a direct tool: declared once, not listed again in the catalog.
-      assert.doesNotMatch(description, /## core/);
+      assert.doesNotMatch(catalog, /^- core\b/m);
+      assert.match(description, /Available in codemode: core\(read_file\), mcp:benchmax\(render_views\), ooda-browser\(browse_probe\), ooda-macos\(mac_probe\), ooda-secret\(secret_probe\)/);
       // Revoke one tool mid-run, as a config reload does.
       const [{ runId }] = engine.listActiveTurns();
       tools.updateRunPolicy(runId, { allowed: new Set(granted.filter((name) => name !== "secret_probe")), guarded: new Set(),
@@ -168,20 +178,22 @@ test("codemode-only lists direct tools once, keeps them callable, and gives thei
     await daemon.start();
     await engine.runTurn({ sessionKey: `wave2:direct:${deduplicated}`, principal, prompt: "Use both tools" });
     const description = codemodeDescription(wire[0]);
+    const catalog = codemodeCatalog(wire[0]);
     assert.deepEqual(scriptValue(wire[1]), ["direct ran", "script ran"]);
     assert.equal(codemodeDescription(wire[1]), description, "the codemode description is stable across requests");
+    assert.equal(codemodeCatalog(wire[1]), catalog, "the codemode catalog section is stable across requests");
     if (!deduplicated) {
       // Without the fix's exclusion, a listed direct tool spends the budget and crowds out the script-only tool.
-      assert.match(description, /### `direct_small`/);
-      assert.doesNotMatch(description, /### `script_big`/);
+      assert.match(catalog, /### `direct_small`/);
+      assert.doesNotMatch(catalog, /### `script_big`/);
       return;
     }
     assert.deepEqual(toolNames(wire[0]).sort(), ["codemode", "direct_small"]);
-    assert.doesNotMatch(description, /### `direct_small`|DIRECT_MARKER/);
-    assert.match(description, /### `script_big`/);
+    assert.doesNotMatch(catalog, /### `direct_small`|DIRECT_MARKER/);
+    assert.match(catalog, /### `script_big`/);
     assert.match(description, /Direct tools are also callable in scripts as tools\.<name>\(args\)[^\n]*: direct_small$/m);
     assert.match(description, /return structured objects \(e\.g\., tools\.read_file\(\.\.\.\)\.content, tools\.process\(\.\.\.\)\.output\).*text\(r\)/);
-    assert.equal(JSON.stringify(wire[0].tools).split("DIRECT_MARKER").length - 1, 1, "the direct schema is sent exactly once");
+    assert.equal(JSON.stringify(wire[0]).split("DIRECT_MARKER").length - 1, 1, "the direct schema is sent exactly once across tools[] and <codemode>");
     assert.match(description, /Available in codemode: core\(direct_small, script_big\)/);
   });
 });
@@ -216,12 +228,75 @@ test("cron and automations present one declaration when both are allowed, and al
     await daemon.start();
     await engine.runTurn({ sessionKey: "wave2:cron-codemode", principal, prompt: "Cron status" });
     const description = codemodeDescription(wire[0]);
-    assert.match(description, /### `cron`/);
+    const catalog = codemodeCatalog(wire[0]);
+    assert.match(catalog, /### `cron`/);
+    assert.doesNotMatch(catalog, /automations/);
     assert.doesNotMatch(description, /automations/);
     assert.ok(!toolNames(wire[0]).includes("automations"));
     const { cron, automations } = scriptValue(wire[1]);
     assert.deepEqual(automations, cron);
     assert.equal(typeof cron.totalJobs, "number");
+  });
+
+  await t.test("direct calls to deferred tools get codemode hint only while allowed", async (t) => {
+    const { cfg, daemon, engine, tools } = await fixture(t);
+    cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };
+    scopeTools(cfg, ["cron", "automations"]);
+    const wire: WireRequest[] = [];
+    configureProvider(cfg, await endpoint(t, (request) => {
+      wire.push(request);
+      if (wire.length === 1) return { name: "automations", args: { action: "status" } };
+      if (wire.length === 2) {
+        const [{ runId }] = engine.listActiveTurns();
+        tools.updateRunPolicy(runId, { allowed: new Set(["cron"]), guarded: new Set(), isOwner: false, policyName: "scoped" });
+        return { name: "automations", args: { action: "status" } };
+      }
+      return "Done";
+    }));
+    await daemon.start();
+    const result = await engine.runTurn({ sessionKey: "wave2:deferred-direct-call", principal, prompt: "Call automations directly" });
+    assert.equal(result.text, "Done");
+    assert.match(lastOutput(wire[1]), /call it from a codemode script, as `await tools\.automations\(args\)`/);
+    assert.match(lastOutput(wire[2]), /Tool automations not found/);
+    assert.doesNotMatch(lastOutput(wire[2]), /codemode script/);
+  });
+
+  await t.test("narrowing a session tool grant collapses replaced codemode catalogs on mid-convo-system models", async (t) => {
+    const { cfg, daemon, engine, tools } = await fixture(t);
+    cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };
+    tools.register(probe("kept_probe", "KEPT_TOOL_MARKER"), { pluginId: "ooda-kept" });
+    tools.register(probe("removed_probe", "REMOVED_TOOL_MARKER"), { pluginId: "ooda-removed" });
+    scopeTools(cfg, ["kept_probe", "removed_probe"]);
+    const wire: WireRequest[] = [];
+    const baseUrl = await endpoint(t, (request) => {
+      wire.push(request);
+      return "Done";
+    });
+    // Exercise a built-in OpenAI Responses model with compat.supportsMidConvoSystemMessages = true against the local fixture.
+    const prevKey = process.env.OPENAI_API_KEY;
+    process.env.OPENAI_API_KEY = "fixture-openai-key";
+    t.after(() => {
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = prevKey;
+    });
+    const origFind = ModelRegistry.prototype.find;
+    t.mock.method(ModelRegistry.prototype, "find", function (this: ModelRegistry, provider: string, modelId: string) {
+      const found = origFind.call(this, provider, modelId);
+      return found && provider === "openai" && modelId === "gpt-5.4" ? { ...found, baseUrl } : found;
+    });
+    Object.assign(cfg.runtime, { provider: "openai", model: "gpt-5.4", thinkingLevel: "off" });
+    await daemon.start();
+
+    await engine.runTurn({ sessionKey: "wave2:grant-narrow", principal, prompt: "First turn" });
+    assert.match(JSON.stringify(wire[0].input), /REMOVED_TOOL_MARKER/);
+
+    // Narrow the session's tool grant for the resumed turn.
+    scopeTools(cfg, ["kept_probe"]);
+    await engine.runTurn({ sessionKey: "wave2:grant-narrow", principal, prompt: "Second turn" });
+    const secondInput = JSON.stringify(wire[1].input);
+    assert.match(secondInput, /KEPT_TOOL_MARKER/);
+    assert.doesNotMatch(secondInput, /REMOVED_TOOL_MARKER/);
+    assert.equal(secondInput.split("<codemode>").length - 1, 1, "only the current codemode catalog is sent");
   });
 
   await t.test("an automations-only grant presents and dispatches automations", async (t) => {

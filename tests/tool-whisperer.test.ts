@@ -378,10 +378,12 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
     policyName: "scoped",
   });
   assert.equal(scorerCalls, 0);
-  const hiddenTexts = wireTexts(wireRequests.at(-1)!).join("\n");
-  assert.match(hiddenTexts, /<relevant_tools>/);
-  assert.match(hiddenTexts, /stripe_invoices/);
-  assert.doesNotMatch(hiddenTexts, /slack_search/);
+  const relevantBlock = (req: WireRequest) =>
+    /<relevant_tools>[\s\S]*?<\/relevant_tools>/.exec(wireTexts(req).join("\n"))?.[0] ?? "";
+  const hiddenRelevant = relevantBlock(wireRequests.at(-1)!);
+  assert.match(hiddenRelevant, /<relevant_tools>/);
+  assert.match(hiddenRelevant, /stripe_invoices/);
+  assert.doesNotMatch(hiddenRelevant, /slack_search/);
 
   // 3. Explicit direct tool PLUS another hidden domain hint ("Slack") -> runs scorer so slack_search is whispered!
   await daemon.engine.runTurn({
@@ -392,7 +394,7 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
     policyName: "scoped",
   });
   assert.equal(scorerCalls, 1);
-  assert.match(wireTexts(wireRequests.at(-1)!).join("\n"), /slack_search/);
+  assert.match(relevantBlock(wireRequests.at(-1)!), /slack_search/);
 
   // 4. Disabling namedToolFastPath forces scorer even on explicit direct tool prompt.
   cfg.runtime.toolWhisperer.namedToolFastPath = false;

@@ -22,7 +22,7 @@ import type { CanonicalEventInput, PiSessionDelta, StateDb, TurnCommitRequest } 
 import { createFacts, harnessFacts, observeTool } from "../subagents/harness-facts.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
-import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseToolErrors, contentText, foreignToolContext, messageText,
+import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseReplacedCodemodeCatalog, collapseToolErrors, contentText, foreignToolContext, messageText,
   mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
@@ -796,6 +796,10 @@ export class PiRunner implements OodaRunner {
           return { messages: [...projected.slice(0, afterPrompt), {
             role: "custom", customType: WAKE_CONTEXT, content: context, display: false, timestamp: started,
           }, ...projected.slice(afterPrompt)] };
+        });
+        pi.on("context_with_system", ({ messages }) => {
+          const collapsed = collapseReplacedCodemodeCatalog(messages);
+          if (collapsed) return { messages: collapsed };
         });
         // Provenance namespaces ("core", a plugin ID, or "mcp:<server>") back codemode's describeNamespace()
         // and searchTools({ namespace }), and let its inline catalog share the budget fairly across them.

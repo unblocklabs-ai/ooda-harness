@@ -1,6 +1,8 @@
 import { createCodemodeExtension, type AgentToolResult, type ExtensionFactory, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
+import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
+import { codemodeSection, type DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import type { CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
 import { defaultCodemodeMaxResultChars, directToolNames } from "../config.ts";
@@ -972,6 +974,8 @@ export function withNestedImages<T>(output: AgentToolResult<T>, nested?: readonl
   return { ...output, content: [...content, ...pending] };
 }
 
+const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
+
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
   /** Provenance of a tool listed in codemode's menu, or undefined to leave it out. */
@@ -986,104 +990,159 @@ export function codemodeExtension(
   inlineBase64MaxChars = 0,
 ): ExtensionFactory {
   const directTools = new Set(directToolNames(config));
+  const budget = config.inlineBudget || Infinity;
   const load = createCodemodeExtension({
-    mode, inlineBudget: config.inlineBudget || Infinity, models: config.models,
+    mode, inlineBudget: budget, models: config.models,
   });
   const allows = callable ?? ((name: string) => !source || source(name) !== undefined);
-  return (pi) => load({
-    ...pi,
-    registerTool(tool) {
-      pi.registerTool({
-        ...tool,
-        prepareLoadout(loadout) {
-          const callable = new Map(loadout.callable.flatMap(({ name }) => {
-            if (name === "codemode") return [];
-            const provenance = source ? source(name) : "core";
-            return provenance === undefined ? [] : [[name, provenance] as const];
-          }));
-          const declared = new Set(loadout.declared.map(({ name }) => name));
-          // In "only" mode configured direct tools keep their own declarations. Listing them in the
-          // inline catalog too would send each schema twice and spend the budget meant for script-only tools.
-          const direct = mode === "only"
-            ? [...callable.keys()].filter((name) => directTools.has(name) && declared.has(name)).sort() : [];
-          const changes = tool.prepareLoadout?.({ ...loadout,
-            callable: loadout.callable.filter(({ name }) => callable.has(name) && !direct.includes(name)),
-          });
-          const descriptions = changes?.descriptions;
-          const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && callable.has(name))
-            .map(([, signature]) => signature);
-          const groups = new Map<string, string[]>();
-          // Deferred tools (aliases such as `automations` beside `cron`) stay callable but are never listed.
-          for (const name of [...callable.keys()].sort()) if (loadout.getExposure(name) !== "deferred") {
-            const provenance = callable.get(name)!;
-            const names = groups.get(provenance) ?? [];
-            names.push(name);
-            groups.set(provenance, names);
-          }
-          const menu = [...groups.keys()].sort().map((key) => `${key}(${groups.get(key)!.join(", ")})`).join(", ");
-          // A tool the run no longer allows must not reappear as a direct declaration.
-          const denied = mode === "only"
-            ? loadout.callable.filter(({ name }) => name !== "codemode" && declared.has(name) && !callable.has(name)).map(({ name }) => name) : [];
-          return { ...changes,
-            hiddenDeclarations: [...changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) ?? [], ...denied],
-            descriptions: descriptions?.codemode ? { ...descriptions, codemode: descriptions.codemode +
+  return (pi) => {
+    load({
+      ...pi,
+      registerTool(tool) {
+        pi.registerTool({
+          ...tool,
+          directCallError: tool.directCallError
+            ? (name, loadout) => allows(name) ? tool.directCallError!(name, loadout) : undefined
+            : undefined,
+          prepareLoadout(loadout) {
+            const listed = new Map(loadout.callable.flatMap(({ name }) => {
+              if (name === "codemode") return [];
+              const provenance = source ? source(name) : "core";
+              return provenance === undefined ? [] : [[name, provenance] as const];
+            }));
+            const declared = new Set(loadout.declared.map(({ name }) => name));
+            // In "only" mode configured direct tools keep their own declarations. Listing them in the
+            // inline catalog too would send each schema twice and spend the budget meant for script-only tools.
+            const direct = mode === "only"
+              ? [...listed.keys()].filter((name) => directTools.has(name) && declared.has(name)).sort() : [];
+            const changes = tool.prepareLoadout?.({ ...loadout,
+              callable: loadout.callable.filter(({ name }) => listed.has(name) && !direct.includes(name)),
+            });
+            const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && listed.has(name))
+              .map(([, signature]) => signature);
+            const groups = new Map<string, string[]>();
+            // Deferred tools (aliases such as `automations` beside `cron`) stay callable but are never listed.
+            for (const name of [...listed.keys()].sort()) if (loadout.getExposure(name) !== "deferred") {
+              const provenance = listed.get(name)!;
+              const names = groups.get(provenance) ?? [];
+              names.push(name);
+              groups.set(provenance, names);
+            }
+            const menu = [...groups.keys()].sort().map((key) => `${key}(${groups.get(key)!.join(", ")})`).join(", ");
+            // A tool the run no longer allows must not reappear as a direct declaration.
+            const denied = mode === "only"
+              ? loadout.callable.filter(({ name }) => name !== "codemode" && declared.has(name) && !listed.has(name)).map(({ name }) => name) : [];
+            const baseDescription = changes?.descriptions?.codemode ?? tool.description;
+            const extra =
               (direct.length ? `\n\nDirect tools are also callable in scripts as tools.<name>(args), with the arguments of their own declarations: ${direct.join(", ")}\nInside scripts, direct tools return structured objects (e.g., tools.read_file(...).content, tools.process(...).output); read their fields or pass the returned object directly to text(r) instead of interpolating \`\${r}\`.` : "") +
               (pinned.length ? "\n\nPinned: " + pinned.join("\n") : "") +
-              (menu ? "\n\nAvailable in codemode: " + menu : "") } : descriptions,
-          };
-        },
-        async execute(id, params, signal, update, ctx) {
-          beforeExecute();
-          const { code, options } = parseCodemodeSource(String(params.code ?? ""));
-          // Pi treats an omitted timeout as unlimited and 0 output tokens as no output.
-          const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
-          const budget = Math.min(options.maxOutputTokens ?? max, max);
-          const cap = config.maxTimeoutMs || Infinity;
-          const timeoutMs = Math.min((options.timeoutMs ?? config.defaultTimeoutMs) || Infinity, cap);
-          const deadline = new AbortController();
-          const stopTimer = Number.isFinite(timeoutMs) ? startTimer(timeoutMs, () =>
-            deadline.abort(new Error(`Codemode script timed out after ${timeoutMs} ms`))) : undefined;
-          const scriptSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
-          let release: (() => void) | undefined;
-          try {
-            release = await admit?.(scriptSignal);
-            scriptSignal.throwIfAborted();
+              (menu ? "\n\nAvailable in codemode: " + menu : "");
+            return { ...changes,
+              hiddenDeclarations: [...changes?.hiddenDeclarations?.filter((name) => !directTools.has(name)) ?? [], ...denied],
+              descriptions: extra ? { ...changes?.descriptions, codemode: baseDescription + extra } : changes?.descriptions,
+            };
+          },
+          async execute(id, params, signal, update, ctx) {
             beforeExecute();
-            // The same deadline covers both profile admission and Pi's worker pool.
-            const directive = JSON.stringify({ max_output_tokens: budget });
-            // Line 1 is the directive (replacing any model @options line), followed by CODEMODE_PRELUDE_LINES
-            // lines of prelude, then the model's code, and finally the closing suffix line.
-            const firstUserLine = CODEMODE_PRELUDE_LINES + 2;
-            const shift = CODEMODE_PRELUDE_LINES + (code.startsWith("\n") ? 0 : 1);
-            const script = `// @options: ${directive}\n${CODEMODE_PRELUDE}${code.startsWith("\n") ? "" : "\n"}${code}\n${CODEMODE_ERROR_JSON_SUFFIX}`;
-            // Scripts see (in ALL_TOOLS, searchTools, describeTool, describeNamespace) and call only the
-            // tools the run allows now, so a tool revoked mid-run cannot be discovered from a script.
-            // Copy the descriptors: Pi's context getters must stay lazy.
-            const scoped = ctx && source ? Object.defineProperties({}, {
-              ...Object.getOwnPropertyDescriptors(ctx),
-              tools: { get: () => ctx.tools.filter(({ name }) => allows(name)), enumerable: true, configurable: true },
-            }) as typeof ctx : ctx;
-            // Nested screenshots would otherwise reach only the audit log, never the model.
-            const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
-            const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
-              directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
-            const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, firstUserLine, fileTools ?? []));
-            // Scrub oversized inline base64 BEFORE remote shield transforms so d1/escalation never receives raw image data.
-            const base64Check = hasOversizedInlineBase64(hinted.content, inlineBase64MaxChars)
-              ? await scrubToolResultInlineBase64(hinted, inlineBase64MaxChars, stateDir, sessionId)
-              : { result: hinted, scrubbed: false, failed: false };
-            const shielded = transformResult && !base64Check.failed && !base64Check.result.isError && !fullOutputPath(base64Check.result.details)
-              ? await transformResult(id, code, base64Check.result) : base64Check.result;
-            return await compactCodemodeOutput(shielded,
-              config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
-          } finally {
-            stopTimer?.();
-            release?.();
-          }
-        },
+            const { code, options } = parseCodemodeSource(String(params.code ?? ""));
+            // Pi treats an omitted timeout as unlimited and 0 output tokens as no output.
+            const max = config.maxOutputTokens || Number.MAX_SAFE_INTEGER;
+            const outputBudget = Math.min(options.maxOutputTokens ?? max, max);
+            const cap = config.maxTimeoutMs || Infinity;
+            const timeoutMs = Math.min((options.timeoutMs ?? config.defaultTimeoutMs) || Infinity, cap);
+            const deadline = new AbortController();
+            const stopTimer = Number.isFinite(timeoutMs) ? startTimer(timeoutMs, () =>
+              deadline.abort(new Error(`Codemode script timed out after ${timeoutMs} ms`))) : undefined;
+            const scriptSignal = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+            let release: (() => void) | undefined;
+            try {
+              release = await admit?.(scriptSignal);
+              scriptSignal.throwIfAborted();
+              beforeExecute();
+              // The same deadline covers both profile admission and Pi's worker pool.
+              const directive = JSON.stringify({ max_output_tokens: outputBudget });
+              // Line 1 is the directive (replacing any model @options line), followed by CODEMODE_PRELUDE_LINES
+              // lines of prelude, then the model's code, and finally the closing suffix line.
+              const firstUserLine = CODEMODE_PRELUDE_LINES + 2;
+              const shift = CODEMODE_PRELUDE_LINES + (code.startsWith("\n") ? 0 : 1);
+              const script = `// @options: ${directive}\n${CODEMODE_PRELUDE}${code.startsWith("\n") ? "" : "\n"}${code}\n${CODEMODE_ERROR_JSON_SUFFIX}`;
+              // Scripts see (in ALL_TOOLS, searchTools, describeTool, describeNamespace) and call only the
+              // tools the run allows now, so a tool revoked mid-run cannot be discovered from a script.
+              // Copy the descriptors: Pi's context getters must stay lazy.
+              const scoped = ctx && source ? Object.defineProperties({}, {
+                ...Object.getOwnPropertyDescriptors(ctx),
+                tools: { get: () => ctx.tools.filter(({ name }) => allows(name)), enumerable: true, configurable: true },
+              }) as typeof ctx : ctx;
+              // Nested screenshots would otherwise reach only the audit log, never the model.
+              const output = withNestedImages(await tool.execute(id, { ...params, code: script }, scriptSignal, update, scoped), nestedImages?.(id));
+              const fileTools = output.isError ? scoped?.tools.flatMap(({ name }) =>
+                directTools.has(name) && (name === "write_file" || name === "edit_file") ? [name] : []).sort() : undefined;
+              const hinted = unwrapToolEnvelopes(withSyntaxErrorHint(output, script, shift, firstUserLine, fileTools ?? []));
+              // Scrub oversized inline base64 BEFORE remote shield transforms so d1/escalation never receives raw image data.
+              const base64Check = hasOversizedInlineBase64(hinted.content, inlineBase64MaxChars)
+                ? await scrubToolResultInlineBase64(hinted, inlineBase64MaxChars, stateDir, sessionId)
+                : { result: hinted, scrubbed: false, failed: false };
+              const shielded = transformResult && !base64Check.failed && !base64Check.result.isError && !fullOutputPath(base64Check.result.details)
+                ? await transformResult(id, code, base64Check.result) : base64Check.result;
+              return await compactCodemodeOutput(shielded,
+                config.maxResultChars ?? defaultCodemodeMaxResultChars, stateDir, sessionId);
+            } finally {
+              stopTimer?.();
+              release?.();
+            }
+          },
+        });
+      },
+    });
+    // Replace Pi's unfiltered <codemode> section after its native handler runs: clear it up front so any error fails
+    // closed, then exclude configured direct tools (already declared in tools[]), deferred tools/namespaces, and tools
+    // outside the harness listing, applying the configured token budget without forcing active direct tools inline.
+    pi.on("before_agent_start", (event) => {
+      const { sections } = event.systemPromptOptions;
+      delete sections.codemode;
+      const active = new Set(pi.getActiveTools());
+      if (!active.has("codemode")) return;
+      const listed = pi.getAllTools().filter((tool) => {
+        if (tool.name === "codemode" || tool.exposure === "deferred") return false;
+        if (source && source(tool.name) === undefined) return false;
+        return tool.exposure === "codemode"
+          || (mode === "only" && tool.exposure === "direct" && active.has(tool.name) && !directTools.has(tool.name));
       });
-    },
-  });
+      const namespaces = new Map<string, DiscoveryNamespace>();
+      for (const tool of listed) {
+        if (tool.namespace && !namespaces.has(tool.namespace.name)) namespaces.set(tool.namespace.name, tool.namespace);
+      }
+      const section = codemodeSection({
+        tools: listed.map((tool) => {
+          const bullets = (tool.promptGuidelines ?? []).flatMap((guideline) => (guideline.trim() ? [`- ${guideline.trim()}`] : []));
+          return {
+            name: tool.name,
+            description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
+            inputSchema: tool.parameters as CodemodeJsonSchema,
+            outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
+            namespace: tool.namespace?.name,
+          };
+        }),
+        namespaces: [...namespaces.values()],
+      }, budget);
+      if (section) sections.codemode = section;
+    });
+  };
+}
+
+/**
+ * Collapses system messages when an earlier `codemode` section has been replaced or removed, so models that support
+ * mid-conversation system messages do not retain stale tool catalogs from prior turns after a grant change.
+ */
+export function collapseReplacedCodemodeCatalog(messages: AgentMessage[]): AgentMessage[] | undefined {
+  let codemodeSections = 0;
+  for (const message of messages) {
+    if (message.role === "system" && message.sections && Object.hasOwn(message.sections, "codemode") && ++codemodeSections >= 2) {
+      const head = getCurrentSystemMessage(messages as Message[]);
+      const rest = messages.filter((entry) => entry.role !== "system");
+      return head ? [head, ...rest] : rest;
+    }
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

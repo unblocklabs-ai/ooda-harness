@@ -5,8 +5,7 @@ import path from "node:path";
 import { parseEnv } from "node:util";
 import { Type, type TLiteral, type TSchema, type TUnion } from "typebox";
 import { Check } from "typebox/value";
-import type { KnownProvider } from "@earendil-works/pi-ai";
-import { getBuiltinModel, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
+import { getBuiltinModel, getBuiltinProviders, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
 import type { ConversationRecord, TurnLane } from "@unblocklabs/ooda-sdk";
 import {
   cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
@@ -924,14 +923,7 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
 }
 
 /** Pi providers bundled with pi-ai; a fallback may name one even when it is not configured in runtime.providers. */
-const builtinPiProviders: ReadonlySet<string> = new Set([
-  "amazon-bedrock", "ant-ling", "anthropic", "google", "google-vertex", "openai", "azure", "openai-codex", "radius", "typesafe",
-  "nvidia", "deepseek", "github-copilot", "xai", "groq", "cerebras", "openrouter", "vercel-ai-gateway", "zai", "zai-coding-cn",
-  "mistral", "minimax", "minimax-cn", "moonshotai", "moonshotai-cn", "huggingface", "fireworks", "together", "baseten",
-  "opencode", "opencode-go", "kimi-coding", "meta", "cloudflare-workers-ai", "cloudflare-ai-gateway", "qwen-token-plan",
-  "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn", "xiaomi", "xiaomi-token-plan-cn",
-  "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp",
-] satisfies KnownProvider[]);
+const builtinPiProviders: ReadonlySet<string> = new Set(getBuiltinProviders());
 
 /**
  * Splits an OpenClaw-style `<provider>/<model>` Pi ref. With an explicit provider only its own redundant prefix is

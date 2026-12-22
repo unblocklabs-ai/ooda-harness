@@ -2179,19 +2179,27 @@ test("config load splits OpenClaw-style Pi model refs and keeps vendor IDs under
     { authored: JSON.stringify({ runtime: { backend: "pi", ...runtime }, subagents: { profiles } }) }).config;
   const router = { baseUrl: "http://127.0.0.1:1/v1", api: "openai-completions", models: [{ id: "anthropic/claude-x" }] };
   const loaded = load({ model: "codex-lb/gpt-6.2-sol", providers: { router },
-    fallbacks: [{ runner: "pi", provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" }] }, {
+    fallbacks: [
+      { runner: "pi", provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" },
+      { runner: "pi", provider: "google-ai-ultra", model: "google-ai-ultra/gemini-helium" },
+    ] }, {
     redundant: { provider: "codex-lb", model: "codex-lb/gpt-6.1-terra" },
     routed: { provider: "router", model: "anthropic/claude-x" },
     auto: { provider: "openrouter", model: "openrouter/auto" },
+    ultra: { model: "google-ai-ultra/gemini-helium" },
     vendor: { model: "liquid/d1.2-ultra" },
     cli: { runner: "codex-cli", model: "codex-lb/gpt-6.2-sol" },
   });
   assert.deepEqual([loaded.runtime.provider, loaded.runtime.model], ["codex-lb", "gpt-6.2-sol"]);
-  assert.deepEqual(loaded.runtime.fallbacks, [{ runner: "pi", provider: "codex-lb", model: "gpt-6.1-terra" }]);
+  assert.deepEqual(loaded.runtime.fallbacks, [
+    { runner: "pi", provider: "codex-lb", model: "gpt-6.1-terra" },
+    { runner: "pi", provider: "google-ai-ultra", model: "gemini-helium" },
+  ]);
   assert.deepEqual(loaded.subagents.profiles, {
     redundant: { provider: "codex-lb", model: "gpt-6.1-terra" },
     routed: { provider: "router", model: "anthropic/claude-x" },
     auto: { provider: "openrouter", model: "openrouter/auto" },
+    ultra: { provider: "google-ai-ultra", model: "gemini-helium" },
     vendor: { model: "liquid/d1.2-ultra" },
     cli: { runner: "codex-cli", model: "codex-lb/gpt-6.2-sol" },
   });
