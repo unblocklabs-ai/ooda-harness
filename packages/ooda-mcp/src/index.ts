@@ -7,9 +7,10 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { RequestOptions } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import {
-  ErrorCode, CallToolResultSchema, ListToolsResultSchema, LoggingMessageNotificationSchema, McpError, ResourceUpdatedNotificationSchema,
-  ToolListChangedNotificationSchema,
+  ErrorCode, CallToolResultSchema, ListResourcesResultSchema, ListResourceTemplatesResultSchema, ListToolsResultSchema,
+  LoggingMessageNotificationSchema, McpError, ReadResourceResultSchema, ResourceUpdatedNotificationSchema, ToolListChangedNotificationSchema,
 } from "@modelcontextprotocol/sdk/types.js";
+import type { ListResourcesResult, ListResourceTemplatesResult, ReadResourceResult } from "@modelcontextprotocol/sdk/types.js";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
 import Ajv from "ajv";
 import addFormats from "ajv-formats";
@@ -592,6 +593,93 @@ function convertResult(response: RemoteResult, hasOutputSchema = false): ToolExe
   return { content, isError: response.isError === true };
 }
 
+/**
+ * Synthetic per-namespace tools for servers advertising the `resources` capability. They live in the discovered
+ * catalog (so publish/heal/deny validation treat them like remote tools); identity marks them for dispatch.
+ */
+const RESOURCE_TOOLS: ReadonlyMap<string, RemoteTool> = new Map(Array.of<RemoteTool>(
+  {
+    name: "list_mcp_resources",
+    description: "List this MCP server's resources (resources/list) and URI templates (resources/templates/list), all pages.",
+    inputSchema: { type: "object", properties: { includeTemplates: { type: "boolean",
+      description: "Also include URI templates from resources/templates/list (default true)." } }, additionalProperties: false },
+  },
+  {
+    name: "read_mcp_resource",
+    description: "Read an MCP resource by URI (resources/read). Images are returned as images; text-like blobs are decoded.",
+    inputSchema: { type: "object", properties: { uri: { type: "string", description: "MCP resource URI to read." } },
+      required: ["uri"], additionalProperties: false },
+  },
+).map(tool => [tool.name, tool]));
+
+const isResourceTool = (tool: RemoteTool) => RESOURCE_TOOLS.get(tool.name) === tool;
+
+/** `text/*`, `image/svg+xml`, and JSON/XML/YAML/JavaScript (incl. `+json`/`+xml` suffixes) are text to an LLM. */
+const TEXT_MIME_RE = /^text\/|[/+](?:x-)?(?:json|xml|yaml|javascript)$/;
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+
+function resourceItem(item: ReadResourceResult["contents"][number]): ToolContentItem {
+  if ("text" in item && typeof item.text === "string") return { type: "text", text: item.text };
+  const blob = "blob" in item && typeof item.blob === "string" ? item.blob : "";
+  const mimeType = item.mimeType ?? "application/octet-stream";
+  const essence = mimeType.split(";")[0]!.trim().toLowerCase();
+  if (TEXT_MIME_RE.test(essence)) {
+    try { return { type: "text", text: strictUtf8.decode(Buffer.from(blob, "base64")) }; } catch { /* mislabelled binary */ }
+  } else if (essence.startsWith("image/")) {
+    return { type: "image", data: blob, mimeType };
+  }
+  return { type: "text", text: JSON.stringify({ uri: item.uri, mimeType, bytes: Buffer.byteLength(blob, "base64"), encoding: "base64", blob }) };
+}
+
+/** Multi-item reads get a `[resource <uri> (<mime>)]` header per item so each payload stays attributable. */
+function convertResourceContents(contents: ReadResourceResult["contents"]): ToolExecutionResult {
+  return { isError: false, content: contents.flatMap(item => contents.length > 1
+    ? [{ type: "text", text: `[resource ${item.uri}${item.mimeType ? ` (${item.mimeType})` : ""}]` }, resourceItem(item)]
+    : [resourceItem(item)]) };
+}
+
+/** Collects every page; a cursor the server already returned would loop forever, so it is an error. */
+async function paginate<P extends { nextCursor?: string }, T>(method: string, fetch: (cursor?: string) => Promise<P>, items: (page: P) => T[]): Promise<T[]> {
+  const all: T[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const page = await fetch(cursor);
+    for (const item of items(page)) all.push(item); // no spread: a huge page must not overflow the call stack
+    cursor = page.nextCursor;
+    if (cursor !== undefined) {
+      if (seen.has(cursor)) throw new Error(`${method} returned a repeated pagination cursor`);
+      seen.add(cursor);
+    }
+  } while (cursor !== undefined);
+  return all;
+}
+
+type Send = <T>(method: string, params: Record<string, unknown>, schema: Parameters<Client["request"]>[1]) => Promise<T>;
+
+async function callResourceTool(name: string, params: Record<string, unknown>, send: Send): Promise<ToolExecutionResult> {
+  if (name === "read_mcp_resource") {
+    if (typeof params.uri !== "string") throw new McpError(ErrorCode.InvalidParams, "read_mcp_resource requires a string uri");
+    const { contents } = await send<ReadResourceResult>("resources/read", { uri: params.uri }, ReadResourceResultSchema);
+    return convertResourceContents(contents);
+  }
+  const page = <P>(method: string, schema: Parameters<Client["request"]>[1]) =>
+    (cursor?: string) => send<P>(method, cursor !== undefined ? { cursor } : {}, schema);
+  const resources = await paginate("resources/list", page<ListResourcesResult>("resources/list", ListResourcesResultSchema), p => p.resources);
+  let result: Record<string, unknown> = { resources };
+  if (params.includeTemplates !== false) {
+    // `resourceTemplates` is optional in the spec: a server without it answers Method not found on the first page.
+    // Mid-listing, the same error means a broken listing and must not pass as "no templates".
+    const templates = page<ListResourceTemplatesResult>("resources/templates/list", ListResourceTemplatesResultSchema);
+    const resourceTemplates = await paginate("resources/templates/list", cursor => templates(cursor).catch((error: unknown): ListResourceTemplatesResult => {
+      if (cursor === undefined && error instanceof McpError && error.code === ErrorCode.MethodNotFound) return { resourceTemplates: [] };
+      throw error;
+    }), p => p.resourceTemplates);
+    result = { resources, resourceTemplates };
+  }
+  return { content: [{ type: "text", text: JSON.stringify(result) }], isError: false };
+}
+
 const sanitize = (part: string) => part.replace(/[^A-Za-z0-9_-]/g, "_");
 
 function toolPrefix(namespace: string): string {
@@ -638,7 +726,7 @@ function wrapTool(
         if (snapshot.generation !== generation) {
           // The daemon has already published this descriptor; don't dispatch against a different contract.
           const current = snapshot.catalog.get(remote.name);
-          if (!current || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
+          if (!current || isResourceTool(current) !== isResourceTool(remote) || !isDeepStrictEqual(current.inputSchema, remote.inputSchema)
             || !isDeepStrictEqual(current.outputSchema, remote.outputSchema)) {
             throw new Error(`MCP tool ${name} changed or is unavailable`);
           }
@@ -654,28 +742,27 @@ function wrapTool(
         // mid-flight tools/list_changed refresh cannot swap or delete it under us.
         const outputValidator = snapshot.outputValidators.get(remote.name);
         const { callTimeoutMs, maxTotalTimeoutMs, resetTimeoutOnProgress } = connection.callPolicy;
-        const result = await withRequestSignal(ctx.signal, maxTotalTimeoutMs, requestSignal => {
+        // One call signal bounds the whole tool call (incl. a multi-page listing) by maxTotalTimeoutMs; each RPC gets its own
+        // child signal, detached once it settles, so a later abort cancels only the request still in flight.
+        return await withRequestSignal(ctx.signal, maxTotalTimeoutMs, async requestSignal => {
           const requestOptions: RequestOptions = {
             timeout: sdkTimeoutMs(callTimeoutMs),
-            signal: requestSignal,
             resetTimeoutOnProgress,
             // MCP SDK only attaches `_meta.progressToken` when `onprogress` is also provided.
             ...(resetTimeoutOnProgress ? { onprogress: () => {} } : {}),
             ...(maxTotalTimeoutMs > 0 ? { maxTotalTimeout: maxTotalTimeoutMs } : {}),
           };
-          return sendClientRequest<RemoteResult>(
-            connection.client,
-            { method: "tools/call", params: { name: remote.name, arguments: params } },
-            CallToolResultSchema,
-            requestOptions,
-          );
+          const send: Send = (method, requestParams, schema) => withRequestSignal(requestSignal, 0, signal =>
+            sendClientRequest(connection.client, { method, params: requestParams }, schema, { ...requestOptions, signal }));
+          if (isResourceTool(remote)) return await callResourceTool(remote.name, params, send);
+          const result = await send<RemoteResult>("tools/call", { name: remote.name, arguments: params }, CallToolResultSchema);
+          validateToolOutput(remote.name, result, outputValidator);
+          return convertResult(result, Boolean(remote.outputSchema));
         }).catch((error: unknown) => {
           // Mid-session revocation: the initialized connection can no longer authenticate.
           if (error instanceof McpOAuthRequiredError) onAuthRequired(error);
           throw error;
         });
-        validateToolOutput(remote.name, result, outputValidator);
-        return convertResult(result, Boolean(remote.outputSchema));
       }
     },
   };
@@ -972,34 +1059,33 @@ class McpManager {
     startupTimeoutMs: number,
   ): Promise<ReadonlyMap<string, RemoteTool>> {
     const tools = new Map<string, RemoteTool>();
-    if (!client.getServerCapabilities()?.tools) return tools;
-    const timeout = sdkTimeoutMs(startupTimeoutMs);
-    const seen = new Set<string>();
-    let cursor: string | undefined;
-    do {
+    const add = (tool: RemoteTool) => {
+      if (filter.include?.length && !filter.include.includes(tool.name)) return;
+      if (filter.exclude?.includes(tool.name)) return;
+      if (!tools.has(tool.name)) tools.set(tool.name, tool);
+    };
+    const capabilities = client.getServerCapabilities();
+    if (capabilities?.tools) {
+      const timeout = sdkTimeoutMs(startupTimeoutMs);
       // Request pages directly instead of `client.listTools()` so MCP SDK does not wipe
       // earlier pages' cached output validators on every page; metadata is synced atomically
       // once the full catalog is assembled in `open()`.
-      const page = await withRequestSignal(signal, 0, requestSignal =>
-        sendClientRequest<Awaited<ReturnType<Client["listTools"]>>>(
-          client,
-          { method: "tools/list", params: cursor !== undefined ? { cursor } : {} },
-          ListToolsResultSchema,
-          { timeout, signal: requestSignal },
-        ),
-      );
-      signal.throwIfAborted();
-      for (const tool of page.tools) {
-        if (filter.include?.length && !filter.include.includes(tool.name)) continue;
-        if (filter.exclude?.includes(tool.name)) continue;
-        if (!tools.has(tool.name)) tools.set(tool.name, tool);
-      }
-      cursor = page.nextCursor;
-      if (cursor !== undefined) {
-        if (seen.has(cursor)) throw new Error("listTools returned a repeated pagination cursor");
-        seen.add(cursor);
-      }
-    } while (cursor !== undefined);
+      const remote = await paginate("listTools", async cursor => {
+        const page = await withRequestSignal(signal, 0, requestSignal =>
+          sendClientRequest<Awaited<ReturnType<Client["listTools"]>>>(
+            client,
+            { method: "tools/list", params: cursor !== undefined ? { cursor } : {} },
+            ListToolsResultSchema,
+            { timeout, signal: requestSignal },
+          ),
+        );
+        signal.throwIfAborted();
+        return page;
+      }, page => page.tools);
+      remote.forEach(add);
+    }
+    // After remote tools, so a server's own `read_mcp_resource` / `list_mcp_resources` wins.
+    if (capabilities?.resources) RESOURCE_TOOLS.forEach(add);
     return tools;
   }
 

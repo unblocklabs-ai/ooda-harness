@@ -10,7 +10,7 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, ReadResourceRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import type { OodaPluginApi, OodaService, OodaTool, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import plugin, { type McpHealth } from "../dist/index.js";
 import { FileOAuthProvider, parseOAuthConfig } from "../dist/oauth.js";
@@ -63,9 +63,10 @@ async function oauthFixture(t: TestContext) {
       res.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"` }).end();
       return;
     }
-    const mcp = new Server({ name: "oauth", version: "1" }, { capabilities: { tools: {} } });
+    const mcp = new Server({ name: "oauth", version: "1" }, { capabilities: { tools: {}, resources: {} } });
     mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: "whoami", inputSchema: { type: "object" } }] }));
     mcp.setRequestHandler(CallToolRequestSchema, async () => ({ content: [{ type: "text", text: req.headers.authorization! }] }));
+    mcp.setRequestHandler(ReadResourceRequestSchema, async ({ params: { uri } }) => ({ contents: [{ uri, text: req.headers.authorization! }] }));
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.once("close", () => { void mcp.close(); });
     await mcp.connect(transport);
@@ -328,6 +329,21 @@ test("mid-session revocation degrades the namespace; status is read-only; a dupl
   while (service.degradedNamespaces!().length) await delay(10, undefined, { signal: t.signal });
   assert.deepEqual(health(), [{ namespace: "docs", status: "healthy" }]);
   assert.equal(await text(tools.get("docs__whoami")), `Bearer ${fx.state.access}`);
+});
+
+test("a revocation surfacing on resources/read degrades the namespace exactly like tools/call", { timeout: 5_000 }, async t => {
+  const fx = await oauthFixture(t);
+  const dir = tempDir(t);
+  const tokenFile = join(dir, "docs.json");
+  writeFileSync(tokenFile, tokenStore(fx.base, "access-1", "refresh-1"));
+  const { tools, service } = await startMcp(t, { docs: { url: fx.url, oauth: { tokenFile } } }, dir);
+  const readResource = tools.get("docs__read_mcp_resource");
+  assert(readResource);
+  assert.deepEqual((await readResource.execute({ uri: "docs://me" }, ctx)).content, [{ type: "text", text: "Bearer access-1" }]);
+  Object.assign(fx.state, { access: "revoked", refresh: "revoked" });
+  await assert.rejects(readResource.execute({ uri: "docs://me" }, ctx), { name: "McpOAuthRequiredError" });
+  assert.deepEqual(service.namespaceStatuses!().map(({ status }) => status), ["unreachable"]);
+  assert.match(service.degradedNamespaces!()[0]!.error, /docs needs OAuth authorization/);
 });
 
 test("OpenClaw import disambiguates multi-account same-URL stores by namespace and rejects ambiguous matches", t => {
