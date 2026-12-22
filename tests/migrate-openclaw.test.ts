@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { publishDaemonLock } from "../src/core/pid-lock.ts";
 import { readCronJobs } from "../src/cron/read.ts";
@@ -201,22 +202,76 @@ test("--apply never writes ownerDelivery without a verified owner, even with no 
 const agentJob = (id: string, extra: Job = {}): Job => ({ id, name: id, enabled: true, schedule: { kind: "every", everyMs: 60_000 },
   sessionTarget: "isolated", payload: { kind: "agentTurn", message: `run ${id}` }, state: {}, ...extra });
 
-test("imports honor the default cron.policyName ceiling, and an explicit toolsAllow blocks import", (t) => {
-  const { dbPath, run } = home(t, {
-    jobs: [agentJob("scoped"), agentJob("allowlisted", { payload: { kind: "agentTurn", message: "x", toolsAllow: ["web_fetch"] } })],
-    config: { cron: { enabled: false, policyName: "narrow" }, toolPolicies: { narrow: { allow: ["read_file"] } } },
+const policyName = (allow: string[]) => `openclaw-cron-${createHash("sha256").update(JSON.stringify(allow)).digest("hex").slice(0, 8)}`;
+const effectiveTools = (run: ReturnType<typeof home>["run"], id: string) => run("tools", "--cron", id).out.tools
+  .filter(({ access }: { access: string }) => access !== "denied").map(({ tool }: { tool: string }) => tool).sort();
+
+test("toolsAllow imports under a shared generated policy, reuses a matching one, and keeps [] as deny-all", (t) => {
+  const allow = (toolsAllow: unknown[], extra: Job = {}) => ({ payload: { kind: "agentTurn", message: "x", toolsAllow, ...extra } });
+  const { configPath, dbPath, run } = home(t, {
+    jobs: [agentJob("scoped"), agentJob("a", allow(["exec", "read", "web_search", "bash"])),
+      agentJob("b", allow([" web_search", "read_file", "exec", "group:fs", 7])), agentJob("c", allow(["web_fetch"])),
+      agentJob("none", allow([])), agentJob("default", allow(["web_fetch"], { toolsAllowIsDefault: true }))],
+    config: { cron: { enabled: false, policyName: "narrow" }, toolPolicies: { narrow: { allow: ["read_file"] }, web: { allow: ["web_fetch"] } } },
   });
+  const shared = policyName(["process", "read_file", "web_search"]);
+  const empty = policyName([]);
+  const before = fs.readFileSync(configPath, "utf8");
   const dry = run("migrate", "openclaw", ...owner);
-  assert.equal(check(dry.out, "job-mapping")?.status, "fail");
-  assert.match(check(dry.out, "job-mapping")!.detail, /openclaw job allowlisted \(allowlisted\): payload\.toolsAllow restricts/);
-  const { out } = run("migrate", "openclaw", "--apply", ...owner);
-  assert.deepEqual(out.applied.imported, ["scoped"]);
-  assert.deepEqual(out.applied.skipped.map(({ id }: { id: string }) => id), ["allowlisted"]);
-  const [job] = readCronJobs(dbPath);
-  assert.deepEqual([job.id, job.policyName, job.toolCap, job.creatorPrincipal?.principal.userId], ["scoped", "narrow", ["read_file"], "U1"]);
-  const effective = run("tools", "--cron", "scoped").out.tools
-    .filter(({ access }: { access: string }) => access !== "denied").map(({ tool }: { tool: string }) => tool);
-  assert.deepEqual(effective, ["read_file"]);
+  assert.deepEqual(dry.out.generatedToolPolicies, { [shared]: { allow: ["process", "read_file", "web_search"] }, [empty]: { allow: [] } });
+  assert.equal(check(dry.out, "job-mapping")?.status, "warn");
+  assert.match(check(dry.out, "job-mapping")!.detail, /job b \(b\): payload\.toolsAllow entries dropped \(not OODA tool selectors\): "group:fs", 7/);
+  assert.equal(fs.readFileSync(configPath, "utf8"), before, "a dry run writes nothing");
+
+  const { code, out } = run("migrate", "openclaw", "--apply", ...owner);
+  assert.equal(code, 0);
+  assert.deepEqual(out.applied.imported.sort(), ["a", "b", "c", "default", "none", "scoped"]);
+  assert.deepEqual(out.applied.toolPolicies.sort(), [shared, empty].sort());
+  const authored = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  assert.deepEqual(authored.toolPolicies, { narrow: { allow: ["read_file"] }, web: { allow: ["web_fetch"] },
+    [shared]: { allow: ["process", "read_file", "web_search"] }, [empty]: { allow: [] } });
+  assert.equal(authored.api.token, "${MIGRATE_SET_SECRET}");
+  assert.ok(fs.existsSync(out.applied.configBackup));
+  const jobs = Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, job]));
+  assert.deepEqual(Object.fromEntries(Object.entries(jobs).map(([id, job]) => [id, [job.policyName, job.toolCap, job.creatorPrincipal?.principal.userId]])), {
+    scoped: ["narrow", ["read_file"], "U1"], default: ["narrow", ["read_file"], "U1"], c: ["web", ["web_fetch"], "U1"],
+    a: [shared, ["process", "read_file", "web_search"], "U1"], b: [shared, ["process", "read_file", "web_search"], "U1"], none: [empty, [], "U1"],
+  });
+  assert.deepEqual(effectiveTools(run, "a"), ["process", "read_file", "web_search"]);
+  assert.deepEqual(effectiveTools(run, "none"), []);
+
+  const written = fs.readFileSync(configPath, "utf8");
+  const rerun = run("migrate", "openclaw", "--apply", ...owner);
+  assert.deepEqual([rerun.out.generatedToolPolicies, rerun.out.applied.toolPolicies, rerun.out.applied.imported], [{}, [], []]);
+  assert.equal(fs.readFileSync(configPath, "utf8"), written);
+});
+
+test("a non-strict config imports toolsAllow under a policy, and --update-existing re-routes a model off its old provider", (t) => {
+  const model = (ref: string) => ({ payload: { kind: "agentTurn", message: "x", model: ref } });
+  const tools = agentJob("tools", { payload: { kind: "agentTurn", message: "x", toolsAllow: ["exec"] } });
+  const { dbPath, run, writeJobs } = home(t, { jobs: [tools, agentJob("switch", model("anthropic/claude-sonnet-5"))] });
+  assert.equal(run("migrate", "openclaw", "--apply", ...owner).code, 0);
+  const jobs = () => Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, job]));
+  assert.deepEqual([jobs().tools.policyName, jobs().tools.toolCap], [policyName(["process"]), ["process"]]);
+  assert.deepEqual([jobs().switch.provider, jobs().switch.model], ["anthropic", "claude-sonnet-5"]);
+  writeJobs([tools, agentJob("switch", model("openai/gpt-6.2-sol"))]);
+  const { code, out } = run("migrate", "openclaw", "--apply", "--update-existing", ...owner);
+  assert.equal(code, 0);
+  assert.deepEqual(out.applied.updated.sort(), ["switch", "tools"]);
+  // null is the runtime provider (codex-lb); the stale anthropic route is gone.
+  assert.deepEqual([jobs().switch.provider ?? null, jobs().switch.model], [null, "gpt-6.2-sol"]);
+  assert.deepEqual([jobs().tools.policyName, jobs().tools.toolCap], [policyName(["process"]), ["process"]]);
+});
+
+test("a generated policy name never carries two allowlists in one run", (t) => {
+  // sha256 prefixes of ["t95416"] and ["t95491"] collide at 76ab56a6.
+  const allow = (tool: string) => ({ payload: { kind: "agentTurn", message: "x", toolsAllow: [tool] } });
+  // A dry run: --apply's daemon start would warn on stderr about these made-up tool names.
+  const { out } = home(t, { jobs: [agentJob("first", allow("t95416")), agentJob("second", allow("t95491"))] }).run("migrate", "openclaw", ...owner);
+  assert.deepEqual(out.generatedToolPolicies, { "openclaw-cron-76ab56a6": { allow: ["t95416"] } });
+  assert.equal(check(out, "job-mapping")?.status, "fail");
+  assert.match(check(out, "job-mapping")!.detail, /job second \(second\): generated tool policy openclaw-cron-76ab56a6 already holds a different allowlist/);
+  assert.deepEqual(out.cronAudit.map(({ id, importable }: { id: string; importable: boolean }) => [id, importable]), [["first", true], ["second", false]]);
 });
 
 test("an unreadable OODA database fails --apply instead of looking empty", (t) => {
@@ -269,4 +324,104 @@ test("skipIfScratchEmpty imports only onto a recurring, untriggered agent turn",
   const notes = (id: string) => out.cronAudit.find((job: { id: string }) => job.id === id).notes.join("\n");
   assert.match(notes("hb"), /live producer/);
   assert.match(notes("once"), /skipIfScratchEmpty dropped/);
+});
+
+/** OpenClaw 2026.12's cron store; `rows` omit job_json fields to exercise the column fallbacks. */
+function writeOpenClawDb(openclaw: string, rows: { job_id: string; name: string; enabled: number; job_json: string }[] | null) {
+  fs.mkdirSync(path.join(openclaw, "state"), { recursive: true });
+  const db = new DatabaseSync(path.join(openclaw, "state", "openclaw.sqlite"));
+  try {
+    if (!rows) return void db.exec("CREATE TABLE other (x)");
+    db.exec("CREATE TABLE cron_jobs (job_id TEXT PRIMARY KEY, name TEXT, enabled INTEGER, agent_id TEXT, payload_kind TEXT, job_json TEXT)");
+    const insert = db.prepare("INSERT INTO cron_jobs VALUES (?, ?, ?, 'main', 'agentTurn', ?)");
+    for (const row of rows) insert.run(row.job_id, row.name, row.enabled, row.job_json);
+  } finally { db.close(); }
+}
+
+test("state/openclaw.sqlite cron_jobs wins over a stale jobs.json, read-only; jobs.json is the fallback; a corrupt db fails", (t) => {
+  const { dbPath, openclaw, run, tree } = home(t, { jobs: [agentJob("stale")] });
+  const db = path.join(openclaw, "state", "openclaw.sqlite");
+  writeOpenClawDb(openclaw, null);
+  assert.match(check(run("migrate", "openclaw", ...owner).out, "openclaw-jobs")!.detail, /^1 job\(s\) in .*cron\/jobs\.json$/, "no cron_jobs table");
+  fs.rmSync(db);
+  const { id: _id, name: _name, enabled: _enabled, ...bare } = agentJob("ignored");
+  writeOpenClawDb(openclaw, [
+    { job_id: "row-1", name: "Row one", enabled: 1, job_json: JSON.stringify(agentJob("from-json", { name: "From JSON" })) },
+    { job_id: "row-2", name: "Row two", enabled: 0, job_json: JSON.stringify(bare) },
+  ]);
+  const before = tree();
+  const { code, out } = run("migrate", "openclaw", "--apply", ...owner);
+  assert.equal(code, 0);
+  assert.deepEqual(check(out, "openclaw-jobs"), { id: "openclaw-jobs", status: "pass",
+    detail: `2 job(s) in ${db} (cron_jobs); ignored stale ${path.join(openclaw, "cron", "jobs.json")}` });
+  assert.deepEqual(readCronJobs(dbPath).map(({ id, name, enabled }) => [id, name, enabled]).sort(),
+    [["from-json", "From JSON", true], ["row-2", "Row two", false]]);
+  assert.equal(tree(), before, "the OpenClaw database is opened read-only and never touched");
+
+  fs.rmSync(db);
+  writeOpenClawDb(openclaw, []);
+  assert.deepEqual([check(run("migrate", "openclaw", ...owner).out, "openclaw-jobs")?.status], ["warn"], "an empty table is reported, not replaced by jobs.json");
+  fs.writeFileSync(db, "not a sqlite database".repeat(256));
+  const corrupt = run("migrate", "openclaw", ...owner);
+  assert.equal(corrupt.code, 4);
+  assert.equal(check(corrupt.out, "openclaw-jobs")?.status, "fail");
+  assert.deepEqual(corrupt.out.cronAudit.filter(({ source }: { source: string }) => source === "openclaw"), []);
+});
+
+test("openai/ model refs and @auth-profile suffixes land on the configured codex-lb provider", (t) => {
+  const model = (id: string, ref: string) => agentJob(id, { payload: { kind: "agentTurn", message: "x", model: ref } });
+  const { dbPath, run } = home(t, { jobs: [model("plain", "openai/gpt-6.2-sol"), model("profiled", "openai/gpt-6.1-terra@openai:theo@example.com"),
+    model("native", "codex-lb/gpt-6.2-sol"), model("unknown", "openai/gpt-9")] });
+  const { out } = run("migrate", "openclaw", "--apply", ...owner);
+  assert.ok(!JSON.stringify(out).includes("theo@"), "the auth profile account never reaches the report");
+  const notes = (id: string) => out.cronAudit.find((job: { id: string }) => job.id === id).notes;
+  assert.deepEqual(notes("profiled"), ["stripped auth profile suffix from model (openai/gpt-6.1-terra@openai:…)",
+    "model openai/gpt-6.1-terra routed to configured provider codex-lb (gpt-6.1-terra)"]);
+  assert.deepEqual(notes("native"), []);
+  assert.match(notes("unknown").join("\n"), /model provider "openai" is not in runtime\.providers and none lists gpt-9; openai\/gpt-9 kept/);
+  const jobs = Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, [job.provider ?? null, job.model]]));
+  assert.deepEqual(jobs, { plain: [null, "gpt-6.2-sol"], profiled: [null, "gpt-6.1-terra"], native: ["codex-lb", "gpt-6.2-sol"], unknown: ["openai", "gpt-9"] });
+});
+
+test("owner, thread, iMessage and session targets map onto OODA delivery; a past-due at imports disabled", (t) => {
+  const announce = (to?: string, channel = "slack", extra: Job = {}) => ({ delivery: { mode: "announce", channel, ...to && { to }, ...extra } });
+  const { dbPath, run } = home(t, {
+    jobs: [agentJob("owner", announce(undefined, "last", { target: "owner" })),
+      agentJob("owner-thread", announce(undefined, "last", { target: "owner", threadId: "1800000000.0003" })),
+      agentJob("thread", announce("channel:C0CCLRA569G:thread:1797632526.632759")),
+      agentJob("chat", announce("chat_id:42", "imessage")), agentJob("prefixed", announce("imessage:chat_id:7", "last")),
+      agentJob("main", { sessionTarget: "session:agent:main:main" }), agentJob("side", { sessionTarget: "session:agent:main:thread:9" }),
+      agentJob("past", { schedule: { kind: "at", at: "2020-01-01T09:00:00Z" } })],
+    config: { ownerDelivery: { medium: "slack", channelId: "D0OWNER", threadId: "1700000000.0002" } },
+  });
+  const { out } = run("migrate", "openclaw", "--apply", "--owner-user", "U1");
+  assert.equal(out.applied.imported.length, 8);
+  const jobs = Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, job]));
+  const route = (id: string) => [jobs[id].deliveryMode, jobs[id].deliveryMedium, jobs[id].deliveryChannel, jobs[id].deliveryThreadTs];
+  assert.deepEqual(route("owner"), ["announce", "slack", "D0OWNER", "1700000000.0002"]);
+  assert.deepEqual(route("owner-thread"), ["announce", "slack", "D0OWNER", "1800000000.0003"], "an explicit threadId beats ownerDelivery's");
+  assert.deepEqual(route("thread"), ["announce", "slack", "C0CCLRA569G", "1797632526.632759"]);
+  assert.deepEqual(route("chat"), ["announce", "imessage", "chat_id:42", null]);
+  assert.deepEqual(route("prefixed"), ["announce", "imessage", "chat_id:7", null]);
+  assert.deepEqual([jobs.main.sessionTarget, jobs.side.sessionTarget], ["main", "isolated"]);
+  assert.deepEqual([jobs.past.enabled, jobs.past.scheduleKind], [false, "at"]);
+  const notes = (id: string) => out.cronAudit.find((job: { id: string }) => job.id === id).notes.join("\n");
+  assert.match(notes("owner"), /owner delivery routed to ownerDelivery \(slack D0OWNER\)/);
+  assert.match(notes("side"), /sessionTarget "session:agent:main:thread:9" became isolated/);
+  assert.equal(notes("past"), "past-due one-shot at schedule imported disabled to prevent immediate misfire");
+});
+
+test("a bare Slack admin ID resolves only with a known workspace, and stays owner-verified", (t) => {
+  const bareOwner = ["--owner-medium", "slack", "--owner-channel", "D0OWNER"];
+  const alone = home(t, { jobs: [agentJob("one")], config: { identities: {}, permissions: { admin: ["U09FU0EL0JD"] } } });
+  const missing = check(alone.run("migrate", "openclaw", ...bareOwner).out, "owner-principal")!;
+  assert.equal(missing.status, "fail");
+  assert.match(missing.detail, /bare Slack user ID\(s\) U09FU0EL0JD without a single configured Slack workspace: pass --owner-user slack:<workspaceId>:<userId>/);
+  assert.equal(check(alone.run("migrate", "openclaw", ...bareOwner, "--owner-user", "slack:T9:U09FU0EL0JD").out, "owner-principal")?.status, "pass");
+
+  const { dbPath, run } = home(t, { jobs: [agentJob("one")], config: { identities: {}, permissions: { admin: ["slack:T1:UOTHER", "U09FU0EL0JD"] } } });
+  const { out } = run("migrate", "openclaw", "--apply", ...bareOwner, "--owner-user", "U09FU0EL0JD");
+  assert.deepEqual(check(out, "owner-principal"), { id: "owner-principal", status: "pass", detail: "Verified owner slack:T1:U09FU0EL0JD (slack D0OWNER)" });
+  assert.deepEqual(readCronJobs(dbPath).map(({ creatorPrincipal }) => [creatorPrincipal?.principal.workspaceId, creatorPrincipal?.principal.userId]), [["T1", "U09FU0EL0JD"]]);
+  assert.equal(check(run("migrate", "openclaw", ...bareOwner, "--owner-user", "UNOTADMIN").out, "owner-principal")?.status, "fail");
 });
