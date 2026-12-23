@@ -128,16 +128,18 @@ function runnerAuthCheck(config: OodaConfig, plugins: PluginConfig[], runner: ke
  * Can each runtime.fallbacks route run when failover reaches it? Inspects config, enabled plugins, binaries and Pi's
  * offline model registry only (never a model call): a CLI route needs its runner plugin and binary (its login is probed
  * by runnerAuthCheck); a Pi route needs a model the runner would resolve (built-in catalog or runtime.providers) and,
- * for a configured provider, a non-empty key when one is set or required.
+ * for a configured provider, a non-empty key when one is set or required (or a stored `ooda auth` credential).
  */
 export async function fallbackRoutesCheck(config: OodaConfig, plugins: PluginConfig[],
   binaries: { claude: string | null; codex: string | null } | null): Promise<Check | undefined> {
   const fallbacks = config.runtime.fallbacks ?? [];
   if (!fallbacks.length) return undefined;
   // The Pi runner's own lookup: the bundled catalog plus runtime.providers, without refreshing over the network.
-  const registry = fallbacks.some(({ runner }) => runner === "pi") ? await Promise.all([import("../runners/pi-runner.ts"),
-    import("@earendil-works/pi-coding-agent")]).then(async ([{ createPiModelRuntime }, { ModelRegistry }]) =>
-    new ModelRegistry(await createPiModelRuntime(config.runtime.providers))).catch(errorMessage) : undefined;
+  const pi = fallbacks.some(({ runner }) => runner === "pi") ? await Promise.all([import("../runners/pi-runner.ts"),
+    import("@earendil-works/pi-coding-agent")]).then(async ([{ createPiModelRuntime, piAuthPath }, { ModelRegistry, readStoredCredential }]) => ({
+    registry: new ModelRegistry(await createPiModelRuntime(config.runtime.providers)),
+    stored: (provider: string) => readStoredCredential(provider, piAuthPath(config.agent.stateDir)) !== undefined,
+  })).catch(errorMessage) : undefined;
   const issues = fallbacks.flatMap((target, index) => {
     const where = `runtime.fallbacks[${index}] (${target.runner === "pi" ? `pi:${target.provider}/${target.model}` : target.runner})`;
     if (target.runner !== "pi") {
@@ -146,11 +148,13 @@ export async function fallbackRoutesCheck(config: OodaConfig, plugins: PluginCon
       return binaries && !binaries[target.runner === "claude-cli" ? "claude" : "codex"] ? [`${where}: ${target.runner} binary not found`] : [];
     }
     const provider = Object.hasOwn(config.runtime.providers, target.provider) ? config.runtime.providers[target.provider] : undefined;
+    // A credential from `ooda auth login` stands in for a missing or empty configured key.
+    const stored = typeof pi === "object" && pi.stored(target.provider);
     return [
-      ...provider?.apiKey === "" ? [`${where}: runtime.providers.${target.provider}.apiKey is empty (unset environment variable?)`]
+      ...stored ? [] : provider?.apiKey === "" ? [`${where}: runtime.providers.${target.provider}.apiKey is empty (unset environment variable?)`]
         : provider?.authHeader && !provider.apiKey ? [`${where}: runtime.providers.${target.provider} sends an auth header but has no apiKey`] : [],
-      ...typeof registry === "string" ? [`${where}: Pi model registry could not load: ${registry}`]
-        : registry?.find(target.provider, target.model) ? []
+      ...typeof pi === "string" ? [`${where}: Pi model registry could not load: ${pi}`]
+        : pi?.registry.find(target.provider, target.model) ? []
         : [`${where}: model is unknown to Pi (not in its built-in catalog or runtime.providers.${target.provider}.models)`],
     ];
   });

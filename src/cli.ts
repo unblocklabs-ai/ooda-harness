@@ -16,6 +16,7 @@ const authority = () => import("./cli/commands/authority.ts");
 const health = () => import("./cli/commands/health.ts");
 const commands = new Map<string, Command>(Object.entries({
   doctor, status, version, init, "init-config": init, chat, ask: chat, agent: chat,
+  auth: lazy(() => import("./cli/commands/auth.ts"), "auth"),
   backup: lazy(data, "backup"), restore: lazy(data, "restore"),
   start: lazy(lifecycle, "start"), stop: lazy(lifecycle, "stop"), restart: lazy(lifecycle, "restart"),
   reload: lazy(lifecycle, "reload"), logs: lazy(lifecycle, "logs"), service: lazy(lifecycle, "service"),
@@ -41,6 +42,8 @@ function help(json: boolean): void {
   status [--offline]                 Show supervisor and daemon state
   doctor [--preflight|--permissions] Check the installation
     --auth-timeout <sec>             Runner login probe timeout (default 5; 0 = skip the probes)
+  auth status [--provider <id>]      Show stored Pi credentials (never secrets) and provider auth
+  auth login <provider> [--type oauth|api_key] | logout <provider>
   version, --version, -v             Print the CLI version
   init [path] [--preset <name>]       Write a starter config (alias: init-config)
     Presets: ${configPresets.join(", ")}

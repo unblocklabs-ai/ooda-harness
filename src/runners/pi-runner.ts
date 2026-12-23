@@ -3,13 +3,14 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry, ToolNamespace } from "@earendil-works/pi-coding-agent";
 import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
-import type { ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
+import type { CredentialStore, ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer, typedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ToolCallContext, ToolExecutionResult, TurnCompletionGate, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
+import { chmodSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, defaultInlineBase64MaxChars, isSharedAudience } from "../config.ts";
@@ -60,15 +61,30 @@ function resolveThinkingLevelMap(
   return { ...defaults, ...overrides };
 }
 
-export async function createPiModelRuntime(providers: OodaConfig["runtime"]["providers"]): Promise<ModelRuntime> {
-  const runtime = await ModelRuntime.create({
-    credentials: new InMemoryCredentialStore(), modelsPath: null, refreshOnCreate: false,
-  });
+/** Pi's credential file (`ooda auth login`): stored API keys and OAuth subscriptions, refreshed in place. */
+export const piAuthPath = (stateDir: string): string => join(stateDir, "pi", "auth.json");
+
+/**
+ * With `authPath`, credentials are read from (and refreshed OAuth tokens written to) that file; Pi serializes writers
+ * across processes with a file lock. Without it, nothing touches disk: `credentials`, else an empty in-memory store.
+ * Precedence per provider: `runtime.providers.*.apiKey`, then the stored credential, then environment variables.
+ */
+export async function createPiModelRuntime(providers: OodaConfig["runtime"]["providers"],
+  { authPath, credentials = new InMemoryCredentialStore() }: { authPath?: string; credentials?: CredentialStore } = {}): Promise<ModelRuntime> {
+  // Pi creates the file 0600 but keeps an existing file's mode.
+  if (authPath && (statSync(authPath, { throwIfNoEntry: false })?.mode ?? 0) & 0o077) chmodSync(authPath, 0o600);
+  const runtime = await ModelRuntime.create({ ...(authPath ? { authPath } : { credentials }), modelsPath: null, refreshOnCreate: false });
+  // Pi lets a stored credential override a configured key. An explicit OODA key must win, so hide the stored one. Pi has
+  // no public hook for this (setRuntimeApiKey would send `!command` and `$VAR` keys unresolved), hence the private store.
+  const explicitKey = (value: string | undefined) => value?.trim() ? value : undefined;
+  const { credentials: store } = runtime as unknown as { credentials: CredentialStore };
+  const read = store.read.bind(store);
+  store.read = async (id, options) => Object.hasOwn(providers, id) && explicitKey(providers[id].apiKey) ? undefined : read(id, options);
   for (const [id, provider] of Object.entries(providers)) {
     runtime.registerProvider(id, {
       ...provider,
       // OpenAI-compatible local servers may not require authentication, but the client needs a key.
-      apiKey: provider.apiKey || (!runtime.getProvider(id) && !provider.authHeader ? "unused" : undefined),
+      apiKey: explicitKey(provider.apiKey) || (!runtime.getProvider(id) && !provider.authHeader ? "unused" : undefined),
       models: provider.models.map((model) => {
         const contextWindow = model.contextWindow ?? 128_000;
         const reasoning = model.reasoning ?? false;
@@ -298,6 +314,13 @@ export function piSessionSettings(runtime: Pick<OodaConfig["runtime"], "compacti
   return { ...(Object.keys(compaction).length > 0 && { compaction }), cacheWarming: runtime.cacheWarming ?? "off" };
 }
 
+/** One ModelRuntime per provider config, shared by concurrent turns and disposed once replaced and idle. */
+interface SharedRuntime {
+  providers: OodaConfig["runtime"]["providers"];
+  value: Promise<ModelRuntime>;
+  users: number;
+}
+
 export class PiRunner implements OodaRunner {
   readonly id = "pi";
   readonly capabilities = {
@@ -307,7 +330,9 @@ export class PiRunner implements OodaRunner {
   };
   private readonly active = new Map<string, ActiveTurn>();
   private readonly codemodeScopes = new Map<string, { active: number; waiting: Set<() => void> }>();
-  private runtime?: { providers: OodaConfig["runtime"]["providers"]; value: Promise<ModelRuntime> };
+  private runtime?: SharedRuntime;
+  /** Every runtime not yet disposed: the current one, and replaced ones still in use. */
+  private readonly runtimes = new Set<SharedRuntime>();
   private disposed = false;
   /**
    * Called when a session's persisted wake context was stripped (compaction, or a principal/grant mismatch on
@@ -362,6 +387,33 @@ export class PiRunner implements OodaRunner {
 
   forkPoint(sessionId: string, toolCallId: string): string | undefined {
     return this.active.get(sessionId)?.forkPoint?.(toolCallId);
+  }
+
+  private acquireRuntime(): SharedRuntime {
+    const { agent, runtime: { providers } } = this.cfg;
+    const previous = this.runtime;
+    if (!previous || !isDeepStrictEqual(previous.providers, providers)) {
+      const created = { providers, users: 0, value: createPiModelRuntime(providers, { authPath: piAuthPath(agent.stateDir) }) };
+      this.runtime = created;
+      this.runtimes.add(created);
+      // The next caller retries a failed creation.
+      created.value.catch(() => { if (this.runtime === created) this.runtime = undefined; });
+      if (previous && !previous.users) void this.disposeRuntime(previous);
+    }
+    const shared = this.runtime!;
+    shared.users++;
+    return shared;
+  }
+
+  private releaseRuntime(shared: SharedRuntime): void {
+    if (--shared.users === 0 && shared !== this.runtime) void this.disposeRuntime(shared);
+  }
+
+  /** Waits for an OAuth refresh in flight, whose rotated token would otherwise be lost. Safe to repeat. */
+  private async disposeRuntime(shared: SharedRuntime): Promise<void> {
+    try { await (await shared.value).dispose(); }
+    catch { /* It never started; its turn reported why. */ }
+    this.runtimes.delete(shared);
   }
 
   // Pi's workers are process-wide. An explicit profile limit is an independent
@@ -422,15 +474,12 @@ export class PiRunner implements OodaRunner {
     if (signal.aborted) return result("");
     const record = this.db.getSessionById(req.sessionId);
     if (!record) throw new Error(`Unknown session: ${req.sessionId}`);
-    let cached = this.runtime;
-    if (!cached || !isDeepStrictEqual(cached.providers, settings.providers)) {
-      this.runtime = cached = { providers: settings.providers, value: createPiModelRuntime(settings.providers) };
-    }
+    const shared = this.acquireRuntime();
     let runtime: ModelRuntime;
     try {
-      runtime = await cached.value;
+      runtime = await shared.value;
     } catch (err) {
-      if (this.runtime === cached) this.runtime = undefined;
+      this.releaseRuntime(shared);
       throw err;
     }
     let session: AgentSession | undefined;
@@ -692,7 +741,7 @@ export class PiRunner implements OodaRunner {
         const compaction = settings.compaction;
         const notebook: NotebookSession | undefined = !situated && compaction?.strategy === "shadow-notebook" ? {
           sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, turnObjective, compaction,
-          complete: (context, options) => {
+          complete: async (context, options) => {
             const cfg = compaction.shadowNotebook;
             const targetModel = cfg?.model ?? "gpt-6.1-terra";
             const targetProvider = cfg?.provider ?? provider;
@@ -708,8 +757,12 @@ export class PiRunner implements OodaRunner {
             }
             if (!target) throw new Error(`unknown notebook model: ${resolvedProvider}/${targetModel}`);
             const header = affinityHeader(resolvedProvider);
-            return runtime.completeSimple(target, context, header && options.sessionId
-              ? { ...options, headers: { [header]: options.sessionId } } : options);
+            // The scribe outlives its turn, whose runtime a config reload may have disposed: use the current one.
+            const current = this.acquireRuntime();
+            try {
+              return await (await current.value).completeSimple(target, context, header && options.sessionId
+                ? { ...options, headers: { [header]: options.sessionId } } : options);
+            } finally { this.releaseRuntime(current); }
           },
         } : undefined;
         if (notebook) {
@@ -1392,7 +1445,8 @@ export class PiRunner implements OodaRunner {
       try {
         if (session) await closeSession(session);
       } finally {
-        await Promise.all([runtime.settleCredentialWrites(), video?.close()]);
+        try { await Promise.all([runtime.settleCredentialWrites(), video?.close()]); }
+        finally { this.releaseRuntime(shared); }
       }
     }
   }
@@ -1430,5 +1484,6 @@ export class PiRunner implements OodaRunner {
     const turns = [...this.active.values()];
     for (const turn of turns) turn.controller.abort();
     await Promise.allSettled(turns.map((turn) => turn.done));
+    await Promise.all([...this.runtimes].map((shared) => this.disposeRuntime(shared)));
   }
 }
