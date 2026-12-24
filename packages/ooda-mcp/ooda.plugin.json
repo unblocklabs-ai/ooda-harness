@@ -1,7 +1,7 @@
 {
   "id": "ooda-mcp",
   "name": "OODA MCP",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js",
   "configSchema": {
