@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import {
-  redactSecretText, startTimer,
+  raceAbort, redactSecretText, startTimer,
   type MediumDeliveryTarget, type ObjectiveJudgeResult, type ObjectiveOutcomeJudge, type OodaLogger, type RunnerTurnResult,
   type TurnCompletionGateVerdict,
 } from "@unblocklabs/ooda-sdk";
@@ -157,16 +157,6 @@ function sanitizeVerdict(value: ObjectiveJudgeResult | null | undefined, maxFiel
     ...(typeof value.blockerKind === "string" && blockerKinds.has(value.blockerKind) && { blockerKind: value.blockerKind }),
     ...(blockerSummary && { blockerSummary }), ...(waitingOn && { waitingOn }), ...(unblockHint && { unblockHint }),
   };
-}
-
-/** Rejects when `signal` aborts, even if `promise` ignores the signal. */
-function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) return Promise.reject(signal.reason);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
-  });
 }
 
 function originTarget(objective: ObjectiveRecord): MediumDeliveryTarget | null {
@@ -349,14 +339,14 @@ export class ObjectiveSteward {
     let raw: ObjectiveJudgeResult | null;
     try {
       raw = reuse ? { outcome: gate.outcome, confidence: gate.outcome === "achieved" ? 1 - gate.notAchievedProb : gate.notAchievedProb }
-        : await abortable(judge({
+        : await raceAbort(judge({
           objectiveId: objective.objectiveId, title: redact(objective.title), objective: redact(objective.objective),
           runId: input.runId, runStatus: input.runStatus,
           resultText: evidence === null ? null : headTail(redact(evidence), steward.judgeMaxTextChars ?? 0),
           error: input.error === null ? null : headTail(redact(input.error), steward.judgeMaxTextChars ?? 0),
           declaredOutcome: input.declaredOutcome?.outcome ?? null,
           declaredBlockerSummary: input.declaredOutcome?.blockerSummary ? redact(input.declaredOutcome.blockerSummary) : null,
-        }, { signal }), signal);
+        }, { signal }), signal, () => signal.reason);
     } catch (err) {
       if (this.abort.signal.aborted) return null;
       this.log.warn("[objective judge] unavailable; falling back to the declared outcome",

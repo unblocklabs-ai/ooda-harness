@@ -1,5 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { errorMessage, isRecord, type OodaTool, type ToolExecutionResult } from "@unblocklabs/ooda-sdk";
+import {
+  pruneContextImages,
+  streamResponsesTurn,
+  type ResponsesFunctionCall,
+  type ResponsesTurnResult,
+} from "@unblocklabs/ooda-sdk/responses";
 import { vncActive, type LivePilotMode, type LiveProvider, type LiveThinkingLevel, type MacosConfig, type MacosLiveConfig } from "./config.ts";
 import { sleep, startDeadline } from "./deadline.ts";
 import { assertWindowFrameCurrent, isWindowFrame, parseRunningApps, probeFrontmostState, type FrontmostInfo } from "./desktop.ts";
@@ -1449,165 +1455,35 @@ async function runGeminiLivePilot(
   };
 }
 
-interface ParsedResponsesTurn {
-  text: string;
-  calls: Array<{ id?: string; callId: string; name: string; args: Record<string, unknown> }>;
-  /** Exact ordered output items (reasoning + function_call + function_call_output) for store:false replay. */
-  historyItems: Array<Record<string, unknown>>;
-}
-
 /** Stream one OpenAI Responses SSE turn, executing tool calls as each `response.output_item.done` arrives without dropping queued calls at EOF or leaking work past DesktopLease. */
 async function streamOpenAiResponsesTurn(
   endpoint: ResolvedLiveEndpoint,
   body: Record<string, unknown>,
   outerSignal: AbortSignal,
-  onFunctionCall: (call: { id?: string; callId: string; name: string; args: Record<string, unknown> }) => Promise<Record<string, unknown> | undefined>,
-): Promise<ParsedResponsesTurn> {
-  const fetchAc = new AbortController();
-  const fetchSignal = AbortSignal.any([outerSignal, fetchAc.signal]);
+  onFunctionCall: (call: ResponsesFunctionCall) => Promise<Record<string, unknown> | undefined>,
+): Promise<ResponsesTurnResult> {
   const url = `${endpoint.baseUrl.replace(/\/+$/u, "")}/responses`;
-  const sessionId = str(body.prompt_cache_key);
-  const resp = await fetch(url, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "text/event-stream",
-      Authorization: `Bearer ${endpoint.apiKey}`,
-      ...(sessionId ? { session_id: sessionId } : {}),
+  return streamResponsesTurn({
+    url,
+    apiKey: endpoint.apiKey,
+    body,
+    signal: outerSignal,
+    onFunctionCall,
+    includeMessages: false,
+    serializeOutput: (output) => JSON.stringify(output),
+    makeError: (info) => {
+      if (info.kind === "http") {
+        return new PeekabooError(`Live Responses API HTTP ${info.status}: ${info.message}`, {
+          code: info.code,
+          retrySafe: info.retrySafe,
+        });
+      }
+      if (info.kind === "empty_stream") {
+        return new PeekabooError("Live Responses API returned an empty stream", { code: info.code });
+      }
+      return new PeekabooError(info.message || "Live Responses stream failed", { code: info.code });
     },
-    body: JSON.stringify(body),
-    signal: fetchSignal,
   });
-  if (!resp.ok) {
-    const errBody = await resp.text().catch(() => "");
-    throw new PeekabooError(`Live Responses API HTTP ${resp.status}: ${errBody.slice(0, 300)}`, {
-      code: `LIVE_HTTP_${resp.status}`, retrySafe: resp.status >= 500 || resp.status === 429,
-    });
-  }
-  if (!resp.body) {
-    throw new PeekabooError("Live Responses API returned an empty stream", { code: "LIVE_EMPTY_STREAM" });
-  }
-
-  const reader = resp.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = "";
-  let text = "";
-  const calls: Array<{ id?: string; callId: string; name: string; args: Record<string, unknown> }> = [];
-  const historyItems: Array<Record<string, unknown>> = [];
-  const seenCallIds = new Set<string>();
-  let pipelineError: unknown;
-  let streamFailed = false;
-  let pipeline = Promise.resolve();
-
-  const handleEvent = (dataStr: string) => {
-    if (!dataStr || dataStr === "[DONE]") return;
-    let ev: Record<string, unknown>;
-    try { ev = JSON.parse(dataStr) as Record<string, unknown>; } catch { return; }
-    const type = str(ev.type);
-    if (type === "response.output_text.delta" && typeof ev.delta === "string") {
-      text += ev.delta;
-    } else if (type === "response.output_item.done" && isRecord(ev.item)) {
-      const item = ev.item;
-      if (item.type === "reasoning") {
-        pipeline = pipeline.then(() => {
-          if (!streamFailed && pipelineError === undefined && !outerSignal.aborted) {
-            historyItems.push(item);
-          }
-        });
-      } else if (item.type === "function_call") {
-        const callId = str(item.call_id) ?? str(item.id) ?? randomUUID();
-        if (seenCallIds.has(callId)) return;
-        seenCallIds.add(callId);
-        const itemId = str(item.id);
-        const name = str(item.name) ?? "";
-        let parsedArgs: Record<string, unknown> = {};
-        if (typeof item.arguments === "string" && item.arguments.trim()) {
-          try {
-            const a = JSON.parse(item.arguments);
-            if (isRecord(a)) parsedArgs = a;
-          } catch { /* fall back to empty args */ }
-        }
-        const call = { ...(itemId ? { id: itemId } : {}), callId, name, args: parsedArgs };
-        calls.push(call);
-        // Check outerSignal (NOT fetchAc!) so normal stream EOF NEVER skips queued tool calls.
-        pipeline = pipeline.then(async () => {
-          if (streamFailed || pipelineError !== undefined || outerSignal.aborted) return;
-          const output = await onFunctionCall(call);
-          if (output !== undefined) {
-            historyItems.push(
-              { type: "function_call", ...(itemId ? { id: itemId } : {}), call_id: callId, name, arguments: JSON.stringify(parsedArgs) },
-              { type: "function_call_output", call_id: callId, output: JSON.stringify(output) },
-            );
-          }
-        }).catch((err: unknown) => {
-          pipelineError ??= err;
-        });
-      }
-    } else if (type === "response.failed" || type === "error") {
-      streamFailed = true;
-      const errObj = isRecord(ev.error) ? ev.error : isRecord(ev.response) && isRecord(ev.response.error) ? ev.response.error : undefined;
-      const msg = str(errObj?.message) ?? "Live Responses stream failed";
-      throw new PeekabooError(msg, { code: "LIVE_STREAM_ERROR" });
-    }
-  };
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buf += decoder.decode(value, { stream: true }).replace(/\r\n/gu, "\n");
-      let idx = buf.indexOf("\n\n");
-      while (idx !== -1) {
-        const chunk = buf.slice(0, idx);
-        buf = buf.slice(idx + 2);
-        const dataLines = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-        if (dataLines.length > 0) handleEvent(dataLines.join("\n"));
-        idx = buf.indexOf("\n\n");
-      }
-    }
-    if (buf.trim()) {
-      const dataLines = buf.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
-      if (dataLines.length > 0) handleEvent(dataLines.join("\n"));
-    }
-  } catch (err) {
-    streamFailed = true;
-    fetchAc.abort();
-    throw err;
-  } finally {
-    await reader.cancel().catch(() => undefined);
-    reader.releaseLock();
-    // Always wait for every queued/in-flight action to settle BEFORE releasing DesktopLease.
-    await pipeline;
-  }
-
-  if (pipelineError !== undefined) throw pipelineError;
-  return { text: text.trim(), calls, historyItems };
-}
-
-/**
- * Prune older image parts with 2x hysteresis compaction so earlier turns stay byte-for-byte
- * identical across consecutive turns (preserving OpenAI/codex-lb prompt prefix KV-cache hits)
- * while still bounding context growth on long sessions.
- */
-function pruneContextImages(input: Array<Record<string, unknown>>, maxContextImages: number): void {
-  if (!(maxContextImages > 0)) return;
-  const imageItemIndices: number[] = [];
-  for (let i = 0; i < input.length; i += 1) {
-    const item = input[i];
-    if (!item || !Array.isArray(item.content)) continue;
-    const content = item.content as Array<Record<string, unknown>>;
-    if (content.some((p) => p.type === "input_image")) {
-      imageItemIndices.push(i);
-    }
-  }
-  // Only compact once images reach 2x the target window so turns between compactions stay 100% cache-hot.
-  if (imageItemIndices.length < maxContextImages * 2) return;
-  const dropCount = imageItemIndices.length - maxContextImages;
-  for (let k = 0; k < dropCount; k += 1) {
-    const item = input[imageItemIndices[k]!]!;
-    const content = item.content as Array<Record<string, unknown>>;
-    item.content = content.filter((p) => p.type !== "input_image");
-  }
 }
 
 /**
