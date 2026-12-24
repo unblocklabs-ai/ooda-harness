@@ -285,6 +285,37 @@ test("process run honors tools.childEnvStrip: the default strips CODEX_LB_API_KE
   assert.equal((await echo()).trim(), "key=sk-codex-lb");
 });
 
+test("process keeps inherited PATH entries a login profile resets, without changing the command's shell", { skip: process.platform === "win32" }, async (t) => {
+  const { workspace, call } = await fixture(t);
+  const inherited = join(workspace, "tool chain*");
+  const profiled = join(workspace, "profile bin");
+  for (const [dir, tools] of [[inherited, ["only-inherited", "both"]], [profiled, ["both"]]] as const) {
+    await mkdir(dir);
+    for (const tool of tools) await writeFile(join(dir, tool), `#!/bin/sh\necho "${dir}"\n`, { mode: 0o755 });
+  }
+  await writeFile(join(workspace, ".bash_profile"), `export PATH="${profiled}:/usr/bin:/bin"\nfrom_profile() { echo profile-function; }\n`);
+  const saved = { HOME: process.env.HOME, PATH: process.env.PATH };
+  t.after(() => { for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : process.env[key] = value; });
+  Object.assign(process.env, { HOME: workspace, PATH: `${inherited}:/usr/bin::${saved.PATH}:${inherited}` });
+
+  const run = async (command: string, input?: string) => (await call("process", { action: "run", command, input })).structuredContent!;
+  assert.equal((await run("only-inherited")).output, `${inherited}\n`);
+  assert.equal((await run("both")).output, `${profiled}\n`, "the profile's own entries win");
+  const entries = String((await run('printf %s "$PATH"')).output).split(":");
+  assert.deepEqual(entries.slice(0, 4), [profiled, "/usr/bin", "/bin", inherited]);
+  assert.deepEqual(entries, [...new Set(entries)].filter(Boolean), "no duplicate or empty entries");
+
+  assert.equal((await run('echo "$0|$#|$?|${OODA_INHERITED_PATH-unset}"; from_profile; cat', "in\n")).output, "bash|0|0|unset\nprofile-function\nin\n");
+  assert.equal((await run("cat <<'EOF'\n$x \"q\" 'q'\nEOF\nexit 7")).output, "$x \"q\" 'q'\n");
+  assert.equal((await run("exit 7")).exitCode, 7);
+  assert.equal((await run("if then")).exitCode, 2);
+  assert.equal((await run("sh -c 'kill -KILL $$'")).signal, "SIGKILL", "bash still execs the last command");
+
+  await call("process", { action: "start", id: "bg", command: 'only-inherited; echo "${OODA_INHERITED_PATH-unset}"' });
+  const waited = await call("process", { action: "wait", id: "bg" });
+  assert.match(JSON.stringify(waited.structuredContent), /tool chain\*\\nunset/);
+});
+
 test("process run pipes input to stdin and closes cleanly when input is empty or unread", async (t) => {
   const { call } = await fixture(t);
   const piped = await call("process", { action: "run", command: "cat", input: "hello stdin\n" });

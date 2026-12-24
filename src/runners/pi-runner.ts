@@ -2,7 +2,7 @@ import {
   buildSessionProjection, createAgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { AgentSession, AgentToolResult, ExtensionFactory, FileEntry, SessionEntry, ToolNamespace } from "@earendil-works/pi-coding-agent";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { getPromptCacheTtlMs, InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { CredentialStore, ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer, typedRunnerFailure } from "@unblocklabs/ooda-sdk";
@@ -24,7 +24,7 @@ import { createFacts, harnessFacts, observeTool } from "../subagents/harness-fac
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseReplacedCodemodeCatalog, collapseToolErrors, contentText, foreignToolContext, messageText,
-  mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  lastCacheWarmAt, mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createHostedVideoRead } from "./openai-video.ts";
@@ -100,6 +100,7 @@ export async function createPiModelRuntime(providers: OodaConfig["runtime"]["pro
           // providers with hard output ceilings below their context window do not 400.
           maxTokens: model.maxTokens !== undefined && model.maxTokens > 0 ? model.maxTokens : Math.min(contextWindow, 32_000),
           cost: model.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          ...(model.promptCache && { promptCache: model.promptCache }),
         };
       }),
     });
@@ -674,7 +675,7 @@ export class PiRunner implements OodaRunner {
         ...(!appendHistory && missedHistory.length ? [`Recent transcript (context only):\n${JSON.stringify(
           missedHistory.map(({ role, text, timestamp }) => ({ role, text, timestamp })),
         )}`] : [])].filter(Boolean).join("\n\n");
-      const toolStarts = new Map<string, { time: number; args: Record<string, unknown>; parentToolCallId?: string }>();
+      const toolStarts = new Map<string, { time: number; factsClock: number; args: Record<string, unknown>; parentToolCallId?: string }>();
       const originalToolImages = new Map<string, ImageContent[]>();
       const images = req.images?.map((image) => ({ type: "image" as const, ...image }));
       let promptEntryId: string | undefined;
@@ -820,6 +821,12 @@ export class PiRunner implements OodaRunner {
               ? (forkParent && this.evictedImages.get(forkParent)) ?? this.evictedImages.get(forkRoot) : undefined;
             this.evictedImages.set(req.sessionId, evicted = new Set(seed));
           }
+          // While warming is on, the prefix lives for the model's declared lifetime from the last reply or refresh.
+          const pruning = settings.toolResultPruning;
+          const cacheTtlSec = Math.max(pruning?.cacheTtlSec ?? 300,
+            settingsManager.getCacheWarmingMode() === "off" ? 0 : (getPromptCacheTtlMs(model, undefined) ?? 0) / 1000);
+          const now = Date.now();
+          const warmedAt = lastCacheWarmAt(sessionManager.getBranch());
           const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
             if (message.role === "custom" && message.customType === STALL_RETRY &&
               !(message as { details?: { deliver?: boolean } }).details?.deliver) return [];
@@ -827,10 +834,9 @@ export class PiRunner implements OodaRunner {
               return [];
             }
             return [collapseToolErrors(message, maxToolErrorChars) ?? message];
-          }), settings.toolResultPruning, pruned), {
-            maxRetainedImages: settings.maxRetainedImages, maxWarmImages: settings.maxWarmImages,
-            cacheTtlSec: settings.toolResultPruning?.cacheTtlSec ?? 300,
-          }, evicted);
+          }), pruning && { ...pruning, cacheTtlSec }, pruned, now, warmedAt), {
+            maxRetainedImages: settings.maxRetainedImages, maxWarmImages: settings.maxWarmImages, cacheTtlSec,
+          }, evicted, now, warmedAt);
           if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
           if (!evicted.size) this.evictedImages.delete(req.sessionId);
           // Nothing ephemeral rides at the tail: subagent updates arrive as persisted steers, so every request is a
@@ -974,7 +980,7 @@ export class PiRunner implements OodaRunner {
       // Harness-counted facts for this turn (root or child), for the completion gate.
       const facts = createFacts(req.runId);
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
-        objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts), signal,
+        objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts, { shellEvidence: true }), signal,
         childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running"),
         onCheck: (entry) => {
           process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
@@ -1233,7 +1239,7 @@ export class PiRunner implements OodaRunner {
               break;
             }
             case "tool_execution_start":
-              toolStarts.set(event.toolCallId, { time: Date.now(), args: event.args, parentToolCallId: event.parentToolCallId });
+              toolStarts.set(event.toolCallId, { time: Date.now(), factsClock: facts.clock, args: event.args, parentToolCallId: event.parentToolCallId });
               req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args,
                 ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId, nested: true }),
               });
@@ -1268,7 +1274,7 @@ export class PiRunner implements OodaRunner {
               }
               // Codemode's own call is not a harness tool; its nested calls are counted one by one.
               if (event.toolName !== "codemode") observeTool(facts, event.toolName, started?.args ?? {},
-                { ...event.result, isError: event.isError } as ToolExecutionResult, workspace, this.cfg.subagents.monitor);
+                { ...event.result, isError: event.isError } as ToolExecutionResult, workspace, this.cfg.subagents.monitor, started?.factsClock);
               const exitCode = (event.result.details as { exitCode?: number | null } | undefined)?.exitCode;
               const exit = exitCode !== undefined && { exitCode };
               if (summary !== undefined) toolCalls.push({ toolCallId: event.toolCallId, toolName: event.toolName,

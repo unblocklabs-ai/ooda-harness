@@ -218,6 +218,7 @@ type ActiveRun = {
   authorityOnly: string[];
   /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
   codemode: CodemodeConfig;
+  declaredToolNames?: readonly string[];
   /** What the current attempt sent the model: a forked worker copies it to keep the cached prefix identical. */
   forkSurface?: ForkSurface;
 };
@@ -277,7 +278,7 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
     }
     return result;
   } catch (err) {
-    outcome = "error";
+    outcome = err instanceof Error && err.name === "TimeoutError" ? "timeout" : "error";
     console.warn(`[wake:${contributor.id}]`, err);
     return null;
   } finally {
@@ -396,6 +397,8 @@ export class OodaEngine {
   getRunToolAuthority(runId: string): ToolAuthority | undefined { return this.activeByRunId.get(runId)?.authority; }
   getRunToolConstraints(runId: string): ToolAuthority[] { return this.activeByRunId.get(runId)?.constraints ?? []; }
   getRunCodemode(runId: string): CodemodeConfig | undefined { return this.activeByRunId.get(runId)?.codemode; }
+  /** The parent's tool surface a forked run declares instead of its own. */
+  getRunDeclaredTools(runId: string): readonly string[] | undefined { return this.activeByRunId.get(runId)?.declaredToolNames; }
   getRunRunner(runId: string): string | undefined { return this.activeByRunId.get(runId)?.runner.id; }
   getSessionToolPolicy(sessionId: string): RunToolGrant | undefined { return withAuthorityOnly(this.active.get(sessionId)); }
 
@@ -821,7 +824,8 @@ export class OodaEngine {
       const codemode: CodemodeConfig = { ...cfg.runtime.codemode, ...codemodeOverride };
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
         allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId,
-        laneAllowsTool: runnerMustHide, grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode };
+        laneAllowsTool: runnerMustHide, grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode,
+        declaredToolNames: input.inheritedToolSurface?.toolNames };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
       this.activeByRunId.set(runId, active);

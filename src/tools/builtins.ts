@@ -12,7 +12,7 @@ import { piSpillPathSync } from "../runners/pi-spills.ts";
 import { createFileTools, writeAtomic } from "./files.ts";
 import { jsonResult, PROCESS_ACTIONS, processResultText, toolFailure as failure } from "./params.ts";
 import {
-  appendProcessOutput, closeProcessOutput, deadline, runShell, sanitizedChildEnv, sliceProcessOutput, terminateProcessGroup,
+  appendProcessOutput, closeProcessOutput, deadline, loginShell, runShell, sliceProcessOutput, terminateProcessGroup,
   type ProcessOutput,
 } from "./shell.ts";
 import type { HarnessTool, OodaConfig } from "../types.ts";
@@ -270,7 +270,8 @@ export class ProcessManager {
           }
           if (!fs.existsSync(cwd)) return failure(`Working directory does not exist: ${cwd}`);
           id ||= `proc_${++this.seq}_${Date.now().toString(36)}`;
-          const child = spawn("bash", ["-lc", command], { cwd, env: sanitizedChildEnv(cfg.tools.childEnvStrip), detached: process.platform !== "win32" });
+          const { args, env } = loginShell(command, cfg.tools.childEnvStrip);
+          const child = spawn("bash", args, { cwd, env, detached: process.platform !== "win32" });
           let close!: () => void;
           const closed = new Promise<void>((resolve) => { close = resolve; });
           const rec: ManagedProcess = {

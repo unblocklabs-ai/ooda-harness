@@ -295,6 +295,7 @@ export class OodaDaemon {
       getScorer: () => this.toolScorers.values().next().value,
       getRunCodemode: (runId) => this.engine.getRunCodemode(runId),
       getRunRunner: (runId) => this.engine.getRunRunner(runId),
+      getRunDeclaredTools: (runId) => this.engine.getRunDeclaredTools(runId),
     });
     this.engine.registerWakeContributor(this.toolWhisperer);
     // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.

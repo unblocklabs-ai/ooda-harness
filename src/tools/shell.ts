@@ -46,6 +46,28 @@ export function sanitizedChildEnv(strip: readonly string[] = defaultChildEnvStri
   return clean;
 }
 
+/**
+ * Runs in the login shell between its profile and the command: appends each `OODA_INHERITED_PATH` entry the profile
+ * dropped (profile entries keep precedence; empty entries are skipped), then unsets the variable. Uses only builtins
+ * and no other name, so nothing leaks into the command.
+ */
+const RESTORE_PATH = 'while [ -n "${OODA_INHERITED_PATH-}" ]; do ' +
+  'case "::${PATH-}:" in *":${OODA_INHERITED_PATH%%:*}:"*) ;; *) PATH="${PATH:+$PATH:}${OODA_INHERITED_PATH%%:*}" ;; esac; ' +
+  'case "$OODA_INHERITED_PATH" in *:*) OODA_INHERITED_PATH="${OODA_INHERITED_PATH#*:}" ;; *) OODA_INHERITED_PATH= ;; esac; ' +
+  "done; unset OODA_INHERITED_PATH";
+
+/**
+ * `bash -lc <command>` arguments and environment. The login profile is needed under macOS LaunchAgents, but on Debian
+ * `/etc/profile` resets PATH and would lose inherited entries such as `/usr/local/go/bin`; those are restored.
+ * The command runs unquoted on its own lines of the same shell (no `eval` or second bash), so `$0`, `$@`, stdin, exit
+ * codes, signals, and profile functions are unchanged. Only bash's reported line numbers shift, by one.
+ */
+export function loginShell(command: string, envStrip?: readonly string[]): { args: string[]; env: NodeJS.ProcessEnv } {
+  const env = sanitizedChildEnv(envStrip);
+  if (!env.PATH || process.platform === "win32") return { args: ["-lc", command], env };
+  return { args: ["-lc", `${RESTORE_PATH}\n${command}`], env: { ...env, OODA_INHERITED_PATH: env.PATH } };
+}
+
 export interface ProcessOutput {
   output: string;
   droppedChars: number;
@@ -214,8 +236,9 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     exitCode: number | null; signal: NodeJS.Signals | null;
   }>((resolve, reject) => {
     const hasInput = typeof input === "string" && input.length > 0;
-    const child = spawn("bash", ["-lc", command], {
-      cwd, env: sanitizedChildEnv(envStrip), stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"], detached: process.platform !== "win32",
+    const { args, env } = loginShell(command, envStrip);
+    const child = spawn("bash", args, {
+      cwd, env, stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"], detached: process.platform !== "win32",
     });
     if (hasInput && child.stdin) {
       child.stdin.on("error", () => { /* Ignore EPIPE / write-after-close when the command exits before reading stdin. */ });

@@ -33,6 +33,10 @@ export interface ShieldResult {
   escalatedModel?: string;
   /** Why an eligible output was not extracted by d1 (e.g. `timeout`, `low-adequacy`, `spill-failed`). */
   reason?: string;
+  /** Total shield wall time; absent when the output bypassed the shield untouched. */
+  durationMs?: number;
+  /** Wall time of the `runner.escalate` call, including one that failed or was discarded. */
+  escalatedDurationMs?: number;
 }
 
 export interface ShieldRequest {
@@ -101,6 +105,11 @@ const shieldOptions = z.object({
    * `webFetchMaxChars` (`40_000`). `0` = disabled (pass raw up to `maxInlineChars`).
    */
   fallbackSpillChars: count.default(48_000),
+  /**
+   * Only outputs longer than this are escalated when d1 rejects or fails; shorter ones skip the slow reader LLM and fail
+   * open. `0` = no floor (always eligible to escalate).
+   */
+  escalateMinChars: count.default(24_000),
   /** Which d1 rejection/failure reasons trigger optional LLM escalation when `runner.escalate` is configured. */
   escalateOn: z.array(z.enum(["low-adequacy", "max-ratio", "no-preview", "timeout", "error"])).default([
     "low-adequacy", "max-ratio", "no-preview", "timeout", "error",
@@ -457,20 +466,31 @@ function stripInlineBase64DataUris(text: string): string {
   return changed ? out + text.slice(cursor) : text;
 }
 
-/** Strips CSI/OSC terminal escape sequences (colors, cursor moves, hyperlinks). */
-function stripAnsi(text: string): string {
-  return text.includes("\x1b") ? text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)/gu, "") : text;
+/** Strips CSI/OSC terminal escape sequences (colors, cursor moves, hyperlinks); a hyperlink keeps its label. */
+export function stripAnsi(text: string): string {
+  return text.includes("\x1b") ? text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "") : text;
 }
 
 const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview"]);
 
 /**
  * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
- * only when every step passes. When d1 rejects or fails on a non-read output, optionally escalates via
- * `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
+ * only when every step passes. When d1 rejects or fails on a non-read output past `escalateMinChars`, optionally escalates
+ * via `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
  * `low-adequacy`/`max-ratio`/`no-preview` (keeping `timeout`/`error` fail-open when escalation is unavailable).
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
+  canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
+  const startedAt = performance.now();
+  const timing: ShieldTiming = {};
+  const result = await runShield(input, config, timing, runner, canPublish, precomputedThreshold);
+  if (result.strategy === "passthrough" && !result.reason) return result;
+  return { ...result, durationMs: Math.round(performance.now() - startedAt), ...timing };
+}
+
+type ShieldTiming = Pick<ShieldResult, "escalatedDurationMs">;
+
+async function runShield(input: ShieldInput, config: OutputShieldConfig, timing: ShieldTiming, runner?: ShieldRunner,
   canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
   const { toolName } = input;
   const { contextLines } = config;
@@ -519,8 +539,11 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   const request = shieldRequest(input, config);
   const tryEscalate = async (reason: ShieldEscalationReason, adequacy?: number): Promise<ShieldResult | undefined> => {
     if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason)) return undefined;
+    if (config.escalateMinChars > 0 && raw.length <= config.escalateMinChars) return undefined;
+    const startedAt = performance.now();
     try {
-      const escalated = await runner.escalate(masked, { toolName, request, reason, adequacy }, input.signal ?? new AbortController().signal);
+      const escalated = await runner.escalate(masked, { toolName, request, reason, adequacy }, input.signal ?? new AbortController().signal)
+        .finally(() => { timing.escalatedDurationMs = Math.round(performance.now() - startedAt); });
       const summary = escalated.text.trim();
       if (!summary || (config.maxExtractedRatio > 0 && summary.length >= raw.length * config.maxExtractedRatio)) {
         return undefined;

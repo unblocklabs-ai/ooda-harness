@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,9 +9,12 @@ import {
   OODA_PLUGIN_API_MINOR, SDK_MINOR_VERSION,
   type OodaPluginApi, type OodaTool, type Principal, type RunnerTurnRequest, type ToolRelevanceInput, type ToolRelevanceScorer,
 } from "@unblocklabs/ooda-sdk";
+import { createToolWhispererScorer } from "@unblocklabs/ooda-decisions";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { rankToolsBm25, tokenize } from "../src/tools/bm25.ts";
+import type { ToolRegistry } from "../src/tools/registry.ts";
+import { createToolWhisperer } from "../src/tools/whisperer.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { responsesServer } from "./helpers/responses-server.ts";
 
@@ -96,7 +101,7 @@ test("tool whisperer filters to authorized hidden non-pinned tools, escapes clos
     (cfg) => {
       Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", directTools: ["read_file"], extraDirectTools: ["cron"] };
+      cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1, directTools: ["read_file"], extraDirectTools: ["cron"] };
       cfg.runtime.toolWhisperer = { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 40 };
       cfg.toolPolicies = {
         scoped: { allow: ["read_file", "process", "cron", "automations", "stripe_invoices", "slack_search"] },
@@ -202,7 +207,7 @@ test("tool whisperer skips non-pi runners and respects codemode overrides, maxTo
     (config) => {
       Object.assign(config.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       config.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      config.runtime.codemode = { ...config.runtime.codemode, mode: "off", directTools: ["read_file"] };
+      config.runtime.codemode = { ...config.runtime.codemode, mode: "off", inlineBudget: 1, directTools: ["read_file"] };
       config.runtime.toolWhisperer = { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 0, maxDescriptionChars: 0 };
     },
     (api) => {
@@ -338,7 +343,7 @@ test("tool whisperer 0ms named-tool fast path skips scorer for explicit direct/h
     (c) => {
       Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"], extraDirectTools: ["macos_live"] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", inlineBudget: 1, directTools: ["read_file"], extraDirectTools: ["macos_live"] };
       c.runtime.toolWhisperer = { enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 3000, maxDescriptionChars: 100 };
       c.toolPolicies = { scoped: { allow: ["read_file", "macos_live", "stripe_invoices", "slack_search"] } };
       c.toolAccess = [];
@@ -446,7 +451,7 @@ test("tool whisperer BM25 fallback triggers on scorer error/timeout, stays off b
     (c) => {
       Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", inlineBudget: 1, directTools: ["read_file"] };
       c.runtime.toolWhisperer = {
         enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 0, maxDescriptionChars: 200,
         fallback: "off", bm25FallbackTopK: 0, bm25MinScore: 0,
@@ -522,7 +527,7 @@ test("tool whisperer runs BM25 fallback with no scorer registered and enforces t
     (c) => {
       Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
       c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
-      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", inlineBudget: 1, directTools: ["read_file"] };
       c.runtime.toolWhisperer = {
         enabled: true, minScore: 0.5, maxTools: 0, timeoutMs: 0, maxDescriptionChars: 200,
         fallback: "off", bm25FallbackTopK: 0, bm25MinScore: 0,
@@ -666,4 +671,155 @@ test("BM25 per-document cache recomputes corpus-dependent IDF and averageLength 
   assert.ok(rarer > shared, "IDF must reflect the current authorized candidate slice, not a prior corpus");
   assert.ok(longerCorpus > rarer, "averageLength must reflect the current authorized candidate slice, not a prior corpus");
   assert.equal(targetScore([target, distractor]), shared, "re-ranking the first slice reproduces its score");
+});
+
+test("tool whisperer scores only the tools the inline budget left out of the prompt, and nothing when all fit", async (t) => {
+  const { baseUrl, requests: wireRequests } = await responsesServer<WireRequest>(t, () => "done");
+  const seen: string[][] = [];
+  const names = ["stripe_invoices", "slack_search", "calendar_events", "linear_issues"];
+  const { daemon, cfg } = await createDaemonFixture(
+    t,
+    (c) => {
+      Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+      c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", directTools: ["read_file"] };
+      c.toolPolicies = { scoped: { allow: ["read_file", "process", ...names] } };
+      c.toolAccess = [];
+      c.api.policyName = "scoped";
+    },
+    (api) => {
+      // Growing descriptions give each declaration its own cost; the cheapest are inlined first.
+      names.forEach((name, i) => api.registerTool(makeTool(name, `Tool ${name}. ${"detail ".repeat(100 * i)}`)));
+      api.registerToolScorer?.({
+        id: "recording-scorer",
+        async score({ candidates }) {
+          seen.push(candidates.map(({ name }) => name).sort());
+          return candidates.map(({ name }) => ({ name, score: 0.9 }));
+        },
+      });
+    },
+  );
+  const run = async (inlineBudget: number, prompt = "hey there") => {
+    cfg.runtime.codemode.inlineBudget = inlineBudget;
+    seen.length = 0;
+    await daemon.engine.runTurn({ sessionKey: `api:budget-${inlineBudget}-${prompt}`, lane: "api", prompt, principal: owner, policyName: "scoped" });
+    const texts = [wireRequests.at(-1)!.instructions ?? "", ...wireTexts(wireRequests.at(-1)!)];
+    const block = texts.find((text) => text.includes("<relevant_tools>")) ?? "";
+    const catalog = texts.filter((text) => text !== block).join("\n");
+    return { inlined: names.filter((name) => catalog.includes(`### \`${name}\``)), whispered: names.filter((name) => block.includes(name)) };
+  };
+
+  for (const budget of [0, 100_000]) { // 0 = unlimited
+    assert.deepEqual(await run(budget), { inlined: names, whispered: [] });
+    assert.deepEqual(seen, [], `inlineBudget ${budget} leaves nothing to score`);
+  }
+
+  const sizes = new Set<number>();
+  for (const budget of [1, 700, 900, 1_100, 1_300]) {
+    const { inlined, whispered } = await run(budget);
+    const unlisted = names.filter((name) => !inlined.includes(name));
+    sizes.add(inlined.length);
+    assert.deepEqual(whispered, unlisted, `inlineBudget ${budget} never re-whispers an inlined tool`);
+    assert.deepEqual(seen, unlisted.length ? [[...unlisted].sort()] : [], `inlineBudget ${budget} scores exactly the unlisted tools`);
+  }
+  assert.ok([...sizes].some((size) => size > 0 && size < names.length), "a budget splits the tools");
+});
+
+test("tool whisperer counts a forked run's inherited tool surface as inlined, not its own grant", async () => {
+  const tools = [makeTool("inherited_tool", "Parent tool"), makeTool("child_only", "Only the child may call this")];
+  const cfg = defaultConfig();
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };
+  const seen: string[][] = [];
+  const whisperer = createToolWhisperer({
+    cfg: () => cfg,
+    tools: { list: (names: string[]) => tools.filter(({ name }) => names.includes(name)), runAllows: () => true, source: () => "core" } as unknown as ToolRegistry,
+    getScorer: () => ({ id: "s", async score({ candidates }) { seen.push(candidates.map(({ name }) => name)); return []; } }),
+    getRunCodemode: () => undefined, getRunRunner: () => "pi", getRunDeclaredTools: () => ["inherited_tool"],
+  });
+  await whisperer.contribute({ lane: "subagent", runId: "r", sessionId: "s", sessionKey: "k", conversationId: "c", agentId: "a", prompt: "go",
+    principal: owner, allowedToolNames: ["inherited_tool", "child_only"] } as unknown as Parameters<typeof whisperer.contribute>[0]);
+  assert.deepEqual(seen, [["child_only"]]);
+});
+
+test("tool whisperer scores a forked run's direct and pinned tools that the inherited prompt does not declare", async () => {
+  const names = ["read_file", "parent_direct", "child_direct", "process", "edit_file"];
+  const tools = names.map((name) => makeTool(name, `Tool ${name}`));
+  const cfg = defaultConfig();
+  cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0, directTools: ["read_file"], extraDirectTools: ["parent_direct", "child_direct"] };
+  let declared: string[] | undefined = ["read_file", "parent_direct", "process"];
+  const seen: string[][] = [];
+  const whisperer = createToolWhisperer({
+    cfg: () => cfg,
+    tools: { list: (wanted: string[]) => tools.filter(({ name }) => wanted.includes(name)), runAllows: () => true, source: () => "core" } as unknown as ToolRegistry,
+    getScorer: () => ({ id: "s", async score({ candidates }) { seen.push(candidates.map(({ name }) => name)); return []; } }),
+    getRunCodemode: () => undefined, getRunRunner: () => "pi", getRunDeclaredTools: () => declared,
+  });
+  const contribute = (prompt = "go") => whisperer.contribute({ lane: "subagent", runId: "r", sessionId: "s", sessionKey: "k", conversationId: "c", agentId: "a", prompt,
+    principal: owner, allowedToolNames: names } as unknown as Parameters<typeof whisperer.contribute>[0]);
+  await contribute();
+  assert.deepEqual(seen, [["child_direct", "edit_file"]]);
+  const named = await contribute("Email the report, then call child_direct");
+  assert.equal(seen.length, 2, "naming an undeclared direct tool does not skip scoring when the prompt hints at another domain");
+  assert.match(named?.contextBlocks?.[0] ?? "", /child_direct\(/);
+  declared = undefined; // Not a fork: every direct and pinned tool is in the run's own prompt.
+  await contribute();
+  assert.equal(seen.length, 2);
+});
+
+test("a tool whisperer timeout is logged apart from an empty result", async (t) => {
+  const { baseUrl } = await responsesServer<WireRequest>(t, () => "done");
+  let scorerImpl: ToolRelevanceScorer["score"] = async () => [];
+  const { daemon, cfg } = await createDaemonFixture(
+    t,
+    (c) => {
+      Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+      c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+      c.runtime.codemode = { ...c.runtime.codemode, mode: "only", inlineBudget: 1 };
+      c.runtime.toolWhisperer.timeoutMs = 20;
+    },
+    (api) => {
+      api.registerTool(makeTool("slack_search", "Search Slack messages"));
+      api.registerToolScorer?.({ id: "slow-scorer", score: (input, ctx) => scorerImpl(input, ctx) });
+    },
+  );
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  const warn = t.mock.method(console, "warn", () => undefined);
+  const run = async (prompt: string) => {
+    stderr.mock.resetCalls();
+    warn.mock.resetCalls();
+    await daemon.engine.runTurn({ sessionKey: `api:${prompt}`, lane: "api", prompt, principal: owner, allowedToolNames: ["slack_search"] });
+    const outcomes = stderr.mock.calls.map(({ arguments: [line] }) => String(line)).filter((line) => line.includes('"wake_contributor"'))
+      .map((line) => JSON.parse(line) as { contributorId: string; outcome: string }).filter(({ contributorId }) => contributorId === "ooda-tool-whisperer");
+    return { outcome: outcomes[0]?.outcome, warnings: warn.mock.calls.map(({ arguments: args }) => args.map(String).join(" ")).join("\n") };
+  };
+
+  const empty = await run("nothing relevant");
+  assert.equal(empty.outcome, "empty");
+  assert.doesNotMatch(empty.warnings, /timed out/);
+
+  scorerImpl = () => new Promise(() => {});
+  const timedOut = await run("too slow");
+  assert.equal(timedOut.outcome, "timeout");
+  assert.match(timedOut.warnings, /\[wake:ooda-tool-whisperer\].*Tool whisperer timed out/);
+
+  // The decisions plugin's own `toolWhisperer.timeoutMs` fires first: still a timeout, not an empty result.
+  const hostTimeoutMs = cfg.runtime.toolWhisperer.timeoutMs;
+  cfg.runtime.toolWhisperer.timeoutMs = 0;
+  const hung = createServer(() => {}).listen(0, "127.0.0.1");
+  t.after(() => { hung.closeAllConnections(); hung.close(); });
+  await once(hung, "listening");
+  const endpoint = `http://127.0.0.1:${(hung.address() as { port: number }).port}/v1/decisions`;
+  const plugin = createToolWhispererScorer({ endpoint, apiKey: "mock-key-123456" }, { timeoutMs: 20 });
+  scorerImpl = (input, ctx) => plugin.score(input, ctx);
+  const pluginTimedOut = await run("plugin too slow");
+  assert.equal(pluginTimedOut.outcome, "timeout");
+  assert.match(pluginTimedOut.warnings, /Tool whisperer scorer timed out/);
+  cfg.runtime.toolWhisperer.timeoutMs = hostTimeoutMs;
+  scorerImpl = () => new Promise(() => {});
+
+  // A fallback still contributes; the timeout behind it is not lost.
+  cfg.runtime.toolWhisperer.fallback = "bm25";
+  const fallback = await run("search the messages");
+  assert.equal(fallback.outcome, "contributed");
+  assert.match(fallback.warnings, /\[tool-whisperer\] scorer timed out; using bm25/);
 });

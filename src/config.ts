@@ -579,6 +579,9 @@ const reloadableSchemas = {
         input: Type.Optional(Type.Array(literals(["text", "image"]))),
         contextWindow: Type.Optional(Type.Number()), maxTokens: Type.Optional(Type.Number()),
         cost: Type.Optional(Type.Object({ input: Type.Number(), output: Type.Number(), cacheRead: Type.Number(), cacheWrite: Type.Number() })),
+        promptCache: Type.Optional(Type.Object({
+          short: Type.Optional(Type.Number({ exclusiveMinimum: 0 })), long: Type.Optional(Type.Number({ exclusiveMinimum: 0 })),
+        }, { additionalProperties: false })),
       })),
     })),
     fallbacks: fallbackTargetsSchema,

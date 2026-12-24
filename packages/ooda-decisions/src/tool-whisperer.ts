@@ -69,7 +69,7 @@ export function createToolWhispererScorer(
             score: answers[`t${index}`]!.noul,
           }));
         }));
-        if (signal.aborted) return [];
+        signal.throwIfAborted();
         const scores: ToolRelevanceScore[] = [];
         for (const settled of results) {
           if (settled.status === "fulfilled") scores.push(...settled.value);
@@ -80,7 +80,9 @@ export function createToolWhispererScorer(
         return resolved.timeoutMs > 0
           ? await withTimeoutSignal(resolved.timeoutMs, ctx.signal, () => new DOMException("Tool whisperer scorer timed out", "TimeoutError"), execute)
           : await execute(ctx.signal);
-      } catch {
+      } catch (err) {
+        // The host logs a timeout apart from an empty result and runs its own fallback; other failures stay fail-open.
+        if (err instanceof Error && err.name === "TimeoutError") throw err;
         return [];
       }
     },

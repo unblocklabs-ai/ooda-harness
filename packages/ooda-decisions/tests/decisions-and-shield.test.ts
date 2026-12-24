@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import {
-  maskSecretText, OBJECTIVE_JUDGE_CAPABILITY, textResult,
+  maskSecretCommand, maskSecretText, OBJECTIVE_JUDGE_CAPABILITY, textResult,
   type EphemeralSessionEndedEvent, type ObjectiveJudgeInput, type ObjectiveOutcomeJudge,
   type OodaPluginApi, type OodaService, type OodaTool, type ToolCallContext,
   type ToolExecutionResult, type ToolResultTransform,
@@ -183,6 +183,12 @@ async function checkSpill(result: ShieldResult, raw: string) {
   assert.equal((await stat(result.spillPath)).mode & 0o777, 0o600);
 }
 
+/** Drops `durationMs` after checking it was measured, so the rest of a result compares exactly. */
+function untimed({ durationMs, ...rest }: ShieldResult) {
+  assert.ok(Number.isInteger(durationMs) && durationMs! >= 0, `durationMs is ${durationMs}`);
+  return rest;
+}
+
 test("decide normalizes all three primitives and retries a confirmed pre-dispatch 503", async t => {
   const answers = {
     yes: { type: "noul", noul: 0.9 },
@@ -324,7 +330,8 @@ test("shield bypasses protected tools, nesting, threshold, disabled modes, abort
     [base, {}],
   ];
   for (const [input, overrides, impl] of cases) {
-    assert.deepEqual(await shieldToolOutput(input, overrides, impl),
+    const result = await shieldToolOutput(input, overrides, impl);
+    assert.deepEqual(impl ? result : untimed(result),
       { text: input.text, strategy: "passthrough", ...(!impl && { reason: "no-runner" }) });
   }
   assert.equal(calls, 0);
@@ -346,7 +353,7 @@ test("an oversized output fails open to a bounded, spilled head + tail excerpt; 
   assert.ok(result.text.endsWith(`[Full raw output saved to ${result.spillPath} (${raw.length} chars)]`), result.text.slice(-300));
   assert.equal(await readFile(result.spillPath!, "utf8"), raw);
 
-  assert.deepEqual(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0, maxInlineChars: 0 }, failing),
+  assert.deepEqual(untimed(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0, maxInlineChars: 0 }, failing)),
     { text: raw, strategy: "passthrough", reason: "error" });
   assert.equal(sent, raw.length);
 });
@@ -428,7 +435,7 @@ test("shield fails open to the raw output without a spill on errors, timeouts, l
       const handle = d1Reply(reply);
       const server = await mockHttp(t, async req => { if (name === "timeout") await delay(400); return handle(req); });
       const result = await createOutputShield({ ...server.config, escalation: { enabled: false }, shield })({ stateDir, sessionId: "fail", toolName: "web_fetch", text });
-      const { adequacy, ...rest } = result;
+      const { adequacy, ...rest } = untimed(result);
       assert.deepEqual(rest, { text, strategy: "passthrough", reason });
       assert.equal(adequacy, reason === "low-adequacy" ? 0.49 : undefined);
       assert.equal(server.requests.length, requests);
@@ -439,16 +446,16 @@ test("shield fails open to the raw output without a spill on errors, timeouts, l
     { maxExtractedRatio: 0 }, { ...approve, async extract() { return [[0, text.length]]; } })).strategy, "d1");
   await rm(join(stateDir, "spills"), { recursive: true });
   const noKey = createOutputShield({ endpoint: "http://127.0.0.1:9/v1/decisions" });
-  assert.deepEqual(await noKey({ stateDir, sessionId: "k", toolName: "web_fetch", text }), { text, strategy: "passthrough", reason: "error" });
+  assert.deepEqual(untimed(await noKey({ stateDir, sessionId: "k", toolName: "web_fetch", text })), { text, strategy: "passthrough", reason: "error" });
   const blocked = join(stateDir, "not-a-directory");
   await writeFile(blocked, "sentinel");
-  assert.deepEqual(await shieldToolOutput({ stateDir, sessionId: "b", toolName: "x", text }, { spillDir: blocked }, approve),
+  assert.deepEqual(untimed(await shieldToolOutput({ stateDir, sessionId: "b", toolName: "x", text }, { spillDir: blocked }, approve)),
     { text, strategy: "passthrough", reason: "spill-failed" });
   assert.deepEqual(await readdir(stateDir), ["not-a-directory"]);
 });
 
 async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig,
-  warn: (message: string) => void = assert.fail) {
+  warn: (message: string) => void = assert.fail, debug?: OodaPluginApi["host"]["logger"]["debug"]) {
   const server = config.endpoint ? undefined : await mockHttp(t, d1Reply());
   let transform: ToolResultTransform | undefined;
   let ended: ((event: EphemeralSessionEndedEvent) => void | Promise<void>) | undefined;
@@ -456,7 +463,7 @@ async function registerShield(t: TestContext, stateDir: string, config: OodaDeci
   await plugin.register({
     host: {
       pluginConfig: { ...server?.config, ...config }, stateDir,
-      logger: { warn },
+      logger: { warn, ...(debug && { debug }) },
       onEphemeralSessionEnded(listener) { ended = listener; return () => { ended = undefined; }; },
     } as OodaPluginApi["host"],
     registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
@@ -472,6 +479,79 @@ async function registerShield(t: TestContext, stateDir: string, config: OodaDeci
     return ended(event);
   } };
 }
+
+test("escalateMinChars defaults to 24k: shorter rejected outputs stay raw without escalating, longer ones or a 0 floor escalate", async t => {
+  const stateDir = await testDir(t);
+  let escalations = 0;
+  const run = (text: string, reason: string, overrides: Partial<OutputShieldConfig> = {}, escalate?: ShieldRunner["escalate"]) =>
+    shieldToolOutput({ stateDir, sessionId: "floor", toolName: "web_fetch", text }, overrides, {
+      async extract(body) { return [[0, reason === "max-ratio" ? body.length : 10]]; },
+      async adequacy() { return 0.1; },
+      escalate: escalate ?? (async () => { escalations++; return { text: "Distilled.", model: "terra" }; }),
+    });
+  const atFloor = filler(400).slice(0, 24_000);
+  const pastFloor = filler(400).slice(0, 24_001);
+  for (const reason of ["low-adequacy", "max-ratio"]) {
+    escalations = 0;
+    const { adequacy: _, ...raw } = untimed(await run(atFloor, reason));
+    assert.deepEqual(raw, { text: atFloor, strategy: "passthrough", reason });
+    assert.equal(escalations, 0);
+
+    for (const [text, overrides] of [[pastFloor, {}], [atFloor, { escalateMinChars: 0 }]] as const) {
+      const escalated = await run(text, reason, overrides);
+      assert.equal(escalated.strategy, "escalated");
+      assert.equal(escalated.reason, reason);
+      assert.ok(escalated.durationMs! >= 0 && escalated.escalatedDurationMs! >= 0);
+      assert.equal(await readFile(escalated.spillPath!, "utf8"), text);
+    }
+    assert.equal(escalations, 2);
+  }
+  // The local fallback still applies under the floor, and a failed escalation still reports what it cost.
+  assert.equal((await run(atFloor, "low-adequacy", { fallbackSpillChars: 20_000 })).strategy, "spill");
+  const failed = await run(pastFloor, "low-adequacy", {}, async () => { await delay(20); throw new Error("terra down"); });
+  assert.equal(failed.strategy, "passthrough");
+  assert.ok(failed.escalatedDurationMs! >= 15 && failed.durationMs! >= failed.escalatedDurationMs!);
+});
+
+test("escalation renders shield_distill.verbatim only when it is an exact substring of the input, and logs durations", async t => {
+  const stateDir = await testDir(t);
+  const text = `${filler(200)}  const total = 41;\n  return total + 1;\n${filler(200)}  export default total;\n`;
+  const excerpt = "  const total = 41;\n  return total + 1;";
+  const distilled = { status: "exit 0", summary: "One function.", items: [], noise_omitted: "" };
+  let reply: Record<string, unknown> = {};
+  const d1 = d1Reply({ adequacy: 0.1 });
+  const server = await mockHttp(t, req => req.path === "/v1/responses"
+    ? { body: { model: "terra", status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(reply) }] }] } }
+    : d1(req));
+  const input = { stateDir, sessionId: "verbatim", toolName: "web_fetch", text };
+  const shield = createOutputShield(server.config);
+  const render = async (verbatim: string, base: Record<string, unknown> = distilled) => {
+    reply = { ...base, verbatim };
+    const result = await shield(input);
+    return result.strategy === "escalated" ? result.text.split("\n\n[Full raw output")[0] : result.strategy;
+  };
+  const plain = "exit 0\nOne function.";
+  assert.equal(await render(excerpt), `${plain}\n[verbatim excerpt]\n${excerpt}`);
+  assert.equal(await render(`${excerpt}\n...\n  export default total;`), `${plain}\n[verbatim excerpt]\n${excerpt}\n...\n  export default total;`);
+  assert.equal(await render(""), plain);
+  assert.equal(await render("  const total = 42;\n  return total + 1;"), plain, "a paraphrase is dropped");
+  assert.equal(await render(`${excerpt}\n...\n  export default sum;`), plain, "one fabricated excerpt drops them all");
+  assert.equal(await render("made up", { status: "", summary: "", items: [], noise_omitted: "" }), "passthrough",
+    "a reply holding only fabricated text never leaks through as raw JSON");
+
+  const { schema, strict } = (server.requests.find(({ path }) => path === "/v1/responses")!.body as any).text.format;
+  assert.equal(strict, true);
+  assert.deepEqual([...schema.required].sort(), Object.keys(schema.properties).sort(), "strict mode requires every property");
+
+  reply = { ...distilled, verbatim: "" };
+  const logged: Record<string, unknown>[] = [];
+  const { transform } = await registerShield(t, stateDir, server.config, undefined,
+    (_message: string, fields?: unknown) => { logged.push(fields as Record<string, unknown>); });
+  await transform({ toolName: "web_fetch", params: {}, ctx: runContext, result: { content: [{ type: "text", text }] } });
+  assert.equal(logged.length, 1);
+  assert.equal(logged[0].strategy, "escalated");
+  assert.ok(Number.isInteger(logged[0].durationMs) && Number.isInteger(logged[0].escalatedDurationMs));
+});
 
 const textOf = (item: ToolExecutionResult["content"][number] | undefined) => {
   assert(item?.type === "text");
@@ -655,6 +735,57 @@ test("plugin shields raw process text in place under its status header, without 
   assert.equal(server.requests.length, 2, "the mirrored payload is shielded once");
 });
 
+test("plugin delivers ANSI-stripped passthrough text through every channel without shield metadata", async t => {
+  const server = await mockHttp(t, d1Reply());
+  const { transform } = await registerShield(t, await testDir(t), { ...server.config, shield: { thresholdChars: 1_000 } });
+  const plain = Array.from({ length: 60 }, (_, i) => `row ${i}`).join("\n");
+  const raw = plain.replace(/^.*$/gmu, "\x1b[1;32m$&\x1b[0m");
+  assert.ok(raw.length > 1_000 && plain.length < 1_000);
+  const call = { toolName: "process", params: { action: "run", command: "ls" }, ctx: runContext };
+  const details = { exitCode: 0, output: raw };
+  assert.deepEqual(await transform({ ...call,
+    result: { content: [{ type: "text", text: `[exit 0]\n${raw}` }], structuredContent: { ...details }, details } }), {
+    content: [{ type: "text", text: `[exit 0]\n${plain}` }],
+    structuredContent: { exitCode: 0, output: plain }, details: { exitCode: 0, output: plain },
+  });
+  // A result with no mirrored envelope fields.
+  assert.deepEqual(await transform({ ...call, result: { content: [{ type: "text", text: raw }] } }),
+    { content: [{ type: "text", text: plain }] });
+  assert.equal(server.requests.length, 0);
+});
+
+test("plugin strips ANSI from every channel when only the status header pushes the content past the threshold", async t => {
+  const server = await mockHttp(t, d1Reply());
+  const { transform } = await registerShield(t, await testDir(t), { ...server.config, shield: { thresholdChars: 1_000 } });
+  const plain = "x".repeat(988);
+  const raw = `\x1b[31m${plain}\x1b[0m`;
+  assert.equal(raw.length, 997);
+  const run = (output: string, header = "[exit 1]\n") => transform({ toolName: "process", params: { action: "run", command: "ls" }, ctx: runContext,
+    result: { content: [{ type: "text", text: header + output }], structuredContent: { output }, details: { output } } });
+  assert.deepEqual(await run(raw), {
+    content: [{ type: "text", text: `[exit 1]\n${plain}` }], structuredContent: { output: plain }, details: { output: plain },
+  });
+  // Under the threshold with its header, every channel keeps the escapes.
+  const small = `\x1b[31m${"x".repeat(900)}\x1b[0m`;
+  assert.deepEqual(await run(small), {
+    content: [{ type: "text", text: `[exit 1]\n${small}` }], structuredContent: { output: small }, details: { output: small },
+  });
+  assert.equal(server.requests.length, 0);
+});
+
+test("ANSI stripping keeps OSC 8 hyperlink labels for both terminators", async t => {
+  const server = await mockHttp(t, d1Reply());
+  const { transform } = await registerShield(t, await testDir(t), { ...server.config, shield: { thresholdChars: 1_000 } });
+  for (const end of ["\x1b\\", "\x07"]) {
+    const link = (name: string) => `\x1b]8;;https://example.test/${name}${end}${name}\x1b]8;;${end}`;
+    const names = Array.from({ length: 30 }, (_, i) => `important-${i}.txt`);
+    const result = await transform({ toolName: "process", params: { action: "run", command: "ls" }, ctx: runContext,
+      result: { content: [{ type: "text", text: names.map(link).join("\n") }] } });
+    assert.deepEqual(result, { content: [{ type: "text", text: names.join("\n") }] });
+  }
+  assert.equal(server.requests.length, 0);
+});
+
 test("plugin spills a past-maxInlineChars process output when d1 fails, keeps raw if the spill fails, and hints wait polls", async t => {
   const stateDir = await testDir(t);
   const raw = filler(900); // ~73K chars
@@ -750,7 +881,7 @@ test("shield spills single-line outputs without RPCs, sends oversized ones head 
   assert.ok(local.text.length < singleLine.length && local.text.startsWith("HEAD") && local.text.includes("TAIL"));
   assert.equal(await readFile(local.spillPath!, "utf8"), singleLine);
   const barelyOver = `HEAD${"x".repeat(12_100)}TAIL`;
-  assert.deepEqual(await shield({ stateDir, sessionId: "one-short", toolName: "process", text: barelyOver }),
+  assert.deepEqual(untimed(await shield({ stateDir, sessionId: "one-short", toolName: "process", text: barelyOver })),
     { text: barelyOver, strategy: "passthrough", reason: "short-lines" });
   assert.equal((await shieldToolOutput(input, { maxInlineChars: 0 }, approve)).text, singleLine);
   assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
@@ -1201,6 +1332,7 @@ test("v0.0.28 shield defaults are calibrated and every pattern is configurable",
   const config = resolveOutputShieldConfig({});
   assert.equal(config.thresholdChars, 12_000);
   assert.equal(config.logIntentThresholdChars, 4_000);
+  assert.equal(config.escalateMinChars, 24_000);
   assert.equal(config.minAdequacy, 0.5);
   assert.equal(config.anchorTailLines, 30);
   assert.equal(config.maxRemoteChars, 180_000);
@@ -1457,6 +1589,43 @@ test("same-length secret masking keeps offsets exact, avoids benign false positi
     assert.equal(maskSecretText(benign).replace(/Authorization: \*+/u, ""), benign.replace(/Authorization: \S+/u, ""), benign);
   }
   assert.equal(maskSecretText("key echoed: mock-key-123", { credential: "mock-key-123" }), "key echoed: ************");
+});
+
+test("URL userinfo is masked for any scheme, in linear time", () => {
+  for (const [url, masked] of [
+    ["postgresql://user:pass@db/app", "postgresql://*********@db/app"], ["redis://:pw@cache", "redis://***@cache"],
+    ["ssh://git@host:22", "ssh://git@host:22"], ["amqp://host:5672/v", "amqp://host:5672/v"],
+  ] as const) assert.equal(maskSecretText(url), masked);
+  const hostile = "x://" + "a:".repeat(50_000);
+  const started = performance.now();
+  assert.equal(maskSecretText(hostile), hostile);
+  assert.ok(performance.now() - started < 100);
+});
+
+test("maskSecretCommand masks argument secrets and keeps the rest of the command", () => {
+  const cases: Array<[string, string]> = [
+    // Operators end a value.
+    ["gh auth status --show-token && npm test", "gh auth status --show-token && npm test"],
+    ["gh auth status --show-token\nnpm test", "gh auth status --show-token\nnpm test"],
+    ["docker run -u $(id -u):$(id -g) node npm test", "docker run -u $(id -u):$(id -g) node npm test"],
+    ["x --token abc&&npm test", "x --token ***&&npm test"], ["x --token abc;npm test|cat", "x --token ***;npm test|cat"],
+    ["x --token abc||y --token `cat t`", "x --token ***||y --token `cat t`"], ["x --token $TOKEN & npm test", "x --token *** & npm test"],
+    ['sh -c "x --token abc" && npm test && echo "ok"', 'sh -c "x --token ***" && npm test && echo "ok"'],
+    ["x --token \\\n  abc", "x --token \\\n  ***"], [String.raw`x --token a\&b && y`, "x --token *** && y"],
+    ['curl -u "$U":"$P" h', "curl -u *** h"], ['curl -u bek:"a b" h', "curl -u *** h"],
+    // `-p` of a password client.
+    ["docker login -u bek -p abc ghcr.io && npm test", "docker login -u bek -p *** ghcr.io && npm test"],
+    ["mysql -uroot -pabc -P 3306 db", "mysql -uroot -p*** -P 3306 db"], ["mariadb -p 'a b' db", "mariadb -p *** db"],
+    ['mysql -e "select 1; select 2" -pabc', 'mysql -e "select 1; select 2" -p***'], ["sshpass -p abc ssh h", "sshpass -p *** ssh h"],
+    ["docker run --name mysql -p 3306:3306 mysql", "docker run --name mysql -p 3306:3306 mysql"],
+    ["mkdir -p src && mysql db", "mkdir -p src && mysql db"],
+    // Bare values after a secret-named key.
+    ["aws configure set aws_secret_access_key abc && npm test", "aws configure set aws_secret_access_key *** && npm test"],
+    ["npm config set //registry.npmjs.org/:_authToken abc", "npm config set //registry.npmjs.org/:_authToken ***"],
+    ['echo "machine h login u password abc" >> ~/.netrc && echo "ok"', 'echo "machine h login u password ***" >> ~/.netrc && echo "ok"'],
+  ];
+  for (const [command, masked] of cases) assert.equal(maskSecretCommand(command), masked);
+  assert.doesNotMatch(maskSecretCommand("password = hunter2"), /hunter2/);
 });
 
 test("shield masks secrets off-host with same-length stars while returning a locally rendered preview", async t => {

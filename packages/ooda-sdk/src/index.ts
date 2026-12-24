@@ -342,7 +342,8 @@ const TOKEN_PREFIXES = String.raw`(?:sk-|xox[a-z]-|loggie_sk_|gh[pousr]_|github_
 const credentialToken = (schemes: string) => new RegExp(String.raw`\b(?:${schemes}\s+[^\s"',;]+|${TOKEN_PREFIXES})`, "giu");
 const CREDENTIAL_TOKEN_WITH_BASIC = credentialToken("(?:bearer|basic)");
 const CREDENTIAL_TOKEN_BEARER_ONLY = credentialToken("bearer");
-const URL_USERINFO = /(https?:\/\/)[^/\s@]+@/giu;
+/** Any `http(s)` userinfo; for other schemes (`postgresql://user:pass@host`) only one that carries a password. */
+const URL_USERINFO = /(https?:\/\/|:\/\/(?=[^/\s@:"'`]*:[^/\s@"'`]+@))[^/\s@]+@/giu;
 
 export interface RedactSecretTextOptions {
   /** Label for secret assignments and URL userinfo, and the default for the other labels. */
@@ -390,6 +391,11 @@ const CREDENTIAL_SHAPED_TOKEN = new RegExp(
   String.raw`\b(?:(?:bearer|basic)\s+(?=[\w.~+/-]{16,}=*)(?=[^\s"',;]*\d)[\w.~+/-]+=*|${TOKEN_PREFIXES})`,
   "giu",
 );
+/** Upper-case environment assignments whose name {@link SECRET_NAME} does not cover (`AWS_SECRET_ACCESS_KEY=`, `DB_PASS=`). */
+const ENV_SECRET_ASSIGNMENT = new RegExp(
+  String.raw`(?<![A-Z0-9_])([A-Z0-9_]*_(?:KEY|SECRET|TOKEN|PASS|PASSWORD|AUTH|CREDENTIAL[A-Z0-9_]*)=)(?:${QUOTED_SECRET_VALUE}|[^\s;"']+)`,
+  "gu",
+);
 const stars = (value: string) => "*".repeat(value.length);
 const maskAssignment = (match: string, name: string) => {
   const value = match.slice(name.length);
@@ -407,9 +413,44 @@ export function maskSecretText(text: string, options: { credential?: string } = 
     .replace(PRIVATE_KEY_BLOCK, stars)
     .replace(HEADER_SECRET_LINE, (_match, name: string, value: string) => `${name}${stars(value)}`)
     .replace(CREDENTIAL_SHAPED_TOKEN, stars)
+    .replace(ENV_SECRET_ASSIGNMENT, maskAssignment)
     .replace(JSON_SECRET_ASSIGNMENT, maskAssignment)
     .replace(SECRET_ASSIGNMENT_GREEDY, maskAssignment)
     .replace(URL_USERINFO, (match: string, scheme: string) => `${scheme}${stars(match.slice(scheme.length, -1))}@`);
+}
+
+/** Whitespace between two arguments of one command: a bare newline ends the command. */
+const ARGUMENT_SPACE = String.raw`(?:\\\r?\n|[^\S\r\n])`;
+/** The rest of a shell word. It ends at an operator, `$(`, a backtick, or a quote that closes an outer string. */
+const SHELL_WORD_PART = String.raw`(?:\\\S|\$(?!\()|[^\s;&|<>()"'\x60\\$]|(?=["'][^\s;&|<>()"'\x60])(?:${QUOTED_SECRET_VALUE}|["']))`;
+const SHELL_WORD = String.raw`(?:${QUOTED_SECRET_VALUE}|${SHELL_WORD_PART})${SHELL_WORD_PART}*`;
+/** Secrets passed as command arguments, separated by a space or `=`: `--password x`, `--user=user:pass`, `-u user:pass`. */
+const SECRET_ARGUMENT = new RegExp(
+  String.raw`((?:^|\s)--?[\w-]*(?:password|passwd|passphrase|token|secret|api-?key|credentials?)(?:${ARGUMENT_SPACE}+|=)`
+  + String.raw`|\s(?:-u(?:=|${ARGUMENT_SPACE}*)|--(?:proxy-)?user(?:=|${ARGUMENT_SPACE}+))(?="[^"]*:|'[^']*:|\S+:))${SHELL_WORD}`,
+  "giu",
+);
+/** A bare value after a secret-named key: `aws configure set aws_secret_access_key x`, `:_authToken x`, `.netrc` `password x`. */
+const SECRET_KEY_VALUE = new RegExp(
+  String.raw`((?:(?<![\w/-])(?:aws_secret_access_key|aws_session_token|password)|:_(?:authToken|auth|password))${ARGUMENT_SPACE}+)(?![=:])${SHELL_WORD}`,
+  "giu",
+);
+/** One simple command: everything up to an unquoted operator or newline. */
+const SIMPLE_COMMAND = new RegExp(String.raw`(?:${QUOTED_SECRET_VALUE}|\\[\s\S]|[^;&|\n])+`, "gu");
+/** Clients whose `-p` is a password. */
+const PASSWORD_CLIENT = /(?<![\w.-])(?:(?:docker|podman)\s+login|(?:mysql|mariadb)[\w-]*|sshpass)(?=\s)/u;
+/** `-p x` or `-px` (case-sensitive: `-P` is a port), but not a `docker run -p 3306:3306` port mapping. */
+const PASSWORD_FLAG = new RegExp(String.raw`(\s-p${ARGUMENT_SPACE}*)(?!(?:[\d.]+:)?\d+:\d+(?:\s|$))${SHELL_WORD}`, "gu");
+
+/** {@link maskSecretText} for a shell command, which can also carry secrets as arguments. Does not preserve length. */
+export function maskSecretCommand(command: string): string {
+  return maskSecretText(command
+    .replace(SIMPLE_COMMAND, (part) => {
+      const at = part.search(PASSWORD_CLIENT);
+      return at < 0 ? part : part.slice(0, at) + part.slice(at).replace(PASSWORD_FLAG, "$1***");
+    })
+    .replace(SECRET_ARGUMENT, "$1***")
+    .replace(SECRET_KEY_VALUE, "$1***"));
 }
 
 /** SDK 1.x may add enum and discriminator values. Consumers must tolerate unknown values. */
@@ -1214,6 +1255,17 @@ export type ObjectiveOutcomeJudge = (input: ObjectiveJudgeInput, ctx: { signal: 
 // ---------------------------------------------------------------------------
 // Worker supervision capabilities (completion audit, async health monitor)
 // ---------------------------------------------------------------------------
+/** One observed `process` command. */
+export interface WorkerShellCommand {
+  /** Secret-masked and shortened to its head and tail. */
+  command: string;
+  /** Exit code of the whole command line; null while it runs in the background, or when a signal or timeout ended it. */
+  exitCode: number | null;
+  timedOut?: boolean;
+  /** Whether it ran after the last observed file edit; omitted when no edit was observed or their order is unknown (they overlapped). */
+  afterLastEdit?: boolean;
+}
+
 /** Deterministic harness facts about one worker run, counted from tool execution (never model-reported). */
 export interface WorkerHarnessFacts {
   /** Model requests the worker made. */
@@ -1231,6 +1283,12 @@ export interface WorkerHarnessFacts {
   shellOk?: number;
   /** Existing files `write_file` replaced whole instead of editing in place (a subset of filesEdited). */
   filesOverwritten?: string[];
+  /** The most recent `process` commands (direct or inside codemode), oldest first. */
+  shellCommands?: WorkerShellCommand[];
+  /** Older commands dropped from `shellCommands`. */
+  shellCommandsOmitted?: number;
+  /** Files were edited (by a file tool or a shell command) and no check command has exited 0 since; omitted when no edit was observed. */
+  editedAfterLastShellCheck?: boolean;
 }
 
 /** Capability a plugin registers to audit a worker's completion claim against its harness facts. */

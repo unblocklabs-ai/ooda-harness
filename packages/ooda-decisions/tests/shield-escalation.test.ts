@@ -58,7 +58,7 @@ test("shield escalates via @unblocklabs/decisions client.escalate on low-adequac
     endpoint: server.endpoint,
     apiKey: "sk-test-secret",
     escalation: { model: "gpt-6-luna", reasoningEffort: "low", timeoutMs: 10_000 },
-    shield: { thresholdChars: 1000, minAdequacy: 0.5 },
+    shield: { thresholdChars: 1000, escalateMinChars: 0, minAdequacy: 0.5 },
   });
 
   const raw = Array.from({ length: 200 }, (_, i) => `row ${i}: sk-test-secret dense output payload`).join("\n");
@@ -180,7 +180,7 @@ test("shield defaults escalation to gpt-6.1-terra (low) on /decisions endpoints,
   const defaultShield = createOutputShield({
     endpoint: server.endpoint,
     apiKey: "sk-default-test",
-    shield: { thresholdChars: 1000, minAdequacy: 0.5 },
+    shield: { thresholdChars: 1000, escalateMinChars: 0, minAdequacy: 0.5 },
   });
   const res = await defaultShield({ text: raw, toolName: "process", hint: "make all", stateDir: dir, sessionId: "s-def" });
   assert.equal(res.strategy, "escalated");
@@ -196,7 +196,7 @@ test("shield defaults escalation to gpt-6.1-terra (low) on /decisions endpoints,
     endpoint: server.endpoint,
     apiKey: "sk-default-test",
     escalation: { enabled: false },
-    shield: { thresholdChars: 1000, minAdequacy: 0.5 },
+    shield: { thresholdChars: 1000, escalateMinChars: 0, minAdequacy: 0.5 },
   });
   const optOutRes = await optOutShield({ text: raw, toolName: "process", hint: "make all", stateDir: dir, sessionId: "s-off" });
   assert.equal(optOutRes.strategy, "passthrough");
@@ -227,7 +227,7 @@ test("shield escalation requests shield_distill JSON, renders it as plain text w
       decisions: (b) => ({ body: { model: b.model, answers: { adequate: { type: "noul", noul: 0.1 } } } }),
       responses,
     });
-    const shield = createOutputShield({ endpoint: server.endpoint, apiKey: "sk-x", shield: { thresholdChars: 1000 } });
+    const shield = createOutputShield({ endpoint: server.endpoint, apiKey: "sk-x", shield: { thresholdChars: 1000, escalateMinChars: 0 } });
     const out = await shield({ text: raw, toolName: "process", hint: "pytest -q", stateDir: dir, sessionId: "d" });
     return { out, esc: server.hits.filter((h) => h.path.endsWith("/responses")) };
   };
@@ -237,7 +237,7 @@ test("shield escalation requests shield_distill JSON, renders it as plain text w
   assert.equal(structured.esc[0].body.text.format.type, "json_schema");
   assert.equal(structured.esc[0].body.text.format.name, "shield_distill");
   assert.equal(structured.esc[0].body.text.format.strict, true);
-  assert.deepEqual(structured.esc[0].body.text.format.schema.required, ["status", "summary", "items", "noise_omitted"]);
+  assert.deepEqual(structured.esc[0].body.text.format.schema.required, ["status", "summary", "items", "noise_omitted", "verbatim"]);
   assert.match(JSON.stringify(structured.esc[0].body.input), /never restate, echo, or comment on the task/);
   assert.equal(structured.out.text.split("\n\n[Full raw output")[0], [
     header, "exit 1: 1 failed, 150 passed", "One assertion failure in test_x.",

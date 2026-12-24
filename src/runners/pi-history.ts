@@ -2,7 +2,7 @@ import { createCodemodeExtension, type AgentToolResult, type ExtensionFactory, t
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type Message, type ToolResultMessage } from "@earendil-works/pi-ai";
 import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
-import { codemodeSection, type DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
+import { codemodeSection, type DiscoveryCatalog, type DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
 import type { CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
 import { defaultCodemodeMaxResultChars, directToolNames } from "../config.ts";
@@ -976,6 +976,50 @@ export function withNestedImages<T>(output: AgentToolResult<T>, nested?: readonl
 
 const TEXT_OUTPUT_SCHEMA: CodemodeJsonSchema = { type: "string" };
 
+export interface CodemodeListedTool {
+  name: string;
+  description: string;
+  parameters: unknown;
+  outputSchema?: unknown;
+  promptGuidelines?: readonly string[];
+  namespace?: DiscoveryNamespace;
+}
+
+function codemodeCatalog(listed: readonly CodemodeListedTool[]): DiscoveryCatalog {
+  const namespaces = new Map<string, DiscoveryNamespace>();
+  for (const { namespace } of listed) if (namespace && !namespaces.has(namespace.name)) namespaces.set(namespace.name, namespace);
+  return {
+    tools: listed.map((tool) => {
+      const bullets = (tool.promptGuidelines ?? []).flatMap((guideline) => (guideline.trim() ? [`- ${guideline.trim()}`] : []));
+      return {
+        name: tool.name,
+        description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
+        inputSchema: tool.parameters as CodemodeJsonSchema,
+        outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
+        namespace: tool.namespace?.name,
+      };
+    }),
+    namespaces: [...namespaces.values()],
+  };
+}
+
+/** `inlineBudget` as Pi expects it: 0 = unlimited. */
+const codemodeInlineBudget = (config: CodemodeConfig): number => config.inlineBudget || Infinity;
+
+/**
+ * Names of the `listed` tools whose declarations the `<codemode>` prompt section inlines within the budget. Pi does not
+ * export its selection, so this renders the same section and looks for each tool's own declaration in it.
+ * `listed` must be in registration order: Pi breaks cost ties by it.
+ */
+export function inlinedCodemodeTools(listed: readonly CodemodeListedTool[], config: CodemodeConfig): Set<string> {
+  const budget = codemodeInlineBudget(config);
+  if (budget === Infinity) return new Set(listed.map(({ name }) => name));
+  const catalog = codemodeCatalog(listed);
+  const section = codemodeSection(catalog, budget) ?? "";
+  return new Set(catalog.tools.filter((tool) =>
+    section.includes(codemodeSection({ tools: [{ ...tool, namespace: undefined }], namespaces: [] }, Infinity)!)).map(({ name }) => name));
+}
+
 export function codemodeExtension(
   mode: "on" | "only", config: CodemodeConfig, stateDir: string, sessionId: string, beforeExecute: () => void, admit?: CodemodeAdmission,
   /** Provenance of a tool listed in codemode's menu, or undefined to leave it out. */
@@ -990,7 +1034,7 @@ export function codemodeExtension(
   inlineBase64MaxChars = 0,
 ): ExtensionFactory {
   const directTools = new Set(directToolNames(config));
-  const budget = config.inlineBudget || Infinity;
+  const budget = codemodeInlineBudget(config);
   const load = createCodemodeExtension({
     mode, inlineBudget: budget, models: config.models,
   });
@@ -1108,23 +1152,7 @@ export function codemodeExtension(
         return tool.exposure === "codemode"
           || (mode === "only" && tool.exposure === "direct" && active.has(tool.name) && !directTools.has(tool.name));
       });
-      const namespaces = new Map<string, DiscoveryNamespace>();
-      for (const tool of listed) {
-        if (tool.namespace && !namespaces.has(tool.namespace.name)) namespaces.set(tool.namespace.name, tool.namespace);
-      }
-      const section = codemodeSection({
-        tools: listed.map((tool) => {
-          const bullets = (tool.promptGuidelines ?? []).flatMap((guideline) => (guideline.trim() ? [`- ${guideline.trim()}`] : []));
-          return {
-            name: tool.name,
-            description: bullets.length > 0 ? `${tool.description.trim()}\n\n${bullets.join("\n")}` : tool.description,
-            inputSchema: tool.parameters as CodemodeJsonSchema,
-            outputSchema: (tool.outputSchema as CodemodeJsonSchema | undefined) ?? TEXT_OUTPUT_SCHEMA,
-            namespace: tool.namespace?.name,
-          };
-        }),
-        namespaces: [...namespaces.values()],
-      }, budget);
+      const section = codemodeSection(codemodeCatalog(listed), budget);
       if (section) sections.codemode = section;
     });
   };
@@ -1307,24 +1335,34 @@ async function compactCodemodeOutput<T>(output: AgentToolResult<T>, maxChars: nu
 }
 
 /**
- * Whether the provider prompt cache has expired: the last assistant reply is older than `cacheTtlSec`. With no
- * assistant reply yet there is nothing cached to protect, but nothing to gain either, so the cache counts as warm.
+ * When Pi's cache warmer last refreshed this branch's cached prefix (epoch ms; 0 = never). Pi's only extension event,
+ * `cache_warming_decision`, fires before the request; each successful refresh appends a `cache_warm` usage entry.
  */
-export function isCacheCold(messages: readonly AgentMessage[], now: number, cacheTtlSec: number): boolean {
+export function lastCacheWarmAt(branch: readonly SessionEntry[]): number {
+  const entry = branch.findLast((candidate) => candidate.type === "usage" && candidate.kind === "cache_warm");
+  return entry ? Date.parse(entry.timestamp) || 0 : 0;
+}
+
+/**
+ * Whether the provider prompt cache has expired: the last assistant reply and the last refresh (`warmedAt`) are both
+ * older than `cacheTtlSec`. With no assistant reply yet there is nothing cached to protect, but nothing to gain
+ * either, so the cache counts as warm.
+ */
+export function isCacheCold(messages: readonly AgentMessage[], now: number, cacheTtlSec: number, warmedAt = 0): boolean {
   const lastAssistant = messages.findLast(({ role }) => role === "assistant");
-  return lastAssistant !== undefined && now - lastAssistant.timestamp > cacheTtlSec * 1000;
+  return lastAssistant !== undefined && now - Math.max(lastAssistant.timestamp, warmedAt) > cacheTtlSec * 1000;
 }
 
 /**
  * Cache-cold dead-tool-result pruning for one model-call projection. Old, large, successful tool results become a
- * compact pointer, but only while the provider prompt cache is already cold (the last assistant reply is older than
- * `cacheTtlSec`), so a hot cached prefix is never rewritten. `pruned` is sticky per session: once a result is pruned,
- * later (hot) calls keep pruning it, so the new prefix stays byte-identical and cacheable.
+ * compact pointer, but only while the provider prompt cache is already cold (`isCacheCold`), so a hot cached prefix
+ * is never rewritten. `pruned` is sticky per session: once a result is pruned, later (hot) calls keep pruning it, so
+ * the new prefix stays byte-identical and cacheable.
  */
 export function pruneColdToolResults(messages: AgentMessage[], settings: ToolResultPruningConfig | undefined,
-  pruned: Set<string>, now = Date.now()): AgentMessage[] {
+  pruned: Set<string>, now = Date.now(), warmedAt = 0): AgentMessage[] {
   if (!settings?.enabled || !(settings.minChars > 0)) return messages;
-  const cold = isCacheCold(messages, now, settings.cacheTtlSec);
+  const cold = isCacheCold(messages, now, settings.cacheTtlSec, warmedAt);
   if (!cold && !pruned.size) return messages;
   let turnsAfter = 0;
   const out = messages.slice();
@@ -1371,7 +1409,7 @@ function imageKey(message: AgentMessage, part: number): string | undefined {
  * image turn below that ceiling evicts nothing and keeps the whole cached prefix.
  */
 export function projectImages(messages: AgentMessage[], retention: ImageRetention, evicted: Set<string>,
-  now = Date.now()): AgentMessage[] {
+  now = Date.now(), warmedAt = 0): AgentMessage[] {
   type ImageGroup = { keys: string[]; shownKey?: string; shownToolCallId?: string };
   type ImageBucket = Array<{ data: string; group: ImageGroup }>;
   // Bucket by (mimeType, data.length) and compare exact `===` on length match: avoids multi-MB
@@ -1416,7 +1454,7 @@ export function projectImages(messages: AgentMessage[], retention: ImageRetentio
   });
   const live = [...recent].filter((group) => group.keys.some((key) => !evicted.has(key)));
   const { maxRetainedImages: keep, maxWarmImages: warmCeiling } = retention;
-  if (keep > 0 && live.length > keep && (isCacheCold(messages, now, retention.cacheTtlSec)
+  if (keep > 0 && live.length > keep && (isCacheCold(messages, now, retention.cacheTtlSec, warmedAt)
     || (warmCeiling > 0 && live.length > Math.max(warmCeiling, keep)))) {
     for (const group of live.slice(0, live.length - keep)) for (const key of group.keys) evicted.add(key);
   }

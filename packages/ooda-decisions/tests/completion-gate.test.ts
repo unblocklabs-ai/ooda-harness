@@ -158,3 +158,47 @@ test("completion gate remediation choice is log-only by default and bounces when
   assert.equal(optInRes?.verdict, "bounce");
   assert.match(optInRes?.reason ?? "", /remediation:opt_in_default_broken=0\.88/);
 });
+
+test("completion gate sends masked command evidence to d1 without changing the caller's facts", async (t) => {
+  const server = await mockHttp(t, reply({ outcome: { achieved: 0.1, blocked: 0.05, incomplete: 0.85 } }));
+  const harnessFacts = { ...input.harnessFacts, editedAfterLastShellCheck: true, shellCommands: [
+    { command: "TOKEN=sk-live-SECRET go test ./...", exitCode: 1, afterLastEdit: false },
+    { command: "curl localhost/mock-key-123456", exitCode: null, timedOut: true, afterLastEdit: true },
+  ] };
+  const result = await createTurnCompletionGate(server.config)({ ...input, harnessFacts }, ctx());
+  assert.equal(result?.verdict, "bounce");
+  const [{ harnessFacts: sent }] = server.bodies[0]!.state;
+  assert.equal(sent.editedAfterLastShellCheck, true);
+  assert.deepEqual(sent.shellCommands.map(({ command, ...rest }: { command: string }) => rest),
+    harnessFacts.shellCommands.map(({ command, ...rest }) => rest));
+  assert.match(sent.shellCommands[0].command, /^TOKEN=\*+ go test \.\/\.\.\.$/);
+  assert.match(sent.shellCommands[1].command, /^curl localhost\/\*+$/);
+  assert.match(harnessFacts.shellCommands[0]!.command, /sk-live-SECRET/);
+});
+
+test("completion gate sends no credential passed as an argument, URL userinfo, or environment variable", async (t) => {
+  const server = await mockHttp(t, reply({ outcome: { achieved: 0.9, blocked: 0.05, incomplete: 0.05 } }));
+  const commands = [
+    "curl --user=user:demo-123 localhost", "curl -u=user:demo-123 localhost", "curl -u user:demo-123 localhost", "deploy --password=demo-123 --now",
+    "DATABASE_URL=postgresql://user:demo-123@localhost/db npm test", "redis-cli -u redis://:demo-123@localhost ping",
+    ...["AWS_SECRET_ACCESS_KEY", "APP_SECRET", "CI_TOKEN", "DB_PASSWORD", "DB_PASS", "NPM_AUTH", "GCP_CREDENTIALS_JSON"]
+      .flatMap((name) => [`export ${name}=demo-123`, `${name}='demo-123' npm test`]),
+  ];
+  const harnessFacts = { ...input.harnessFacts, shellCommands: commands.map((command) => ({ command, exitCode: 0 })) };
+  const finalText = "Ran it with AWS_SECRET_ACCESS_KEY=demo-123 against postgresql://user:demo-123@localhost/db.";
+  await createTurnCompletionGate(server.config)({ ...input, finalText, harnessFacts }, ctx());
+  assert.equal(server.bodies.length, 1);
+  assert.doesNotMatch(JSON.stringify(server.bodies[0]), /demo-123/);
+  const sent = server.bodies[0]!.state[0].harnessFacts.shellCommands.map(({ command }: { command: string }) => command);
+  assert.match(sent[0], /^curl --user=\*+ localhost$/);
+  assert.match(sent[4], /@localhost\/db npm test$/, "the evidence around a secret stays readable");
+});
+
+test("completion gate ignores an opted-in remediation below the confidence threshold", async (t) => {
+  const server = await mockHttp(t, reply({
+    outcome: { achieved: 0.85, blocked: 0.05, incomplete: 0.1 }, remediation: { choice: "unverified_work", confidence: 0.5 },
+  }));
+  const result = await createTurnCompletionGate(server.config, { bounceOnRemediation: ["unverified_work"] })(input, ctx());
+  assert.equal(result?.verdict, "release");
+  assert.deepEqual(result?.remediation, { choice: "unverified_work", confidence: 0.5 });
+});

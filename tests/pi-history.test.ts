@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
-import { collapseErrorDetails, isCacheCold, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
+import { collapseErrorDetails, isCacheCold, lastCacheWarmAt, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
 
 const image = (name: string): ImageContent => ({ type: "image", mimeType: "image/png", data: Buffer.from(name).toString("base64") });
 const result = (toolCallId: string, ...content: ImageContent[]): ToolResultMessage => ({
@@ -47,6 +48,24 @@ test("isCacheCold uses the last assistant reply against the TTL", () => {
   assert.equal(isCacheCold([result("x")], NOW, 300), false);
   assert.equal(isCacheCold(conversation(1, NOW - 300_000), NOW, 300), false);
   assert.equal(isCacheCold(conversation(1, NOW - 300_001), NOW, 300), true);
+});
+
+test("a Pi cache_warm refresh keeps an old prefix warm until its own TTL runs out", () => {
+  const branch = SessionManager.inMemory();
+  const { usage } = assistant(0);
+  assert.equal(lastCacheWarmAt(branch.getBranch()), 0);
+  const warmed = Date.parse(branch.appendUsage("cache_warm", "test", "test", usage).timestamp);
+  branch.appendUsage("other", "test", "test", usage);
+  assert.equal(lastCacheWarmAt(branch.getBranch()), warmed);
+
+  const malformed = branch.getBranch().map((entry) => ({ ...entry, timestamp: "not a date" }));
+  assert.equal(lastCacheWarmAt(malformed), 0);
+  assert.equal(isCacheCold(conversation(1, NOW - 300_001), NOW, 300, lastCacheWarmAt(malformed)), true);
+
+  const old = conversation(9, warmed - 600_000);
+  const evicted = new Set<string>();
+  assert.equal(shown(projectImages(old, warm, evicted, warmed + 300_000, warmed)).length, 9);
+  assert.equal(shown(projectImages(old, warm, evicted, warmed + 300_001, warmed)).length, 8);
 });
 
 test("warm image turns at or below maxWarmImages evict nothing and keep the prefix byte-identical", () => {

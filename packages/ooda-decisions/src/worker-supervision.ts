@@ -1,6 +1,6 @@
 import { choice, noul, type DecisionModelConfig } from "@unblocklabs/decisions";
 import {
-  maskSecretText, withTimeoutSignal, type WorkerAuditFlag, type WorkerAuditFlagKind, type WorkerCompletionAuditor, type WorkerHarnessFacts,
+  maskSecretCommand, maskSecretText, withTimeoutSignal, type WorkerAuditFlag, type WorkerAuditFlagKind, type WorkerCompletionAuditor, type WorkerHarnessFacts,
   type WorkerHealthMonitor, type WorkerHealthStatus,
 } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
@@ -58,6 +58,7 @@ const healthQuestion = {
 
 export const maskFacts = (facts: WorkerHarnessFacts, mask: (text: string) => string): WorkerHarnessFacts => ({
   ...facts, filesEdited: facts.filesEdited.map(mask), ...(facts.filesOverwritten && { filesOverwritten: facts.filesOverwritten.map(mask) }),
+  ...(facts.shellCommands && { shellCommands: facts.shellCommands.map((entry) => ({ ...entry, command: mask(maskSecretCommand(entry.command)) })) }),
 });
 
 /** The plugin's decision model unless this hook overrides it (no hardcoded model here). */

@@ -3,7 +3,7 @@ import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { OodaTool, ToolRelevanceCandidate, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
 import { directToolNames, isSharedAudience } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
-import { pinnedToolNames } from "../runners/pi-history.ts";
+import { inlinedCodemodeTools, pinnedToolNames } from "../runners/pi-history.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
 import { rankToolsBm25 } from "./bm25.ts";
 import type { ToolRegistry } from "./registry.ts";
@@ -16,6 +16,8 @@ export interface ToolWhispererDeps {
   getScorer: () => ToolRelevanceScorer | undefined;
   getRunCodemode: (runId: string) => CodemodeConfig | undefined;
   getRunRunner: (runId: string) => string | undefined;
+  /** The parent's tools a forked run lists in codemode instead of its own; absent = the run lists what it may call. */
+  getRunDeclaredTools?: (runId: string) => readonly string[] | undefined;
 }
 
 export interface ToolWhispererWakeContributor extends WakeContributor {
@@ -24,6 +26,8 @@ export interface ToolWhispererWakeContributor extends WakeContributor {
 }
 
 const noopExecute = () => undefined;
+
+const isTimeout = (err: unknown): boolean => err instanceof Error && err.name === "TimeoutError";
 
 function truncateDescription(description: string, maxChars: number): string {
   return maxChars > 0 && description.length > maxChars ? description.slice(0, maxChars) : description;
@@ -188,11 +192,22 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         if (!authorized.length) return null;
 
         const direct = new Set(directToolNames(codemode));
-        const deferred = redundantCronAliases(authorized.map((tool) => tool.name));
+        const declared = deps.getRunDeclaredTools?.(ctx.runId);
+        const listed = declared ? deps.tools.list([...declared]) : authorized;
+        const deferred = redundantCronAliases([...listed, ...authorized].map((tool) => tool.name));
+        // Tools the prompt already declares in full need no hint: only those left out of `inlineBudget` are candidates.
+        // Pinned tools stay in this list because they spend that budget too.
+        const inlined = inlinedCodemodeTools(listed
+          .filter(({ name }) => name !== "codemode" && !direct.has(name) && !deferred.has(name))
+          .map(({ name, description, parameters, outputSchema }) =>
+            ({ name, description, parameters, outputSchema, namespace: { name: deps.tools.source(name) } })), codemode);
+        // A forked run's prompt shows direct and pinned tools only if the parent declared them.
+        const directOrPinned = (name: string) => direct.has(name) || pinnedToolNames.has(name);
+        const visible = (name: string) => inlined.has(name) || (directOrPinned(name) && (!declared || declared.includes(name)));
         const hiddenByName = new Map<string, OodaTool>();
         const candidates: ToolRelevanceCandidate[] = [];
         for (const tool of authorized) {
-          if (tool.name === "codemode" || direct.has(tool.name) || deferred.has(tool.name) || pinnedToolNames.has(tool.name)) continue;
+          if (tool.name === "codemode" || deferred.has(tool.name) || visible(tool.name)) continue;
           hiddenByName.set(tool.name, tool);
           candidates.push({
             name: tool.name,
@@ -213,7 +228,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
             if (promptExplicitlyNamesTool(prompt, candidate.name)) namedHidden.add(candidate.name);
           }
           for (const tool of authorized) {
-            if ((direct.has(tool.name) || pinnedToolNames.has(tool.name))
+            if ((visible(tool.name) || directOrPinned(tool.name))
               && !BASIC_DIRECT_TOOLS.has(tool.name)
               && promptExplicitlyNamesTool(prompt, tool.name)) {
               namedDomainDirect.add(tool.name);
@@ -223,7 +238,8 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
 
         const otherHiddenStemHinted = promptHintsOtherHiddenCandidate(prompt, candidates, namedHidden);
         const canShortCircuit = !otherHiddenStemHinted && (
-          namedHidden.size > 0
+          // Every fork handoff names `report_progress`: an undeclared direct tool must not skip scoring any more than a visible one.
+          [...namedHidden].some((name) => !directOrPinned(name))
           || (namedDomainDirect.size > 0 && !EXTRA_HIDDEN_DOMAIN_CUES_RE.test(prompt))
         );
 
@@ -241,7 +257,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
 
           if (scorer) {
             const input = { prompt, lane: ctx.lane, candidates };
-            const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal);
+            const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal, () => signal.reason);
             let scores: Awaited<ReturnType<ToolRelevanceScorer["score"]>> | undefined;
             try {
               scores = settings.timeoutMs > 0
@@ -249,6 +265,11 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
                 : await run(ctx.signal ?? new AbortController().signal);
             } catch (err) {
               if (ctx.signal?.aborted) return null;
+              // Without a hint to fall back on, the timeout is rethrown and the engine logs the wake as `timeout`.
+              if (isTimeout(err) && (fallbackEnabled || best.size)) {
+                console.warn(`[tool-whisperer] scorer timed out; using ${fallbackEnabled ? "bm25" : "tools named in the prompt"}`,
+                  { runId: ctx.runId, candidates: candidates.length });
+              }
               if (fallbackEnabled) {
                 useBm25Fallback = true;
               } else if (!best.size) {
@@ -318,7 +339,8 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
             `<relevant_tools>\nRelevant hidden tools for this turn (call via codemode as tools.<name>(args)):\n${declarations}\n</relevant_tools>`,
           ],
         };
-      } catch {
+      } catch (err) {
+        if (isTimeout(err)) throw err;
         return null;
       }
     },

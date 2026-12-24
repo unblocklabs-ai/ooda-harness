@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -2985,6 +2986,42 @@ test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and reta
   });
 });
 
+test("Pi warms a custom model's declared prompt cache during a long tool, and the warmed prefix is not pruned", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  cfg.runtime.cacheWarming = "streaming";
+  cfg.runtime.toolResultPruning = { enabled: true, minAgeTurns: 1, minChars: 100, cacheTtlSec: 1 };
+  const warmed = piGate();
+  const wire: PiFixtureRequest["input"][] = [];
+  let toolRunning = false;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+    if (toolRunning) { warmed.release(); return "x"; }
+    wire.push(input);
+    return wire.length === 1 ? { name: "report", args: {} } : wire.length === 2 ? { name: "slow", args: {} } : "Done";
+  }));
+  // Both tiers, so an ambient PI_CACHE_RETENTION=long changes nothing.
+  // Pi refreshes 10s before expiry, so 0.5s into the request; the rates make a 10-token refresh worth its cost.
+  Object.assign(cfg.runtime.providers[cfg.runtime.provider].models[0],
+    { promptCache: { short: 10.5, long: 10.5 }, cost: { input: 1e6, output: 0, cacheRead: 0, cacheWrite: 0 } });
+  const parameters = { type: "object" } as const;
+  tools.register({ name: "report", label: "Report", description: "Report", parameters,
+    async execute() { return { content: [{ type: "text", text: "r".repeat(500) }] }; } });
+  tools.register({ name: "slow", label: "Slow", description: "Slow", parameters, async execute() {
+    toolRunning = true;
+    await warmed.done;
+    await delay(1_100); // Past cacheTtlSec, within the declared lifetime.
+    toolRunning = false;
+    return { content: [{ type: "text", text: "ok" }] };
+  } });
+  await start();
+  const { sessionId } = await engine.runTurn({ sessionKey: "pi:cache-warm", principal, prompt: "Go" });
+  assert.equal(wire.length, 3);
+  assert.deepEqual(wire[2].slice(0, wire[1].length), wire[1], "the warmed prefix is resent byte-identical");
+  assert.match(JSON.stringify(wire[2]), /r{500}/);
+  const entries = db.loadPiSession(sessionId)?.entries as { type: string; kind?: string }[];
+  assert.ok(entries.some(({ type, kind }) => type === "usage" && kind === "cache_warm"));
+});
+
 test("codemode forwards nested tool screenshots to the model, deduplicated and within maxRetainedImages", { timeout: 10_000 }, async (t) => {
   for (const maxRetainedImages of [0, 1]) await t.test(`maxRetainedImages=${maxRetainedImages}`, async (t) => {
     const { cfg, db, engine, tools, start } = await fixture(t, "pi");
@@ -5375,6 +5412,7 @@ test("Pi custom provider models pass xhigh/max through when reasoning is true, h
           { id: "reasoning-remapped", reasoning: true, thinkingLevelMap: { off: null, max: "xhigh" } },
           { id: "plain-model", reasoning: false },
           { id: "implicit-plain" },
+          { id: "cached", cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 }, promptCache: { short: 300, long: 3600 } },
         ],
       },
       "custom-google": {
@@ -5419,6 +5457,14 @@ test("Pi custom provider models pass xhigh/max through when reasoning is true, h
       assert.equal(clampThinkingLevel(plain, "max"), "off");
     }
 
+    assert.deepEqual(find("cached").promptCache, { short: 300, long: 3600 });
+    assert.deepEqual(find("cached").cost, { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 });
+    assert.equal(def.promptCache, undefined);
+    const configured = (promptCache: object) => loadConfig(undefined, { authored: JSON.stringify({ runtime: { providers: {
+      custom: { baseUrl: "http://127.0.0.1:1/v1", api: "openai-responses", models: [{ id: "cached", promptCache }] } } } }) });
+    assert.deepEqual(configured({ short: 300 }).config.runtime.providers.custom.models[0].promptCache, { short: 300 });
+    assert.throws(() => configured({ short: 0 }), /Invalid ooda config section: runtime/); // Pi's own schema requires a positive lifetime.
+
     // End-to-end wire check through PiRunner: xhigh/max arrive intact on the provider request (and null clamps to high).
     const { cfg, engine, start } = await fixture(t, "pi");
     cfg.runtime.codemode.mode = "off";
@@ -5446,3 +5492,22 @@ test("Pi custom provider models pass xhigh/max through when reasoning is true, h
       ["reasoning-capped", "high"],
     ]);
   });
+
+test("Pi does not credit a parallel check that started before an edit landed", { timeout: 10_000 }, async (t) => {
+  const { cfg, dir, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  await writeFile(join(dir, "a.ts"), "old");
+  let request = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++request === 1 ? { calls: [
+    // An unknown program counts as a check: this one exits 0 only once the parallel edit has landed.
+    { name: "process", args: { command: "node -e 'const f=()=>require(\"fs\").existsSync(\"edited\")||setTimeout(f,10);f()'" } },
+    { name: "edit_file", args: { path: "a.ts", oldText: "old", newText: "new" } },
+  ] } : "Done."));
+  const seen = scriptGate(engine, [gateResult()]);
+  await start();
+  await engine.runTurn({ sessionKey: "pi:raced-check", principal, lane: "user", prompt: "Fix and test",
+    onEvent: (event) => { if (event.type === "tool_end" && event.toolName === "edit_file") writeFileSync(join(dir, "edited"), ""); } });
+  assert.equal(seen[0]?.harnessFacts.editedAfterLastShellCheck, true);
+  assert.deepEqual(seen[0]?.harnessFacts.filesEdited, ["a.ts"]);
+  assert.deepEqual(seen[0]?.harnessFacts.shellCommands?.map(({ exitCode, afterLastEdit }) => [exitCode, afterLastEdit]), [[0, undefined]]);
+});

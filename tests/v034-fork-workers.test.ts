@@ -19,7 +19,8 @@ const text = (item: Item | undefined): string => typeof item?.content === "strin
 const lastUser = (input: Item[]) => input.findLastIndex(({ role }) => role === "user");
 /** Tool outputs the model has seen since the turn's latest user message (its step within the turn). */
 const outputsSinceUser = (input: Item[]) => input.slice(lastUser(input) + 1).filter(({ type }) => type === "function_call_output");
-const isWorkerFork = (body: Body) => text(body.input[lastUser(body.input)]).includes("focused worker forked");
+/** Any user message, not the last one: a tool hint can follow the handoff. */
+const isWorkerFork = (body: Body) => body.input.some((item) => item.role === "user" && text(item).includes("focused worker forked"));
 /** Tool outputs since the parent's own prompt: subagent-update steers may land mid-turn as later user messages. */
 const outputsSincePrompt = (input: Item[], prompt: string) =>
   input.slice(input.findIndex((item) => item.role === "user" && text(item) === prompt) + 1).filter(({ type }) => type === "function_call_output");
@@ -177,7 +178,7 @@ test("a forked worker can call exactly its own grant: child-only tools deferred,
     }
     return outputsSincePrompt(body.input, prompt).length ? "Parent done"
       : { call: { name: "sessions_spawn", args: { task: "Slice A", fork: true, wakeOnComplete: false } } };
-  }, (cfg) => { cfg.runtime.codemode.mode = "only"; });
+  }, (cfg) => { Object.assign(cfg.runtime.codemode, { mode: "only", inlineBudget: 1 }); }); // Leaves tools unlisted to whisper.
   const whispered: { lane: string; names: string[] }[] = [];
   Reflect.get(daemon, "toolScorers").set("probe", { id: "probe", async score(input: { lane: string; candidates: { name: string }[] }) {
     whispered.push({ lane: input.lane, names: input.candidates.map(({ name }) => name) });

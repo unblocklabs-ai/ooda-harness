@@ -32,17 +32,18 @@ function onlyDelegated(calls: readonly RunnerRecordedToolCall[], childrenRunning
 }
 
 function completionBounceText(result: TurnCompletionGateResult, minConfidence: number): string {
+  const { remediation } = result;
+  // A low-confidence mode is a guess: it neither names a reason nor steers the retry.
+  const mode = remediation && remediation.choice !== "complete" && remediation.confidence >= minConfidence
+    ? remediation.choice : undefined;
   const reasons = [
     result.notAchievedProb >= minConfidence && "a requirement of the objective still looks unfinished or unverified",
     result.flags.some(({ kind }) => kind === "gave_up_early") && "it looks like you stopped early, without enough inspection",
     result.flags.some(({ kind }) => kind === "unverified_claim") &&
       "your reply claims completion or verification that the harness facts do not support",
-    result.remediation && result.remediation.choice !== "complete" && result.remediation.confidence >= minConfidence &&
-      `classified as ${result.remediation.choice}`,
+    mode && `classified as ${mode}`,
   ].filter(Boolean);
-  const mode = result.remediation?.choice;
-  const targeted = mode && mode !== "complete" ? REMEDIATION_GUIDANCE[mode] : undefined;
-  const body = targeted ??
+  const body = mode ? REMEDIATION_GUIDANCE[mode] :
     "List each explicit requirement and constraint of the objective that is not yet met or verified. Finish what you can do " +
     "yourself, then run concrete verification (tests, builds, or commands) and check its output.";
   return `[Completion check] This turn is not done yet: ${reasons.join("; ") || "the objective does not look achieved"}. `
@@ -62,6 +63,8 @@ export interface CompletionGateLogEntry {
   notAchievedProb?: number;
   externalBlockerProb?: number;
   remediation?: CompletionGateRemediationMode;
+  /** Same value as `remediation`. */
+  remediationChoice?: CompletionGateRemediationMode;
   remediationConfidence?: number;
   flags?: readonly string[];
 }
@@ -143,9 +146,10 @@ export function completionGateRun(options: CompletionGateRunOptions) {
         externalBlockerProb: Number(judged.externalBlockerProb.toFixed(4)),
         ...(judged.remediation ? {
           remediation: judged.remediation.choice,
+          remediationChoice: judged.remediation.choice,
           remediationConfidence: Number(judged.remediation.confidence.toFixed(4)),
         } : {}),
-        ...(judged.flags.length ? { flags: judged.flags.map((f) => `${f.kind}=${f.confidence.toFixed(2)}`) } : {}),
+        flags: judged.flags.map((f) => `${f.kind}=${f.confidence.toFixed(2)}`),
       });
       verdict = { ...judged, bounces };
       if (judged.verdict !== "bounce") return;

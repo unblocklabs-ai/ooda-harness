@@ -8,7 +8,11 @@ export type BackendKind = string;
 
 export interface CodemodeConfig {
   mode: "off" | "on" | "only";
-  inlineBudget: number; // 0 = unlimited
+  /**
+   * Estimated tokens of script-only tool declarations inlined in the prompt; 0 = unlimited (all inlined). Tools that do
+   * not fit are left for discovery, and only those are candidates for the Tool Whisperer, so 0 also silences it.
+   */
+  inlineBudget: number;
   maxWorkers: number; // 0 = Pi default
   maxOutputTokens: number; // 0 = unlimited
   maxResultChars?: number; // 0 = do not compact script output
@@ -65,7 +69,10 @@ export interface ToolResultPruningConfig {
   enabled: boolean;
   minAgeTurns: number; // Only results at least this many assistant turns old
   minChars: number; // 0 = off
-  /** Prune only once the provider prompt cache is cold (last assistant reply older than this). */
+  /**
+   * Prune only once the provider prompt cache is cold (last assistant reply or cache-warming refresh older than this).
+   * While `runtime.cacheWarming` is on, a longer lifetime declared by the model's `promptCache` wins.
+   */
   cacheTtlSec: number;
 }
 
@@ -365,7 +372,10 @@ export interface CustomModelConfig {
   input?: Array<"text" | "image">;
   contextWindow?: number;
   maxTokens?: number;
+  /** USD per million tokens. Pi's cache warmer refreshes only when these rates predict a saving; omitted = all zero = never. */
   cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  /** Prompt-cache lifetime in seconds (> 0) per retention tier. Omitted = unknown, so `runtime.cacheWarming` never warms this model. */
+  promptCache?: { short?: number; long?: number };
 }
 
 export interface CustomProviderConfig {

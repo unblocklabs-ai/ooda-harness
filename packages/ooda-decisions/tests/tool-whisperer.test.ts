@@ -103,7 +103,7 @@ test("tool whisperer scorer chunks >128 candidates into parallel batches of 128 
   assert.equal(scores[139]!.name, "tool_139");
 });
 
-test("tool whisperer scorer honors timeoutMs=0 (unlimited) and fails open on timeout or HTTP error", async (t) => {
+test("tool whisperer scorer honors timeoutMs=0 (unlimited) fails open on HTTP error, and signals its own timeout", async (t) => {
   const input = {
     prompt: "check invoices",
     lane: "user" as const,
@@ -122,6 +122,9 @@ test("tool whisperer scorer honors timeoutMs=0 (unlimited) and fails open on tim
     await createToolWhispererScorer(slow.config, { timeoutMs: 0 }).score(input, ctx()),
     [{ name: "stripe_invoices", score: 0.88 }],
   );
-  // Finite timeout fails open to [].
-  assert.deepEqual(await createToolWhispererScorer(slow.config, { timeoutMs: 80 }).score(input, ctx()), []);
+  // Its own timeout reaches the host, which logs it and falls back; a caller abort stays fail-open.
+  await assert.rejects(createToolWhispererScorer(slow.config, { timeoutMs: 80 }).score(input, ctx()), { name: "TimeoutError" });
+  const aborting = new AbortController();
+  setTimeout(() => aborting.abort(), 20);
+  assert.deepEqual(await createToolWhispererScorer(slow.config, { timeoutMs: 1_000 }).score(input, { signal: aborting.signal }), []);
 });
