@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-sdk",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Stable plugin SDK contract for OODA Pi fleet harness",
   "type": "module",
   "main": "./dist/index.js",
