@@ -146,7 +146,7 @@ test("shield skips standalone codemode load() reads but still shields shell json
   const jpegBlob = `image metadata\ndata:image/jpeg;base64,${"A".repeat(27_000)}\ndone`;
   const b64 = await shieldToolOutput(
     { text: jpegBlob, toolName: "process", hint: "python3 dump_img.py", stateDir: dir, sessionId: "s1" },
-    { thresholdChars: 12_000 },
+    { thresholdChars: 12_000, maxLineChars: 0 },
     runner,
   );
   assert.equal(b64.strategy, "passthrough");

@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, ImageContent, ToolResultMessage } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
-import { collapseErrorDetails, isCacheCold, lastCacheWarmAt, projectImages, recoveredPiToolContext, type ImageRetention } from "../src/runners/pi-history.ts";
+import { cacheWarmUsage, collapseErrorDetails, isCacheCold, lastCacheWarmAt, projectImages, pruneColdToolResults, recoveredPiToolContext,
+  withoutNestedRecords, type ImageRetention } from "../src/runners/pi-history.ts";
 
 const image = (name: string): ImageContent => ({ type: "image", mimeType: "image/png", data: Buffer.from(name).toString("base64") });
 const result = (toolCallId: string, ...content: ImageContent[]): ToolResultMessage => ({
@@ -185,4 +186,43 @@ test("projectImages distinguishes equal-length distinct images, groups structure
   const collapsed = collapseErrorDetails(oversized, 128) as Record<string, unknown>;
   assert.notEqual(collapsed, oversized);
   assert.ok(String(collapsed.output).length < 5000);
+});
+
+test("cacheWarmUsage totals only cache_warm entries", () => {
+  const branch = SessionManager.inMemory();
+  const usage = { input: 3, output: 1, cacheRead: 90, cacheWrite: 4, totalTokens: 98, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 } };
+  branch.appendUsage("other", "test", "test", usage);
+  assert.equal(cacheWarmUsage(branch.getEntries()), undefined);
+  branch.appendUsage("cache_warm", "test", "test", usage);
+  branch.appendUsage("cache_warm", "test", "test", usage);
+  assert.deepEqual(cacheWarmUsage(branch.getEntries()),
+    { count: 2, inputTokens: 6, outputTokens: 2, cacheReadTokens: 180, cacheWriteTokens: 8, cost: 0.5 });
+});
+
+test("a stored codemode result keeps only its spill and valid shield metadata, and a pruned one still points at the raw output", () => {
+  const stored = (toolName: string, details: unknown) => {
+    const entry = { type: "message", id: "e", parentId: null, timestamp: "", message: {
+      ...result("call"), toolName, content: [{ type: "text", text: "p".repeat(500) }], details } } as SessionEntry;
+    const kept = withoutNestedRecords(entry);
+    assert.ok(kept.type === "message" && kept.message.role === "toolResult");
+    return kept.message;
+  };
+  const pruned = (message: ToolResultMessage) => {
+    const [first] = pruneColdToolResults([message, assistant(0)], { enabled: true, minAgeTurns: 1, minChars: 100, cacheTtlSec: 1 }, new Set(), NOW);
+    assert.ok(first.role === "toolResult" && first.content[0].type === "text");
+    return first.content[0].text;
+  };
+  const shield = { shieldStrategy: "spill", spillPath: "/spills/raw.txt", shieldReason: "low-adequacy", escalationOutcome: "timeout" };
+  const shielded = stored("codemode", { ...shield, nestedCalls: [1], preview: "x" });
+  assert.deepEqual(shielded.details, shield);
+  assert.match(pruned(shielded), /full output: \/spills\/raw\.txt\]$/);
+
+  // Pi's own spill is still reported as such, and comes first: a shield saw only what Pi had left of the output.
+  const both = stored("codemode", { ...shield, fullOutputPath: "/pi/full.txt" });
+  assert.deepEqual(both.details, { fullOutputPath: "/pi/full.txt", ...shield });
+  assert.match(pruned(both), /full output: \/pi\/full\.txt\]$/);
+
+  assert.deepEqual(stored("codemode", { shieldStrategy: "d1", spillPath: 7, shieldReason: { a: 1 } }).details, { shieldStrategy: "d1" });
+  assert.equal("details" in stored("codemode", { spillPath: "/not/a/shield.txt", preview: "x" }), false);
+  assert.match(pruned(stored("codemode", undefined)), /re-run or inspect spill if needed\]$/);
 });

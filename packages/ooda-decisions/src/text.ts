@@ -86,3 +86,8 @@ export function boundHeadTail(value: string, maxChars: number, marker = "\n… [
   if (maxChars <= 0 || value.length <= maxChars) return value;
   return `${value.slice(0, Math.ceil(maxChars / 2))}${marker}${value.slice(value.length - Math.floor(maxChars / 2))}`;
 }
+
+/** Strips CSI/OSC terminal escape sequences (colors, cursor moves, hyperlinks); a hyperlink keeps its label. */
+export function stripAnsi(text: string): string {
+  return text.includes("\x1b") ? text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "") : text;
+}

@@ -24,11 +24,11 @@ import { createFacts, harnessFacts, observeTool } from "../subagents/harness-fac
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseReplacedCodemodeCatalog, collapseToolErrors, contentText, foreignToolContext, messageText,
-  lastCacheWarmAt, mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
-  withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
+  cacheWarmUsage, lastCacheWarmAt, mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  shieldDetails, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createHostedVideoRead } from "./openai-video.ts";
-import { createStreamIdleWatchdog, type StreamIdleError } from "./stream-idle.ts";
+import { createStreamWatchdog, type StreamIdleError, type StreamStallInfo, type StreamWatchdog } from "./stream-idle.ts";
 import { ShadowNotebookManager, type NotebookSession } from "./shadow-notebook.ts";
 
 const WAKE_CONTEXT = "ooda-context";
@@ -186,6 +186,8 @@ export class StreamResponseLimitError extends Error {
 }
 
 type StallCause = StreamIdleError | StreamDegeneracyError | StreamResponseLimitError;
+/** Where the stream was when it stalled, for the retry log. */
+type StallInfo = StreamStallInfo & { lastEvent: string | undefined };
 
 // Raw provider events re-arm the idle watchdog only for lifecycle transitions that settle part of
 // the response. Proxies such as codex-lb repeat `response.in_progress` as a keepalive while the
@@ -284,7 +286,7 @@ interface ActiveTurn {
   /** Cuts off the in-flight model response so the turn resumes with the queued corrections right away. */
   interrupt?: () => void;
   closing: boolean;
-  terminalCause?: { kind: "stall"; cause: StallCause } | { kind: "abort" | "persistence" };
+  terminalCause?: { kind: "stall"; cause: StallCause; info: StallInfo } | { kind: "abort" | "persistence" };
   done: Promise<RunnerTurnResult>;
   forkPoint?: (toolCallId: string) => string | undefined;
 }
@@ -495,7 +497,7 @@ export class PiRunner implements OodaRunner {
       persistence.state = { kind: "failed", cause };
       turn.terminalCause = { kind: "persistence" };
     };
-    let idle: ReturnType<typeof createStreamIdleWatchdog> | undefined;
+    let idle: StreamWatchdog | undefined;
     let video: ReturnType<typeof createHostedVideoRead>;
     let compacting = false;
     const stopSession = (current: AgentSession): void => {
@@ -587,12 +589,12 @@ export class PiRunner implements OodaRunner {
         // The outer script result passes the same host transforms (e.g. an output shield) as a direct tool call.
         async (toolCallId, code, output) => {
           const result = await this.tools.applyResultTransforms("codemode", { code },
-            output as ToolExecutionResult, { ...callContext(toolCallId), isCodemodeNested: false });
+            output as ToolExecutionResult, { ...callContext(toolCallId), isCodemodeNested: false,
+              ...(nestedToolCalls.has(toolCallId) && { nestedToolCalls: nestedToolCalls.get(toolCallId) }) });
           if (result === output) return output;
           // Pi's details (e.g. its own fullOutputPath spill) stay authoritative for compaction; the shield's own keys ride along.
-          const { shieldStrategy, spillPath, shieldReason } = (result.details ?? {}) as Record<string, unknown>;
-          const details = shieldStrategy === undefined ? output.details : { ...output.details as object, shieldStrategy, spillPath,
-            ...(shieldReason !== undefined && { shieldReason }) } as typeof output.details;
+          const shield = shieldDetails(result.details);
+          const details = Object.keys(shield).length ? { ...output.details as object, ...shield } as typeof output.details : output.details;
           return { ...output, content: result.content, isError: result.isError, details };
         }, this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars);
       // Declared, not callable: a fork's prompt must match its parent's byte for byte.
@@ -677,6 +679,8 @@ export class PiRunner implements OodaRunner {
         )}`] : [])].filter(Boolean).join("\n\n");
       const toolStarts = new Map<string, { time: number; factsClock: number; args: Record<string, unknown>; parentToolCallId?: string }>();
       const originalToolImages = new Map<string, ImageContent[]>();
+      /** Tool calls each running codemode script has made, by the script's own call ID; never their payloads. */
+      const nestedToolCalls = new Map<string, { name: string; action?: string; command?: string }[]>();
       const images = req.images?.map((image) => ({ type: "image" as const, ...image }));
       let promptEntryId: string | undefined;
       // Identifies the turn's own prompt in cloned context projections, even after a stall retry rebuilt them.
@@ -701,13 +705,17 @@ export class PiRunner implements OodaRunner {
       let epoch = 0;
       // The last HTTP response Pi saw: the structured status and Retry-After behind a flattened provider error.
       let lastResponse: { status: number; headers: Record<string, string> } | undefined;
+      let lastEvent: string | undefined;
       const turnExtension: ExtensionFactory = (pi) => {
         const own = epoch;
         pi.on("after_provider_response", ({ status, headers }) => {
           if (own === epoch) lastResponse = { status, headers };
         });
-        if (settings.streamIdleTimeoutSec > 0) pi.on("provider_stream_event", ({ data }) => {
-          if (own === epoch && !compacting && isProviderProgress(data)) idle?.touch();
+        pi.on("provider_stream_event", ({ data }) => {
+          if (own !== epoch) return;
+          const type = (data as { type?: unknown } | null | undefined)?.type;
+          if (typeof type === "string") lastEvent = type;
+          if (!compacting && isProviderProgress(data)) idle?.touch();
         });
         pi.on("before_agent_start", (event) => {
           // Keep the harness prompt as the shared prefix even when a fork uses a different codemode profile.
@@ -985,7 +993,7 @@ export class PiRunner implements OodaRunner {
         onCheck: (entry) => {
           process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
         } });
-      const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+      const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
       let terminalText = "";
       let providerError: string | undefined;
       let providerAborted = false;
@@ -1107,13 +1115,18 @@ export class PiRunner implements OodaRunner {
         let responseChars = 0;
         const latchStall = (cause: StallCause): void => {
           if (turn.terminalCause || signal.aborted) return;
-          turn.terminalCause = { kind: "stall", cause };
+          turn.terminalCause = { kind: "stall", cause, info: { ...idle!.describe(), lastEvent } };
           idle?.stop(); // Idempotent once the watchdog itself fired.
           stopSession(modelSession);
         };
-        rearmIdle = () => { idle = createStreamIdleWatchdog(settings.streamIdleTimeoutSec, latchStall); };
+        rearmIdle = () => {
+          lastEvent = undefined;
+          idle = createStreamWatchdog({ firstTokenTimeoutSec: settings.streamFirstTokenTimeoutSec,
+            idleTimeoutSec: settings.streamIdleTimeoutSec }, latchStall);
+        };
         rearmIdle();
         unsubscribe = modelSession.subscribe((event) => {
+          lastEvent = event.type === "message_update" ? event.assistantMessageEvent.type : event.type;
           // Compaction can start before the next turn_start. These model phases
           // cannot overlap top-level tools, even if Pi missed an end notification.
           if (event.type === "turn_start" || event.type === "compaction_start" ||
@@ -1134,6 +1147,17 @@ export class PiRunner implements OodaRunner {
               // Prompt auth/input preflight can outlive an abort, before Pi has
               // a run controller. Forward the latched abort to the new run.
               if (turn.terminalCause || signal.aborted) modelSession.agent.abort();
+              else idle?.requestStarted();
+              break;
+            case "turn_start":
+              if (agentStarted) idle?.requestStarted();
+              break;
+            case "auto_retry_start":
+              if (agentStarted) idle?.requestStarted(event.delayMs);
+              break;
+            case "message_end":
+              if (!agentStarted || compacting) break;
+              if (event.message.role === "assistant") idle?.content();
               else idle?.touch();
               break;
             case "compaction_start":
@@ -1149,7 +1173,7 @@ export class PiRunner implements OodaRunner {
               this.clearProjection(req.sessionId);
               try { this.onCompaction?.(req.sessionId); }
               catch (err) { console.warn("[pi] compaction callback failed", { sessionId: req.sessionId, error: errorMessage(err) }); }
-              if (agentStarted) idle?.touch();
+              if (agentStarted) idle?.requestStarted();
               // Pre-prompt compaction can finish before image/input prep.
               else idle?.pause();
               break;
@@ -1168,6 +1192,9 @@ export class PiRunner implements OodaRunner {
             case "message_update": {
               const update = event.assistantMessageEvent;
               let progress = !("delta" in update) || !!update.delta;
+              // A block's start is only an announcement (a reasoning item opens long before its first token). A finished
+              // block counts even when empty: its reasoning may be encrypted.
+              let content = update.type.endsWith("_end");
               // Pi's merged delta stream is the one authoritative source; provider_stream_event repeats it.
               if (update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") {
                 let runs = whitespaceRuns.get(update.contentIndex);
@@ -1184,17 +1211,20 @@ export class PiRunner implements OodaRunner {
                     break;
                   }
                 }
-                progress = fed.meaningful; // Whitespace alone never proves the stream is alive.
+                progress = content = fed.meaningful; // Whitespace alone never proves the stream is alive.
               }
-              if (!compacting && progress) idle?.touch();
+              if (compacting) break;
+              if (content) idle?.content();
+              else if (progress) idle?.touch();
               break;
             }
             default:
-              if (agentStarted && !compacting) idle?.touch(event.type === "auto_retry_start" ? event.delayMs : 0);
+              if (agentStarted && !compacting) idle?.touch();
           }
           switch (event.type) {
             case "turn_end": {
               completedResultKeys.clear();
+              nestedToolCalls.clear();
               if (turn.terminalCause || signal.aborted) break;
               // Only a cleanly completed step resets the budget. A `length` stop or a malformed tool call is
               // how a degenerate stream ends when it slips past the guard; it is not progress.
@@ -1236,10 +1266,19 @@ export class PiRunner implements OodaRunner {
               usage.outputTokens += message.usage.output;
               usage.cacheReadTokens += message.usage.cacheRead;
               usage.cacheWriteTokens += message.usage.cacheWrite;
+              usage.cost += message.usage.cost.total;
               break;
             }
             case "tool_execution_start":
               toolStarts.set(event.toolCallId, { time: Date.now(), factsClock: facts.clock, args: event.args, parentToolCallId: event.parentToolCallId });
+              // A call its script never awaited can start after that script ended: no one is left to read it.
+              if (event.parentToolCallId !== undefined && toolStarts.has(event.parentToolCallId)) {
+                const { action, command } = (event.args ?? {}) as Record<string, unknown>;
+                const call = { name: event.toolName, ...(typeof action === "string" && { action }), ...(typeof command === "string" && { command }) };
+                const calls = nestedToolCalls.get(event.parentToolCallId);
+                if (calls) calls.push(call);
+                else nestedToolCalls.set(event.parentToolCallId, [call]);
+              }
               req.onEvent?.({ type: "tool_start", toolName: event.toolName, toolCallId: event.toolCallId, args: event.args,
                 ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId, nested: true }),
               });
@@ -1285,6 +1324,7 @@ export class PiRunner implements OodaRunner {
                 ...(parentToolCallId !== undefined && { parentToolCallId, nested: true }),
               });
               toolStarts.delete(event.toolCallId);
+              nestedToolCalls.delete(event.toolCallId);
               break;
             }
           }
@@ -1346,7 +1386,7 @@ export class PiRunner implements OodaRunner {
           continue;
         }
         if (signal.aborted || stallAttempt >= settings.streamStallMaxRetries) break;
-        const cause = turn.terminalCause.cause;
+        const { cause, info } = turn.terminalCause;
         const degenerate = cause instanceof StreamDegeneracyError;
         const runaway = cause instanceof StreamResponseLimitError;
         await aborting;
@@ -1363,7 +1403,10 @@ export class PiRunner implements OodaRunner {
           }; its incomplete response was discarded. Continue from the last completed step.`;
         req.onEvent?.({ type: "status", text: `Model provider ${runaway ? `exceeded max response size (${cause.maxResponseChars} chars)`
           : degenerate ? "emitted degenerate whitespace"
-          : `stalled (${settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
+          : `stalled (${info.phase === "first-token" ? settings.streamFirstTokenTimeoutSec : settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
+        // `onEvent` may have no consumer (`--json`, daemon HTTP): stderr always records the retry.
+        console.warn("[pi] stream stall retry", { sessionId: req.sessionId, runId: req.runId, attempt,
+          maxRetries: settings.streamStallMaxRetries, reason: cause.code, ...info });
         const stalled = session;
         session = turn.session = undefined;
         unsubscribe?.();
@@ -1393,9 +1436,12 @@ export class PiRunner implements OodaRunner {
       const stall = turn.terminalCause?.kind === "stall" ? turn.terminalCause.cause : undefined;
       if (stall) providerError = stall.message;
       const entries = sessionManager.getEntries();
+      // Only entries this turn appended: a resumed session still holds earlier turns' refreshes.
+      const cacheWarm = cacheWarmUsage(entries.slice(beforePrompt));
+      if (cacheWarm) for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += cacheWarm[key];
       let deferredCommit: (() => void) | undefined;
       const noReply = isSilentReply(terminalText, req.lane);
-      const final = { ...result(noReply ? "" : terminalText), usage, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
+      const final = { ...result(noReply ? "" : terminalText), usage: { ...usage, ...(cacheWarm && { cacheWarm }) }, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         ...(gate.verdict && { completionGateVerdict: gate.verdict }),
         nativeHandleId: situated || providerError || providerAborted || signal.aborted ? null : sessionManager.getSessionId() };
       if (entries.length > beforePrompt || !signal.aborted || stall) {
@@ -1436,6 +1482,8 @@ export class PiRunner implements OodaRunner {
         toolCalls.length ? "tool" : lastResponse && lastResponse.status >= 400 ? "connect" : "stream"), { message: providerError }) : undefined);
       if (failed) {
         if (deferredCommit) Object.defineProperty(failed, "deferredCommit", { value: deferredCommit, configurable: true });
+        // The provider billed this attempt even though it has no result to return.
+        if (Object.values(usage).some(Boolean)) Object.defineProperty(failed, "failedAttempt", { value: final, configurable: true });
         throw failed;
       }
       return final;

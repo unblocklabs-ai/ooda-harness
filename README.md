@@ -78,9 +78,13 @@ that database before starting `0.0.3` and migrating it.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.
-- `runtime.streamIdleTimeoutSec` bounds Pi stream inactivity (default `180`;
-  `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`. Provider
-  keepalives such as `response.in_progress` do not count as stream progress.
+- `runtime.streamFirstTokenTimeoutSec` bounds the wait from the start of a Pi model request to its first content
+  (`0` is unlimited), so a long silent think is not mistaken for a stall. Unset, it is `360`, or
+  `streamIdleTimeoutSec` when that is longer or `0`; any value you set is used as is. Override with
+  `OODA_STREAM_FIRST_TOKEN_TIMEOUT_SEC`. `runtime.streamIdleTimeoutSec` bounds inactivity after that (default `180`;
+  `0` disables it). Override with `OODA_STREAM_IDLE_TIMEOUT_SEC`. Setting only that
+  one to `0` turns stall detection off. Provider keepalives such as `response.in_progress`
+  reset neither. Every stall retry also logs a `[pi] stream stall retry` warning to stderr.
   After a stall, Pi drops the partial reply and continues on a fresh session from
   the last completed tool result, up to `runtime.streamStallMaxRetries` times in a
   row (default `2`; `0` disables it). Retry `n` waits

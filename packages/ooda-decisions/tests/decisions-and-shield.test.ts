@@ -325,7 +325,7 @@ test("shield bypasses protected tools, nesting, threshold, disabled modes, abort
   const cases: [ShieldInput, Partial<OutputShieldConfig>, ShieldRunner?][] = [
     [{ ...base, toolName: "read_file" }, {}, runner], [{ ...base, toolName: "decide" }, {}, runner],
     [{ ...base, isCodemodeNested: true }, {}, runner], [{ ...base, text: "Small" }, {}, runner],
-    [{ ...base, text: "x".repeat(12_000) }, {}, runner], [{ ...base, signal: AbortSignal.abort() }, {}, runner],
+    [{ ...base, text: "x".repeat(12_000) }, { maxLineChars: 0 }, runner], [{ ...base, signal: AbortSignal.abort() }, {}, runner],
     [base, { enabled: false }, runner], [base, { thresholdChars: 0 }, runner], [base, { eligibleTools: ["web_fetch"] }, runner],
     [base, {}],
   ];
@@ -872,7 +872,7 @@ test("shield spills single-line outputs without RPCs, sends oversized ones head 
 
   // `maxChars` is the legacy name of `maxRemoteChars`, and unset `maxInlineChars` inherits it (including 0 = unlimited).
   assert.equal(resolveOutputShieldConfig({ maxRemoteChars: 0 }).maxInlineChars, 0);
-  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1 } as Partial<OutputShieldConfig> });
+  const shield = createOutputShield({ ...server.config, shield: { maxChars: 40_000, contextLines: 1, maxLineChars: 0 } as Partial<OutputShieldConfig> });
   const singleLine = `HEAD${"x".repeat(15_000)}TAIL`;
   const input = { stateDir, sessionId: "one", toolName: "process", text: singleLine };
   const local = await shield(input);
@@ -883,7 +883,7 @@ test("shield spills single-line outputs without RPCs, sends oversized ones head 
   const barelyOver = `HEAD${"x".repeat(12_100)}TAIL`;
   assert.deepEqual(untimed(await shield({ stateDir, sessionId: "one-short", toolName: "process", text: barelyOver })),
     { text: barelyOver, strategy: "passthrough", reason: "short-lines" });
-  assert.equal((await shieldToolOutput(input, { maxInlineChars: 0 }, approve)).text, singleLine);
+  assert.equal((await shieldToolOutput(input, { maxInlineChars: 0, maxLineChars: 0 }, approve)).text, singleLine);
   assert.equal(server.requests.length, 0, "single-line outputs must never hit the network");
   const oversized = filler(600);
   const bounded = await shield({ stateDir, sessionId: "big", toolName: "process", text: oversized });
@@ -1566,7 +1566,7 @@ test("codemode JSON-escaped output is unwrapped before line counting and span ex
   assert.equal(await readFile(result.spillPath!, "utf8"), raw, "the spill keeps the raw packed output");
   assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "codemode", text: raw }, { ...config, unwrapCodemodeJson: false }, runner)).reason,
     "short-lines");
-  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "process", text: raw }, config, runner)).reason, "short-lines",
+  assert.equal((await shieldToolOutput({ stateDir, sessionId: "cm", toolName: "process", text: raw }, { ...config, maxLineChars: 0 }, runner)).reason, "short-lines",
     "only Codemode output is unwrapped");
 });
 

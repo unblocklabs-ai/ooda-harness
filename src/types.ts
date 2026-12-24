@@ -567,7 +567,8 @@ export interface OodaConfig {
     /** Per-lane thinking override; unset heartbeat/cron lanes default to "low". */
     thinkingLevelByLane?: Partial<Record<TurnLane, ThinkingLevel>>;
     timeoutSec: number; // 0 = unlimited
-    streamIdleTimeoutSec: number; // 0 = off
+    streamFirstTokenTimeoutSec: number; // Model request start to its first content; 0 = unlimited
+    streamIdleTimeoutSec: number; // Silence once content is streaming; 0 = off
     streamStallMaxRetries: number; // Fresh-session retries after a stream idle stall; 0 = off
     streamStallRetryDelayMs: number; // Linear backoff base (delay * retry); 0 = immediate
     streamDegeneracyMaxWhitespaceChars: number; // Consecutive streamed whitespace units before a stall retry; 0 = off

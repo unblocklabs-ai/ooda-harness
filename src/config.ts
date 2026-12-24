@@ -140,6 +140,7 @@ export function defaultConfig(): OodaConfig {
       maxRetainedImages: 8,
       maxWarmImages: 40,
       timeoutSec: 0,
+      streamFirstTokenTimeoutSec: 360,
       streamIdleTimeoutSec: 180,
       streamStallMaxRetries: 2,
       streamStallRetryDelayMs: 2000,
@@ -522,7 +523,7 @@ const reloadableSchemas = {
       heartbeat: Type.Optional(thinkingLevelSchema), subagent: Type.Optional(thinkingLevelSchema),
       api: Type.Optional(thinkingLevelSchema), cli: Type.Optional(thinkingLevelSchema),
     }, { additionalProperties: false })),
-    timeoutSec: seconds, streamIdleTimeoutSec: seconds,
+    timeoutSec: seconds, streamFirstTokenTimeoutSec: seconds, streamIdleTimeoutSec: seconds,
     streamStallMaxRetries: nonnegativeInt, streamStallRetryDelayMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }),
     streamDegeneracyMaxWhitespaceChars: nonnegativeInt, streamMaxResponseChars: nonnegativeInt, maxToolErrorChars: nonnegativeInt, persistWakeContext: Type.Boolean(),
     shutdownTimeoutMs: nonnegativeInt,
@@ -765,6 +766,7 @@ function applyEnv(config: OodaConfig): void {
   const env = process.env;
   const overlay = {
     runtime: {
+      streamFirstTokenTimeoutSec: numberEnv(env.OODA_STREAM_FIRST_TOKEN_TIMEOUT_SEC),
       streamIdleTimeoutSec: numberEnv(env.OODA_STREAM_IDLE_TIMEOUT_SEC),
       streamStallMaxRetries: numberEnv(env.OODA_STREAM_STALL_MAX_RETRIES),
       streamStallRetryDelayMs: numberEnv(env.OODA_STREAM_STALL_RETRY_DELAY_MS),
@@ -866,6 +868,11 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
   applyEnv(cfg);
+  // Unless authored, the first-token limit never undercuts a longer or unlimited idle timeout.
+  if (!(runtime && Object.hasOwn(runtime, "streamFirstTokenTimeoutSec")) && process.env.OODA_STREAM_FIRST_TOKEN_TIMEOUT_SEC === undefined) {
+    const { streamIdleTimeoutSec: idle, streamFirstTokenTimeoutSec: floor } = cfg.runtime;
+    cfg.runtime.streamFirstTokenTimeoutSec = idle === 0 ? 0 : Math.max(floor, idle);
+  }
 
   for (const [section, schema] of Object.entries(reloadableSchemas)) {
     const value = cfg[section as keyof typeof reloadableSchemas];

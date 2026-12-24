@@ -1467,11 +1467,14 @@ test("OTLP cache-hit percentages use the usage hint before the legacy runner fal
   await daemon.start();
   for (const [runId, runner, cacheReadIncludedInInput] of [
     ["opt-in", "custom-cli", true], ["legacy", "codex-cli", undefined], ["opt-out", "codex-cli", false],
+    ["warmed", "pi", undefined],
   ] as const) {
     const model = {
       kind: "model", agentId: cfg.agent.id, runId, sessionId: "session", runner, model: "model",
       timestampMs: Date.now(), durationMs: 10, inputTokens: 100, cacheReadTokens: 50,
       usage: { cacheReadIncludedInInput },
+      // Two pings read 30 cached tokens and 40 fresh ones: the conversation itself reused 20 of 80.
+      ...(runId === "warmed" && { cacheWarm: { count: 2, inputTokens: 40, outputTokens: 2, cacheReadTokens: 30, cacheWriteTokens: 0, cost: 0.1 } }),
     } as const;
     daemon.engine.observe(model);
   }
@@ -1480,7 +1483,7 @@ test("OTLP cache-hit percentages use the usage hint before the legacy runner fal
   const logs = JSON.parse(packets[0].body).resourceLogs[0].scopeLogs[0].logRecords as Array<{ body: { stringValue: string } }>;
   const summaries = logs.map(({ body }) => JSON.parse(body.stringValue));
   assert.deepEqual(Object.fromEntries(summaries.map(({ runId, cacheHitPct }) => [runId, cacheHitPct])),
-    { "opt-in": 50, legacy: 50, "opt-out": 50 / 150 * 100 });
+    { "opt-in": 50, legacy: 50, "opt-out": 50 / 150 * 100, warmed: 20 / 80 * 100 });
 });
 
 test("invalid OTLP config warns instead of preventing daemon startup", async (t) => {

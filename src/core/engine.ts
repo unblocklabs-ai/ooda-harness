@@ -922,6 +922,14 @@ export class OodaEngine {
       let lastTarget: FallbackTarget | undefined;
       let deferredCommit: (() => void) | undefined;
       let commitError: Error | undefined;
+      const observeModel = (runnerId: string, attempt: RunnerTurnResult) => this.observe({
+        kind: "model", agentId, runId, sessionId, runner: runnerId, model: attempt.model,
+        inputTokens: attempt.usage?.inputTokens, outputTokens: attempt.usage?.outputTokens,
+        cacheReadTokens: attempt.usage?.cacheReadTokens, cacheWriteTokens: attempt.usage?.cacheWriteTokens,
+        cacheReadIncludedInInput: attempt.usage?.cacheReadIncludedInInput,
+        ...(attempt.usage?.cacheWarm && { cacheWarm: attempt.usage.cacheWarm }),
+        durationMs: attempt.durationMs, timestampMs: Date.now(),
+      });
       while (remaining.length && !signal.aborted) {
         const { candidate, scopeKey } = this.pickRoute(remaining, failedScopes);
         const { runner, target } = candidate;
@@ -1065,6 +1073,8 @@ export class OodaEngine {
             lastTarget = target;
             failedScopes.add(scopeKey);
             deferredCommit = (err as { deferredCommit?: () => void } | null)?.deferredCommit;
+            const failedAttempt = (err as { failedAttempt?: RunnerTurnResult } | null)?.failedAttempt;
+            if (failedAttempt) observeModel(runner.id, failedAttempt);
             console.warn("[turn attempt failed]", { sessionId, runId, attempt: attemptsStarted, runner: runner.id, failure: failure.message });
             const failover = canReplay() && (transientFailureKinds.has(failure.kind) || independentRouteFailureKinds.has(failure.kind));
             next = failover ? "failover" : "stop";
@@ -1132,13 +1142,7 @@ export class OodaEngine {
           ...runnerAction(active, toolName), toolCallId, isError, durationMs, timestampMs: Date.now(),
         });
       }
-      this.observe({
-        kind: "model", agentId, runId, sessionId, runner: runner.id, model: result.model,
-        inputTokens: result.usage?.inputTokens, outputTokens: result.usage?.outputTokens,
-        cacheReadTokens: result.usage?.cacheReadTokens, cacheWriteTokens: result.usage?.cacheWriteTokens,
-        cacheReadIncludedInInput: result.usage?.cacheReadIncludedInInput,
-        durationMs: result.durationMs, timestampMs: Date.now(),
-      });
+      observeModel(runner.id, result);
       // Per-turn and global (`runtime.timeoutSec`) deadlines alike surface as a timeout, never a silent abort.
       if (signal.reason === timeoutError) throw timeoutError;
       return result;

@@ -749,6 +749,27 @@ test("config helpers preserve env precedence, report typos in known sections, an
   assert.deepEqual(redactConfig(raw.plugins[0].config), raw.plugins[0].config);
 });
 
+test("streamFirstTokenTimeoutSec defaults above the idle timeout, takes 0 and an env override, and rejects negatives", (t) => {
+  const key = "OODA_STREAM_FIRST_TOKEN_TIMEOUT_SEC";
+  const previous = process.env[key];
+  t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+  delete process.env[key];
+  const read = (streamFirstTokenTimeoutSec?: number) =>
+    loadConfig(undefined, { authored: JSON.stringify({ runtime: { streamFirstTokenTimeoutSec } }) }).config.runtime;
+  assert.equal(read().streamFirstTokenTimeoutSec, 360);
+  assert.ok(read().streamFirstTokenTimeoutSec > read().streamIdleTimeoutSec);
+  assert.equal(read(0).streamFirstTokenTimeoutSec, 0);
+  // Unset, it never undercuts the idle timeout; set, it is used as is.
+  const derived = (streamIdleTimeoutSec: number, streamFirstTokenTimeoutSec?: number) => loadConfig(undefined, { authored:
+    JSON.stringify({ runtime: { streamIdleTimeoutSec, streamFirstTokenTimeoutSec } }) }).config.runtime.streamFirstTokenTimeoutSec;
+  assert.deepEqual([derived(0), derived(900), derived(30), derived(900, 0), derived(900, 60), derived(0, 360)], [0, 900, 360, 0, 60, 360]);
+  assert.throws(() => read(-1), /Invalid ooda config section: runtime/);
+  process.env[key] = "0";
+  assert.equal(read(30).streamFirstTokenTimeoutSec, 0);
+  process.env[key] = "45";
+  assert.equal(derived(900), 45);
+});
+
 test("stream stall retry config has defaults, env overrides, and rejects invalid values", (t) => {
   const keys = ["OODA_STREAM_STALL_MAX_RETRIES", "OODA_STREAM_STALL_RETRY_DELAY_MS"] as const;
   for (const key of keys) {

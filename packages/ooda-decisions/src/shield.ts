@@ -2,10 +2,14 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { maskSecretText, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
+import { maskSecretText, withTimeoutSignal, type ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
-import { codemodeIntent, isStandaloneLoad, shellIntent, type CallIntent } from "./command-intent.js";
-import { boundHeadTail, lineStarts, renderLines, spanLines } from "./text.js";
+import { codemodeIntent, isRawFileRead, isStandaloneLoad, merge, shellIntent, type CallIntent } from "./command-intent.js";
+import { capGiantLines } from "./line-guard.js";
+import { previewSearchListing } from "./search-listing.js";
+import { boundHeadTail, lineStarts, renderLines, spanLines, stripAnsi } from "./text.js";
+
+export { stripAnsi };
 
 export interface ShieldInput {
   text: string;
@@ -21,22 +25,36 @@ export interface ShieldInput {
   hint?: string;
   /** The tool call's arguments, used to recognize log intent (e.g. `process` with `action: "log"` or no command). */
   params?: Readonly<Record<string, unknown>>;
+  /** The tool calls a Codemode script actually made, which its source may hide behind an alias or helper. */
+  nestedCalls?: ToolCallContext["nestedToolCalls"];
   signal?: AbortSignal;
 }
 
+/** How a `runner.escalate` call ended; `rejected` means its summary was empty or too long to be worth using. */
+export type EscalationOutcome = "ok" | "timeout" | "aborted" | "http_error" | "rejected" | "error";
+
 export interface ShieldResult {
   text: string;
-  /** `escalated`: d1 rejected/failed and the fallback reader LLM summarized the masked output. `spill`: head + tail excerpt of spill file. */
+  /** `escalated`: d1 rejected/failed and the fallback reader LLM summarized the masked output. `spill`: a local excerpt of the spill file. */
   strategy: "passthrough" | "d1" | "escalated" | "spill";
   spillPath?: string;
   adequacy?: number;
   escalatedModel?: string;
-  /** Why an eligible output was not extracted by d1 (e.g. `timeout`, `low-adequacy`, `spill-failed`). */
+  /**
+   * Why an eligible output was not extracted by d1 (e.g. `timeout`, `low-adequacy`, `spill-failed`), or which local
+   * preview replaced it (`giant-line`, `search-listing`).
+   */
   reason?: string;
+  /** Lines shortened to `maxLineChars`. */
+  giantLines?: number;
   /** Total shield wall time; absent when the output bypassed the shield untouched. */
   durationMs?: number;
   /** Wall time of the `runner.escalate` call, including one that failed or was discarded. */
   escalatedDurationMs?: number;
+  /** Absent when no escalation was attempted. */
+  escalationOutcome?: EscalationOutcome;
+  /** What went wrong, e.g. `HTTP 503`; absent when the outcome is `ok`. */
+  escalationError?: string;
 }
 
 export interface ShieldRequest {
@@ -90,6 +108,11 @@ const shieldOptions = z.object({
   /** Lower threshold for log-like calls (test/build runners, `process` log polls); `0` = off. */
   logIntentThresholdChars: count.default(4_000),
   /**
+   * A longer line of shell or Codemode output is cut to its head + tail (this many chars) once the raw output is on disk,
+   * at any output size and even in a `cat`. `read_file` results are never cut. `0` = unlimited.
+   */
+  maxLineChars: count.default(4_000),
+  /**
    * Only the head + tail (this many chars) of a larger output is sent off-host, so it fits d1's context window.
    * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
    */
@@ -107,7 +130,7 @@ const shieldOptions = z.object({
   fallbackSpillChars: count.default(48_000),
   /**
    * Only outputs longer than this are escalated when d1 rejects or fails; shorter ones skip the slow reader LLM and fail
-   * open. `0` = no floor (always eligible to escalate).
+   * open. From this size a rejected code-search listing gets a local preview instead of either. `0` = no floor.
    */
   escalateMinChars: count.default(24_000),
   /** Which d1 rejection/failure reasons trigger optional LLM escalation when `runner.escalate` is configured. */
@@ -228,18 +251,34 @@ const isCodemode = (toolName: string) => toolName === "codemode" || toolName ===
 const SHELL_TOOLS: ReadonlySet<string> = new Set(["process", "exec", "bash", "sh", "shell", "run_command"]);
 
 /** Judges a shell or Codemode call by its commands; other tools' hints are URLs or queries, not commands. */
-function callIntent(config: OutputShieldConfig, { toolName, hint = "" }: Pick<ShieldInput, "toolName" | "hint">): CallIntent | undefined {
+function callIntent(config: OutputShieldConfig, input: IntentInput): CallIntent | undefined {
+  const { toolName, hint = "" } = input;
   if (SHELL_TOOLS.has(toolName)) return shellIntent(hint);
   if (!isCodemode(toolName)) return;
   // A nested `wait` returns process output just like the configured log actions.
   const { processLogActionSet } = compiledShield(config);
-  return codemodeIntent(hint, action => action === "wait" || processLogActionSet.has(action));
+  const isLogAction = (action: string) => action === "wait" || processLogActionSet.has(action);
+  const scripted = codemodeIntent(hint, isLogAction);
+  const poll = nestedPoll(input, isLogAction);
+  const quiet = !poll && (input.nestedCalls ?? []).every(({ name }) => name === "process");
+  return merge([scripted, ...nestedCommands(input).map(shellIntent), { ...shellIntent(""), poll, quiet }]);
 }
 
-function runsTests(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint">): boolean {
-  return config.runnerPattern === DEFAULT_RUNNER_PATTERN
-    ? Boolean(callIntent(config, input)?.runner)
-    : Boolean(compiledShield(config).runnerRe?.test(input.hint ?? ""));
+type IntentInput = Pick<ShieldInput, "toolName" | "hint" | "nestedCalls">;
+
+/** Distinct commands a Codemode script ran, as executed. */
+const nestedCommands = ({ nestedCalls = [] }: IntentInput): string[] =>
+  [...new Set(nestedCalls.flatMap(({ name, command }) => name === "process" && command !== undefined ? [command] : []))];
+const nestedPoll = ({ nestedCalls = [] }: IntentInput, isLogAction: (action: string) => boolean): boolean =>
+  nestedCalls.some(({ name, action }) => name === "process" && action !== undefined && isLogAction(action));
+/** Whether a Codemode script only read files, judged by the calls it made when the host supplies them. */
+const onlyReadsFiles = ({ hint = "", nestedCalls }: IntentInput): boolean =>
+  nestedCalls?.length ? nestedCalls.every(({ name }) => name === "read_file") : isRawFileRead(hint);
+
+function runsTests(config: OutputShieldConfig, input: IntentInput): boolean {
+  if (config.runnerPattern === DEFAULT_RUNNER_PATTERN) return Boolean(callIntent(config, input)?.runner);
+  const { runnerRe } = compiledShield(config);
+  return Boolean(runnerRe && [input.hint ?? "", ...nestedCommands(input)].some(command => runnerRe.test(command)));
 }
 
 /** A direct `process` call that polls output, whatever command its result names. */
@@ -250,16 +289,16 @@ function isProcessPoll(config: OutputShieldConfig, { toolName, params }: Pick<Sh
 }
 
 /** A test/build runner, a `process` log poll (direct or via Codemode `tools.process`), or a `process` call with no command. */
-export function hasLogIntent(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): boolean {
+export function hasLogIntent(config: OutputShieldConfig, input: IntentInput & Pick<ShieldInput, "params">): boolean {
   if (runsTests(config, input)) return true;
   if (input.toolName === "process" && input.params) return isProcessPoll(config, input);
-  return config.runnerPattern === DEFAULT_RUNNER_PATTERN
-    ? Boolean(callIntent(config, input)?.poll)
-    : Boolean(compiledShield(config).processLogCallRe?.test(input.hint ?? ""));
+  if (config.runnerPattern === DEFAULT_RUNNER_PATTERN) return Boolean(callIntent(config, input)?.poll);
+  const { processLogCallRe, processLogActionSet } = compiledShield(config);
+  return Boolean(processLogCallRe?.test(input.hint ?? "")) || nestedPoll(input, action => processLogActionSet.has(action));
 }
 
 /** Size above which an eligible output is shielded for this call. */
-export function shieldThreshold(config: OutputShieldConfig, input: Pick<ShieldInput, "toolName" | "hint" | "params">): number {
+export function shieldThreshold(config: OutputShieldConfig, input: IntentInput & Pick<ShieldInput, "params">): number {
   const { thresholdChars, logIntentThresholdChars } = config;
   return thresholdChars && logIntentThresholdChars && logIntentThresholdChars < thresholdChars && hasLogIntent(config, input)
     ? logIntentThresholdChars : thresholdChars;
@@ -350,14 +389,16 @@ export function holdSpillDirectory(stateDir: string, sessionId: string, override
   };
 }
 
-async function spill(input: ShieldInput, override?: string, canPublish?: () => boolean): Promise<string | undefined> {
+function newSpillPath(input: ShieldInput, override?: string): string {
+  const name = input.toolName.replace(/[^\p{L}\p{N}_.-]/gu, "_");
+  return join(spillRoot(input.stateDir, override), sessionKey(input.sessionId), `${name}-${Date.now()}-${randomUUID()}.txt`);
+}
+
+async function spill(input: ShieldInput, path: string, override?: string, canPublish?: () => boolean): Promise<string | undefined> {
   const root = spillRoot(input.stateDir, override);
   const key = sessionKey(input.sessionId);
   if (canPublish && ((await lstat(join(root, terminalDir, key)).catch(ignoreMissing)) || !canPublish())) return;
-  const dir = join(root, key);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const name = input.toolName.replace(/[^\p{L}\p{N}_.-]/gu, "_");
-  const path = join(dir, `${name}-${Date.now()}-${randomUUID()}.txt`);
+  await mkdir(join(root, key), { recursive: true, mode: 0o700 });
   const temporary = `${path}.part`;
   const file = await open(temporary, "wx", 0o600);
   try {
@@ -466,15 +507,21 @@ function stripInlineBase64DataUris(text: string): string {
   return changed ? out + text.slice(cursor) : text;
 }
 
-/** Strips CSI/OSC terminal escape sequences (colors, cursor moves, hyperlinks); a hyperlink keeps its label. */
-export function stripAnsi(text: string): string {
-  return text.includes("\x1b") ? text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/gu, "") : text;
-}
-
 const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview"]);
 
+/** Classifies a failed `runner.escalate` call. Decision errors are matched by shape: a host may bundle its own SDK copy. */
+function escalationFailure(error: unknown, signal: AbortSignal | undefined): Pick<ShieldResult, "escalationOutcome" | "escalationError"> {
+  const { name, code, status, message } = (error ?? {}) as { name?: unknown; code?: unknown; status?: unknown; message?: unknown };
+  const escalationError = typeof status === "number" ? `HTTP ${status}`
+    : maskSecretText(String(message || error)).split("\n", 1)[0]!;
+  const escalationOutcome = signal?.aborted ? "aborted"
+    : name === "TimeoutError" || code === "timeout" ? "timeout"
+    : typeof status === "number" || code === "http_error" ? "http_error" : "error";
+  return { escalationOutcome, escalationError };
+}
+
 /**
- * Skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
+ * Cut giant lines; skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
  * only when every step passes. When d1 rejects or fails on a non-read output past `escalateMinChars`, optionally escalates
  * via `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
  * `low-adequacy`/`max-ratio`/`no-preview` (keeping `timeout`/`error` fail-open when escalation is unavailable).
@@ -488,41 +535,62 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   return { ...result, durationMs: Math.round(performance.now() - startedAt), ...timing };
 }
 
-type ShieldTiming = Pick<ShieldResult, "escalatedDurationMs">;
+type ShieldTiming = Pick<ShieldResult, "escalatedDurationMs" | "escalationOutcome" | "escalationError" | "giantLines">;
 
 async function runShield(input: ShieldInput, config: OutputShieldConfig, timing: ShieldTiming, runner?: ShieldRunner,
   canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
   const { toolName } = input;
   const { contextLines } = config;
-  const raw = input.text;
-  const threshold = precomputedThreshold ?? shieldThreshold(config, input);
-  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted || raw.length <= threshold) {
-    return { text: raw, strategy: "passthrough" };
+  if (!isShieldEligible(config, toolName, input.isCodemodeNested) || input.signal?.aborted) {
+    return { text: input.text, strategy: "passthrough" };
   }
+  const spillPath = newSpillPath(input, config.spillDir);
+  let saving: Promise<string | undefined> | undefined;
+  /** Writes the untouched output to `spillPath`, once; undefined when it could not be written. */
+  const save = () => saving ??= (async () => {
+    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
+    return spill(input, spillPath, config.spillDir, canPublish).catch(() => undefined).finally(release);
+  })();
+  const total = input.text.length;
+  let raw = input.text;
+  if (config.maxLineChars > 0 && raw.length > config.maxLineChars && (SHELL_TOOLS.has(toolName) ||
+      (isCodemode(toolName) && !onlyReadsFiles(input)))) {
+    const capped = capGiantLines(raw, config.maxLineChars, spillPath, isCodemode(toolName));
+    if (capped.count) {
+      // Never cut a line the agent cannot re-read.
+      if (!await save()) return { text: raw, strategy: "passthrough", reason: "spill-failed" };
+      raw = capped.text;
+      timing.giantLines = capped.count;
+    }
+  }
+  /** `text` as the result: a plain passthrough, unless giant lines in it already point at the spill. */
+  const keep = (text: string, reason?: string): ShieldResult => timing.giantLines
+    ? { text, strategy: "spill", spillPath, reason: reason ?? "giant-line" }
+    : { text, strategy: "passthrough", ...(reason && { reason }) };
+  const threshold = precomputedThreshold ?? shieldThreshold(config, input);
+  if (raw.length <= threshold) return keep(raw);
   // Strip ANSI escapes and oversized inline base64 data URIs (e.g. mirrored in structuredContent.output) before deciding
   // whether remote d1/escalation is needed. The spill file always keeps the untouched raw output.
   const plain = stripAnsi(raw);
   const sanitized = stripInlineBase64DataUris(plain);
   if (sanitized.length <= threshold) {
     return sanitized === plain
-      ? { text: sanitized, strategy: "passthrough", reason: "ansi-stripped" }
-      : { text: raw, strategy: "passthrough", reason: "inline-base64" };
+      ? keep(sanitized, "ansi-stripped")
+      : keep(raw, "inline-base64");
   }
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
   const shouldFallbackSpill = (reason: string) =>
     oversized || (config.fallbackSpillChars > 0 && raw.length > config.fallbackSpillChars && FALLBACK_SPILL_REASONS.has(reason));
   const passthrough = async (reason: string, spillLocally = oversized): Promise<ShieldResult> => {
-    if (!spillLocally) return { text: raw, strategy: "passthrough", reason };
+    if (!spillLocally) return keep(raw, reason);
     const headTail = boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`);
     if (!oversized && (config.maxExtractedRatio > 0 ? headTail.length >= raw.length * config.maxExtractedRatio : headTail.length >= raw.length)) {
-      return { text: raw, strategy: "passthrough", reason };
+      return keep(raw, reason);
     }
-    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
-    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
     // Never drop output the agent cannot re-read: without a spill file, keep all of it.
-    if (!spillPath) return { text: raw, strategy: "passthrough", reason: "spill-failed" };
+    if (!await save()) return { text: raw, strategy: "passthrough", reason: "spill-failed" };
     return {
-      text: `${headTail}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars)]`,
+      text: `${headTail}\n\n[Full raw output saved to ${spillPath} (${total} chars)]`,
       strategy: "spill", spillPath, reason,
     };
   };
@@ -546,23 +614,38 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
         .finally(() => { timing.escalatedDurationMs = Math.round(performance.now() - startedAt); });
       const summary = escalated.text.trim();
       if (!summary || (config.maxExtractedRatio > 0 && summary.length >= raw.length * config.maxExtractedRatio)) {
+        timing.escalationOutcome = "rejected";
+        timing.escalationError = summary ? `summary too long (${summary.length} of ${raw.length} chars)` : "empty summary";
         return undefined;
       }
       // Write full raw output to disk only after escalation succeeds so failed escalations never leave orphan spills.
-      const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
-      const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
-      if (!spillPath) return undefined;
+      if (!await save()) {
+        timing.escalationOutcome = "error";
+        timing.escalationError = "spill failed";
+        return undefined;
+      }
+      timing.escalationOutcome = "ok";
       return {
-        text: `${summary}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — escalated to ${escalated.model} after d1 ${reason}]`,
+        text: `${summary}\n\n[Full raw output saved to ${spillPath} (${total} chars) — escalated to ${escalated.model} after d1 ${reason}]`,
         strategy: "escalated",
         spillPath,
         escalatedModel: escalated.model,
         reason,
         ...(adequacy !== undefined && { adequacy }),
       };
-    } catch {
+    } catch (error) {
+      Object.assign(timing, escalationFailure(error, input.signal));
       return undefined;
     }
+  };
+  /** A rejected code-search listing needs no reader LLM, unless the agent asked a question about it. */
+  const trySearchListing = async (): Promise<ShieldResult | undefined> => {
+    if (raw.length < config.escalateMinChars || input.focus?.trim()) return;
+    if (!callIntent(config, input)?.search || runsTests(config, input)) return;
+    const listing = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(sanitized, config.unwrapFields) : sanitized;
+    const preview = previewSearchListing(listing, threshold);
+    if (!preview || (config.maxExtractedRatio > 0 && preview.length >= raw.length * config.maxExtractedRatio) || !await save()) return;
+    return { text: `${preview}\n\n[Full raw output saved to ${spillPath} (${total} chars)]`, strategy: "spill", spillPath, reason: "search-listing" };
   };
   let timedOut = false;
   try {
@@ -585,16 +668,14 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
         return adequacy >= config.minAdequacy ? { preview, adequacy } : { reason: "low-adequacy", adequacy };
       });
     if (!("preview" in gated)) {
-      const escalated = await tryEscalate(gated.reason, gated.adequacy);
-      if (escalated) return escalated;
-      return { ...await passthrough(gated.reason, shouldFallbackSpill(gated.reason)), ...(gated.adequacy !== undefined && { adequacy: gated.adequacy }) };
+      const replaced = await trySearchListing() ?? await tryEscalate(gated.reason, gated.adequacy)
+        ?? await passthrough(gated.reason, shouldFallbackSpill(gated.reason));
+      return { ...replaced, ...(gated.adequacy !== undefined && { adequacy: gated.adequacy }) };
     }
-    const release = holdSpillDirectory(input.stateDir, input.sessionId, config.spillDir);
-    const spillPath = await spill(input, config.spillDir, canPublish).catch(() => undefined).finally(release);
-    if (!spillPath) return passthrough("spill-failed");
+    if (!await save()) return passthrough("spill-failed");
     const { preview, adequacy } = gated;
     return {
-      text: `${preview}\n\n[Full raw output saved to ${spillPath} (${raw.length} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
+      text: `${preview}\n\n[Full raw output saved to ${spillPath} (${total} chars) — extracted ${preview.length} chars (adequacy ${adequacy.toFixed(2)})]`,
       strategy: "d1", spillPath, adequacy,
     };
   } catch {

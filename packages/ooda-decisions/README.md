@@ -46,9 +46,16 @@ On hosts with `registerToolResultTransform` and configured credentials, the plug
 2. **Adequacy** (`/v1/decisions`, one `noul`): the full output plus the excerpt; the excerpt is used only at or above `minAdequacy`.
 
 Before either call, the shield takes these steps:
+- It cuts shell and Codemode lines longer than `maxLineChars` to their head and tail around a pointer to the full output, whatever the output's size and even in a `cat`. Codemode JSON is judged by the lines its strings decode to, and stays valid JSON. If the cut would leave a piece of a secret that masking no longer recognizes, that piece is omitted too. `read_file` results, including scripts that only call `read_file`, are never cut. If this alone brings the output under its threshold, no call is made.
 - It passes deliberate reads through (`skipReadIntents`): `cat` (not `cat >`/`cat <<`), `sed -n`, `nl -ba`, `head` of a non-`.log` file, `jq` dumps, `json.tool`, `git show`/`git diff` (not `--check`), and Codemode `read_file`/`web_fetch`/`sessions_history`. A test/build runner at command position in the same call (`runnerPattern`) vetoes the skip, and so does an explicit `focus`.
 - It unwraps Codemode lines that pack JSON-escaped multi-line `unwrapFields`, so they can be counted and quoted as real lines.
 - It masks secrets with same-length `*` (PEM keys, `sk-`/`xox`/GitHub tokens, credential-shaped `Bearer`/`Basic` tokens, `password:`-style assignments, URL userinfo, and the configured API key), so offsets stay exact and secrets never leave the host. The returned preview is rendered from the local text.
+
+For Codemode, intent is judged from the script and from the `process` commands it actually ran, so a helper that wraps `tools.process` hides nothing.
+
+When the calls reject an output of at least `escalateMinChars` that is purely a `path:line:` listing from `grep`, `rg`, or `git grep`, the shield saves it and returns the matches grouped by file, without the reader LLM. Any other command in the call that prints output, a test/build runner, an explicit `focus`, a searched `.log` file, or a single line that is anything else (an error, a diagnostic, a diff, a stack frame) leaves it to normal handling.
+
+Each escalation attempt records an `escalationOutcome` (`ok`, `timeout`, `aborted`, `http_error`, `rejected`, or `error`) and, unless `ok`, an `escalationError` in the shield result and log line. Its deadline is the plugin's `escalation.timeoutMs`.
 
 Only when both calls pass is the raw output saved locally and replaced by the excerpt plus a spill pointer. Any error, timeout, missing credential, empty or invalid span set, low adequacy, insufficient size reduction, or failed spill returns the original result unchanged. Eligible output is sent to the configured endpoint; choose one authorized to receive it.
 
@@ -57,6 +64,7 @@ Only when both calls pass is the raw output saved locally and replaced by the ex
 | `enabled` | `true` | Turn the shield on or off. |
 | `thresholdChars` | `12000` | Shield eligible output above this size; `0` disables shielding. |
 | `logIntentThresholdChars` | `6000` | Lower threshold for log-like calls: a test/build runner, `process` with an action in `processLogActions` (also via Codemode `tools.process`), or `process` without a command. `0` turns it off. |
+| `maxLineChars` | `4000` | Longest line kept whole in shell and Codemode output; `0` is unlimited. |
 | `processLogActions` | `["log", "poll"]` | `process` actions treated as log polls. |
 | `maxRemoteChars` | `180000` | Larger output is spilled to disk and only its head + tail (this many chars, sized for d1's 64K-token window) is sent off-host; if extraction fails, the model gets a bounded head + tail excerpt plus the spill path. `0` is unlimited. The legacy `maxChars` key is read as this. |
 | `maxGoalChars` | `400` | Bound (head + tail) on the turn-level task goal (`ctx.objective`) included in auto-intent requests; `0` is unlimited. |

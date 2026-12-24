@@ -39,7 +39,7 @@ export { createCompletionAuditor, createWorkerMonitor } from "./worker-supervisi
 export type { CompletionAuditConfig, WorkerMonitorConfig } from "./worker-supervision.js";
 
 export { resolveOutputShieldConfig, shieldToolOutput } from "./shield.js";
-export type { OutputShieldConfig, ShieldInput, ShieldRequest, ShieldResult, ShieldRunner } from "./shield.js";
+export type { EscalationOutcome, OutputShieldConfig, ShieldInput, ShieldRequest, ShieldResult, ShieldRunner } from "./shield.js";
 
 export interface OodaDecisionsEscalationConfig extends Partial<EscalationConfig> {
   enabled?: boolean;
@@ -451,7 +451,8 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       .find((value): value is string => typeof value === "string" && value.trim() !== "");
     // The whole call: a Codemode script's later sub-calls decide its intent as much as its first line.
     const hint = [params.query, command, params.url, params.code].find((value): value is string => typeof value === "string");
-    const threshold = shieldThreshold(config, { toolName, hint, params });
+    const { nestedToolCalls: nestedCalls } = ctx;
+    const threshold = shieldThreshold(config, { toolName, hint, params, nestedCalls });
     const payloads = new Map<string, ShieldResult>();
     let firstShielded: ShieldResult | undefined;
     const preview = async (text: string) => {
@@ -459,7 +460,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       if (existing) return existing;
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
-        focus, objective, hint, params, signal: ctx.signal,
+        focus, objective, hint, params, nestedCalls, signal: ctx.signal,
       }, canPublish, threshold);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
@@ -469,6 +470,9 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
         ...(shielded.escalatedModel && { escalatedModel: shielded.escalatedModel }),
         ...(shielded.durationMs !== undefined && { durationMs: shielded.durationMs }),
         ...(shielded.escalatedDurationMs !== undefined && { escalatedDurationMs: shielded.escalatedDurationMs }),
+        ...(shielded.escalationOutcome && { escalationOutcome: shielded.escalationOutcome }),
+        ...(shielded.escalationError && { escalationError: shielded.escalationError }),
+        ...(shielded.giantLines && { giantLines: shielded.giantLines }),
       });
       return shielded;
     };
@@ -533,7 +537,8 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       ...(structuredContent && { structuredContent }),
       ...(details && { details }),
       ...(firstShielded && { details: { ...(details ?? result.details), shieldStrategy: firstShielded.strategy, spillPath: firstShielded.spillPath,
-        ...(firstShielded.reason && { shieldReason: firstShielded.reason }) } }),
+        ...(firstShielded.reason && { shieldReason: firstShielded.reason }),
+        ...(firstShielded.escalationOutcome && { escalationOutcome: firstShielded.escalationOutcome }) } }),
     };
   };
 }

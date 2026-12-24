@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { defineOodaPlugin, isRecord, MAX_TIMER_MS, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
-import type { ObservationSignal, ObservationSink, OodaHostContext, OodaLogger, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import type { CacheWarmUsage, ObservationSignal, ObservationSink, OodaHostContext, OodaLogger, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 type Pillar = "traces" | "metrics" | "logs";
 type Status = "ok" | "error" | "aborted";
@@ -267,13 +267,18 @@ type ModelUsageHint = {
   // Older hosts flatten model token counts and omit this runner usage hint.
   usage?: Pick<NonNullable<RunnerTurnResult["usage"]>, "cacheReadIncludedInInput">;
   cacheReadIncludedInInput?: boolean;
+  cacheWarm?: CacheWarmUsage;
 };
 
 function computeCacheHitPct(signal: ModelUsageHint, tokens: ReturnType<typeof tokenCounts> | undefined, runner: string | undefined) {
   const readsIncluded = signal.usage?.cacheReadIncludedInInput ?? signal.cacheReadIncludedInInput ?? runner === "codex-cli";
-  const inputTotal = tokens?.input === undefined ? 0 : readsIncluded ? tokens.input
-    : tokens.input + (tokens.cache_read ?? 0) + (tokens.cache_write ?? 0);
-  return tokens?.cache_read === undefined || inputTotal === 0 ? undefined : Math.min(100, tokens.cache_read / inputTotal * 100);
+  // Warm pings are nearly all cache reads: leave them out, so the figure describes the conversation.
+  const warm = signal.cacheWarm;
+  const reads = (tokens?.cache_read ?? 0) - (warm?.cacheReadTokens ?? 0);
+  const input = (tokens?.input ?? 0) - (warm?.inputTokens ?? 0);
+  const inputTotal = tokens?.input === undefined ? 0 : readsIncluded ? input
+    : input + reads + (tokens.cache_write ?? 0) - (warm?.cacheWriteTokens ?? 0);
+  return tokens?.cache_read === undefined || inputTotal <= 0 ? undefined : Math.min(100, reads / inputTotal * 100);
 }
 
 class OtelExporter implements ObservationSink {

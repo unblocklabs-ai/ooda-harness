@@ -4,7 +4,7 @@ import { getCurrentSystemMessage, type AssistantMessage, type ImageContent, type
 import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
 import { codemodeSection, type DiscoveryCatalog, type DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
 import { parseCodemodeSource } from "@earendil-works/pi-codemode/source";
-import type { CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
+import type { CacheWarmUsage, CanonicalEvent, RunnerTurnRequest } from "@unblocklabs/ooda-sdk";
 import { defaultCodemodeMaxResultChars, directToolNames } from "../config.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { startTimer } from "../core/timer.ts";
@@ -1297,6 +1297,22 @@ function fullOutputPath(details: unknown): string | undefined {
   }
 }
 
+/** The keys an output shield adds to a result's details, once their types check out. */
+export function shieldDetails(details: unknown): Record<string, string> {
+  const { shieldStrategy, spillPath, shieldReason, escalationOutcome } = (details ?? {}) as Record<string, unknown>;
+  if (typeof shieldStrategy !== "string") return {};
+  return Object.fromEntries(Object.entries({ shieldStrategy, spillPath, shieldReason, escalationOutcome })
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[1] !== ""));
+}
+
+/**
+ * Where a pruned result can still be read in full. A result's own `fullOutputPath` comes first: a shield's spill of an
+ * already truncated output holds only what was left of it.
+ */
+function recoveryOutputPath(details: unknown): string | undefined {
+  return fullOutputPath(details) ?? shieldDetails(details).spillPath;
+}
+
 async function compactCodemodeOutput<T>(output: AgentToolResult<T>, maxChars: number,
   stateDir: string, sessionId: string): Promise<AgentToolResult<T>> {
   const source = fullOutputPath(output.details);
@@ -1343,6 +1359,21 @@ export function lastCacheWarmAt(branch: readonly SessionEntry[]): number {
   return entry ? Date.parse(entry.timestamp) || 0 : 0;
 }
 
+/** Tokens and cost of the `cache_warm` refreshes among `entries`; undefined when there were none. */
+export function cacheWarmUsage(entries: readonly SessionEntry[]): CacheWarmUsage | undefined {
+  const total: CacheWarmUsage = { count: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
+  for (const entry of entries) {
+    if (entry.type !== "usage" || entry.kind !== "cache_warm") continue;
+    total.count++;
+    total.inputTokens += entry.usage.input;
+    total.outputTokens += entry.usage.output;
+    total.cacheReadTokens += entry.usage.cacheRead;
+    total.cacheWriteTokens += entry.usage.cacheWrite;
+    total.cost += entry.usage.cost.total;
+  }
+  return total.count ? total : undefined;
+}
+
 /**
  * Whether the provider prompt cache has expired: the last assistant reply and the last refresh (`warmedAt`) are both
  * older than `cacheTtlSec`. With no assistant reply yet there is nothing cached to protect, but nothing to gain
@@ -1378,7 +1409,7 @@ export function pruneColdToolResults(messages: AgentMessage[], settings: ToolRes
       pruned.add(message.toolCallId);
     }
     if (!chars) continue;
-    const spill = fullOutputPath(message.details);
+    const spill = recoveryOutputPath(message.details);
     const text = `[pruned old ${message.toolName} output (${chars} chars) — ${spill ? `full output: ${spill}` : "re-run or inspect spill if needed"}]`;
     out[i] = { ...message, content: [{ type: "text", text }, ...message.content.filter((part) => part.type !== "text")] };
   }
@@ -1506,7 +1537,8 @@ export function withoutNestedRecords<T extends SessionEntry>(entry: T): T {
   // Keep the script's emitted content and usage, not those diagnostic records.
   const { nestedCalls: _calls, details, ...message } = entry.message;
   const path = fullOutputPath(details);
-  return { ...entry, message: path ? { ...message, details: { fullOutputPath: path } } : message };
+  const kept = { ...(path && { fullOutputPath: path }), ...shieldDetails(details) };
+  return { ...entry, message: Object.keys(kept).length ? { ...message, details: kept } : message };
 }
 
 /** Pi can resize images on ingestion. Keep originals separately without undoing provider normalization. */

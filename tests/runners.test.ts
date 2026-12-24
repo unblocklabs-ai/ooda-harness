@@ -2986,6 +2986,25 @@ test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and reta
   });
 });
 
+test("a failed Pi attempt reports the usage it was billed for, once", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "off";
+  Object.assign(cfg.runtime, { streamIdleTimeoutSec: 0.2, streamFirstTokenTimeoutSec: 0.2, streamStallMaxRetries: 0 });
+  let requests = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => requests++ ? { text: "", stream: (res) => stallFixtureStream(res, "silent", 4_000) }
+    : { name: "lookup", args: { key: "k" } }));
+  const models: unknown[] = [];
+  const ended = piGate();
+  engine.registerObservationSink({ id: "usage-audit", offer(signal) {
+    if (signal.kind === "turn" && signal.phase === "end") ended.release();
+    if (signal.kind === "model") models.push([signal.runner, signal.inputTokens, signal.outputTokens]);
+  } });
+  await start();
+  await assert.rejects(engine.runTurn({ sessionKey: "pi:failed-usage", principal, prompt: "Go" }));
+  await ended.done;
+  assert.deepEqual([requests, models], [2, [["pi", 10, 5]]]);
+});
+
 test("Pi warms a custom model's declared prompt cache during a long tool, and the warmed prefix is not pruned", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, tools, start } = await fixture(t, "pi");
   cfg.runtime.codemode.mode = "off";
@@ -3014,12 +3033,21 @@ test("Pi warms a custom model's declared prompt cache during a long tool, and th
     return { content: [{ type: "text", text: "ok" }] };
   } });
   await start();
-  const { sessionId } = await engine.runTurn({ sessionKey: "pi:cache-warm", principal, prompt: "Go" });
+  const { sessionId, usage } = await engine.runTurn({ sessionKey: "pi:cache-warm", principal, prompt: "Go" });
   assert.equal(wire.length, 3);
   assert.deepEqual(wire[2].slice(0, wire[1].length), wire[1], "the warmed prefix is resent byte-identical");
   assert.match(JSON.stringify(wire[2]), /r{500}/);
   const entries = db.loadPiSession(sessionId)?.entries as { type: string; kind?: string }[];
-  assert.ok(entries.some(({ type, kind }) => type === "usage" && kind === "cache_warm"));
+  const warmings = entries.filter(({ type, kind }) => type === "usage" && kind === "cache_warm").length;
+  assert.ok(warmings > 0);
+  // Each fixture request reports 10 input and 5 output tokens at $1 per input token.
+  const warm = { count: warmings, inputTokens: 10 * warmings, outputTokens: 5 * warmings, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 10 * warmings };
+  assert.deepEqual(usage, { inputTokens: 30 + warm.inputTokens, outputTokens: 15 + warm.outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0,
+    cost: 30 + warm.cost, cacheWarm: warm });
+  // The next turn resumes a branch that holds those refreshes, and must not bill them again.
+  const next = await engine.runTurn({ sessionKey: "pi:cache-warm", principal, prompt: "Again" });
+  assert.equal(next.sessionId, sessionId);
+  assert.deepEqual(next.usage, { inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 10 });
 });
 
 test("codemode forwards nested tool screenshots to the model, deduplicated and within maxRetainedImages", { timeout: 10_000 }, async (t) => {
@@ -3168,6 +3196,33 @@ test("outer codemode results pass host result transforms before compaction", { t
     prompt: '{"kind":"child_completion","runId":"r1"}', internalWake: "child_completion",
   });
   assert.deepEqual(seen, [["lookup", true, { key: "k" }, undefined], ["codemode", false, { code }, undefined]]);
+});
+
+test("a codemode result transform sees the calls its script really made without their payloads, and its shield metadata is stored", { timeout: 10_000 }, async (t) => {
+  const { cfg, db, engine, tools, start } = await fixture(t, "pi");
+  cfg.runtime.codemode.mode = "only";
+  const seen: unknown[] = [];
+  tools.registerResultTransform(({ toolName, result, ctx }) => {
+    if (toolName !== "codemode") return result;
+    seen.push(ctx.nestedToolCalls);
+    return { ...result, content: [{ type: "text", text: "shielded" }], details: { ...result.details,
+      shieldStrategy: "spill", spillPath: "/spills/raw.txt", shieldReason: "low-adequacy", escalationOutcome: "timeout", private: "x" } };
+  });
+  const wrapped = `const run = c => tools.process({ action: "run", command: c, input: "payload" });
+    for (const c of ["one", "two"]) await run("echo " + c);
+    await tools.lookup({ key: "k" }); return "ok";`;
+  const replies: PiFixtureReply[] = [{ calls: [wrapped, `return await tools.lookup({ key: "k" });`].map((code) => ({ name: "codemode", args: { code } })) }];
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => replies.shift() ?? "Done"));
+  await start();
+  const { sessionId } = await engine.runTurn({ sessionKey: "pi:nested-calls", principal, prompt: "Run" });
+  // Parallel scripts never see each other's calls.
+  assert.equal(seen.length, 2);
+  const lookup = { name: "lookup" };
+  assert.deepEqual(seen.sort((a, b) => (a as unknown[]).length - (b as unknown[]).length), [[lookup],
+    [...["one", "two"].map((word) => ({ name: "process", action: "run", command: `echo ${word}` })), lookup]]);
+  const stored = (db.loadPiSession(sessionId)?.entries as { message?: { role: string; details?: unknown } }[])
+    .flatMap(({ message }) => message?.role === "toolResult" ? [message.details] : []);
+  assert.deepEqual(stored, Array(2).fill({ shieldStrategy: "spill", spillPath: "/spills/raw.txt", shieldReason: "low-adequacy", escalationOutcome: "timeout" }));
 });
 
 test("Pi pins nested process and file tools under a tight budget and spills oversized script output unless disabled", { timeout: 10_000 }, async (t) => {
@@ -3368,7 +3423,9 @@ test("Pi rejects silent and keepalive-only streams, even during a late abort", {
     const previous = db.loadPiSession(sessionId);
     assert.ok(previous);
     assert.ok(db.getBackendHandle(sessionId, "pi")?.nativeHandleId);
-    cfg.runtime.streamIdleTimeoutSec = idleTimeoutSec;
+    // The stream stalls before any content: only the first-token deadline can end it.
+    cfg.runtime.streamFirstTokenTimeoutSec = idleTimeoutSec;
+    cfg.runtime.streamIdleTimeoutSec = 60;
     cfg.runtime.streamStallMaxRetries = 0; // Fresh-session stall retries are covered separately.
     // A stall trips the route breaker and nothing bypasses a cooling route; this proof is about the runner's stall
     // handling, so the "Recover" turn runs with no cooldown.
@@ -3660,6 +3717,57 @@ test("Pi's stream idle watchdog fires through repeated response.in_progress keep
   const elapsed = performance.now() - started;
   assert.ok(elapsed < idleTimeoutSec * 4000, `watchdog took ${elapsed}ms`);
   assert.ok(keepalives >= idleTimeoutSec * 1000 / 20 / 2, `only ${keepalives} keepalives were sent`);
+});
+
+test("Pi waits for the first token on its own deadline, which heartbeats and announcements never extend", { timeout: 15_000 }, async (t) => {
+  const reasoning = { type: "reasoning", id: "rs_quiet", summary: [] };
+  for (const [name, firstTokenSec, thinksForSec, stalls] of [
+    ["longer than the idle timeout", 60, idleTimeoutSec * 3, false],
+    ["unlimited at 0", 0, idleTimeoutSec * 3, false],
+    ["expired", idleTimeoutSec, 60, true],
+  ] as const) await t.test(name, async (t) => {
+    const { cfg, engine, start } = await fixture(t, "pi");
+    configurePiFixture(cfg, await piFixtureEndpoint(t, () => ({ text: "answer", async stream(res, emitDelta) {
+      const emit = (type: string, data: object) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
+      emit("response.output_item.added", { output_index: 1, item: reasoning });
+      const until = performance.now() + thinksForSec * 1000;
+      while (!res.destroyed && performance.now() < until) {
+        emit("response.in_progress", { response: { id: "resp_quiet", status: "in_progress" } });
+        await delay(20);
+      }
+      if (!res.destroyed) emitDelta("answer");
+    } })));
+    Object.assign(cfg.runtime, { streamFirstTokenTimeoutSec: firstTokenSec, streamIdleTimeoutSec: stalls ? 60 : idleTimeoutSec, streamStallMaxRetries: 0 });
+    await start();
+    const run = engine.runTurn({ sessionKey: "pi:first-token", principal, prompt: "Think first" });
+    if (!stalls) return assert.equal((await run).text, "answer");
+    const started = performance.now();
+    await assert.rejects(run, (error) => error instanceof StreamIdleError && error.message === `Provider stream stalled for ${firstTokenSec}s`);
+    assert.ok(performance.now() - started < idleTimeoutSec * 4000);
+  });
+});
+
+test("Pi logs every stall retry to stderr with its phase, even without an event consumer", { timeout: 10_000 }, async (t) => {
+  const { cfg, engine, start } = await fixture(t, "pi");
+  let request = 0;
+  configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++request > 2 ? "recovered" : { text: "unused", async stream(res, emitDelta) {
+    if (request === 2) emitDelta("partial");
+    await stallFixtureStream(res, "silent", 20_000);
+  } }));
+  Object.assign(cfg.runtime, { streamFirstTokenTimeoutSec: idleTimeoutSec * 1.5, streamIdleTimeoutSec: idleTimeoutSec,
+    streamStallMaxRetries: 2, streamStallRetryDelayMs: 0 });
+  await start();
+  const warn = t.mock.method(console, "warn", () => {});
+  const stdout = t.mock.method(console, "log", () => {});
+  const result = await engine.runTurn({ sessionKey: "pi:stall-log", principal, prompt: "Answer" });
+  assert.equal(result.text, "recovered");
+  const logged = warn.mock.calls.filter(({ arguments: [message] }) => message === "[pi] stream stall retry").map(({ arguments: [, info] }) => info);
+  assert.equal(stdout.mock.callCount(), 0);
+  assert.deepEqual(logged.map(({ elapsedMs, lastEvent, ...info }) => info), [
+    { phase: "first-token", timeoutSec: idleTimeoutSec * 1.5 }, { phase: "streaming", timeoutSec: idleTimeoutSec },
+  ].map((info, i) => ({ sessionId: result.sessionId, runId: result.runId, attempt: i + 1, maxRetries: 2, reason: "STREAM_IDLE_TIMEOUT", ...info })));
+  for (const { elapsedMs, timeoutSec } of logged) assert.ok(elapsedMs >= timeoutSec * 1000 - 20 && elapsedMs < timeoutSec * 1000 + 3_000, `${elapsedMs}ms`);
+  assert.deepEqual(logged.map(({ lastEvent }) => lastEvent), ["text_start", "text_delta"]);
 });
 
 test("Pi retries a stalled first model call on a fresh session without duplicating the prompt", { timeout: 10_000 }, async (t) => {

@@ -554,6 +554,8 @@ export interface ToolCallContext {
   workspace: string;
   /** What this turn is trying to accomplish (a spawned objective or user request; omitted on internal wakes). */
   readonly objective?: string;
+  /** For a `codemode` result transform: the tool calls the script actually made, whatever helper made them. */
+  readonly nestedToolCalls?: readonly { name: string; action?: string; command?: string }[];
   signal?: AbortSignal;
 }
 
@@ -841,6 +843,16 @@ export interface RunnerRecordedToolCall {
   exitCode?: number | null;
 }
 
+/** Provider requests that only kept a prompt cache warm. */
+export interface CacheWarmUsage {
+  count: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  cost: number;
+}
+
 export interface RunnerTurnResult {
   runId: string;
   sessionId: string;
@@ -858,6 +870,10 @@ export interface RunnerTurnResult {
     cacheReadTokens?: number;
     cacheWriteTokens?: number;
     cacheReadIncludedInInput?: boolean;
+    /** Priced at the model's configured rates, when the runner reports it. */
+    cost?: number;
+    /** The part of the totals above spent on cache warming; subtract it for conversational figures. Absent when none ran. */
+    cacheWarm?: CacheWarmUsage;
   };
   /** The completion gate's final verdict for this turn, when it ran, so callers need not judge it again. */
   completionGateVerdict?: TurnCompletionGateVerdict;
@@ -977,6 +993,8 @@ export type ObservationSignal =
       cacheReadTokens?: number;
       cacheWriteTokens?: number;
       cacheReadIncludedInInput?: boolean;
+      /** The part of these token counts spent on cache warming (see `RunnerTurnResult.usage`). */
+      cacheWarm?: CacheWarmUsage;
       durationMs: number;
       timestampMs: number;
     }

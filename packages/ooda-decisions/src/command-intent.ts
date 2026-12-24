@@ -1,4 +1,4 @@
-/** What a tool call does, judged by its commands rather than by text fragments. Every other flag vetoes `read`. */
+/** What a tool call does, judged by its commands rather than by text fragments. `runner`, `log`, and `poll` veto `read`. */
 export interface CallIntent {
   /** Runs a test/build/lint tool. */
   runner: boolean;
@@ -8,6 +8,10 @@ export interface CallIntent {
   poll: boolean;
   /** Prints file, diff, or document content the agent asked to see. */
   read: boolean;
+  /** Prints code-search matches (`grep`, `rg`, `git grep`), not another command's output filtered through one. */
+  search: boolean;
+  /** Prints nothing of its own (`cd`, `export`), so it cannot mix other output into a search listing. */
+  quiet: boolean;
 }
 
 interface Command {
@@ -230,7 +234,7 @@ const RUNNERS = table<ReadonlySet<string> | undefined>({
     + "make gmake cmake ctest ninja gradle gradlew mvn mvnw bazel xcodebuild rspec").split(" ").map(name => [name, undefined])),
   npm: words(SCRIPTS), pnpm: words(SCRIPTS), bun: words(SCRIPTS), yarn: words(`${SCRIPTS} workspace workspaces`),
   cargo: words("test t build b check c clippy nextest bench run r doc fmt fix install"), go: words("test build vet"),
-  swift: words("test build"), mix: words("test compile credo dialyzer format"), dune: words("build runtest test"),
+  swift: words("test build"), mix: words("test compile credo dialyzer format"), dune: words("build runtest test exec"),
 });
 
 const LOG_COMMANDS = words("tail journalctl dmesg");
@@ -238,7 +242,10 @@ const LOG_SUBCOMMANDS = words("docker docker-compose podman kubectl oc");
 const LOG_GROUPS = words("compose container service");
 const GIT_METADATA = words("show-ref show-branch diff-tree diff-index diff-files");
 /** Later pipeline stages that slice or reformat a read without turning it into something else. */
-const FILTERS = words("head tail sed nl jq json.tool grep egrep fgrep rg awk gawk cut sort uniq tr cat wc column fold tac rev less more tee");
+const FILTERS = words("head tail sed nl jq json.tool grep egrep fgrep rg awk gawk cut sort uniq tr cat column fold tac rev less more tee");
+
+const SEARCHES = words("grep egrep fgrep rg ag ack");
+const SETUP = words("cd export set unset shopt true false : test [ [[ mkdir for done fi");
 
 const LOG_FILE = /\.log(?:\.\d+)?$|^\/(?:private\/)?var\/log\//iu;
 const DIFF_SUMMARY = /^(?:-s|--(?:no-patch|stat|numstat|shortstat|dirstat|name-only|name-status|raw|summary|compact-summary|check)(?:=.*)?)$/u;
@@ -288,15 +295,19 @@ function resolveCommand(argv: readonly string[]): { name: string; args: readonly
   }
 }
 
-const intent = (kind?: keyof CallIntent): CallIntent => ({ runner: kind === "runner", log: kind === "log", poll: kind === "poll", read: kind === "read" });
-const merge = (intents: readonly CallIntent[]): CallIntent => ({
+const intent = (kind?: keyof CallIntent): CallIntent => ({ runner: kind === "runner", log: kind === "log", poll: kind === "poll",
+  read: kind === "read", search: kind === "search", quiet: kind === "quiet" });
+export const merge = (intents: readonly CallIntent[]): CallIntent => ({
   runner: intents.some(i => i.runner), log: intents.some(i => i.log), poll: intents.some(i => i.poll), read: intents.some(i => i.read),
+  // One other producer and the output is no longer just a listing.
+  search: intents.some(i => i.search) && intents.every(i => i.search || i.quiet), quiet: intents.every(i => i.quiet),
 });
 
 function gitIntent(args: readonly string[]): CallIntent {
   const at = firstOperand("git", args);
   const subcommand = args[at] ?? "";
   if (GIT_METADATA.has(subcommand)) return intent("log");
+  if (subcommand === "grep") return intent("search");
   if (subcommand !== "show" && subcommand !== "diff") return intent();
   const separator = args.indexOf("--", at);
   const options = args.slice(at + 1, separator < 0 ? undefined : separator);
@@ -322,7 +333,7 @@ function printsFile(name: string, args: readonly string[], files: readonly strin
 
 function commandIntent({ words: argv, inputs }: Command): CallIntent & { filter: boolean } {
   const command = resolveCommand(argv);
-  if (!command) return { ...intent(), filter: false };
+  if (!command) return { ...intent("quiet"), filter: false };
   const { name, args, operands } = command;
   const filter = FILTERS.has(name);
   const [first = "", second = ""] = operands;
@@ -334,6 +345,8 @@ function commandIntent({ words: argv, inputs }: Command): CallIntent & { filter:
   if (LOG_COMMANDS.has(name)
     || (LOG_SUBCOMMANDS.has(name) && (first === "logs" || (LOG_GROUPS.has(first) && second === "logs")))) return { ...intent("log"), filter };
   if (name === "git") return { ...gitIntent(args), filter };
+  if (SEARCHES.has(name)) return { ...intent("search"), filter };
+  if (SETUP.has(name)) return { ...intent("quiet"), filter };
   const files = [...operands, ...inputs].filter(file => file !== "-");
   if (!printsFile(name, args, files)) return { ...intent(), filter };
   return { ...intent(files.some(file => LOG_FILE.test(file)) ? "log" : "read"), filter };
@@ -346,11 +359,16 @@ function commandIntent({ words: argv, inputs }: Command): CallIntent & { filter:
 function pipelineIntent(pipeline: Pipeline): CallIntent {
   const [producer, ...rest] = pipeline.map(commandIntent);
   const visible = !pipeline.some(command => command.redirected);
+  // `find | xargs grep` searches files; `make | grep` only filters what make printed.
+  const search = Math.max(0, pipeline.findIndex(({ words: [name] }) => name === "xargs"));
+  const stages = [producer!, ...rest];
   return {
     ...intent(),
     runner: producer!.runner || rest.some(stage => stage.runner),
     log: visible && producer!.log,
     read: visible && producer!.read && rest.every(stage => stage.filter),
+    search: visible && stages[search]!.search && stages.slice(search + 1).every(stage => stage.filter),
+    quiet: stages.every(stage => stage.quiet),
   };
 }
 
@@ -499,20 +517,26 @@ export function isStandaloneLoad(source: string): boolean {
   return LOAD_CALL.test(code) && [...code.matchAll(TOOL_CALL)].every(call => READ_TOOLS.has(call[1]!));
 }
 
+/** A Codemode script whose only tool calls are `read_file`: a file the agent asked to see, byte for byte. */
+export function isRawFileRead(source: string): boolean {
+  const calls = [...scanJs(source).code.matchAll(TOOL_CALL)];
+  return calls.length > 0 && calls.every(call => call[1] === "read_file");
+}
+
 /** Judges a Codemode script by its read-tool calls and the literal shell commands and actions it gives `tools.process`. */
 export function codemodeIntent(source: string, isLogAction: (action: string) => boolean): CallIntent {
   const scan = scanJs(source);
   const calls = [...scan.code.matchAll(TOOL_CALL)];
   const loads = LOAD_CALL.test(scan.code);
   // Hosts may pass a bare command line as the script; only its runners matter.
-  if (!calls.length && !loads) return { ...intent(), runner: shellIntent(source).runner };
+  if (!calls.length && !loads) return { ...intent("quiet"), runner: shellIntent(source).runner };
   const intents = calls.map(call => {
     if (READ_TOOLS.has(call[1]!)) return intent("read");
     if (call[1] !== "process") return intent();
     return merge([...processArguments(scan, call.index + call[0].length)].map(({ key, value, variants }) =>
       key === "command"
-        ? merge([shellIntent(value), ...variants.map(variant => intent(shellIntent(variant).runner ? "runner" : undefined))])
-        : intent(isLogAction(value) ? "poll" : undefined)));
+        ? merge([shellIntent(value), ...variants.map(variant => intent(shellIntent(variant).runner ? "runner" : "quiet"))])
+        : intent(isLogAction(value) ? "poll" : "quiet")));
   });
   if (loads && calls.every(call => READ_TOOLS.has(call[1]!))) intents.push(intent("read"));
   return merge(intents);
