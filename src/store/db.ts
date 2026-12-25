@@ -15,9 +15,10 @@ import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock 
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
-  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
+  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, InboxItem, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
   OrchestratorResolution, RunnerTurnRequest, StorageConfig,
 } from "../types.ts";
+import * as inbox from "./inbox.ts";
 import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
@@ -25,7 +26,8 @@ import * as signals from "./signals.ts";
 import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
-  childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
+  childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, directorAdditiveColumns, directorAdditiveSchema,
+  directorDependentIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
   objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, piEntryBlobColumns, piEntryBlobDependents, piEntryBlobsAdditiveSchema,
   piEntryIndexColumns, piEntryIndexDependents, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
 } from "./schema.ts";
@@ -151,7 +153,7 @@ function canonicalSchema() {
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
       group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns),
-      group("", piEntryIndexColumns)];
+      group("", piEntryIndexColumns), group(directorAdditiveSchema, directorAdditiveColumns)];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -274,6 +276,8 @@ function outboundDelivery(json: unknown) {
 export type TurnCommitRequest = RunnerTurnRequest & {
   /** Structured media owned by this ingress, never paths supplied by prompt text or another turn. */
   inboundAttachments?: CanonicalEvent["visibility"]["attachments"];
+  /** Mouth's own turn (or a worker forked from it): it delegates coding, so its prompt omits file-edit guidance. */
+  mouth?: true;
   internalWake?: WakeContext["internalWake"];
   parentMailbox?: Pick<MailboxSteer, "peek" | "acknowledge"> & {
     appendToPrompt(prompt: string): string;
@@ -491,6 +495,9 @@ export class StateDb {
     this.db.exec(objectivesAdditiveSchema);
     for (const [table, columns] of Object.entries(objectiveAdditiveColumns)) this.addMissingColumns(table, columns);
     this.db.exec(objectiveDependentIndexes);
+    this.db.exec(directorAdditiveSchema);
+    for (const [table, columns] of Object.entries(directorAdditiveColumns)) this.addMissingColumns(table, columns);
+    this.db.exec(directorDependentIndexes);
     // Resilience (v0.0.22): installed in the same transaction so the group is never partial.
     this.db.exec(resilienceAdditiveSchema);
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
@@ -1320,8 +1327,8 @@ export class StateDb {
   }): { child: ChildRunRecord; objective: ObjectiveRecord | null } {
     return this.write(() => {
       const child = this.upsertChildRun(run);
-      const updated = objective && child.status !== "running"
-        ? objectives.recordChildOutcomeOnTerminal(this.db, child.runId, child.status, objective.declaredOutcome, objective)
+      const updated = objective?.director ? objectives.recordDirectedRunEnded(this.db, child, objective.now)
+        : objective && child.status !== "running" ? objectives.recordChildOutcomeOnTerminal(this.db, child.runId, child.status, objective.declaredOutcome, objective)
         : null;
       return { child, objective: updated };
     });
@@ -1885,12 +1892,15 @@ export class StateDb {
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }
   setChildCardMessageId(runId: string, cardMessageId: string) { ledger.setChildCardMessageId(this.db, runId, cardMessageId); }
 
-  /** Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction. */
+  /**
+   * Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction.
+   * `skipLegacyReschedule`: in director mode Mouth's own decision (or the inbox) owns what happens next.
+   */
   resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null,
-    { initialCheckDelaySec, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number } = {}) {
+    { initialCheckDelaySec, skipLegacyReschedule, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number; skipLegacyReschedule?: boolean } = {}) {
     const entry = this.write(() => {
       const resolved = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
-      if (resolved?.status === "interrupted") {
+      if (resolved?.status === "interrupted" && !skipLegacyReschedule) {
         objectives.scheduleObjectiveAfterInterruptedResolution(this.db, runId, Date.now(), initialCheckDelaySec);
       }
       return resolved;
@@ -1988,6 +1998,24 @@ export class StateDb {
     return this.write(() => objectives.autoParkObjectiveCas(this.db, input));
   }
 
+  // --- Mouth's inbox (see ./inbox.ts) ---
+  enqueueInboxItem(item: inbox.InboxInput) { return this.write(() => inbox.enqueueInboxItem(this.db, item)); }
+  listDueInboxItems(now = Date.now(), conversationId?: string) { return inbox.listDueInboxItems(this.db, now, conversationId); }
+  claimDueInboxForConversation(conversationId: string, now = Date.now(), accept?: (item: InboxItem) => boolean) {
+    return this.write(() => inbox.claimDueInboxForConversation(this.db, conversationId, now, accept));
+  }
+  markInboxDone(ids: readonly number[], now = Date.now()) { return this.write(() => inbox.markInboxDone(this.db, ids, now)); }
+  deferInbox(ids: readonly number[], dueAt: number) { this.write(() => inbox.deferInbox(this.db, ids, dueAt)); }
+  releaseClaimedInbox(opts?: Parameters<typeof inbox.releaseClaimedInbox>[1]) { return this.write(() => inbox.releaseClaimedInbox(this.db, opts)); }
+  armDeadline(objective: ObjectiveRecord, now = Date.now()) { this.write(() => inbox.armDeadline(this.db, objective, now)); }
+  listUnseenRunIds(objectiveId: string) { return inbox.listUnseenRunIds(this.db, objectiveId); }
+  countPendingInbox() { return inbox.countPendingInbox(this.db); }
+  hasPendingInboxForObjective(objectiveId: string) { return inbox.hasPendingInboxForObjective(this.db, objectiveId); }
+  listUndecidedObjectives(opts?: Parameters<typeof objectives.listUndecidedObjectives>[1]) { return objectives.listUndecidedObjectives(this.db, opts); }
+  releaseDirectedObjectives(now = Date.now()) { this.write(() => objectives.releaseDirectedObjectives(this.db, now)); }
+  enqueueScheduledChecks(now = Date.now()) { return this.write(() => objectives.enqueueScheduledChecks(this.db, now)); }
+  listObjectiveRuns(objectiveId: string, groupId?: string) { return ledger.listObjectiveRuns(this.db, objectiveId, groupId); }
+
   // --- Resilience (see ./resilience.ts) ---
   getRouteHealth(scopeKey: string) { return resilience.getRouteHealth(this.db, scopeKey); }
   listRouteHealth(opts?: { unhealthyOnly?: boolean }) { return resilience.listRouteHealth(this.db, opts); }
@@ -2055,7 +2083,7 @@ export class StateDb {
 
   /**
    * Prune expired session payloads (`pi_entries`, `events`, `backend_handles`, `shadow_notebook_*`, terminal `ingress_dispatches`)
-   * and terminal `cron_runs` rows while preserving `sessions` rows, `ingress_dedupe` keys, and any active/referenced work.
+   * and terminal `cron_runs` and handled `inbox` rows while preserving `sessions` rows, `ingress_dedupe` keys, and any active/referenced work.
    */
   pruneStorage(
     cfg: StorageConfig,
@@ -2167,6 +2195,7 @@ export class StateDb {
           this.db.prepare("DELETE FROM cron_runs WHERE status <> 'running' AND COALESCE(ended_at, started_at) < ?")
             .run(cronCutoff).changes,
         );
+        inbox.pruneInbox(this.db, cronCutoff);
       }
       return { prunedSessions, deletedPiEntries, deletedEvents, deletedCronRuns };
     });

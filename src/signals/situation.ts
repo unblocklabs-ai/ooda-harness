@@ -1,5 +1,5 @@
 import type { WakeContributor } from "@unblocklabs/ooda-sdk";
-import { isSharedAudience } from "../config.ts";
+import { directorEnabled, isSharedAudience } from "../config.ts";
 import {
   canDiscloseObjectiveToConversation, canReadObjective, live, objectiveCallerFromContext, type ObjectiveCaller,
   type ObjectiveRuntimeDeps,
@@ -76,6 +76,8 @@ export function createSituationContributor(deps: ObjectiveRuntimeDeps): Situatio
     async contribute(ctx) {
       const cfg = live(deps.cfg);
       if (!cfg.situation.enabled || !cfg.signals.enabled || ctx.signal?.aborted) return null;
+      // Casual chat needs no situation report; wakes and background lanes do.
+      if (directorEnabled(cfg) && !ctx.internalWake && (ctx.lane === "user" || ctx.lane === "cli")) return null;
       // A Steward turn is briefed with its own scoped objectives and world context; never a second, wider view.
       if (deps.stewardScope?.(ctx.sessionKey) !== undefined) return null;
       const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });

@@ -7,7 +7,7 @@ import type { CredentialStore, ImageContent, ThinkingLevelMap } from "@earendil-
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer, typedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
-  ToolCallContext, ToolExecutionResult, TurnCompletionGate, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
+  ToolCallContext, ToolExecutionResult, TurnCompletionGate, TurnLane, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
 import { createHash } from "node:crypto";
 import { chmodSync, statSync } from "node:fs";
@@ -19,6 +19,8 @@ import { classifyRunnerFailure } from "../core/failover.ts";
 import { errorMessage } from "../core/errors.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
+import { presentTool } from "../objectives/tools.ts";
+import { redundantLifecycleAliases } from "../subagents/tool-names.ts";
 import type { CanonicalEventInput, PiSessionDelta, StateDb, TurnCommitRequest } from "../store/db.ts";
 import { createFacts, harnessFacts, observeTool } from "../subagents/harness-facts.ts";
 import type { ToolRegistry } from "../tools/registry.ts";
@@ -36,9 +38,14 @@ const RECOVERED_TOOLS = "ooda-recovered-tools";
 const STALL_RETRY = "ooda-stall-retry";
 const COMPACTION_PIN = "ooda-compaction-pin";
 
+/** Appends a turn's next reply segment, skipping a silent one. */
+const joinReply = (kept: string, next: string, lane: TurnLane): string =>
+  [kept, isSilentReply(next, lane) ? "" : next.trim()].filter(Boolean).join("\n\n");
+
 /** Mentions only tools the run declares and a shield that is actually active, so the prompt never promises either falsely. */
-export const codemodePrompt = ({ extract, shield }: { extract: boolean; shield: boolean }) => [
-  "For independent direct tool calls (read_file, edit_file, write_file, process), emit multiple tool calls in a single turn to execute in parallel. Use codemode (with Promise.allSettled) when you need JS filtering, loops, chaining, or hidden tools (such as web_search or web_fetch).",
+export const codemodePrompt = ({ extract, shield, mouth = false }: { extract: boolean; shield: boolean; mouth?: boolean }) => [
+  !mouth && "For independent direct tool calls (read_file, edit_file, write_file, process), emit multiple tool calls in a single turn to execute in parallel.",
+  "Use codemode (with Promise.allSettled) when you need JS filtering, loops, chaining, or hidden tools (such as web_search or web_fetch).",
   `Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields${extract ? ", top matches, or tools.extract/tools.decide outputs" : " or top matches"} rather than whole pages.`,
   shield && "Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk.",
   "Shell commands inside JS template literals interpret backslashes (\\n, \\(, \\d): use String.raw`...` to keep them literal (do not double-escape), or write multi-line scripts with write_file.",
@@ -348,6 +355,10 @@ export class PiRunner implements OodaRunner {
   onModelRequest?: (sessionId: string) => void;
   /** The registered `ooda.turnCompletionGate.v1`, read when a turn wants to end. */
   completionGate?: () => TurnCompletionGate | undefined;
+  /** Director mode: what a cleanly finished turn still owes (an open goal with no decision), or undefined to let it end. */
+  decisionGuard?: (runId: string) => string | undefined;
+  /** Extra text pinned after compaction (director mode: the conversation's open goals). */
+  compactionPin?: (sessionId: string, conversationId: string) => string[];
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
   /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
@@ -548,11 +559,13 @@ export class PiRunner implements OodaRunner {
       // report_progress) are registered deferred, callable from scripts without changing the declared surface.
       const declared = req.declaredToolNames;
       const allowed = req.allowedToolNames;
-      const availableTools = this.tools.list(declared && allowed ? [...new Set([...declared, ...allowed])] : declared ?? allowed);
       const declares = (name: string) => declared ? declared.includes(name) : this.tools.runAllows(req.runId, name);
+      const availableTools = this.tools.list(declared && allowed ? [...new Set([...declared, ...allowed])] : declared ?? allowed)
+        .map((tool) => presentTool(tool, (name) => (declared ?? allowed)?.includes(name) ?? true));
       const callable = (name: string) => (!allowed || allowed.includes(name)) && this.tools.runAllows(req.runId, name);
       // Registered and callable, but never declared to the model or listed in codemode.
-      const deferredTools = redundantCronAliases(availableTools.map(({ name }) => name));
+      const toolNames = availableTools.map(({ name }) => name);
+      const deferredTools = new Set([...redundantCronAliases(toolNames), ...redundantLifecycleAliases(toolNames)]);
       if (declared) for (const { name } of availableTools) if (!declared.includes(name)) deferredTools.add(name);
       const hasCodemodeTools = () => availableTools.some(({ name }) => declares(name));
       const generation = req.commitContext?.rewriteGeneration ?? record.rewriteGeneration;
@@ -599,7 +612,7 @@ export class PiRunner implements OodaRunner {
         }, this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars);
       // Declared, not callable: a fork's prompt must match its parent's byte for byte.
       const lists = (name: string) => declares(name) && availableTools.some((tool) => tool.name === name);
-      const codemodeText = codemodePrompt({ extract: lists("extract") || lists("decide"), shield: this.tools.hasResultTransforms() });
+      const codemodeText = codemodePrompt({ extract: lists("extract") || lists("decide"), shield: this.tools.hasResultTransforms(), mouth: req.mouth });
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }
@@ -799,6 +812,7 @@ export class PiRunner implements OodaRunner {
           if (own !== epoch) return;
           const pin = [
             ...(turnObjective ? [`Original request (verbatim):\n${turnObjective}`] : []),
+            ...(this.compactionPin?.(req.sessionId, req.conversationId) ?? []),
             "The recent transcript kept after the compaction summary overrides any stale 'Next Steps' or status claims in that summary.",
           ].join("\n\n");
           sessionManager.appendCustomMessageEntry(COMPACTION_PIN, pin, false);
@@ -989,12 +1003,15 @@ export class PiRunner implements OodaRunner {
       const facts = createFacts(req.runId);
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
         objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts, { shellEvidence: true }), signal,
+        mustSettleChildren: req.lane === "subagent",
         childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running"),
         onCheck: (entry) => {
           process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
         } });
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
       let terminalText = "";
+      // Reply text a decision reminder interrupted: unlike a completion bounce, the reminder does not replace it.
+      let keptText = "";
       let providerError: string | undefined;
       let providerAborted = false;
       let journaledThrough = persistedCount;
@@ -1380,6 +1397,9 @@ export class PiRunner implements OodaRunner {
           if (turn.terminalCause || signal.aborted || providerError || providerAborted) break;
           bounce = await gate.check(terminalText);
           throwIfPersistenceFailed();
+          if (bounce === undefined && !signal.aborted && (bounce = this.decisionGuard?.(req.runId)) !== undefined) {
+            keptText = joinReply(keptText, terminalText, req.lane);
+          }
           if (bounce === undefined || signal.aborted) break;
           req.onEvent?.({ type: "status", text: "Completion check: continuing unfinished work..." });
           rearmIdle();
@@ -1440,6 +1460,7 @@ export class PiRunner implements OodaRunner {
       const cacheWarm = cacheWarmUsage(entries.slice(beforePrompt));
       if (cacheWarm) for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += cacheWarm[key];
       let deferredCommit: (() => void) | undefined;
+      if (keptText) terminalText = joinReply(keptText, terminalText, req.lane);
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage: { ...usage, ...(cacheWarm && { cacheWarm }) }, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         ...(gate.verdict && { completionGateVerdict: gate.verdict }),

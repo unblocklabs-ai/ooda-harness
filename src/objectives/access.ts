@@ -477,13 +477,13 @@ export function canDiscloseObjectiveToBackgroundWake(
 export const OPERATOR_CLI_AUTHOR = "operator:cli";
 
 /**
- * Hides notes written in a private (direct) conversation when the target audience is shared. The objective's
+ * Hides notes (or attempts) written in a private (direct) conversation when the target audience is shared. The objective's
  * own origin conversation is always visible to its audience.
  */
-export function filterNotesForAudience(
-  db: Pick<StateDb, "getConversation">, notes: readonly ObjectiveNoteRecord[], targetChatType: string | null | undefined,
+export function filterNotesForAudience<T extends Pick<ObjectiveNoteRecord, "conversationId">>(
+  db: Pick<StateDb, "getConversation">, notes: readonly T[], targetChatType: string | null | undefined,
   originConversationId: string,
-): ObjectiveNoteRecord[] {
+): T[] {
   if (isPrivateChat(targetChatType)) return [...notes];
   const privacy = new Map<string, boolean>();
   const isPrivateConversation = (conversationId: string) => {

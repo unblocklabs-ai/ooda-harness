@@ -17,9 +17,10 @@ import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-po
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
-import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
+import { directorEnabled, identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ForkToolSurface, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
-import { bootstrapForLane, mainDelegation, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives, workerFanOutDiscipline } from "./prompt.ts";
+import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
+import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
 import {
   canFailoverToNextCandidate, classifyRunnerFailure, configuredEndpointScopes, countsAgainstRouteHealth, independentRouteFailureKinds,
@@ -227,11 +228,11 @@ type ActiveRun = {
 export type ForkSurface = { tools: ForkToolSurface; provider?: string; model?: string; thinkingLevel?: ThinkingLevel };
 
 /**
- * Objective tools gated purely by lane: `objectives` never runs in a child, `report_outcome` only runs in one.
+ * Tools gated purely by lane: `objectives` never runs in a child, the reporting tools only run in one.
  * Where a run's lane cannot call them they still count toward its authority, so children inherit them and
  * control checks compare like with like, but they are never presented or executable there.
  */
-const laneGatedTools = new Set(["objectives", "report_outcome"]);
+const laneGatedTools = new Set(["objectives", "report_outcome", "report"]);
 const branchChanged = "Session branch changed before dispatch";
 function laneAllowsGatedTool(name: string, lane: TurnLane): boolean {
   return name === "objectives" ? lane !== "subagent" : lane === "subagent";
@@ -420,6 +421,19 @@ export class OodaEngine {
 
   checkToolGuards(name: string, params: Record<string, unknown>, ctx: ToolCallContext, grant: RunToolGrant, userPrompt?: string) {
     return this.tools.checkToolGuards(name, params, ctx, grant, userPrompt);
+  }
+
+  /**
+   * Why a run may not take a lifecycle action, or undefined. The action answers to the retired tool it replaced: the run
+   * must hold that grant, and the policy guard on it applies.
+   */
+  async actionDenial(retiredName: string, params: Record<string, unknown>, ctx: ToolCallContext): Promise<string | undefined> {
+    const active = this.activeRun(ctx.sessionId, ctx.runId);
+    if (!active) return "This run is no longer active";
+    if (!active.allowedToolNames.includes(retiredName) || active.grant?.allowed.has(retiredName) === false) {
+      return `This action is not available in this run (it needs the ${retiredName} grant)`;
+    }
+    return active.grant && this.tools.checkToolGuards(retiredName, params, ctx, active.grant, active.userPrompt);
   }
 
   private runPrincipal(raw: Principal, authority: ToolAuthority, grant?: RunToolGrant): Principal {
@@ -744,7 +758,7 @@ export class OodaEngine {
         if (!orchestratorLifecycleTools.has(name)) return true;
         if (!cfg.subagents.enabled) return false;
         if (lane === "subagent") return name !== orchestratorTools.resolve && !!input.allowedToolNames?.includes(name);
-        // CLI turns act directly (sessions_spawn/subagents stay) unless Mouth → Orchestrator is opted into.
+        // CLI turns act directly (subagents stays) unless Mouth → Orchestrator is opted into.
         if (name === orchestratorTools.spawn && principal.medium === "cli") return completionSink && cfg.subagents.cliOrchestration === true;
         return true;
       };
@@ -800,7 +814,9 @@ export class OodaEngine {
       const legacyToolCap = !scoped && grantedToolNames.length < laneToolNames.length ? grantedToolNames : undefined;
       const extraDirect = [
         ...(mainTurn && cfg.subagents.enabled ? orchestratorLifecycleTools : []),
+        ...(mainTurn && allowed.has(orchestratorTools.spawn) ? ["objectives"] : []),
         ...(cfg.subagents.enabled && allowed.has("subagents") ? ["subagents"] : []),
+        ...(allowed.has("report") ? ["report"] : []),
       ];
       const codemodeOverride = input.inheritedToolSurface ? input.inheritedToolSurface.codemodeOverride : extraDirect.length ? {
         ...input.codemodeOverride,
@@ -835,7 +851,8 @@ export class OodaEngine {
       signal.throwIfAborted();
       const humanIngress = mainTurn && humanAuthored;
       // Once per ingress event: an automatic replay never refreshes progress again or clears a newer check-in.
-      if (cfg.objectives.enabled && humanIngress && !input.recovery) this.recordHumanIngress(context, started);
+      // In director mode chat is not progress: only assignments and Mouth's own decisions move a goal.
+      if (cfg.objectives.enabled && !directorEnabled(cfg) && humanIngress && !input.recovery) this.recordHumanIngress(context, started);
       // A newer human message answers for any older turn still waiting on a durable retry in this session.
       if (humanIngress && !input.recovery) this.supersedeTurnRecoveries(sessionId, ingress.eventId);
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
@@ -852,6 +869,10 @@ export class OodaEngine {
         ...(jobId !== undefined && { jobId }),
       };
       const inherited = input.inheritedSystemPrompt;
+      // Mouth hands coding to orchestrators, so its chat turns skip the file-edit guidance. The session's medium decides,
+      // not the turn's sender: every turn of a session (users and wakes alike) keeps one cached prefix.
+      const mouth = input.inheritedToolSurface ? input.inheritedToolSurface.mouth === true
+        : lane === "user" && conversation.medium !== "cli" && completionSink && allowed.has(orchestratorTools.spawn);
       // The sender authorizes the turn; the conversation limits what it can see.
       const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
       const wakeContributors = [...this.contributors.values()]
@@ -861,7 +882,7 @@ export class OodaEngine {
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
         : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
-          this.tools.hasResultTransforms());
+          this.tools.hasResultTransforms(), mouth);
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
@@ -883,9 +904,9 @@ export class OodaEngine {
       // every later byte of the system prompt and bust its cached prefix. Its own wording limits it to
       // new user requests, and spawn_orchestrator separately refuses objective-less internal wakes.
       const delegate = !inherited && completionSink && allowedToolNames.includes(orchestratorTools.spawn);
-      // Without spawn_orchestrator (e.g. CLI direct mode), sessions_spawn needs its own direct-first discipline.
+      // Without it (e.g. CLI direct mode), spawning workers needs its own direct-first discipline.
       // Subagent orchestrators already carry it in their profile prompt.
-      const fanOut = !inherited && lane !== "subagent" && allowedToolNames.includes("sessions_spawn")
+      const fanOut = !inherited && lane !== "subagent" && (allowed.has("subagents") || allowed.has("sessions_spawn"))
         && !allowedToolNames.includes(orchestratorTools.spawn);
       // A cron job targeting an existing user session keeps that session's style: alternating it would bust the cached prefix.
       const ownStyle = lane === "cron" && session.lane !== "cron";
@@ -905,7 +926,7 @@ export class OodaEngine {
           ...styles(attemptModel),
         ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
         return {
-          text: [base.text, delegate ? mainDelegation : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
+          text: [base.text, delegate ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && directorEnabled(cfg) }) : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
             .filter(Boolean).join("\n\n"),
           bootstrapPaths: base.bootstrapPaths, additions: [...(inherited?.additions ?? []), ...additions],
         };
@@ -989,13 +1010,14 @@ export class OodaEngine {
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
             ...(gateObjective ? { objective: gateObjective } : noObjective && { objective: null }),
+            ...(mouth && { mouth }),
             ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
             ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
             ...(failoverAware && { deferTerminalCommit: true }),
           };
           active.forkSurface = {
-            tools: { toolNames: [...req.declaredToolNames ?? req.allowedToolNames ?? []], ...(codemodeOverride && { codemodeOverride }) },
+            tools: { toolNames: [...req.declaredToolNames ?? req.allowedToolNames ?? []], ...(codemodeOverride && { codemodeOverride }), ...(mouth && { mouth }) },
             provider: attemptProvider, model: attemptModel, thinkingLevel: req.thinkingLevel,
           };
           const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({

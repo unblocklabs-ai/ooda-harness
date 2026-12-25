@@ -36,6 +36,8 @@ import { responsesServer } from "./helpers/responses-server.ts";
 import { waitForChild } from "./helpers/subagents.ts";
 
 const principal = { medium: "api", chatType: "internal", userId: "test-user" } satisfies Principal;
+/** Opens a forked orchestrator's handoff, and appears nowhere else. */
+const FORKED_ORCHESTRATOR = "The conversation above is inherited context";
 /** Every stored Pi entry body, inline or content-addressed in `pi_entry_blobs`. */
 const piBodies = `SELECT e.session_id, e.entry_seq, e.entry_id, COALESCE(b.body_json, e.entry_json) AS entry_json
   FROM pi_entries e LEFT JOIN pi_entry_blobs b ON b.sha256 = e.blob_hash`;
@@ -2162,14 +2164,14 @@ test("Pi codemode forks retain the current request after recovery and omit inter
   let childInput: PiFixtureRequest["input"] | undefined;
   const baseUrl = await piFixtureEndpoint(t, ({ input }) => {
     const latest = JSON.stringify(input.findLast(({ role }) => role === "user"));
-    if (latest.includes("forked background orchestrator")) {
+    if (latest.includes(FORKED_ORCHESTRATOR)) {
       childInput = input;
       return "Fork done";
     }
     if (latest.includes(wakePayload) || latest.includes("Internal child completion:")) return "NO_REPLY";
     if (!latest.includes(currentRequest)) return "Prior answer";
     if (input.at(-1)?.type === "function_call_output") return "Parent done";
-    return { name: "codemode", args: { code: "return await tools.spawn_orchestrator({});" } };
+    return { name: "codemode", args: { code: "return await tools.spawn_orchestrator({ fork: true });" } };
   });
   configurePiFixture(cfg, baseUrl);
   await start();
@@ -2209,9 +2211,9 @@ test("Pi codemode forks retain the current request after recovery and omit inter
 test("CLI main turns act directly (no orchestrator controls) unless subagents.cliOrchestration opts in; disabled subagents hide spawn tools", { timeout: 10_000 }, async (t) => {
   const { cfg, engine, start } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
   cfg.runtime.codemode.mode = "off";
-  const seen: { tools: string[]; system: string }[] = [];
+  const seen: { tools: string[]; goalActions: string; system: string }[] = [];
   configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input, tools }) => {
-    seen.push({ tools: tools.map(({ name }) => name),
+    seen.push({ tools: tools.map(({ name }) => name), goalActions: JSON.stringify(tools.find(({ name }) => name === "objectives")?.parameters),
       system: JSON.stringify(input.filter(({ role }) => role === "system" || role === "developer")) });
     return "Done";
   }));
@@ -2223,20 +2225,19 @@ test("CLI main turns act directly (no orchestrator controls) unless subagents.cl
   cfg.subagents.enabled = false;
   await engine.runTurn({ ...cli, sessionKey: "cli:disabled" });
   const [direct, orchestrated, disabled] = seen;
-  for (const name of ["sessions_spawn", "subagents"]) {
-    assert.ok(direct.tools.includes(name) && orchestrated.tools.includes(name) && !disabled.tools.includes(name), name);
-  }
-  for (const name of ["orchestrator_status", "message_orchestrator", "terminate_orchestrator", "resolve_orchestrator"]) {
-    assert.ok(!direct.tools.includes(name) && orchestrated.tools.includes(name), name);
-  }
-  assert.ok(!direct.tools.includes("spawn_orchestrator"));
-  assert.doesNotMatch(direct.system, /call spawn_orchestrator directly right away/);
-  assert.ok(orchestrated.tools.includes("spawn_orchestrator"));
-  assert.match(orchestrated.system, /call spawn_orchestrator directly right away/);
+  assert.ok(direct.tools.includes("subagents") && orchestrated.tools.includes("subagents") && !disabled.tools.includes("subagents"));
+  for (const { tools } of seen) assert.ok(!tools.includes("sessions_spawn"), "the retired spawn name is never presented beside subagents");
+  for (const { tools } of seen) assert.ok(tools.includes("objectives") && !tools.some((name) => name.includes("orchestrator")));
+  // Without orchestration the goal tool only tracks: start and continue are not offered.
+  assert.deepEqual(seen.map(({ goalActions }) => [goalActions.includes('"start"'), goalActions.includes('"continue"')]), [[false, false], [true, true], [false, false]]);
+  assert.doesNotMatch(direct.system, /You are Mouth/);
+  assert.match(direct.system, /Worker fan-out:[^]*subagents\(\{ action: \\"spawn\\" \}\)/);
+  assert.match(orchestrated.system, /call objectives\(\{ action: \\"start\\" \}\) directly right away, not subagents/);
 });
 
 test("internal wakes verify completion and need an explicit objective to fork", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents, tools, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
+  cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   cfg.runtime.codemode.mode = "off";
   cfg.subagents.cliOrchestration = true;
   const parent = { sessionKey: "wake-fork", lane: "cli", principal: { ...principal, medium: "cli" } } as const;
@@ -2253,7 +2254,7 @@ test("internal wakes verify completion and need an explicit objective to fork", 
       prompts.scheduledCompletion = system;
       return "NO_REPLY";
     }
-    if (user.includes("forked background orchestrator")) {
+    if (user.includes(FORKED_ORCHESTRATOR)) {
       assert.match(user, /Do the distinct follow-up/);
       assert.doesNotMatch(JSON.stringify(input), /Original reminder payload/);
       return "Follow-up finished";
@@ -2263,7 +2264,7 @@ test("internal wakes verify completion and need an explicit objective to fork", 
       if (last.output?.includes('"childSessionId"')) return "Follow-up queued";
       toolErrors.push(last.output);
       return user.includes("Original reminder payload")
-        ? { name: "spawn_orchestrator", args: { objective: "Do the distinct follow-up" } } : "Verified result";
+        ? { name: "spawn_orchestrator", args: { objective: "Do the distinct follow-up", fork: true } } : "Verified result";
     }
     if (user.includes("Regular ingress")) { prompts.regular = system; return "Ready"; }
     if (user.includes("Restricted ingress")) { prompts.restricted = system; return "Handled inline"; }
@@ -2304,6 +2305,7 @@ test("internal wakes verify completion and need an explicit objective to fork", 
 
 test("a worker completion resumes a fork's inherited prompt and request after handle loss", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
+  cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   cfg.runtime.codemode.mode = "off";
   cfg.subagents.cliOrchestration = true;
   cfg.runtime.contextStrategyByLane = { subagent: "situated" };
@@ -2324,11 +2326,13 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
       return "NO_REPLY";
     }
     if (user.includes("Independent worker task")) { await worker.done; return "Independent worker result"; }
-    if (user.includes("forked background orchestrator")) {
+    // Finishing beside a running child is questioned; this orchestrator insists, and the later completion resumes it.
+    if (user.includes("Your child agents are still running")) return "Worker launched";
+    if (user.includes(FORKED_ORCHESTRATOR)) {
       return input.at(-1)?.type === "function_call_output" ? "Worker launched"
-        : { name: "sessions_spawn", args: { task: "Independent worker task", wakeOnComplete: true } };
+        : { name: "subagents", args: { action: "spawn", task: "Independent worker task", wakeOnComplete: true } };
     }
-    return input.at(-1)?.type === "function_call_output" ? "On it" : { name: "spawn_orchestrator", args: {} };
+    return input.at(-1)?.type === "function_call_output" ? "On it" : { name: "spawn_orchestrator", args: { fork: true } };
   }));
   await start();
   const task = "Check harbor maintenance receipts";
@@ -2346,7 +2350,7 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
     assert.match(prompt, /Root prompt prefix for fork recovery/);
     assert.match(prompt, /Check harbor maintenance receipts/);
     assert.match(prompt, /Worker launched/);
-    assert.match(prompt, /main-session delegation and short-acknowledgment rules do not apply to you/);
+    assert.match(prompt, /never reply with only an acknowledgment/);
     assert.ok(db.getBackendHandle(child.childSessionId, "pi"), "managed continuation remains in append mode");
     assert.ok(before);
     assert.equal(db.loadPiSession(child.childSessionId)?.forkBaseLeafId, before);
@@ -2364,6 +2368,7 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
 
 test("Pi fork recovery retains the admitted handoff and replays a bounded child-local branch", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents } = await fixture(t, "pi");
+  cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   cfg.runtime.codemode.mode = "off";
   cfg.runtime.recentEventLimit = 2;
   cfg.subagents.maxConcurrent = 1;
@@ -2390,14 +2395,14 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
       steeredChildInput = JSON.stringify(input);
       return "First child answer";
     }
-    if (user.includes("forked background orchestrator")) {
+    if (user.includes(FORKED_ORCHESTRATOR)) {
       initialChildInput = user;
       assert.equal((await subagents.message(childRunId, steer, sessionId)).mode, "steered");
       return "Reviewing the draft";
     }
     if (user.includes("Original parent context")) return "Prior parent answer";
     if (user.includes("Internal child completion:")) return "NO_REPLY";
-    return input.at(-1)?.type === "function_call_output" ? "On it" : { name: "spawn_orchestrator", args: {} };
+    return input.at(-1)?.type === "function_call_output" ? "On it" : { name: "spawn_orchestrator", args: { fork: true } };
   }));
   await start();
   const { sessionId } = await engine.runTurn({ ...parent, prompt: "Original parent context" });
@@ -2420,7 +2425,7 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
     db.clearBackendHandle(session.sessionId, "pi");
     assert.equal((await turn("Recover this fork")).text, "Recovered");
     assert.match(recoveredInput ?? "", /Original parent context/);
-    assert.match(recoveredInput ?? "", /forked background orchestrator[\s\S]*do not send yet/);
+    assert.match(recoveredInput ?? "", /The conversation above is inherited context[\s\S]*do not send yet/);
     assert.match(recoveredInput ?? "", /Use the revised recipient/);
     for (let i = 0; i < 5; i++) assert.equal((await turn(`Child prompt ${i}`)).text, `Child answer ${i}`);
     assert.equal((await turn("Recover this fork in situated mode", "situated")).text, "Recovered");
@@ -2435,70 +2440,52 @@ test("Pi fork recovery retains the admitted handoff and replays a bounded child-
   } finally { holder.release(); }
 });
 
-test("situated Pi and non-Pi parents require an explicit fresh orchestrator task", { timeout: 10_000 }, async (t) => {
+test("an orchestrator is fresh by default: it gets the user's own request and nothing else of the conversation", { timeout: 10_000 }, async (t) => {
   for (const runner of ["pi", "other"] as const) await t.test(runner, async (t) => {
-    const { cfg, db, engine, start, subagents } = await fixture(t, "pi");
+    const { cfg, engine, start, subagents } = await fixture(t, "pi");
+    cfg.objectives.enabled = false;
     cfg.runtime.codemode.mode = "off";
-    const fresh = "Verify the new objective";
-    let childInput: PiFixtureRequest["input"] | undefined;
+    const calls = [{}, { focus: "Only the second one" }, { objective: "Verify the new objective" }, { objective: "Cannot fork here", fork: true }];
+    const childInputs: string[] = [];
     engine.registerRunner({
       id: "other",
       capabilities: { supportsFreshFrame: true, supportsNativeResume: false, supportsLiveSteer: false,
         enforcesHarnessToolList: true, supportsImages: false },
       async runTurn(req) {
-        for (const [id, args] of [["no-task", {}], ["focus-only", { focus: "Only the second one" }],
-          ["context-only", { context: "Extra note without objective" }]] as const) {
-          const rejected = await engine.executeTool("spawn_orchestrator", args, { runId: req.runId, toolCallId: id });
-          assert.equal(rejected.isError, true);
-          assert.match(JSON.stringify(rejected.content), /explicit task/);
+        for (const [index, args] of calls.entries()) {
+          const spawned = await engine.executeTool("spawn_orchestrator", args, { runId: req.runId, toolCallId: `call-${index}` });
+          assert.ok(spawned.structuredContent?.childSessionId, JSON.stringify(spawned.content));
         }
-        const spawned = await engine.executeTool("spawn_orchestrator", { objective: fresh }, { runId: req.runId, toolCallId: "fresh" });
-        assert.ok(spawned.structuredContent?.childSessionId);
         return { sessionId: req.sessionId, runId: req.runId, runner: "other", model: "fixture", text: "Parent done", durationMs: 0 };
       },
       async steer() { return false; }, async abort() { return false; }, async dispose() {},
     });
-    const baseUrl = await piFixtureEndpoint(t, ({ input }) => {
-      const latest = JSON.stringify(input.findLast(({ role }) => role === "user"));
-      if (latest.includes("Internal child completion:")) return "NO_REPLY";
-      if (latest.includes(fresh) || latest.includes("forked background orchestrator")) {
-        childInput ??= input;
-        return "Child done";
-      }
-      if (input.some((item) => item.role === "user" && JSON.stringify(item.content).includes("Fork gating probe"))) {
-        const results = input.filter(({ type }) => type === "function_call_output");
-        if (!results.length) return { calls: [
-          { name: "spawn_orchestrator", args: {} },
-          { name: "spawn_orchestrator", args: { focus: "Only the second one" } },
-          { name: "spawn_orchestrator", args: { context: "Extra note without objective" } },
-          { name: "spawn_orchestrator", args: { objective: fresh } },
-        ] };
-        assert.match(results[0].output ?? "", /explicit task/);
-        assert.match(results[1].output ?? "", /explicit task/);
-        assert.match(results[2].output ?? "", /explicit task/);
-        assert.match(results[3].output ?? "", /"childSessionId"/);
-        return "Parent done";
-      }
-      return "NO_REPLY";
-    });
-    configurePiFixture(cfg, baseUrl);
+    configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
+      const raw = JSON.stringify(input);
+      if (raw.includes("OODA Loop Orchestrator")) { childInputs.push(raw); return "Child done"; }
+      if (raw.includes("Internal child completion:") || !raw.includes("Fork gating probe")) return "NO_REPLY";
+      return input.at(-1)?.type === "function_call_output" ? "Parent done"
+        : { calls: calls.map((args) => ({ name: "spawn_orchestrator", args })) };
+    }));
     await start();
     const input = { principal, sessionKey: "parent-with-pi-history", lane: "user" } as const;
     const { sessionId } = await engine.runTurn({ ...input, prompt: "Prior native history" });
-    const count = db.countSessions();
     const parent = await engine.runTurn({ ...input, runner, prompt: "Fork gating probe",
       contextStrategy: runner === "pi" ? "situated" : "append" });
     assert.equal(parent.text, "Parent done");
     await subagents.settleSession(sessionId);
-    assert.deepEqual(subagents.list(sessionId).map(({ resultText }) => resultText), ["Child done"]);
-    assert.equal(db.countSessions(), count + 1);
-    assert.match(JSON.stringify(childInput), /Verify the new objective/);
-    assert.doesNotMatch(JSON.stringify(childInput), /Prior native history|forked background orchestrator/);
+    assert.deepEqual(subagents.list(sessionId).map(({ resultText, telemetry }) => [resultText, telemetry?.forked ?? false]), calls.map(() => ["Child done", false]));
+    for (const child of childInputs) assert.doesNotMatch(child, /Prior native history|The conversation above is inherited context/);
+    const child = (text: string) => childInputs.find((input) => input.includes(text)) ?? "";
+    assert.equal(childInputs.filter((input) => input.includes("Fork gating probe")).length, 2, "an explicit objective is self-contained");
+    assert.match(child("Only the second one"), /Fork gating probe/);
+    assert.ok(child("Verify the new objective"));
   });
 });
 
 test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and then diverge", { timeout: 10_000 }, async (t) => {
   const { cfg, db, dir, engine, start, subagents } = await fixture(t, "pi");
+  cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   // A fork is append-mode even on nodes that otherwise use situated children.
   cfg.runtime.contextStrategyByLane = { subagent: "situated" };
   cfg.subagents.maxConcurrent = 2;
@@ -2536,7 +2523,7 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
     const raw = JSON.stringify(input);
     if (user.includes("Internal child completion:")) return "NO_REPLY";
     if (user.includes("Continue the blue slice")) { continued = input; return "Blue follow-up finished"; }
-    if (user.includes("forked background orchestrator")) {
+    if (user.includes(FORKED_ORCHESTRATOR)) {
       const scope = user.includes("Only cover the blue slice") ? "blue" : "default";
       children.push(scope);
       if (children.length === 2) childrenEntered.release();
@@ -2580,8 +2567,8 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
       assert.equal(db.loadPiSession(previous.sessionId)?.activeLeafId, previous.leaf);
       parentSystem = system;
       return { calls: [
-        { name: "spawn_orchestrator", args: {} },
-        { name: "spawn_orchestrator", args: { focus: "Only cover the blue slice", profile: "blue" } },
+        { name: "spawn_orchestrator", args: { fork: true } },
+        { name: "spawn_orchestrator", args: { focus: "Only cover the blue slice", profile: "blue", fork: true } },
       ] };
     }
     return { name: "lookup", args: { key: "fork-value" } };
@@ -2609,7 +2596,7 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
     assert.ok(branch.includes(run.resultText!));
     assert.ok(runs.every((other) => other === run || !branch.includes(other.resultText!)));
   }
-  assert.doesNotMatch(JSON.stringify(db.loadPiSession(sessionId)?.entries), /forked background orchestrator/);
+  assert.doesNotMatch(JSON.stringify(db.loadPiSession(sessionId)?.entries), /The conversation above is inherited context/);
   const blue = runs.find(({ label }) => label === "Only cover the blue slice")!;
   const session = db.getSessionById(blue.childSessionId)!;
   const next = await engine.runTurn({ ...subagents.parentTurnOptions(session.sessionId), sessionKey: session.sessionKey,
@@ -3016,14 +3003,14 @@ test("Pi warms a custom model's declared prompt cache during a long tool, and th
   configurePiFixture(cfg, await piFixtureEndpoint(t, ({ input }) => {
     if (toolRunning) { warmed.release(); return "x"; }
     wire.push(input);
-    return wire.length === 1 ? { name: "report", args: {} } : wire.length === 2 ? { name: "slow", args: {} } : "Done";
+    return wire.length === 1 ? { name: "big_report", args: {} } : wire.length === 2 ? { name: "slow", args: {} } : "Done";
   }));
   // Both tiers, so an ambient PI_CACHE_RETENTION=long changes nothing.
   // Pi refreshes 10s before expiry, so 0.5s into the request; the rates make a 10-token refresh worth its cost.
   Object.assign(cfg.runtime.providers[cfg.runtime.provider].models[0],
     { promptCache: { short: 10.5, long: 10.5 }, cost: { input: 1e6, output: 0, cacheRead: 0, cacheWrite: 0 } });
   const parameters = { type: "object" } as const;
-  tools.register({ name: "report", label: "Report", description: "Report", parameters,
+  tools.register({ name: "big_report", label: "Report", description: "Report", parameters,
     async execute() { return { content: [{ type: "text", text: "r".repeat(500) }] }; } });
   tools.register({ name: "slow", label: "Slow", description: "Slow", parameters, async execute() {
     toolRunning = true;
@@ -4893,7 +4880,7 @@ test("Pi claims one ordered mailbox across tool waits and native steering", { ti
       case 0:
         assert.equal(userMessages.split(duringWake).length, 2);
         assert.equal(userMessages.split(duringInit).length, 2);
-        return { name: "sessions_spawn", args: { profile: "worker", task: "Measure a worker reading" } };
+        return { name: "subagents", args: { action: "spawn", profile: "worker", task: "Measure a worker reading" } };
       case 1:
         workerId = JSON.parse(output!).runId;
         for (const message of beforeWait) await send(message);
@@ -5027,7 +5014,7 @@ test("sessions_send wakes a parked root Pi wait and the next provider request se
   let step = 0;
   configurePiFixture(cfg, await piFixtureEndpoint(t, async ({ model, input }) => {
     if (model === "parked-worker") { await worker.done; return "Worker done"; }
-    if (++step === 1) return { name: "sessions_spawn", args: { task: "Remain active", profile: "worker", wakeOnComplete: false } };
+    if (++step === 1) return { name: "subagents", args: { action: "spawn", task: "Remain active", profile: "worker", wakeOnComplete: false } };
     if (step === 2) {
       const result = input.findLast(({ type }) => type === "function_call_output");
       const { runId } = JSON.parse(String(result?.output));
@@ -5136,8 +5123,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       // Pi adds cwd metadata after the harness-authored prompt.
       const systemPrompt = system.map(({ content }) => content).join("\n\n").replace(/\n+<cwd>[\s\S]*?<\/cwd>$/, "");
       if (model === mainModel) {
-        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "message_orchestrator", "orchestrator_status", "process", "read_file",
-          "resolve_orchestrator", "sessions_spawn", "skills_read", "spawn_orchestrator", "subagents", "terminate_orchestrator", "write_file"]);
+        assert.deepEqual(declared, ["codemode", "edit_file", "lookup", "objectives", "process", "read_file",
+          "skills_read", "subagents", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
         assert.ok(systemPrompt.includes([replyStyle, gptStyle].join("\n\n")));
@@ -5149,7 +5136,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
           assert.ok(user.includes(cfg.subagents.wakePrompt!));
           return "Verified and complete.";
         }
-        assert.match(systemPrompt, /call spawn_orchestrator directly right away, not sessions_spawn/);
+        assert.match(systemPrompt, /call objectives\(\{ action: "start" \}\) directly right away, not subagents/);
         originalSystem ??= system;
         assert.deepEqual(system, originalSystem);
         if (user.includes("Can you still respond?")) {
@@ -5163,10 +5150,10 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
           return "Yes.";
         }
         if (output) {
-          assert.equal(JSON.parse(output).status, "running");
+          assert.equal(JSON.parse(output).runs[0].status, "running");
           return "On it.";
         }
-        return { name: "spawn_orchestrator", args: { fork: false, objective: "Verify the fixture", context: "Use a worker" } };
+        return { name: "objectives", args: { action: "start", assignments: [{ task: "Verify the fixture", context: "Use a worker" }] } };
       }
       if (model === orchestratorModel) {
         assert.match(user, /Verify the fixture/);
@@ -5176,12 +5163,12 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         // Subagent lanes get the headless execution style, not the chat reply style.
         assert.ok(systemPrompt.includes("\n\n" + executionStyle));
         assert.ok(!systemPrompt.includes(replyStyle));
-        assert.deepEqual(declared, ["codemode", "lookup", "report_outcome", "report_progress", "sessions_spawn", "subagents"]);
+        assert.deepEqual(declared, ["codemode", "lookup", "report", "subagents"]);
         assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.write_file\(/);
         const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
         assert.ok(wait?.checkInSec);
         assert.ok(!("timeoutMs" in wait));
-        if (!output) return { name: "sessions_spawn", args: { task: "Return a receipt", profile: "worker" } };
+        if (!output) return { name: "subagents", args: { action: "spawn", task: "Return a receipt", profile: "worker" } };
         const data = JSON.parse(output);
         if (data.runId) return { name: "subagents", args: { action: "wait", runIds: [data.runId], checkInSec: 0 } };
         assert.equal(data.wakeReason, "completed");
@@ -5192,8 +5179,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, executionStyle].join("\n\n")));
       assert.ok(!systemPrompt.includes(gptStyle), "headless lanes skip the built-in chat calibration");
-      assert.deepEqual(declared, leaf ? ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "skills_read", "write_file"]
-        : ["codemode", "edit_file", "lookup", "process", "read_file", "report_progress", "sessions_spawn", "skills_read", "subagents", "write_file"]);
+      assert.deepEqual(declared, leaf ? ["codemode", "edit_file", "lookup", "process", "read_file", "report", "skills_read", "write_file"]
+        : ["codemode", "edit_file", "lookup", "process", "read_file", "report", "skills_read", "subagents", "write_file"]);
       if (output) {
         assert.match(output, /worker script completed/);
         assert.ok(parentSessionId);
@@ -5247,7 +5234,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       [{ sessionId: parentSessionId, medium: "slack", status: "committed", externalId: "posted" }]);
     assert.equal(subagents.getStatus(parentSessionId)[0].workers.length, 0);
     const deliveredPrompt = originalSystem?.map(({ content }) => content).join("\n") ?? "";
-    assert.match(deliveredPrompt, /flags an obvious flaw in a reversible draft[^\n]+own it in one line and fix or re-render it now \(or delegate if spawn_orchestrator is available/);
+    assert.match(deliveredPrompt, /flags an obvious flaw in a reversible draft[^\n]+own it in one line and fix or re-render it now \(or delegate when the main-session delegation instructions apply/);
     assert.match(deliveredPrompt, /save confirmation for external or irreversible actions like printing, sending, deploying, or deleting/);
   });
 });

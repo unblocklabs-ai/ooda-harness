@@ -14,6 +14,7 @@ import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { rankToolsBm25, tokenize } from "../src/tools/bm25.ts";
 import type { ToolRegistry } from "../src/tools/registry.ts";
+import { lifecycleAliases } from "../src/subagents/tool-names.ts";
 import { createToolWhisperer } from "../src/tools/whisperer.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { responsesServer } from "./helpers/responses-server.ts";
@@ -723,6 +724,29 @@ test("tool whisperer scores only the tools the inline budget left out of the pro
     assert.deepEqual(seen, unlisted.length ? [[...unlisted].sort()] : [], `inlineBudget ${budget} scores exactly the unlisted tools`);
   }
   assert.ok([...sizes].some((size) => size > 0 && size < names.length), "a budget splits the tools");
+});
+
+test("retired lifecycle aliases cost nothing: a CLI run never declares, lists, scores, or whispers them", async (t) => {
+  const { baseUrl, requests } = await responsesServer<WireRequest>(t, () => "done");
+  const seen: string[] = [];
+  const { daemon } = await createDaemonFixture(t, (cfg) => {
+    Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+    cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+    cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1 };
+    cfg.objectives.director.enabled = true;
+  }, (api) => api.registerToolScorer?.({
+    id: "recording-scorer",
+    async score({ candidates }) {
+      seen.push(...candidates.map(({ name }) => name));
+      return candidates.map(({ name }) => ({ name, score: 0.9 }));
+    },
+  }));
+  await daemon.engine.runTurn({ sessionKey: "cli:aliases", lane: "cli", principal: { ...owner, medium: "cli" },
+    prompt: "Spawn an orchestrator session, check its status, and send me a progress report" });
+  assert.ok(seen.length, "other hidden tools are still scored");
+  assert.deepEqual(seen.filter((name) => name in lifecycleAliases || name === "subagents"), []);
+  assert.doesNotMatch(JSON.stringify(requests[0]), new RegExp(Object.keys(lifecycleAliases).join("|")));
+  assert.ok(requests[0].tools?.some(({ name }) => name === "subagents"));
 });
 
 test("tool whisperer counts a forked run's inherited tool surface as inlined, not its own grant", async () => {

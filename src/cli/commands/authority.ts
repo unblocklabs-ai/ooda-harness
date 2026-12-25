@@ -69,7 +69,8 @@ export async function tools(args: string[], { configPath, json }: CommandContext
     ...config.runtime.codemode, ...profile?.codemode, ...(profileDirect && { directTools: profileDirect }),
   }));
   if (profileName && config.subagents.enabled && allows("subagents")) direct.add("subagents");
-  if (!cronId && !profileName && config.subagents.enabled) for (const name of orchestratorLifecycleTools) direct.add(name);
+  if (profileName) direct.add("report");
+  if (!cronId && !profileName && config.subagents.enabled) for (const name of ["objectives", ...orchestratorLifecycleTools]) direct.add(name);
   const rows = catalog.tools.toSorted((a, b) => a.name.localeCompare(b.name)).map(({ name: tool, pluginId, mcpServer }) => {
     const source = mcpServer ? `mcp:${mcpServer}` : pluginId;
     const lifecycleDenied = orchestratorLifecycleTools.has(tool) && (!config.subagents.enabled ||

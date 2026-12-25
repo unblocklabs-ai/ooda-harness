@@ -32,13 +32,16 @@ export function laneThinkingLevel(runtime: Pick<OodaConfig["runtime"], "thinking
   return fallback && thinkingLevels.indexOf(fallback) < thinkingLevels.indexOf(runtime.thinkingLevel) ? fallback : runtime.thinkingLevel;
 }
 
+/** Mouth directs goals from its inbox (boot-only). */
+export const directorEnabled = ({ objectives }: Pick<OodaConfig, "objectives">): boolean => objectives.enabled && objectives.director.enabled;
+
 /** A string-enum schema: one `Type.Literal` per value (typed as a tuple, so `Static` stays the literal union). */
 export function literals<const T extends readonly string[]>(values: T, options?: { description?: string }):
   TUnion<{ -readonly [K in keyof T]: TLiteral<T[K]> }> {
   return Type.Union(values.map((value) => Type.Literal(value)), options) as never;
 }
 
-const codemodeDirectTools = ["process", "read_file", "write_file", "edit_file", "sessions_spawn", "subagents", "report_progress", "skills_read"] as const;
+const codemodeDirectTools = ["process", "read_file", "write_file", "edit_file", "subagents", "report", "sessions_spawn", "report_progress", "skills_read"] as const;
 export const defaultCodemodeSpillRetentionSec = 86_400;
 export const defaultCodemodeMaxResultChars = 0;
 export const defaultInlineBase64MaxChars = 2048;
@@ -281,6 +284,7 @@ export function defaultConfig(): OodaConfig {
         outreachPolicy: "agentic", outreachCooldownSec: 0, autoParkAfterDays: 5, parkGraceHours: 24,
         watchPokeDebounceMs: 2000, judgeMaxTextChars: 0, maxFieldChars: 0,
       },
+      director: { enabled: false, thinkingLevel: "high", maxIterations: 0, maxDecisionReminders: 1, maxWaitSec: 86_400, stallBackoffSec: 300 },
     },
     signals: { enabled: true, storeText: false, retentionDays: 30, maxPayloadBytes: 65_536 },
     watches: { enabled: true, maxPerObjective: 0, defaultTtlSec: 0 },
@@ -665,6 +669,10 @@ const reloadableSchemas = {
       parkGraceHours: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 3_600_000 }),
       watchPokeDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
       judgeMaxTextChars: Type.Optional(nonnegativeInt), maxFieldChars: Type.Optional(nonnegativeInt),
+    }),
+    director: Type.Object({
+      enabled: Type.Boolean(), thinkingLevel: thinkingLevelSchema, maxIterations: nonnegativeInt, maxDecisionReminders: nonnegativeInt,
+      maxWaitSec: seconds, stallBackoffSec: seconds,
     }),
   }),
   signals: Type.Object({ enabled: Type.Boolean(), storeText: Type.Boolean(),

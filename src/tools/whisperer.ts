@@ -3,6 +3,7 @@ import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { OodaTool, ToolRelevanceCandidate, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
 import { directToolNames, isSharedAudience } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
+import { lifecycleAliases, redundantLifecycleAliases } from "../subagents/tool-names.ts";
 import { inlinedCodemodeTools, pinnedToolNames } from "../runners/pi-history.ts";
 import type { CodemodeConfig, OodaConfig } from "../types.ts";
 import { rankToolsBm25 } from "./bm25.ts";
@@ -44,6 +45,8 @@ const GENERIC_TOOL_STEMS = new Set([
 const BASIC_DIRECT_TOOLS = new Set([
   "read_file", "write_file", "edit_file", "apply_patch", "bash", "shell", "exec",
   "ls", "find", "grep", "glob", "codemode", "process", "sleep",
+  // Lifecycle tools are prompted by role; their names are also everyday words in chat ("report", "objectives").
+  "subagents", "report", "objectives", ...Object.keys(lifecycleAliases),
 ]);
 
 // Common action/domain cues that frequently map to hidden tools whose prefix differs from the English word
@@ -194,7 +197,8 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const direct = new Set(directToolNames(codemode));
         const declared = deps.getRunDeclaredTools?.(ctx.runId);
         const listed = declared ? deps.tools.list([...declared]) : authorized;
-        const deferred = redundantCronAliases([...listed, ...authorized].map((tool) => tool.name));
+        const granted = [...listed, ...authorized].map((tool) => tool.name);
+        const deferred = new Set([...redundantCronAliases(granted), ...redundantLifecycleAliases(granted)]);
         // Tools the prompt already declares in full need no hint: only those left out of `inlineBudget` are candidates.
         // Pinned tools stay in this list because they spend that budget too.
         const inlined = inlinedCodemodeTools(listed
@@ -238,7 +242,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
 
         const otherHiddenStemHinted = promptHintsOtherHiddenCandidate(prompt, candidates, namedHidden);
         const canShortCircuit = !otherHiddenStemHinted && (
-          // Every fork handoff names `report_progress`: an undeclared direct tool must not skip scoring any more than a visible one.
+          // Every fork handoff names `report`: an undeclared direct tool must not skip scoring any more than a visible one.
           [...namedHidden].some((name) => !directOrPinned(name))
           || (namedDomainDirect.size > 0 && !EXTRA_HIDDEN_DOMAIN_CUES_RE.test(prompt))
         );

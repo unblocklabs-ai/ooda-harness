@@ -191,7 +191,7 @@ test("steering requires the target's ownership, tools, and unguarded reach", { t
 test("a narrow worker's unconsumed correction cannot reach its richer parent wake", { timeout: 5000 }, async (t) => {
   const { cfg, startable } = await fixture(t);
   const parent = { ...owner, userId: "USTARTER" };
-  cfg.toolPolicies = { parent: { allow: ["sessions_spawn", "subagents"] }, worker: { allow: ["subagents"] } };
+  cfg.toolPolicies = { parent: { allow: ["sessions_spawn", "subagents", "read_file"] }, worker: { allow: ["sessions_spawn", "subagents"] } };
   cfg.toolAccess = [{ who: ["slack:TTEST:USTARTER"], policy: "parent" }, { who: ["*"], policy: "worker" }];
   cfg.subagents.profiles.worker = { toolsAllow: ["subagents"] };
   const daemon = startable();

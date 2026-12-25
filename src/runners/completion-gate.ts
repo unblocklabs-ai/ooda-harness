@@ -8,7 +8,11 @@ import type { CompletionGateConfig } from "../types.ts";
 /** Custom message that continues a gated turn. It stays in history: a pure tail append keeps the cached prefix. */
 export const COMPLETION_GATE_BOUNCE = "ooda-completion-gate";
 
-const delegationTools: ReadonlySet<string> = new Set([orchestratorTools.spawn, "sessions_spawn"]);
+const startsOrchestrator = ({ toolName, args }: RunnerRecordedToolCall) => toolName === orchestratorTools.spawn
+  || (toolName === "objectives" && ["start", "continue", "resume"].includes(String(args?.action)));
+/** Action-aware: `subagents` and `objectives` also wait, inspect, and steer, which hand nothing off. */
+const delegates = (call: RunnerRecordedToolCall) => startsOrchestrator(call) || call.toolName === "sessions_spawn"
+  || (call.toolName === "subagents" && call.args?.action === "spawn");
 
 const REMEDIATION_GUIDANCE: Readonly<Record<Exclude<CompletionGateRemediationMode, "complete">, string>> = {
   unverified_work:
@@ -22,13 +26,13 @@ const REMEDIATION_GUIDANCE: Readonly<Record<Exclude<CompletionGateRemediationMod
 };
 
 /**
- * The turn handed its work off: a successful spawn_orchestrator, it ended right after a successful spawn, or it spawned
+ * The turn handed its work off: it started an orchestrator, it ended right after a successful spawn, or it spawned
  * and its children are still running (it never waited for them).
  */
 function onlyDelegated(calls: readonly RunnerRecordedToolCall[], childrenRunning = false): boolean {
   const ok = calls.filter(({ isError }) => !isError);
-  return ok.some(({ toolName }) => toolName === orchestratorTools.spawn) || delegationTools.has(ok.at(-1)?.toolName ?? "")
-    || (childrenRunning && ok.some(({ toolName }) => delegationTools.has(toolName)));
+  const last = ok.at(-1);
+  return ok.some(startsOrchestrator) || (last !== undefined && delegates(last)) || (childrenRunning && ok.some(delegates));
 }
 
 function completionBounceText(result: TurnCompletionGateResult, minConfidence: number): string {
@@ -50,6 +54,11 @@ function completionBounceText(result: TurnCompletionGateResult, minConfidence: n
     + `${body} Stop only on a genuine external blocker you cannot resolve yourself (user input or approval, missing `
     + "credentials or access, a third-party service), and name it. End with a complete final reply; it replaces your previous one.";
 }
+
+/** An orchestrator's final turn ends its run and orphans whatever it left running, so it must settle them first. */
+const CHILDREN_RUNNING = "[Completion check] Your child agents are still running, so this assignment is not finished. Call "
+  + 'subagents({ action: "wait" }) once, directly, and use their results, or subagents({ action: "kill" }) the ones you no longer need. '
+  + "Then end with a complete final reply; it replaces your previous one.";
 
 /** Sanitized per-check telemetry record (numbers and codes only — never objective or reply text). */
 export interface CompletionGateLogEntry {
@@ -82,6 +91,8 @@ export interface CompletionGateRunOptions {
   signal: AbortSignal;
   /** Whether a child this turn's session spawned is still running. */
   childrenRunning?: () => boolean;
+  /** An orchestrator run: it may not finish while a child is still running. */
+  mustSettleChildren?: boolean;
   /** Optional sanitized telemetry sink invoked on every gate check (including skips, timeouts, and errors). */
   onCheck?: (entry: CompletionGateLogEntry) => void;
 }
@@ -110,11 +121,19 @@ export function completionGateRun(options: CompletionGateRunOptions) {
       const startedAt = Date.now();
       const cfg = options.config();
       const gate = options.gate();
+      const stalled = bounces > 0 && toolCalls.length === toolsAtBounce;
+      const exhausted = cfg.maxBounces > 0 && bounces >= cfg.maxBounces;
+      if (options.mustSettleChildren && !stalled && !exhausted && options.childrenRunning?.()) {
+        emit({ lane: options.lane, verdict: "bounce", reason: "children_running", bounces: ++bounces, toolCalls: toolCalls.length,
+          durationMs: Date.now() - startedAt });
+        toolsAtBounce = toolCalls.length;
+        return CHILDREN_RUNNING;
+      }
       if (!gate || !cfg.enabled || !cfg.lanes.includes(options.lane)) return release("gate_off", startedAt);
       const { objective } = options;
       if (objective === null) return release("no_objective", startedAt);
-      if (bounces && toolCalls.length === toolsAtBounce) return release("no_progress_after_bounce", startedAt);
-      if (cfg.maxBounces > 0 && bounces >= cfg.maxBounces) return release("max_bounces", startedAt);
+      if (stalled) return release("no_progress_after_bounce", startedAt);
+      if (exhausted) return release("max_bounces", startedAt);
       if (toolCalls.length < cfg.minToolCalls) return release("chat", startedAt);
       if (onlyDelegated(toolCalls, options.childrenRunning?.())) return release("delegated", startedAt);
       const input = { objective, finalText, harnessFacts: options.facts(), lane: options.lane,

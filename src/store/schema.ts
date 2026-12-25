@@ -109,6 +109,32 @@ export const objectiveAdditiveColumns = {
 export const objectiveDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_objective
   ON child_runs(objective_id, started_at DESC) WHERE objective_id IS NOT NULL`;
 
+// Director: Mouth's durable inbox and the goal/assignment fields it decides on. Additive only; older binaries ignore it.
+export const directorAdditiveSchema = `
+  CREATE TABLE IF NOT EXISTS inbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    conversation_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    event_key TEXT NOT NULL UNIQUE,
+    objective_id TEXT,
+    run_id TEXT,
+    payload_json TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    done_at INTEGER,
+    created_at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS idx_inbox_due ON inbox(done_at, due_at, conversation_id);
+  CREATE INDEX IF NOT EXISTS idx_inbox_objective ON inbox(objective_id) WHERE done_at IS NULL;
+`;
+export const directorAdditiveColumns = {
+  objectives: [["original_request", "TEXT"], ["deliverables", "TEXT"], ["continue_until", "INTEGER"], ["deadline_at", "INTEGER"],
+    ["iteration_count", "INTEGER NOT NULL DEFAULT 0"], ["terminal_outcome", "TEXT"]],
+  child_runs: [["assignment_group_id", "TEXT"], ["assignment_join_mode", "TEXT"], ["structured_report_json", "TEXT"]],
+} as const satisfies Record<string, readonly (readonly [string, string])[]>;
+export const directorDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_assignment
+  ON child_runs(assignment_group_id) WHERE assignment_group_id IS NOT NULL`;
+
 // Resilience & failover (v0.0.22). Additive only and installed as one all-or-nothing group: older
 // binaries ignore these tables and nullable columns, so v0.0.20/v0.0.21 snapshots and rollbacks stay valid.
 // No foreign keys: rows are keyed by IDs whose owners may be pruned or archived independently.
