@@ -18,8 +18,6 @@ export type BrowserExecWorkerData = ExecWorkerData;
 runExecWorker<BrowserScriptError>({
   filename: "browser_exec.js",
   policy: {
-    jsonCloneArgs: true,
-    jsonSanitizeLogs: true,
     functionSourceOps: ["evaluate"],
   },
 });

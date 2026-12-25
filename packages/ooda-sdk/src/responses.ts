@@ -46,6 +46,10 @@ export interface StreamResponsesTurnOptions {
   makeError?: (info: ResponsesStreamErrorInfo) => Error;
 }
 
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
 function nonEmptyTrimmed(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
@@ -148,7 +152,7 @@ export async function streamResponsesTurn(options: StreamResponsesTurnOptions): 
 
   const fetchAc = new AbortController();
   const fetchSignal = AbortSignal.any([outerSignal, fetchAc.signal]);
-  const sessionId = nonEmptyTrimmed(body.prompt_cache_key);
+  const sessionId = nonEmpty(body.prompt_cache_key);
 
   const resp = await fetch(url, {
     method: "POST",
@@ -207,11 +211,11 @@ export async function streamResponsesTurn(options: StreamResponsesTurnOptions): 
           }
         });
       } else if (item.type === "function_call") {
-        const callId = nonEmptyTrimmed(item.call_id) ?? nonEmptyTrimmed(item.id) ?? randomUUID();
+        const callId = nonEmpty(item.call_id) ?? nonEmpty(item.id) ?? randomUUID();
         if (seenCallIds.has(callId)) return;
         seenCallIds.add(callId);
-        const itemId = nonEmptyTrimmed(item.id);
-        const name = nonEmptyTrimmed(item.name) ?? "";
+        const itemId = nonEmpty(item.id);
+        const name = nonEmpty(item.name) ?? "";
         let parsedArgs: Record<string, unknown> = {};
         if (typeof item.arguments === "string" && item.arguments.trim()) {
           try {

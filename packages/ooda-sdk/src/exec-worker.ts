@@ -46,9 +46,9 @@ export interface ExecWorkerData {
 }
 
 export interface ExecRuntimePolicy {
-  /** Deep-clone RPC arguments via `JSON.parse(JSON.stringify(args))` inside the VM realm before posting. */
+  /** Deep-clone RPC arguments via `JSON.parse(JSON.stringify(args))` inside the VM realm before posting. Defaults to `true`. */
   jsonCloneArgs?: boolean;
-  /** Sanitize non-string log values via JSON round-trip inside the VM realm before formatting. */
+  /** Sanitize non-string log values via JSON round-trip inside the VM realm before formatting. Defaults to `true`. */
   jsonSanitizeLogs?: boolean;
   /** Operations whose first argument, if a function, is converted to `.toString()` before RPC dispatch. */
   functionSourceOps?: string[];
@@ -63,7 +63,7 @@ export interface RunExecWorkerOptions {
 /**
  * Safe value formatter with `customInspect: false` and zero-as-unlimited depth/length semantics.
  */
-export function createInspectFormatter(config: ExecInspectConfig): (value: unknown) => string {
+function createInspectFormatter(config: ExecInspectConfig): (value: unknown) => string {
   return (value: unknown) => {
     if (typeof value === "string") return value;
     try {
@@ -82,7 +82,7 @@ export function createInspectFormatter(config: ExecInspectConfig): (value: unkno
  * Self-contained VM-evaluable runtime installer. MUST NOT reference any module-scope bindings
  * because callers serialize it via `.toString()` and compile it inside a fresh VM realm.
  */
-export function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
+function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
   rawSend: (msg: ExecWorkerMessage<E>) => boolean,
   rawFormat: (value: unknown) => string,
   rawNow: () => number,
@@ -94,8 +94,8 @@ export function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
 ) {
   const { parse, stringify } = JSON;
   const { waitForTimeoutMs, waitForPollMs, waitForMinPollMs } = config;
-  const jsonCloneArgs = Boolean(policy.jsonCloneArgs);
-  const jsonSanitizeLogs = Boolean(policy.jsonSanitizeLogs);
+  const jsonCloneArgs = policy.jsonCloneArgs ?? true;
+  const jsonSanitizeLogs = policy.jsonSanitizeLogs ?? true;
   const fnSourceOps = new Set(policy.functionSourceOps ?? []);
   const then = Function.prototype.call.bind(Promise.prototype.then);
   const wrapHost = <A extends unknown[], R>(fn: (...args: A) => R, fallback: string) =>

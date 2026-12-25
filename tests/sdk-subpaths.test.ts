@@ -8,7 +8,6 @@ import {
   streamResponsesTurn,
 } from "@unblocklabs/ooda-sdk/responses";
 import type {
-  ExecRuntimePolicy,
   ExecWorkerData,
   ExecWorkerMessage,
 } from "@unblocklabs/ooda-sdk/exec-worker";
@@ -23,12 +22,10 @@ const DEFAULT_CONFIG: ExecWorkerData["config"] = {
   inspectBreakLength: 80,
 };
 
-function runWorkerScript(code: string, policy?: ExecRuntimePolicy): Promise<ExecWorkerMessage & { kind: "done" }> {
-  const sdkExecWorkerUrl = new URL("../packages/ooda-sdk/dist/exec-worker.js", import.meta.url).href;
-  const bootstrap = `
-    import { runExecWorker } from ${JSON.stringify(sdkExecWorkerUrl)};
-    runExecWorker({ filename: "test_exec.js", policy: ${JSON.stringify(policy ?? {})} });
-  `;
+function runShippedWorker(
+  workerUrl: URL,
+  code: string,
+): Promise<{ done: ExecWorkerMessage & { kind: "done" }; logs: string[] }> {
   const workerData: ExecWorkerData = {
     code,
     state: "{}",
@@ -37,37 +34,40 @@ function runWorkerScript(code: string, policy?: ExecRuntimePolicy): Promise<Exec
   };
   return new Promise((resolve, reject) => {
     let settled = false;
-    const worker = new Worker(bootstrap, { eval: true, workerData });
+    const logs: string[] = [];
+    const worker = new Worker(workerUrl, { workerData });
     const finish = (fn: () => void) => {
       if (settled) return;
       settled = true;
       void worker.terminate().finally(fn);
     };
     worker.on("message", (msg: ExecWorkerMessage) => {
-      if (msg.kind === "rpc" && msg.op === "sleep") {
+      if (msg.kind === "log") {
+        logs.push(msg.line);
+      } else if (msg.kind === "rpc" && msg.op === "sleep") {
         setTimeout(() => {
           if (!settled) worker.postMessage(JSON.stringify({ id: msg.id, value: null }));
         }, 1).unref();
       } else if (msg.kind === "done") {
-        finish(() => resolve(msg));
+        finish(() => resolve({ done: msg, logs }));
       }
     });
     worker.on("error", (err) => finish(() => reject(err)));
     worker.on("exit", (exitCode) => {
-      if (!settled && exitCode !== 0) finish(() => reject(new Error(`Worker exited with code ${exitCode}`)));
+      if (!settled) finish(() => reject(new Error(`Worker exited before done (code ${exitCode})`)));
     });
   });
 }
 
 test("exec-worker blocks host-realm error leaks on oversized waitFor timeout and stack exhaustion", async () => {
-  const policies: Array<{ name: string; policy: ExecRuntimePolicy }> = [
-    { name: "browser", policy: { jsonCloneArgs: true, jsonSanitizeLogs: true, functionSourceOps: ["evaluate"] } },
-    { name: "macos", policy: {} },
+  const workers = [
+    { name: "browser", url: new URL("../packages/ooda-browser/dist/exec-worker.js", import.meta.url) },
+    { name: "macos", url: new URL("../packages/ooda-macos/dist/exec-worker.js", import.meta.url) },
   ];
 
-  for (const { name, policy } of policies) {
+  for (const { name, url } of workers) {
     // 1) Oversized waitFor timeout (1e300) must clamp instead of throwing a host-realm Error from startTimer.
-    let done = await runWorkerScript(`
+    const oversized = await runShippedWorker(url, `
       let leaked = false;
       let resolved = false;
       let calls = 0;
@@ -79,49 +79,78 @@ test("exec-worker blocks host-realm error leaks on oversized waitFor timeout and
         resolved = v === "ok";
       } catch (e) {
         try {
-          if (typeof e.constructor.constructor("return typeof process")() === "string" &&
-              e.constructor.constructor("return typeof process")() !== "undefined") {
+          if (e.constructor.constructor("return typeof process")() !== "undefined") {
             leaked = true;
           }
         } catch {}
       }
       return { leaked, resolved };
-    `, policy);
-    assert.equal(done.result.error, undefined, `${name} oversized waitFor threw unexpectedly`);
-    assert.deepEqual(done.result.value, { leaked: false, resolved: true }, `${name} oversized waitFor`);
+    `);
+    assert.equal(oversized.done.result.error, undefined, `${name} oversized waitFor threw unexpectedly`);
+    assert.deepEqual(oversized.done.result.value, { leaked: false, resolved: true }, `${name} oversized waitFor`);
 
-    // 2) Stack exhaustion across host callbacks (console.log / log / waitFor) must never leak a host RangeError.
-    done = await runWorkerScript(`
+    // 2) Dive-and-unwind stack exhaustion across host callbacks (console.log, log, sleep RPC, waitFor).
+    // Recursing to overflow and invoking each callback frame-by-frame as the stack unwinds crosses the
+    // exact boundary where execution enters the host callback and overflows inside it (~320-350 frames
+    // from bottom on V8). wrapHost must replace host-realm RangeErrors with plain VM-realm Errors.
+    const exhausted = await runShippedWorker(url, `
       let leaked = 0;
-      let caught = 0;
-      function checkErr(e) {
-        caught += 1;
+      let hostBoundaryHits = 0;
+      let succeeded = 0;
+      function inspectError(e) {
         if (!(e instanceof Error)) { leaked += 1; return; }
+        if (!(e instanceof RangeError)) hostBoundaryHits += 1;
         try {
-          const t = e.constructor.constructor("return typeof process")();
-          if (t !== "undefined") leaked += 1;
+          if (e.constructor.constructor("return typeof process")() !== "undefined") leaked += 1;
         } catch {}
       }
-      function exhaustLog(depth) {
-        if (depth === 0) {
-          console.log({ a: 1, b: [2, 3] });
-          return;
+      async function sweep(trigger, maxUnwind) {
+        let unwound = 0;
+        let firstSyncOk = -1;
+        const pending = [];
+        function dive() {
+          try {
+            dive();
+          } catch {
+            // Reached stack bottom; unwind frame-by-frame.
+          }
+          unwound += 1;
+          if (unwound > maxUnwind) return;
+          if (firstSyncOk !== -1 && unwound > firstSyncOk + 5) return;
+          try {
+            const res = trigger();
+            if (res && typeof res.then === "function") {
+              pending.push(res);
+            } else {
+              succeeded += 1;
+              if (firstSyncOk === -1) firstSyncOk = unwound;
+            }
+          } catch (err) {
+            inspectError(err);
+          }
         }
-        exhaustLog(depth - 1);
+        dive();
+        for (const p of pending) {
+          try {
+            await p;
+            succeeded += 1;
+          } catch (err) {
+            inspectError(err);
+          }
+        }
       }
-      // Measure approximate max recursion depth in this VM realm, then sweep the boundary window.
-      let maxDepth = 0;
-      function probe() { maxDepth += 1; probe(); }
-      try { probe(); } catch {}
-      for (let d = Math.max(0, maxDepth - 40); d <= maxDepth + 5; d += 1) {
-        try { exhaustLog(d); } catch (e) { checkErr(e); }
-      }
-      return { leaked, caught };
-    `, policy);
-    assert.equal(done.result.error, undefined, `${name} stack-exhaustion probe threw unexpectedly`);
-    const result = done.result.value as { leaked: number; caught: number };
-    assert.equal(result.leaked, 0, `${name} leaked host-realm error on stack exhaustion`);
-    assert.ok(result.caught > 0, `${name} stack-exhaustion sweep must actually hit stack limit`);
+      await sweep(() => console.log({ a: 1, b: [2, 3] }), 600);
+      await sweep(() => log("unwind"), 600);
+      await sweep(() => sleep(1), 400);
+      await sweep(() => waitFor(() => true, 50, 1), 400);
+      return { leaked, hostBoundaryHits, succeeded };
+    `);
+    assert.equal(exhausted.done.result.error, undefined, `${name} stack-exhaustion probe threw unexpectedly`);
+    const stats = exhausted.done.result.value as { leaked: number; hostBoundaryHits: number; succeeded: number };
+    assert.equal(stats.leaked, 0, `${name} leaked host-realm error on stack exhaustion`);
+    assert.ok(stats.hostBoundaryHits > 0, `${name} sweep must actually hit host-callback boundary (got ${JSON.stringify(stats)})`);
+    assert.ok(stats.succeeded > 0, `${name} sweep must also succeed as stack unwinds`);
+    assert.ok(exhausted.logs.length > 0, `${name} console.log/log must actually emit logs during unwind`);
   }
 });
 

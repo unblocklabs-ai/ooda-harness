@@ -18,4 +18,8 @@ export type ExecWorkerData = SdkExecWorkerData;
 runExecWorker<ScriptError>({
   filename: "macos_exec.js",
   startDeadline,
+  policy: {
+    jsonCloneArgs: false,
+    jsonSanitizeLogs: false,
+  },
 });
