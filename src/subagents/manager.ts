@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
-  raceAbort, startTimer, type ChildProgressStep, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
-  type TurnCompletionGateVerdict, type WorkerAuditFlag, type WorkerCompletionAuditor, type WorkerHealthMonitor,
+  startTimer, type ChildProgressStep, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
+  type WorkerAuditFlag,
 } from "@unblocklabs/ooda-sdk";
-import { directorEnabled, findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList, normalizePiModelRef } from "../config.ts";
+import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList, normalizePiModelRef, validatePiModel } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { forkedWorkerPrompt, orchestratorPrompt, workerPrompt, type ReportTools } from "../core/roles.ts";
@@ -15,12 +15,12 @@ import type { ChildRunObjectiveInput, StateDb } from "../store/db.ts";
 import { CHILD_RESTART_ERROR, isLedgerOrchestrator } from "../store/ledger.ts";
 import type { ToolAuthority } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
-import type { AssignmentJoinMode, BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveAuthorityCeiling, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig, OrchestratorResolution, Principal, SessionRecord, StructuredReport, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
+import type { AssignmentJoinMode, BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig, OrchestratorResolution, Principal, SessionRecord, StructuredReport, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
 import { canDiscloseObjectiveToConversation, filterNotesForAudience, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
 import {
-  badgeKind, createFacts, deterministicBadges, harnessFacts, observeText, observeTool, trustedReceipt, type SessionFacts,
+  badgeKind, createFacts, deterministicBadges, harnessFacts, observeTool, trustedReceipt, type SessionFacts,
 } from "./harness-facts.ts";
-import { LedgerCoordinator, objectiveSummaryForRun, type Deliver, type DirectorWake, type WakeDelivery } from "./ledger-coordinator.ts";
+import { ParentWakes, objectiveSummaryForRun, type Deliver, type DirectorWake, type WakeDelivery } from "./parent-wake.ts";
 import {
   authoritySnapshot, childCeiling, controlAuthority, dominatesToolAuthority, durableOrigin, intersectTools, isLeafWorker, rawAuthority,
   readAuthoritySnapshot, resolveRunCaller, unionTools, uniqueAuthorities, withWorkerSpawn, workerSpawnTools,
@@ -55,22 +55,6 @@ function reportTools(allows: (tool: string) => boolean, objectives: boolean): Re
 
 const forkedOrchestratorIntro = "The conversation above is inherited context. Carry out the user's latest request, scoped by any notes below; never reply with only an acknowledgment.";
 
-export type StewardOrigin = {
-  parentSessionId: string;
-  originConversationId: string;
-  principal: Principal;
-  originPrincipal: Principal;
-  authorityCeiling: ObjectiveAuthorityCeiling;
-  isOwner?: boolean;
-  /**
-   * Locked-down outreach (owner_only / none): the attempt stays pinned to the origin session and objective,
-   * but posts no card, delivers nothing, and never wakes the origin conversation.
-   */
-  suppressOriginWake?: boolean;
-  /** Called once the Steward-requested attempt was admitted. */
-  onSpawned?: () => void;
-};
-
 export interface SpawnInput {
   parentSessionId: string;
   principal: Principal;
@@ -90,8 +74,6 @@ export interface SpawnInput {
   focus?: string;
   objective?: string;
   objectiveId?: string;
-  isAutoAttempt?: boolean;
-  stewardOrigin?: StewardOrigin;
   caller?: ToolCallContext;
   context?: string;
   constraints?: string;
@@ -141,15 +123,11 @@ interface ChildWork {
   activeTurnRunId?: string;
   /** The child's one turn has started; once it is no longer running, no queued prompt may run in its session. */
   turnStarted?: boolean;
-  /** Steward attempt under locked-down outreach: no origin card, wake, or delivery. */
-  suppressOriginWake?: boolean;
   waitWakers: Set<(parentMessage?: true) => void>;
   /** Harness-counted telemetry for this run (TrustedReceipt, badges, collisions). */
   facts: SessionFacts;
   actualRunner?: string;
   auditFlags?: WorkerAuditFlag[];
-  /** The completion gate's verdict on the child's turn, when it ran: reused instead of a second audit or judge call. */
-  gateVerdict?: TurnCompletionGateVerdict;
   /** The child's own `report` result, committed with its terminal row. */
   report?: StructuredReport;
   done: Promise<ChildRunRecord>;
@@ -194,37 +172,24 @@ function acceptsWork({ state }: ChildWork): boolean {
   return state.kind === "queued" || state.kind === "executing";
 }
 
-function stewardRouteProfile(telemetry?: ChildRunTelemetry): string | undefined {
-  return telemetry && "stewardRouteProfile" in telemetry && typeof telemetry.stewardRouteProfile === "string"
-    ? telemetry.stewardRouteProfile : undefined;
-}
-
 export class SubagentManager {
   private readonly work = new Map<string, ChildWork>();
   private readonly bySession = new Map<string, ChildWork>();
   private readonly pending = new Set<ChildWork>();
   private readonly subscribers = new Map<string, Set<Subscriber>>();
   private readonly heldReceipts = new Map<string, { child: ChildRunRecord; wake?: () => void }>();
-  private readonly ledger: LedgerCoordinator;
+  private readonly wakes: ParentWakes;
   private readonly resuming = new Map<ChildWork, { ready: Promise<void>; resolve: () => void }>();
-  private readonly declaredOutcomes = new Map<string, ObjectiveOutcomeDeclaration>();
   /** Sessions with a live child in this process; only they track their own edits for collisions. */
   private readonly parentsWithChildren = new Set<string>();
   /** Current-turn harness facts of parents that are not themselves live children (for edit collisions). */
   private readonly parentFacts = new Map<string, SessionFacts>();
   /** CONFLICT lines already announced, per parent, so each collision goes out once. */
   private readonly emittedCollisions = new Map<string, Set<string>>();
-  /** Optional d1 hooks, read live so a plugin reload takes effect. Both fail open. */
-  completionAuditor?: () => WorkerCompletionAuditor | undefined;
-  workerMonitor?: () => WorkerHealthMonitor | undefined;
-  onChildTerminalForJudge?: (child: ChildRunRecord, objective: ObjectiveRecord, declaration: ObjectiveOutcomeDeclaration | undefined,
-    gate?: TurnCompletionGateVerdict) => void | Promise<void>;
-  /** Director mode: an assignment ended and its inbox item is committed. Must track the wake it starts before returning. */
+  /** An assignment ended and its inbox item is committed. Must track the wake it starts before returning. */
+  drainInbox?: (sessionId: string) => void;
   onDirectedRunEnded?: (child: ChildRunRecord) => void;
   assertObjectiveControl?: (ctx: ToolCallContext, objective: ObjectiveRecord) => void;
-  resolveStewardOrigin?: (ctx: ToolCallContext, objectiveId?: string) => StewardOrigin | undefined;
-  /** Live check that an outcome judge is registered; without it a declared achievement closes the objective directly. */
-  hasJudgeCapability?: () => boolean;
   private readonly cfg: OodaConfig;
   private readonly db: StateDb;
   private readonly engine: OodaEngine;
@@ -244,15 +209,12 @@ export class SubagentManager {
     this.engine = engine;
     this.bus = bus;
     this.deliver = deliver;
-    this.ledger = new LedgerCoordinator({ cfg, db, engine, deliver, onCliWake,
-      liveRuns: () => Array.from(this.work.values(), (work) => ({
-        child: work.child, telemetry: work.telemetry, ending: !acceptsWork(work),
-      })), heldReceiptIds: () => this.heldReceipts.keys(), preview: (text) => this.preview(text),
+    this.wakes = new ParentWakes({ cfg, db, engine, deliver, onCliWake,
       parentTurnOptions: (sessionId) => this.parentTurnOptions(sessionId),
     });
   }
 
-  get pendingWakeCount(): number { return this.ledger.pendingWakeCount; }
+  get pendingWakeCount(): number { return this.wakes.pendingWakeCount; }
 
   parentTurnOptions(sessionId: string) {
     const child = this.db.getChildRunBySession(sessionId);
@@ -261,8 +223,7 @@ export class SubagentManager {
     const { profile, isOrchestrator, originPrincipal } = telemetry ?? {};
     const name = profile ?? undefined;
     const profileConfig = this.profile(name);
-    const routeName = stewardRouteProfile(telemetry);
-    const route = routeName === undefined ? profileConfig : this.profile(routeName);
+    const route = profileConfig;
     const options = this.profileTurnOptions(profileConfig, name, isOrchestrator, telemetry?.toolCap);
     return {
       ...options,
@@ -308,7 +269,7 @@ export class SubagentManager {
   }
 
   private checkObjectiveControl(objective: ObjectiveRecord, ctx: ToolCallContext | undefined, session: SessionRecord | null,
-    principal: Principal, grant: Pick<RunToolGrant, "allowed" | "guarded" | "isOwner">, steward = false): void {
+    principal: Principal, grant: Pick<RunToolGrant, "allowed" | "guarded" | "isOwner">): void {
     const audience = session && this.db.getConversation(session.conversationId);
     // The more shared of the sender and its conversation decides what may be disclosed there.
     const targetChatType = isSharedAudience(principal.chatType) ? principal.chatType : audience?.chatType ?? principal.chatType;
@@ -332,8 +293,8 @@ export class SubagentManager {
     const target = ceiling.capToolNames !== undefined &&
       controlAuthority(ceiling.capToolNames, ceiling.guardToolNames, objective.authorityCeiling.spawnerPrincipal?.isOwner === true);
     if (matchesPrincipalList(this.cfg.permissions.deny, caller) || !ceiling.toolAuthority || !target ||
-      (!steward && (!(grant.isOwner || ancestor || samePrivateSender) ||
-        !dominatesToolAuthority(grant, target)))) {
+      (!(grant.isOwner || ancestor || samePrivateSender) ||
+        !dominatesToolAuthority(grant, target))) {
       throw new Error(OBJECTIVE_CONTROL_DENIED);
     }
   }
@@ -341,7 +302,7 @@ export class SubagentManager {
   private objectiveBlock(objective: ObjectiveRecord, existing: boolean, targetChatType: string | null | undefined): string {
     const { objectiveId, title, objective: goal, blockerSummary, unblockHint, authorityCeiling } = objective;
     const target = controlAuthority(authorityCeiling.toolCap, authorityCeiling.guardTools, authorityCeiling.spawnerPrincipal?.isOwner === true);
-    const recent = existing ? this.db.listObjectiveNotes(objectiveId, this.cfg.objectives.steward.maxNotesPerObjective) : [];
+    const recent = existing ? this.db.listObjectiveNotes(objectiveId, this.cfg.objectives.director.maxNotesPerObjective) : [];
     // Notes written in a private conversation never reach a shared child audience.
     const notes = filterNotesForAudience(this.db, recent, targetChatType, objective.originConversationId)
       .map(({ kind, summary, authorAuthority }) => {
@@ -353,7 +314,7 @@ export class SubagentManager {
     const runs = existing ? this.db.listObjectiveRuns(objectiveId).map((run) =>
       ({ ...run, conversationId: this.db.getSessionById(run.parentSessionId)?.conversationId ?? null })) : [];
     const reports = filterNotesForAudience(this.db, runs, targetChatType, objective.originConversationId).flatMap(({ label, structuredReport }) =>
-      structuredReport ? [{ assignment: label, ...structuredReport }] : []).slice(-this.cfg.objectives.steward.maxNotesPerObjective);
+      structuredReport ? [{ assignment: label, ...structuredReport }] : []).slice(-this.cfg.objectives.director.maxNotesPerObjective);
     const data = JSON.stringify({ objectiveId, title, goal, ...(originalRequest && { originalRequest }), ...(deliverables.length && { deliverables }),
       ...(continueUntil && { continueUntil: new Date(continueUntil).toISOString() }), ...(deadlineAt && { deadline: new Date(deadlineAt).toISOString() }),
       blockerSummary, unblockHint, notes, ...(reports.length && { previousReports: reports }) }).replaceAll("<", "\\u003c");
@@ -363,20 +324,12 @@ export class SubagentManager {
   spawn(input: SpawnInput): ChildRunRecord {
     const settings = this.cfg.subagents;
     if (this.stopping || !settings.enabled) throw new Error("Subagents are disabled");
-    const steward = input.stewardOrigin;
-    const parentSessionId = steward?.parentSessionId ?? input.parentSessionId;
+    const parentSessionId = input.parentSessionId;
     const parentSession = this.db.getSessionById(parentSessionId);
     const parent = this.bySession.get(parentSessionId);
     const parentTelemetry = parent?.telemetry ?? this.db.getChildRunBySession(parentSessionId)?.telemetry;
-    // A Steward attempt always runs under the configured steward.profile, whatever the model asked for.
-    const directSteward = steward || parentSession?.sessionKey.startsWith(STEWARD_SESSION_PREFIX) || input.caller?.sessionKey.startsWith(STEWARD_SESSION_PREFIX);
-    const routeName = directSteward || stewardRouteProfile(parentTelemetry) !== undefined ? this.cfg.objectives.steward.profile : undefined;
-    if (routeName !== undefined) {
-      input = { ...input, ...(directSteward && { profile: routeName }),
-        backend: undefined, provider: undefined, model: undefined, thinkingLevel: undefined };
-    }
     const profile = this.profile(input.profile);
-    const route = routeName === undefined ? profile : this.profile(routeName);
+    const route = profile;
     // An explicit false (sessions_spawn) wins over the profile name, so a worker never mints a tracked orchestrator.
     const isOrchestrator = input.isOrchestrator === true || (input.isOrchestrator !== false && input.profile === "orchestrator");
     const trackObjective = this.cfg.objectives.enabled && isOrchestrator;
@@ -386,16 +339,7 @@ export class SubagentManager {
     if (parent && !acceptsWork(parent)) throw new Error("Parent subagent is terminating");
     const parentConversation = parentSession && this.db.getConversation(parentSession.conversationId);
     if (trackObjective && (!parentSession || !parentConversation)) throw new Error("Objective requires an originating conversation");
-    if (steward && (!resumed || !parentSession || parentSession.status === "archived" ||
-      parentSession.conversationId !== steward.originConversationId || resumed.originConversationId !== steward.originConversationId)) {
-      throw new Error("Steward spawn must target the objective's originating conversation");
-    }
-    const parentPrincipal: Principal = steward && resumed ? {
-      ...steward.principal,
-      medium: resumed.originMedium ?? parentConversation!.medium,
-      accountId: resumed.originAccountId ?? undefined, channelId: resumed.originChannelId ?? undefined,
-      threadId: resumed.originThreadId ?? undefined, chatType: parentConversation!.chatType, messageId: undefined,
-    } : input.principal;
+    const parentPrincipal = input.principal;
     if (input.wakeOnComplete && (parentConversation?.medium ?? parentPrincipal.medium) === "cli"
       && !this.engine.hasCompletionSink({ ...parentPrincipal, medium: "cli" })) {
       throw new Error("This CLI session has no completion sink. Spawn with wakeOnComplete: false and wait inline.");
@@ -408,16 +352,14 @@ export class SubagentManager {
       throw new Error(`Subagent depth ${depth} exceeds maxDepth ${settings.maxDepth}`);
     }
     const {
-      live: activeGrant, active: activeAuthority, inherited, authority: callerAuthority, constraints: callerConstraints, legacyCap,
+      live: activeGrant, inherited, authority: callerAuthority, constraints: callerConstraints, legacyCap,
     } = resolveRunCaller(this.engine, { runId: input.parentRunId, principal: input.principal, lane: parentSession?.lane ?? "user" }, parentTelemetry);
     const frozen = childCeiling(resumed?.authorityCeiling);
-    const stewardCeiling = childCeiling(steward?.authorityCeiling);
-    const authority = steward ? frozen.toolAuthority : callerAuthority;
+    const authority = callerAuthority;
     if (!authority) throw new Error("Objective has no originating tool authority");
     const parentConstraints = uniqueAuthorities([
       ...callerConstraints,
       ...(resumed ? [frozen.toolAuthority, ...frozen.toolConstraints ?? []] : []),
-      ...(steward ? [activeAuthority, stewardCeiling.toolAuthority, ...stewardCeiling.toolConstraints ?? []] : []),
     ]);
     const scoped = activeGrant !== undefined || identityGrantsEnabled(this.cfg) || inherited.capToolNames !== undefined
       || profile?.toolPolicy !== undefined || profile?.toolsGuard !== undefined;
@@ -425,17 +367,10 @@ export class SubagentManager {
       ? this.engine.resolveToolAuthority(callerAuthority, callerConstraints) : undefined);
     const callerCap = callerGrant && intersectTools(intersectTools(callerGrant.allowed, inherited.capToolNames), legacyCap);
     if (resumed && callerGrant && callerCap) {
-      this.checkObjectiveControl(resumed, input.caller, steward && parentSession ? parentSession :
-        this.db.getSessionById(input.parentSessionId), input.principal,
-        controlAuthority(callerCap, unionTools(callerGrant.guarded, inherited.guardToolNames), callerGrant.isOwner), Boolean(steward));
+      this.checkObjectiveControl(resumed, input.caller, parentSession, input.principal,
+        controlAuthority(callerCap, unionTools(callerGrant.guarded, inherited.guardToolNames), callerGrant.isOwner));
     }
-    // A Mouth retry from a child-completion or reminder wake is autonomous: it counts against the breaker
-    // and never resets it without a human.
     const fromInternalWake = Boolean(input.parentRunId && this.engine.getActiveInternalWake(input.parentSessionId, input.parentRunId));
-    const autoAttempt = Boolean(steward || input.isAutoAttempt || fromInternalWake);
-    const director = trackObjective && directorEnabled(this.cfg);
-    // Mouth decides each pass in director mode, so nothing counts attempts against it.
-    const maxAutoAttempts = director ? 0 : this.cfg.objectives.steward.maxAutoAttempts;
     const spawnCallId = input.caller?.toolCallId ?? input.parentToolCallId;
     // Stable within one tool invocation; different calls with identical input remain distinct attempts.
     const runId = trackObjective && input.parentRunId && spawnCallId
@@ -449,20 +384,15 @@ export class SubagentManager {
       }
       return replay;
     }
-    if (resumed && autoAttempt && maxAutoAttempts > 0 && resumed.autoAttemptCount >= maxAutoAttempts) {
-      throw new Error("Objective reached its autonomous retry limit");
-    }
     const liveGrant = resumed ? this.engine.resolveToolAuthority(authority, parentConstraints)
       : scoped || (trackObjective && legacyCap !== undefined) ? callerGrant : undefined;
-    const parentGrant = liveGrant && { ...liveGrant, isOwner: liveGrant.isOwner && (activeGrant?.isOwner ?? callerGrant?.isOwner ?? false) &&
-      (!steward || (steward.isOwner ?? steward.authorityCeiling.spawnerPrincipal?.isOwner) === true) };
+    const parentGrant = liveGrant && { ...liveGrant, isOwner: liveGrant.isOwner && (activeGrant?.isOwner ?? callerGrant?.isOwner ?? false) };
     if (parentGrant && !parentGrant.isOwner && (scoped || resumed) && (input.backend || input.provider || input.model)) {
       throw new Error("Only an owner may override the child runner, provider, or model");
     }
-    const parentToolCap = parentGrant && intersectTools(intersectTools(intersectTools(parentGrant.allowed, callerCap),
-      frozen.capToolNames), stewardCeiling.capToolNames);
+    const parentToolCap = parentGrant && intersectTools(intersectTools(parentGrant.allowed, callerCap), frozen.capToolNames);
     const parentGuardTools = parentGrant && unionTools(parentGrant.guarded, callerGrant?.guarded, inherited.guardToolNames,
-      frozen.guardToolNames, stewardCeiling.guardToolNames);
+      frozen.guardToolNames);
     // Profile tool policy applies to scoped orchestrators and workers alike (as the unscoped path already does).
     const profileAuthority: ToolAuthority | undefined = profile?.toolPolicy === undefined ? undefined
       : { principal: authority.principal, lane: "subagent", policyName: profile.toolPolicy };
@@ -483,7 +413,7 @@ export class SubagentManager {
     const explicitRoutePin = input.backend !== undefined || input.provider !== undefined || input.model !== undefined;
     // Orchestrators start fresh unless asked to fork; so do workers, unless subagents.workerForkDefault.
     const wantsFork = isOrchestrator ? input.fork === true : input.fork ?? settings.workerForkDefault === true;
-    const parentRunner = wantsFork && !steward && backend === "pi" && input.parentRunId
+    const parentRunner = wantsFork && backend === "pi" && input.parentRunId
       ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
     const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
       ? parentRunner.forkPoint(input.parentSessionId, input.parentToolCallId) : undefined;
@@ -501,6 +431,7 @@ export class SubagentManager {
     const requestedModel = input.model ?? inheritRoute?.model ?? route?.model ?? settings.defaultModel;
     // A Pi child may name its model `<provider>/<model>`; only a provider split from it is new route state.
     const ref = backend === "pi" && requestedModel ? normalizePiModelRef(this.cfg, pinnedProvider ?? route?.provider, requestedModel) : undefined;
+    if (input.model && ref) validatePiModel(this.cfg, ref);
     const model = ref?.model ?? requestedModel;
     const provider = ref?.provider !== undefined && ref.provider !== (pinnedProvider ?? route?.provider) ? ref.provider : pinnedProvider;
     const thinkingLevel = input.thinkingLevel ?? inheritRoute?.thinkingLevel;
@@ -531,10 +462,8 @@ export class SubagentManager {
       .slice(0, settings.labelMaxChars || undefined).replace(/[^\p{L}\p{N})\]]+$/u, "");
     const label = input.label ?? (derivedLabel || (isOrchestrator ? "orchestrator" : "subagent"));
     const { medium, channelId, threadId } = parentPrincipal;
-    const suppressOriginWake = steward?.suppressOriginWake === true;
-    // Cron can run in a user session, and Steward can pin an attempt to a human root.
     const parentLane = input.caller?.lane ?? parentSession?.lane;
-    const surface = isOrchestrator && depth === 1 && !suppressOriginWake && !directSteward
+    const surface = isOrchestrator && depth === 1
       && (parentLane === "user" || parentLane === "cli")
       && (parentSession?.lane === "user" || parentSession?.lane === "cli")
       && !parentSession.parentSessionId && !/^(cron|heartbeat|steward):/.test(parentSession.sessionKey)
@@ -547,9 +476,8 @@ export class SubagentManager {
     const sessionInput = { sessionKey: `subagent:${runId}`, lane: "subagent" as const, principal, title: label };
     const prompt = forkPoint ? this.engine.captureSystemPrompt(input.parentSessionId) : undefined;
     const now = Date.now();
-    const originPrincipal = durableOrigin(steward?.originPrincipal ?? input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal, !parentGrant);
+    const originPrincipal = durableOrigin(input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal, !parentGrant);
     const telemetryInput: ChildRunTelemetry = {
-      ...(routeName !== undefined && { stewardRouteProfile: routeName }),
       depth, surface, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
       lastActivityAt: now, progressNote: null, lastTool: null,
       ...(isOrchestrator && parentPrincipal.userId && { parentUserId: parentPrincipal.userId }),
@@ -565,11 +493,11 @@ export class SubagentManager {
       ...(provider !== undefined && { provider }),
       ...(thinkingLevel !== undefined && { thinkingLevel }),
       ...(explicitRoutePin && { explicitRoutePin }),
-      ...(suppressOriginWake ? { wakeOnComplete: false, suppressOriginWake: true } : input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
+      ...(input.wakeOnComplete !== undefined && { wakeOnComplete: input.wakeOnComplete }),
     };
     const objectiveInput: ChildRunObjectiveInput | undefined = trackObjective && parentConversation ? {
-      mode: resumed ? "resume" : "create", objectiveId: resumed?.objectiveId, expectedVersion: resumed?.version, isAutoAttempt: autoAttempt && !director,
-      ...input.commitment, originalRequest, allowParallel: director, maxIterations: director ? this.cfg.objectives.director.maxIterations : 0,
+      mode: resumed ? "resume" : "create", objectiveId: resumed?.objectiveId, expectedVersion: resumed?.version,
+      ...input.commitment, originalRequest, maxIterations: this.cfg.objectives.director.maxIterations,
       title: label, objective: objectiveText || input.focus?.trim() || resumed?.objective || latestPrompt || input.task?.trim() || label,
       originConversationId: parentConversation.conversationId, originMedium: medium, originAccountId: parentPrincipal.accountId ?? null,
       originChannelId: channelId ?? null, originThreadId: threadId ?? null, originChatType: chatType,
@@ -583,16 +511,15 @@ export class SubagentManager {
     const resumeBlock = resumed ? this.objectiveBlock(resumed, true, chatType) : "";
     const { child, session, forked, objective } = this.db.createChildRun(sessionInput, {
       runId, parentSessionId, label, task, surface,
-      // A suppressed Steward attempt has no delivery route, so no medium posts a card or completion to the origin.
-      runner: backend, model, status: "running", medium: suppressOriginWake ? null : medium,
-      accountId: suppressOriginWake ? null : telemetryInput.parentAccountId,
-      channelId: suppressOriginWake ? null : channelId ?? null, threadId: suppressOriginWake ? null : threadId ?? null,
+      runner: backend, model, status: "running", medium: medium,
+      accountId: telemetryInput.parentAccountId,
+      channelId: channelId ?? null, threadId: threadId ?? null,
       cardMessageId: null, startedAt: now,
       endedAt: null, resultText: null, error: null, telemetry: telemetryInput,
       ...(input.assignment && { assignmentGroupId: input.assignment.groupId, assignmentJoinMode: input.assignment.joinMode }),
     }, hasExplicitTask, forkPoint ? { leafId: forkPoint, prompt, ...(parentRoute && { tools: parentRoute.tools }) } : undefined, objectiveInput);
     // Mouth writes a goal's assignments: give a fresh orchestrator the user's own words whenever its task does not carry them.
-    const objectiveBlock = resumeBlock || (objective && (forked || (director && objective.originalRequest && !task.includes(objective.originalRequest))) ? this.objectiveBlock(objective, false, chatType) : "");
+    const objectiveBlock = resumeBlock || (objective && (forked || (objective.originalRequest && !task.includes(objective.originalRequest))) ? this.objectiveBlock(objective, false, chatType) : "");
     const telemetry = { ...child.telemetry };
     const abort = new AbortController();
     const turn: ChildWork["turn"] = {
@@ -603,7 +530,7 @@ export class SubagentManager {
       sessionKey: session.sessionKey, lane: "subagent", prompt: objectiveBlock + (forked ? handoff : task), runner: backend, model: model ?? undefined,
       // The gate judges this pass, not the whole campaign.
       objective: input.focus?.trim() || objectiveText || task,
-      ...(objectiveBlock && { cleanUserText: steward || fromInternalWake ? "" : task }),
+      ...(objectiveBlock && { cleanUserText: fromInternalWake ? "" : task }),
       provider: provider ?? route?.provider, thinkingLevel: thinkingLevel ?? route?.thinkingLevel,
       ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
       ...(explicitRoutePin && { explicitPin: true }),
@@ -631,8 +558,7 @@ export class SubagentManager {
     void done.catch((err: unknown) => console.error(`[subagent] ${runId}:`, err));
     const work: ChildWork = {
       child, turn, parentPrincipal: { ...parentPrincipal }, telemetry, state: { kind: "queued" },
-      abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(), facts: createFacts(),
-      ...(suppressOriginWake && { suppressOriginWake }),
+      abort, done, resolve, reject, inbox: [], mailboxRevision: 0, pendingParentSteer: false, waitWakers: new Set(), facts: createFacts(undefined, settings.evidence),
     };
     this.work.set(runId, work);
     this.bySession.set(child.childSessionId, work);
@@ -837,7 +763,7 @@ export class SubagentManager {
       const target = this.ownedChild(parentSessionId, runId);
       this.assertSessionControl(caller, target.childSessionId, orchestratorTools.resolve);
     }
-    const receipt = this.db.resolveLedgerEntry(runId, resolution, note, { parentSessionId, skipLegacyReschedule: directorEnabled(this.cfg) });
+    const receipt = this.db.resolveLedgerEntry(runId, resolution, note, { parentSessionId });
     if (!receipt) throw new Error(`Orchestrator not found: ${runId}`);
     return receipt;
   }
@@ -886,8 +812,8 @@ export class SubagentManager {
 
   /** A severe alert wakes an idle parent only when the child would wake it on completion anyway. */
   private alert(work: ChildWork, text: string, parentSessionId = work.child.parentSessionId): void {
-    const wake = parentSessionId === work.child.parentSessionId && work.telemetry.wakeOnComplete && !work.suppressOriginWake
-      ? () => { if (!this.stopping && acceptsWork(work)) this.ledger.scheduleAlert({ ...work.child, telemetry: work.telemetry }, text, work.parentPrincipal); }
+    const wake = parentSessionId === work.child.parentSessionId && work.telemetry.wakeOnComplete
+      ? () => { if (!this.stopping && acceptsWork(work)) this.wakes.scheduleAlert({ ...work.child, telemetry: work.telemetry }, text, work.parentPrincipal); }
       : undefined;
     this.notifyParent(parentSessionId, text, wake);
   }
@@ -900,7 +826,7 @@ export class SubagentManager {
   private announceTerminal(stored: ChildRunRecord, wake?: () => void): void {
     const full = stored.status === "completed" ? stored.resultText : stored.error;
     const shown = this.preview(full);
-    // A wake with ledger, objective, or parent-correction duties (or a clipped result) stays the sole delivery.
+    // A wake with orchestrator, objective, or parent-correction duties (or a clipped result) stays the sole delivery.
     if (wake && (isLedgerOrchestrator(stored) || stored.objectiveId || stored.telemetry?.unconsumedParentMessages?.length || shown !== full)) {
       return wake();
     }
@@ -936,7 +862,7 @@ export class SubagentManager {
     if (!this.parentsWithChildren.has(sessionId)) return;
     let facts = this.parentFacts.get(sessionId);
     // A parent's facts describe its current turn.
-    if (!facts || (runId !== undefined && facts.runId !== runId)) this.parentFacts.set(sessionId, facts = createFacts(runId));
+    if (!facts || (runId !== undefined && facts.runId !== runId)) this.parentFacts.set(sessionId, facts = createFacts(runId, this.cfg.subagents.evidence));
     return facts;
   }
 
@@ -970,58 +896,11 @@ export class SubagentManager {
     }
   }
 
-  /** One model request of a session: counts the turn and may start a sparse, async health check. */
+  /** One model request of a session: counts the turn. */
   noteModelRequest(sessionId: string): void {
     const facts = this.factsFor(sessionId);
     if (!facts) return;
     facts.turns++;
-    const work = this.bySession.get(sessionId);
-    if (work && !work.telemetry.isOrchestrator) this.checkHealth(work);
-  }
-
-  /** Fire-and-forget: never awaited on a turn's path, one check in flight per worker, and fail-open. */
-  private checkHealth(work: ChildWork): void {
-    const { facts } = work;
-    const monitor = this.workerMonitor?.();
-    if (!monitor || facts.monitorInFlight || !acceptsWork(work)) return;
-    const since = facts.turns - Math.max(1, monitor.minTurns);
-    if (since < 0 || (monitor.everyTurns > 0 ? since % monitor.everyTurns !== 0 : since !== 0)) return;
-    // A deterministic badge already says it; no model call needed.
-    if (deterministicBadges(facts, this.cfg.subagents.monitor).length) return;
-    facts.monitorInFlight = true;
-    const epoch = facts.steerEpoch;
-    const pending = facts.pendingText.trim();
-    const input = { task: work.child.task, label: work.child.label, turns: facts.turns,
-      recentSteps: [...facts.steps, ...pending ? [{ role: "assistant", text: pending }] : []] };
-    void Promise.resolve().then(() => monitor.check(input, { signal: work.abort.signal })).then((health) => {
-      if (!acceptsWork(work) || facts.steerEpoch !== epoch) return;
-      if (health?.status === "rabbit_hole" && Number.isFinite(health.confidence)) {
-        facts.monitorAlert = `possible rabbit hole / side-tangent (p=${health.confidence.toFixed(2)})`;
-        if (facts.emittedMonitorEpoch !== epoch) {
-          facts.emittedMonitorEpoch = epoch;
-          this.alert(work, this.alertLine(work, `[${facts.monitorAlert}]`));
-        }
-      } else if (health?.status === "routine" || health?.status === "breakthrough") {
-        facts.monitorAlert = undefined;
-        facts.emittedMonitorEpoch = undefined;
-      }
-    }).catch(() => {}).finally(() => { facts.monitorInFlight = false; });
-  }
-
-  /** Completion audit, bounded by the auditor's own timeout and the run's abort; any failure yields no flags. */
-  private async audit(work: ChildWork, resultText: string | null): Promise<WorkerAuditFlag[] | undefined> {
-    const auditor = this.completionAuditor?.();
-    if (!auditor) return;
-    try {
-      const { signal } = work.abort;
-      const verdict = await raceAbort(auditor({ task: work.child.task, label: work.child.label, resultText,
-        harnessFacts: harnessFacts(work.facts) }, { signal }), signal);
-      const flags = verdict?.flags?.filter(({ kind, confidence }) => typeof kind === "string" && Number.isFinite(confidence))
-        .map(({ kind, confidence }) => ({ kind, confidence }));
-      return flags?.length ? flags : undefined;
-    } catch (err) {
-      console.warn(`[subagent] ${work.child.runId}: completion audit failed open:`, errorMessage(err));
-    }
   }
 
   private preview(text: string | null): string | null {
@@ -1053,7 +932,7 @@ export class SubagentManager {
     const truncated = !full && (shown.resultText !== resultText || shown.error !== error || shown.progressNote !== progress);
     const receipt = trustedReceipt(telemetry?.harnessFacts, telemetry?.auditFlags);
     const facts = live && acceptsWork(live) ? live.facts : undefined;
-    const alerts = facts ? [...deterministicBadges(facts, this.cfg.subagents.monitor), ...facts.monitorAlert ? [`[${facts.monitorAlert}]`] : []] : [];
+    const alerts = facts ? deterministicBadges(facts, this.cfg.subagents.monitor) : [];
     return {
       runId, childSessionId, label, status, runner, model,
       // Harness-counted facts precede the worker's own prose.
@@ -1153,7 +1032,7 @@ export class SubagentManager {
           completed = completed.filter(({ runId }) => claimed.has(runId));
         }
         for (const runId of returned) this.heldReceipts.delete(runId);
-        this.ledger.suppressCompletions(returned);
+        this.wakes.suppressCompletions(returned);
       } else if (implicit) completed = [];
       const wakeReason = (result.wakeReason === "any" && !completed.length ||
         result.wakeReason === "first_error" && !completed.some(({ status }) => status !== "completed"))
@@ -1257,12 +1136,9 @@ export class SubagentManager {
     const entry: ChildWork["inbox"][number] = { text, ...control };
     work.inbox.push(entry);
     work.mailboxRevision++;
-    // A correction answers any soft health alert and resets deterministic streaks so a fresh threshold is required.
-    work.facts.monitorAlert = undefined;
     work.facts.pollStreak = 0;
     work.facts.consecErr = 0;
     work.facts.emittedBadges.clear();
-    work.facts.steerEpoch++;
     const queued = { accepted: true, delivery: "queued", delivered: false, mode: "queued" } as const;
     const woke = { accepted: true, delivery: "immediate", delivered: true, mode: "woke_wait" } as const;
     if (this.pending.has(work)) return queued;
@@ -1401,20 +1277,31 @@ export class SubagentManager {
 
   async dispose(): Promise<void> {
     this.stopping = true;
-    this.ledger.stop();
+    this.wakes.stop();
     const work = [...this.work.values()];
     try {
       this.stopChildren(work.map((item) => item.child.childSessionId), { status: "interrupted", error: CHILD_RESTART_ERROR });
     } finally {
       await Promise.allSettled(work.map((item) => item.done));
-      await Promise.allSettled(this.ledger.pendingWakes());
+      await Promise.allSettled(this.wakes.pendingWakes());
     }
   }
 
-  wakeDirector(wake: DirectorWake): Promise<WakeDelivery | undefined> { return this.ledger.wakeDirector(wake); }
-  startLedgerSweeper(): void { this.ledger.start(); }
-  sweepLedger(runIds?: readonly string[]) { return this.ledger.sweep(runIds); }
-  recoverInterrupted(): Promise<void> { return this.ledger.recoverInterrupted(); }
+  /** Direct restart notices are only for newly interrupted top-level orchestrators without Director. */
+  notifyInterrupted(child: ChildRunRecord): void {
+    if (!isLedgerOrchestrator(child) || child.resolution) return;
+    const parent = this.db.getSessionById(child.parentSessionId);
+    const conversation = parent && this.db.getConversation(parent.conversationId);
+    if (!conversation || conversation.medium === "cli" || !child.channelId || child.medium !== conversation.medium) return;
+    const origin = child.telemetry?.originPrincipal;
+    this.wakes.scheduleCompletion(child, {
+      ...(origin?.medium === child.medium && origin), medium: child.medium, chatType: conversation.chatType,
+      userId: child.telemetry?.parentUserId ?? conversation.nativePeerId ?? origin?.userId,
+      accountId: child.accountId ?? conversation.accountId ?? undefined, channelId: child.channelId, threadId: child.threadId ?? undefined,
+    });
+  }
+
+  wakeDirector(wake: DirectorWake): Promise<WakeDelivery | undefined> { return this.wakes.wakeDirector(wake); }
 
   async settleSession(sessionId: string): Promise<void> {
     for (;;) {
@@ -1426,8 +1313,9 @@ export class SubagentManager {
         if (state.kind === "finalizing" && state.failure) failures.push(state.failure.cause);
         else active.push(done);
       }
-      this.ledger.flushCompletions(sessions);
-      const waking = this.ledger.pendingWakes(sessions);
+      this.drainInbox?.(sessionId);
+      this.wakes.flushCompletions(sessions);
+      const waking = this.wakes.pendingWakes(sessions);
       if (!active.length && !waking.length) {
         if (failures.length) throw new AggregateError(failures, "Child terminal persistence failed");
         return;
@@ -1516,19 +1404,11 @@ export class SubagentManager {
       const result = await this.engine.runTurn(work.turn).finally(() => { work.activeTurnRunId = undefined; });
       turnRunId = result.runId;
       work.actualRunner = result.runner;
-      work.gateVerdict = result.completionGateVerdict;
+      if (!result.aborted && result.completionGateVerdict?.flags.length) work.auditFlags = result.completionGateVerdict.flags;
       outcome = result.aborted ? { status: "failed", error: "Agent turn aborted" }
         : { status: "completed", resultText: result.text };
     } catch (err) {
       outcome = { status: "failed", error: errorMessage(err) };
-    }
-    if (outcome.status === "completed" && work.state.kind === "executing") {
-      work.facts.monitorAlert = undefined;
-      // The completion gate already asked the audit questions on this run's final turn.
-      if (work.gateVerdict) work.auditFlags = work.gateVerdict.flags.length ? work.gateVerdict.flags : undefined;
-      else if (!work.telemetry.isOrchestrator && this.factsObserved(work)) {
-        work.auditFlags = await this.audit(work, outcome.resultText ?? null);
-      }
     }
     this.finish(work, work.state.kind === "stopping" ? work.state.termination : outcome, turnRunId);
   }
@@ -1571,17 +1451,9 @@ export class SubagentManager {
       }),
     } };
     const subscribers = [...this.subscribers.get(child.runId) ?? []];
-    const declaredOutcome = this.declaredOutcomes.get(child.runId);
-    const judge = this.onChildTerminalForJudge;
     let terminal: ReturnType<StateDb["finishChildRun"]>;
     try {
-      terminal = this.db.finishChildRun(child, this.cfg.objectives.enabled ? {
-        declaredOutcome, now: endedAt,
-        judgeEnabled: Boolean(this.cfg.objectives.judge.enabled && judge && (this.hasJudgeCapability?.() ?? true)),
-        initialCheckDelaySec: this.cfg.objectives.steward.initialCheckDelaySec,
-        maxAutoAttempts: this.cfg.objectives.steward.maxAutoAttempts,
-        director: directorEnabled(this.cfg),
-      } : undefined);
+      terminal = this.db.finishChildRun(child);
     } catch (cause) {
       // Keep ownership while SQLite still reports a running row. Later waits fail too.
       const failure = { cause };
@@ -1591,11 +1463,6 @@ export class SubagentManager {
       throw cause;
     }
     const { child: stored, objective } = terminal;
-    this.declaredOutcomes.delete(stored.runId);
-    if (objective && judge && stored.status !== "killed" && stored.status !== "interrupted") {
-      void Promise.resolve().then(() => judge(stored, objective, declaredOutcome, work.gateVerdict))
-        .catch((err: unknown) => console.error(`[objective judge] ${stored.runId}:`, errorMessage(err)));
-    }
     this.work.delete(child.runId);
     this.bySession.delete(child.childSessionId);
     if (![...this.work.values()].some((live) => live.child.parentSessionId === child.parentSessionId)) {
@@ -1603,20 +1470,15 @@ export class SubagentManager {
       this.parentFacts.delete(child.parentSessionId);
       this.emittedCollisions.delete(child.parentSessionId);
     }
-    if (work.suppressOriginWake && stored.status !== "interrupted" && isLedgerOrchestrator(stored)) {
-      // Nobody in the origin will resolve a silent attempt; release ledger ownership so the Steward rechecks it.
-      try { this.db.resolveLedgerEntry(stored.runId, "resolved", "Steward attempt under locked-down outreach"); }
-      catch (err) { console.error(`[subagent] ${stored.runId}: ledger release failed:`, errorMessage(err)); }
-    }
-    // In director mode a goal's assignment (even a killed one) owes Mouth a decision, whatever it was asked to wake.
-    const directed = directorEnabled(this.cfg) && objective !== null && isLedgerOrchestrator(stored);
+    // A goal's assignment (even a killed one) owes Mouth a decision, whatever it was asked to wake.
+    const directed = this.cfg.objectives.enabled && objective !== null && isLedgerOrchestrator(stored);
     const wake = directed ? this.stopping ? undefined : () => this.onDirectedRunEnded?.(stored)
-      : !work.suppressOriginWake && work.telemetry.wakeOnComplete && !stopping && !this.stopping
-      ? () => this.ledger.scheduleCompletion(stored, work.parentPrincipal) : undefined;
+      : work.telemetry.wakeOnComplete && !stopping && !this.stopping
+      ? () => this.wakes.scheduleCompletion(stored, work.parentPrincipal) : undefined;
     if (this.hasParentWait(subscribers, child.parentSessionId)) {
       // The parent's wait returns the full result (and receipt), so it gets no separate update.
       this.heldReceipts.set(child.runId, { child: stored, wake });
-    } else if (stopping || work.suppressOriginWake) {
+    } else if (stopping) {
       wake?.();
     } else {
       this.announceTerminal(stored, wake);
@@ -1634,7 +1496,6 @@ export class SubagentManager {
       || !callerTurnRunId || work.activeTurnRunId !== callerTurnRunId) {
       throw new Error("Reporting an outcome requires an active objective attempt");
     }
-    this.declaredOutcomes.set(runId, { ...declaration });
     const { outcome, blockerSummary } = declaration;
     work.report = { outcome: outcome === "achieved" ? "satisfied" : outcome === "blocked" ? "blocked" : "partial",
       summary: blockerSummary ?? `Declared ${outcome}`, ...(blockerSummary && { blocker: blockerSummary }) };
@@ -1647,11 +1508,6 @@ export class SubagentManager {
       throw new Error("Reporting a result requires an active child run");
     }
     work.report = report;
-    const { outcome, summary, blocker } = report;
-    if (this.cfg.objectives.enabled && work.child.objectiveId) {
-      this.declaredOutcomes.set(work.child.runId, { outcome: outcome === "satisfied" ? "achieved" : outcome === "blocked" ? "blocked" : "incomplete",
-        ...(outcome === "blocked" && { blockerSummary: blocker ?? summary }) });
-    }
   }
 
   reportProgress(childSessionId: string, phase: string, summary: string, plan?: ProgressPlan): void {
@@ -1676,7 +1532,6 @@ export class SubagentManager {
     const { runId, childSessionId, parentSessionId, label, surface } = work.child;
     const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label, surface };
     work.telemetry.lastActivityAt = Date.now();
-    if (event.type === "delta") observeText(work.facts, event.text, this.cfg.subagents.monitor);
     if (event.type === "tool_start" || event.type === "tool_end") work.telemetry.lastTool = event.toolName;
     // Codemode is not a harness tool, so a failed script is never in toolsErr: count it on its own.
     if (event.type === "tool_end" && event.toolName === "codemode" && event.isError && !event.nested) work.facts.scriptsErr++;

@@ -33,7 +33,6 @@ async function fixture(t: TestContext) {
   cfg.api.enabled = cfg.cron.enabled = false;
   cfg.runtime.backend = "fixture";
   cfg.subagents.maxDepth = 0;
-  cfg.subagents.ledger.sweepIntervalSec = 0;
   cfg.permissions.admin = ["slack:TTEST:UOWNER"];
   cfg.identities = { files: [] };
   return { cfg, startable(config = cfg) {
@@ -317,8 +316,8 @@ test("child caps and guards narrow through three descendants and a restart wake 
         assert.equal(req.principal.personId, "_owner");
         const telemetry = daemon.db.getChildRunBySession(req.sessionId)?.telemetry;
         assert.ok(telemetry?.toolCap && telemetry.guardTools && telemetry.spawnerPrincipal);
-        childCaps.set(req.prompt, telemetry.toolCap);
-        childSessions.set(req.prompt, req.sessionId);
+        childCaps.set(telemetry.isOrchestrator ? "orchestrator" : req.prompt, telemetry.toolCap);
+        childSessions.set(telemetry.isOrchestrator ? "orchestrator" : req.prompt, req.sessionId);
         assert.ok(telemetry.guardTools.includes("read_probe"));
         assert.equal(telemetry.spawnerPrincipal.workspaceId, "TTEST");
         assert.equal(Object.hasOwn(telemetry.spawnerPrincipal, "personId"), false);
@@ -326,7 +325,7 @@ test("child caps and guards narrow through three descendants and a restart wake 
       }
       if (req.prompt === "main") {
         assert.equal((await call("spawn_orchestrator", { objective: "orchestrator", fork: false })).isError, undefined);
-      } else if (req.prompt === "Objective:\norchestrator") {
+      } else if (req.prompt.endsWith("Objective:\norchestrator")) {
         assert.equal((await call("write_probe")).isError, undefined);
         assert.equal((await call("sessions_spawn", { task: "worker", profile: "worker" })).isError, undefined);
         orchestratorReady.resolve();
@@ -346,7 +345,7 @@ test("child caps and guards narrow through three descendants and a restart wake 
   await daemon.start();
   const main = await daemon.engine.runTurn({ sessionKey: "main", lane: "user", principal: owner, prompt: "main" });
   await Promise.race([Promise.all([orchestratorReady.promise, grandchildFinished.promise]), failures.promise]);
-  const orch = "Objective:\norchestrator";
+  const orch = "orchestrator";
   assert.deepEqual(new Set(childCaps.get(orch)), new Set(["sessions_spawn", "read_probe", "write_probe", "worker_probe"]));
   // The worker profile opts into spawning; its profile-less grandchild is a leaf and loses the spawn tool.
   assert.deepEqual(new Set(childCaps.get("worker")), new Set(["sessions_spawn", "read_probe", "worker_probe"]));
@@ -366,7 +365,7 @@ test("child caps and guards narrow through three descendants and a restart wake 
   const woke = signal<RunnerTurnRequest>();
   restarted.engine.registerRunner(runner("fixture", async (req) => {
     try {
-      assert.match(req.prompt, /Internal orchestrator ledger reminder/);
+      assert.match(req.prompt, /Director/);
       assert.equal((await restarted.engine.executeTool("read_probe", {}, req)).isError, undefined);
       woke.resolve(req);
       return "";

@@ -11,15 +11,14 @@
 
 `decide` accepts `noul`, `choice`, and `score`; `criteria` takes precedence over `options` if both are present. Decision images are base64 image items appended to `state`. `extract` defaults scalar `null_threshold` to `0.5`, defaults list `items` to `text`, and accepts assets only with estimate-only fields. Both tools return the same JSON as text and as Codemode structured output.
 
-The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (default: the decisions SDK's `DEFAULT_DECISIONS_MODEL`, `liquid/d1.3-ultra`; `liquid/d1.2-ultra` and `liquid/d1.2` still work when configured) applies to every call; `decisionModel` overrides it for `/v1/decisions` (decide, guard, attention gate, objective judge, tool whisperer) and `extractionModel` for `/v1/extractions` (extract, shield, guard risky-span previews, objective-judge evidence and blocker details). The objective judge bounds `resultText` and `error` to `objectiveJudge.maxResultChars` (`4000`; `0` is unlimited): larger evidence is first reduced to verbatim spans relevant to the objective (± `extractContextLines`, default `2`), falling back to head + tail when extraction is unavailable, fails, or finds nothing. `toolWhisperer.model` overrides the scorer alone. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
+The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (default: the decisions SDK's `DEFAULT_DECISIONS_MODEL`, `liquid/d1.3-ultra`; `liquid/d1.2-ultra` and `liquid/d1.2` still work when configured) applies to every call; `decisionModel` overrides it for `/v1/decisions` (decide, guard, attention gate, completion gate, tool whisperer) and `extractionModel` for `/v1/extractions` (extract, shield, guard risky-span previews). `toolWhisperer.model` overrides the scorer alone. An extraction endpoint override must be same-origin. `apiKeyFile` accepts an absolute or `~/` path and is used when no nonempty `apiKey` is set. `timeoutMs` defaults to 15 seconds; `0` selects the SDK's 60-second maximum. Both tools default to two retries and honor `Retry-After` for confirmed pre-dispatch 503s within that deadline. Set `maxRetries: 0` to disable retries. Additional `preDispatchRetryAfterOrigins` must guarantee their 503 responses were never dispatched.
 
-## Worker supervision
+## Completion gate
 
-With credentials, the plugin registers two optional ooda-core hooks; both use the plugin's `decisionModel`/`model` unless their own `decisionModel`/`model` is set, mask secrets before dispatch, and fail open (no flags / no alert) on any error or timeout.
+The plugin masks secrets before dispatch. Legacy worker audit, health monitor, and objective judge settings
+are ignored with a deprecation warning.
 
-- `completionAudit` (`enabled: true`, `minConfidence: 0.70`, `timeoutMs: 3000`, `maxResultChars: 4000`; `0` = unlimited): one batched noul call per completed worker asks whether it gave up early or claimed unverified completion against its harness facts; flags at or above `minConfidence` are attached to the worker's TrustedReceipt.
 - `completionGate` (`enabled: true`, `minConfidence: 0.65`, `maxResultChars: 4000`; `0` = unlimited): `ooda.turnCompletionGate.v1`, one batched call per work turn over `(objective, final reply, harness facts)`. It asks four questions: outcome (`achieved` / `blocked` / `incomplete`), `external_blocker`, `gave_up_early`, and `unverified_claim`. It bounces when `1 - P(achieved)` or either audit flag reaches the threshold and `external_blocker` does not. It never gates on the 3-way choice's own confidence, which collapses when `blocked` and `incomplete` split the probability. ooda-core passes its own `completionGate.minConfidence`, which overrides this default. It fails open to `null`.
-- `workerMonitor` (`enabled: true`, `minTurns: 8`, `everyTurns: 4`, `minConfidence: 0.50`, `timeoutMs: 3000`; `minTurns: 0` = no minimum, `everyTurns: 0` = check once, `timeoutMs: 0` = unlimited): one async 3-way choice (`routine` / `rabbit_hole` / `breakthrough`) on a running worker's recent steps; a confident `rabbit_hole` adds a soft alert to the parent's live status until the worker is steered or finishes.
 
 ## Pre-tool guard
 
@@ -85,9 +84,9 @@ Only when both calls pass is the raw output saved locally and replaced by the ex
 | `bypassTools` | read, read_file, edit, edit_file, write, write_file, decide, extract, memory_search, memory_get, cron | Excluded regardless of size. |
 | `bypassInsideCodemode` | `true` | Preserve complete results for nested Codemode calls. |
 | `spillDir` | `<stateDir>/spills` | Spill root. A relative path resolves under `stateDir`; absolute and `~/` paths also work. Each session gets a subdirectory; raw files have mode `0600`. |
-| `spillRetentionSec` | `86400` | Prune expired spills on startup and periodically; `0` keeps spills indefinitely except when an ephemeral session ends. |
+| `spillRetentionSec` | `86400` | Prune expired spills on startup and periodically; `0` keeps spills indefinitely. |
 
-Unknown legacy keys from the earlier heuristic shield are ignored. When the host signals that an ephemeral session ended, the plugin removes that session's spills. Retention cleanup only removes recognized spill files and their now-empty directories.
+Unknown legacy keys from the earlier heuristic shield are ignored. When a child session ends, its spill paths remain readable until they expire. Retention cleanup only removes recognized spill files and their now-empty directories.
 
 ### Host-managed integration
 

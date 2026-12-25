@@ -4,9 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import {
-  WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
-  type OodaRunner, type Principal, type RunnerTurnRequest, type RunnerTurnResult, type WorkerCompletionAuditInput,
-  type WorkerCompletionAuditor, type WorkerHealthInput, type WorkerHealthMonitor,
+  type OodaRunner, type Principal, type RunnerTurnRequest, type RunnerTurnResult,
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
@@ -32,7 +30,6 @@ async function fixture(t: TestContext) {
   cfg.agent.bootstrapFiles = [];
   cfg.api.enabled = cfg.cron.enabled = false;
   cfg.runtime.backend = "fixture";
-  cfg.subagents.ledger.sweepIntervalSec = 0;
   cfg.permissions.admin = ["slack:TTEST:UOWNER"];
   cfg.identities = { files: [] };
   const daemon = new OodaDaemon(cfg);
@@ -56,9 +53,6 @@ async function fixture(t: TestContext) {
   };
   daemon.engine.registerRunner(runner);
   await daemon.start();
-  // Capabilities normally come from plugins; tests register them on the daemon's live map.
-  const capabilities = (daemon as unknown as { capabilities: Map<string, { pluginId: string; impl: unknown }> }).capabilities;
-  const provide = (name: string, impl: unknown) => capabilities.set(name, { pluginId: "test", impl });
   const parent = daemon.db.ensureSession({ sessionKey: "parent", lane: "user", principal: owner });
   const spawnWorker = (task: string, label = task) =>
     daemon.subagents.spawn({ parentSessionId: parent.sessionId, principal: owner, task, label, profile: "worker", wakeOnComplete: false });
@@ -67,7 +61,7 @@ async function fixture(t: TestContext) {
     daemon.engine.executeTool(name, args, { runId: req.runId, toolCallId: `${name}-${Math.random()}` });
   /** Updates the parent received (steered into its active turn), optionally only those matching. */
   const parentUpdates = (match = /./) => steers.filter(([id, text]) => id === parent.sessionId && match.test(text)).map(([, text]) => text);
-  return { cfg, daemon, parent, workspace, provide, spawnWorker, call, steers, parentUpdates, setResponse: (next: Respond) => { respond = next; } };
+  return { cfg, daemon, parent, workspace, spawnWorker, call, steers, parentUpdates, setResponse: (next: Respond) => { respond = next; } };
 }
 
 // --- 1. TrustedReceipt, collisions, deterministic badges -------------------------------------------------------
@@ -105,11 +99,9 @@ test("TrustedReceipt counts tool facts deterministically and precedes the worker
   assert.equal(waited.completed[0].trustedReceipt, receipt);
 });
 
-test("codemode-nested file and shell calls count toward TrustedReceipt, shellOk, collisions, and the completion auditor", async (t) => {
+test("codemode-nested file and shell calls count toward TrustedReceipt, shellOk, and collisions", async (t) => {
   const f = await fixture(t);
   await writeFile(join(f.workspace, "shared.txt"), "alpha\n");
-  const inputs: WorkerCompletionAuditInput[] = [];
-  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, (async (input) => { inputs.push(input); return { flags: [] }; }) satisfies WorkerCompletionAuditor);
   const ready = gate();
   const hold = gate();
   let child!: ReturnType<typeof f.spawnWorker>;
@@ -141,7 +133,6 @@ test("codemode-nested file and shell calls count toward TrustedReceipt, shellOk,
   assert.deepEqual(f.parentUpdates(/conflict/), ['[Subagent update — conflict]\nCONFLICT: shared.txt edited by both you (parent) and "fixer"']);
   assert.equal(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].trustedReceipt,
     "TrustedReceipt: turns=1 toolsOk=4 toolsErr=0 lastExit=0 filesRead=1 filesEdited=1 [shared.txt] shellOk=2");
-  assert.equal(inputs[0].harnessFacts.shellOk, 2);
 });
 
 test("implicit process({ command }) without action counts shellOk, pollStreak, and process.run metadata", async (t) => {
@@ -221,10 +212,8 @@ test("CONFLICT and STALL / ERROR_LOOP reach an active parent once per state chan
 
 test("severe alerts wake an idle parent once when wakeOnComplete is set; progress and wakeOnComplete: false never do", { timeout: 10_000 }, async (t) => {
   const f = await fixture(t);
-  f.provide(WORKER_HEALTH_MONITOR_CAPABILITY, {
-    minTurns: 0, everyTurns: 0, async check() { return { status: "rabbit_hole", confidence: 0.7 }; },
-  } satisfies WorkerHealthMonitor);
   const wakes: string[] = [];
+  const edited = gate();
   const steps = [gate(), gate(), gate()];
   f.setResponse(async (req) => {
     if (req.lane === "user") {
@@ -238,7 +227,7 @@ test("severe alerts wake an idle parent once when wakeOnComplete is set; progres
       for (let i = 0; i < 4; i++) await f.call(req, "process", { action: "run", command: "sleep 0" });
       await steps[1].done;
       await f.call(req, "write_file", { path: "shared.txt", content: "noisy" });
-      f.daemon.subagents.noteModelRequest(req.sessionId);
+      edited.release();
       await steps[2].done;
     } else if (req.prompt.includes("editor")) {
       await f.call(req, "write_file", { path: "shared.txt", content: "editor" });
@@ -259,19 +248,18 @@ test("severe alerts wake an idle parent once when wakeOnComplete is set; progres
   await woken(2);
   assert.match(wakes[1], /"noisy" \[STALL: pollStreak=3\]/);
   steps[1].release();
-  await woken(3);
-  assert.match(wakes[2], /"noisy" \[possible rabbit hole \/ side-tangent \(p=0\.70\)\]/);
+  await edited.done;
   const editor = spawn("editor", true);
   await waitForChild(f.daemon.subagents, editor.runId);
-  await woken(4);
-  assert.match(wakes[3], /^\[Subagent update — conflict\]\nCONFLICT: shared\.txt edited by both "noisy" and "editor"/);
+  await woken(3);
+  assert.match(wakes[2], /^\[Subagent update — conflict\]\nCONFLICT: shared\.txt edited by both "noisy" and "editor"/);
   // Without wakeOnComplete, the same ERROR_LOOP stays silent for an idle parent.
   const quiet = spawn("quiet", false);
   await waitForChild(f.daemon.subagents, quiet.runId);
   steps[2].release();
   await waitForChild(f.daemon.subagents, noisy.runId);
   await f.daemon.subagents.settleSession(f.parent.sessionId);
-  assert.equal(wakes.length, 4, wakes.join("\n---\n"));
+  assert.equal(wakes.length, 3, wakes.join("\n---\n"));
   assert.ok(wakes.every((prompt) => !prompt.includes("progress")), "progress never wakes an idle parent");
   assert.deepEqual(f.steers, []);
 });
@@ -298,60 +286,8 @@ test("monitor thresholds of 0 turn the badges off; a productive call resets the 
   await waitForChild(f.daemon.subagents, child.runId);
 });
 
-// --- 2. Completion auditor --------------------------------------------------------------------------------------
-
-test("completion auditor flags land on the receipt, wait, list, and the parent's update; errors and timeouts fail open", async (t) => {
+test("a child's completion-gate verdict supplies receipt flags, and spawned work carries its objective", async (t) => {
   const f = await fixture(t);
-  const inputs: WorkerCompletionAuditInput[] = [];
-  let mode: "flag" | "throw" | "hang" = "flag";
-  const auditor: WorkerCompletionAuditor = async (input, { signal }) => {
-    inputs.push(input);
-    if (mode === "throw") throw new Error("d1 down");
-    if (mode === "hang") return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
-    return { flags: [{ kind: "unverified_claim", confidence: 0.84 }] };
-  };
-  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, auditor);
-  let flagged!: ReturnType<typeof f.spawnWorker>;
-  f.setResponse(async (req) => {
-    if (req.lane === "subagent") return "All verified.";
-    flagged = f.spawnWorker("verify it", "verifier");
-    await waitForChild(f.daemon.subagents, flagged.runId);
-    await tick();
-    return "parent";
-  });
-  await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
-  assert.equal(inputs[0].task, "verify it");
-  assert.equal(inputs[0].resultText, "All verified.");
-  assert.equal(inputs[0].harnessFacts.filesReadCount, 0);
-  const stored = f.daemon.subagents.get(flagged.runId)!;
-  assert.deepEqual(stored.telemetry?.auditFlags, [{ kind: "unverified_claim", confidence: 0.84 }]);
-  assert.match(f.parentUpdates()[0], /TrustedReceipt: [^\n]+ \[Audit flag: unverified_claim \(0\.84\)\]\n  "All verified\."$/);
-  assert.match(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].trustedReceipt!, /\[Audit flag: unverified_claim \(0\.84\)\]$/);
-
-  mode = "throw";
-  const failedOpen = f.spawnWorker("second");
-  assert.equal((await waitForChild(f.daemon.subagents, failedOpen.runId))?.status, "completed");
-  assert.equal(f.daemon.subagents.get(failedOpen.runId)?.telemetry?.auditFlags, undefined);
-
-  // A hung auditor never holds a killed child hostage.
-  mode = "hang";
-  const hung = f.spawnWorker("third");
-  while (inputs.length < 3) await tick();
-  assert.equal(f.daemon.subagents.kill(hung.runId), true);
-  assert.equal((await waitForChild(f.daemon.subagents, hung.runId))?.status, "killed");
-
-  // Failed children are never audited.
-  mode = "flag";
-  f.setResponse(() => { throw new Error("boom"); });
-  const failed = f.spawnWorker("fourth");
-  await waitForChild(f.daemon.subagents, failed.runId);
-  assert.equal(inputs.length, 3);
-});
-
-test("a child's completion-gate verdict replaces the separate audit call, and spawned work carries its objective", async (t) => {
-  const f = await fixture(t);
-  let audited = 0;
-  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, (async () => { audited++; return { flags: [] }; }) satisfies WorkerCompletionAuditor);
   const objectives: Array<string | null | undefined> = [];
   f.setResponse((req) => {
     objectives.push(req.objective);
@@ -360,111 +296,16 @@ test("a child's completion-gate verdict replaces the separate audit call, and sp
   });
   const gated = f.spawnWorker("Fix the parser");
   await waitForChild(f.daemon.subagents, gated.runId);
-  assert.equal(audited, 0, "no second d1 call");
   assert.deepEqual(f.daemon.subagents.get(gated.runId)?.telemetry?.auditFlags, [{ kind: "gave_up_early", confidence: 0.77 }]);
   const explicit = f.daemon.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: owner, task: "Fix the parser",
     objective: "All parser tests pass", profile: "worker", wakeOnComplete: false });
   await waitForChild(f.daemon.subagents, explicit.runId);
   assert.deepEqual(objectives, ["Fix the parser", "All parser tests pass"]);
 
-  // Without a gate verdict (e.g. a non-Pi runner), the auditor still runs.
-  f.setResponse(() => "Done.");
-  const fallback = f.spawnWorker("Fix the lexer");
-  await waitForChild(f.daemon.subagents, fallback.runId);
-  assert.equal(audited, 1);
 });
 
-// --- 3. Async worker health monitor -------------------------------------------------------------------------------
-
-test("worker monitor fires sparsely and async, announces a rabbit hole once per steer epoch, and clears it on steer, routine, and finish", async (t) => {
+test("opaque CLI runners without harness-observed tool calls omit harnessFacts", async (t) => {
   const f = await fixture(t);
-  const checks: WorkerHealthInput[] = [];
-  let answer = gate();
-  const monitor: WorkerHealthMonitor = {
-    minTurns: 3, everyTurns: 2,
-    async check(input) {
-      checks.push(input);
-      await answer.done;
-      return { status: "rabbit_hole", confidence: 0.59 };
-    },
-  };
-  f.provide(WORKER_HEALTH_MONITOR_CAPABILITY, monitor);
-  const hold = gate();
-  let session = "";
-  let parentActive = false;
-  f.setResponse(async (req) => {
-    if (req.lane !== "subagent") {
-      parentActive = true;
-      await hold.done;
-      return "parent";
-    }
-    await f.call(req, "read_file", { path: "missing-once.txt" });
-    session = req.sessionId;
-    await hold.done;
-    return "done";
-  });
-  const parentTurn = f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "supervise" });
-  const child = f.spawnWorker("dig into flaky test", "digger");
-  while (!session || !parentActive) await tick();
-  const rabbit = () => f.parentUpdates(/rabbit hole/);
-  const alerts = () => f.daemon.subagents.listStatus(f.parent.sessionId).children[0].alerts;
-  const turn = () => f.daemon.subagents.noteModelRequest(session);
-  turn(); turn();
-  assert.equal(checks.length, 0, "nothing before minTurns");
-  turn(); // turn 3: fires without blocking
-  assert.equal(checks.length, 0, "fire-and-forget: not even started synchronously");
-  await tick();
-  assert.equal(checks.length, 1);
-  assert.equal(checks[0].turns, 3);
-  assert.equal(checks[0].label, "digger");
-  assert.deepEqual(checks[0].recentSteps.map(({ role, toolName, isError }) => [role, toolName, isError]), [["tool", "read_file", true]]);
-  turn(); turn(); // turn 5 is due, but one check is already in flight
-  await tick();
-  assert.equal(checks.length, 1, "never piles up");
-  answer.release();
-  for (let i = 0; i < 5; i++) await tick();
-  assert.deepEqual(rabbit(), [`[Subagent update — alert] - ${child.runId} "digger" [possible rabbit hole / side-tangent (p=0.59)]`]);
-  assert.deepEqual(alerts(), ["[possible rabbit hole / side-tangent (p=0.59)]"]);
-
-  // A steer clears the alert, and a check started before the steer cannot re-raise it.
-  answer = gate();
-  turn(); turn(); // turn 7
-  await tick();
-  assert.equal(checks.length, 2);
-  await f.daemon.subagents.message(child.runId, "focus on the assertion", f.parent.sessionId);
-  answer.release();
-  for (let i = 0; i < 5; i++) await tick();
-  assert.equal(alerts(), undefined);
-  assert.equal(rabbit().length, 1);
-
-  // Latched again in the new epoch (announced once), then a routine verdict clears it and re-arms the announcement.
-  let nextVerdict: "rabbit_hole" | "routine" = "rabbit_hole";
-  const prevCheck = monitor.check;
-  monitor.check = async (input, opts) => (nextVerdict === "routine" ? { status: "routine", confidence: 0.9 } : prevCheck(input, opts));
-  turn(); turn(); // turn 9
-  for (let i = 0; i < 5; i++) await tick();
-  turn(); turn(); // turn 11: same verdict, same epoch
-  for (let i = 0; i < 5; i++) await tick();
-  assert.match(alerts()?.[0] ?? "", /rabbit hole/);
-  assert.equal(rabbit().length, 2, "never repeated on quiet turns");
-  nextVerdict = "routine";
-  turn(); turn(); // turn 13
-  for (let i = 0; i < 5; i++) await tick();
-  assert.equal(alerts(), undefined);
-  nextVerdict = "rabbit_hole";
-  turn(); turn(); // turn 15
-  for (let i = 0; i < 5; i++) await tick();
-  assert.equal(rabbit().length, 3);
-  hold.release();
-  await waitForChild(f.daemon.subagents, child.runId);
-  await parentTurn;
-  assert.equal(alerts(), undefined);
-});
-
-test("opaque CLI runners without harness-observed tool calls omit harnessFacts and skip completion audit", async (t) => {
-  const f = await fixture(t);
-  let audited = 0;
-  f.provide(WORKER_COMPLETION_AUDITOR_CAPABILITY, async () => { audited++; return { flags: [{ kind: "gave_up_early", confidence: 0.9 }] }; });
   f.daemon.engine.registerRunner({
     id: "opaque-cli",
     capabilities: { supportsFreshFrame: true, supportsNativeResume: true, supportsLiveSteer: false,
@@ -483,43 +324,9 @@ test("opaque CLI runners without harness-observed tool calls omit harnessFacts a
   });
   const done = await waitForChild(f.daemon.subagents, child.runId);
   assert.equal(done?.status, "completed");
-  assert.equal(audited, 0);
   assert.equal(done?.telemetry?.harnessFacts, undefined);
   assert.equal(done?.telemetry?.auditFlags, undefined);
 });
-
-test("worker monitor skips when a deterministic badge is active and fails open on errors", async (t) => {
-  const f = await fixture(t);
-  let checks = 0;
-  f.provide(WORKER_HEALTH_MONITOR_CAPABILITY, {
-    minTurns: 0, everyTurns: 1,
-    async check() { checks++; throw new Error("d1 down"); },
-  } satisfies WorkerHealthMonitor);
-  const hold = gate();
-  let session = "";
-  let errors = 0;
-  f.setResponse(async (req) => {
-    if (req.lane !== "subagent") return "parent";
-    session = req.sessionId;
-    for (; errors < 3; errors++) await f.call(req, "read_file", { path: "missing.txt" });
-    await hold.done;
-    return "done";
-  });
-  const child = f.spawnWorker("job");
-  while (errors < 3) await tick();
-  f.daemon.subagents.noteModelRequest(session);
-  await tick();
-  assert.equal(checks, 0, "ERROR_LOOP already says it");
-  f.cfg.subagents.monitor.consecErrThreshold = 0;
-  f.daemon.subagents.noteModelRequest(session);
-  for (let i = 0; i < 3; i++) await tick();
-  assert.equal(checks, 1);
-  assert.equal(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].alerts, undefined);
-  hold.release();
-  assert.equal((await waitForChild(f.daemon.subagents, child.runId))?.status, "completed");
-});
-
-// --- Prompts --------------------------------------------------------------------------------------------------------
 
 test("sessions_spawn tells parents the worker is fresh and run-to-completion; workers get observe-first discipline", async (t) => {
   const f = await fixture(t);

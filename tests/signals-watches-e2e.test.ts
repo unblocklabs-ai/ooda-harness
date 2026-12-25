@@ -84,8 +84,6 @@ async function fixture(t: TestContext, configure?: (cfg: OodaConfig) => void, se
   Object.assign(cfg.runtime, { backend: "fixture-model", timeoutSec: 20 });
   cfg.runtime.codemode.mode = "off";
   cfg.permissions.admin = ["U-owner"];
-  cfg.subagents.ledger.enabled = false;
-  Object.assign(cfg.objectives.steward, { intervalSec: 0, minRecheckSec: 0, initialCheckDelaySec: 3600 });
   cfg.gate.cooldownSec = 0;
   cfg.plugins = [{ id: PLUGIN_ID, package: PLUGIN_ID }];
   configure?.(cfg);
@@ -192,7 +190,7 @@ test("a real TCP service coming up wakes a blocked objective via an on_watch sen
   assert.ok(Date.now() - upAt < 1_000, `woke in ${Date.now() - upAt}ms`);
   const note = f.notes(objectiveId).find(({ kind }) => kind === "watch_fired")!;
   assert.match(note.summary, /world\.changed/);
-  await until(() => f.harness.turns.some(({ sessionKey }) => sessionKey.startsWith("objective-steward:")), 5_000, "steward turn");
+  await until(() => f.harness.turns.some(({ prompt }) => prompt.includes("A watch fired")), 5_000, "director turn");
   assert.equal(f.harness.gateCalls.length, 0, "Tier 1 only: zero Attention Gate (LLM) calls");
   await until(() => db.listSensors().length === 0, 2_000, "sensor removed");
   assert.equal(db.listWatches({ objectiveId })[0]?.status, "fired");
@@ -267,7 +265,7 @@ test("whenState arm-time check fires immediately when the world already satisfie
   assert.equal(result.firedImmediately, true);
   assert.equal(result.watch.status, "fired");
   assert.match(f.notes(goal.objectiveId).find(({ kind }) => kind === "watch_fired")!.summary, /already satisfied when armed: codex-lb is ok/);
-  await until(() => f.harness.turns.some(({ sessionKey }) => sessionKey.startsWith("objective-steward:")), 5_000, "steward woken");
+  await until(() => f.harness.turns.some(({ prompt }) => prompt.includes("A watch fired")), 5_000, "director woken");
 });
 
 test("delta(Env): hash-diff + x2 backoff persist across a restart and reset on change, emitting world.changed", async (t) => {
@@ -292,7 +290,7 @@ test("delta(Env): hash-diff + x2 backoff persist across a restart and reset on c
 });
 
 test("<situation>: ACL-filtered, hash-deduped per session, single tombstone when it empties", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; });
   const { db } = f.daemon;
   db.recordWorldState({ key: "owner-vpn", value: 0, status: "degraded", summary: "VPN down" }, null, 0);
   db.recordWorldState({ key: "public-status", value: 0, status: "degraded", summary: "Status page red", audience: { scope: "public" } }, null, 0);

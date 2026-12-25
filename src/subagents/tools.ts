@@ -76,7 +76,7 @@ const summaryFields = {
   depth: Type.Union([count, Type.Null()]), profile: nullableText, phase: nullableText,
   progressNote: nullableText, lastTool: nullableText, elapsedSec: Type.Number(), lastActivitySec: Type.Number(),
   unconsumedParentMessageCount: count, ...planFields,
-  /** Active health alerts of a running worker (STALL / ERROR_LOOP badges, rabbit-hole monitor). */
+  /** Active health alerts of a running worker (STALL / ERROR_LOOP badges). */
   alerts: Type.Optional(Type.Array(Type.String())),
   /** The child's structured `report` result. */
   report: Type.Optional(Type.Object({ outcome: literals(reportOutcomes), summary: Type.String() }, { additionalProperties: true })),
@@ -222,24 +222,15 @@ export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" 
 export type StartOrchestrator = (params: OrchestratorStart, ctx: ToolCallContext) => ReturnType<SubagentManager["spawn"]>;
 
 /** The one way a turn starts an orchestrator, whichever tool asked. */
-export function orchestratorStarter(subagents: SubagentManager, engine: OodaEngine, cfg: OodaConfig): StartOrchestrator {
+export function orchestratorStarter(subagents: SubagentManager, cfg: OodaConfig): StartOrchestrator {
   return ({ model, thinkingLevel, profile = "orchestrator", ...params }, ctx) => {
-    const stewardOrigin = subagents.resolveStewardOrigin?.(ctx, params.objectiveId);
-    // Locked-down outreach never wakes the origin; a CLI origin without a completion sink cannot be woken.
-    const wakeOnComplete = stewardOrigin?.suppressOriginWake ? false
-      : stewardOrigin && stewardOrigin.principal.medium === "cli"
-        && !engine.hasCompletionSink({ ...stewardOrigin.principal, medium: "cli" }) ? false : true;
-    const child = subagents.spawn({
-      ...params, ...(!stewardOrigin && { model, thinkingLevel }),
-      // A Steward attempt always runs under steward.profile (its briefing, ACLs, and outreach ceiling still apply).
-      profile: stewardOrigin ? cfg.objectives.steward.profile
-        : profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
-      parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx, stewardOrigin,
+    return subagents.spawn({
+      ...params, model, thinkingLevel,
+      profile: profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
+      parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx,
       parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
-      originPrincipal: ctx.originPrincipal, isOrchestrator: true, wakeOnComplete,
+      originPrincipal: ctx.originPrincipal, isOrchestrator: true, wakeOnComplete: true,
     });
-    stewardOrigin?.onSpawned?.();
-    return child;
   };
 }
 
@@ -258,7 +249,7 @@ export function createSubagentAndSessionTools(
   const orchestrationAvailable = ({ lane, principal }: ToolAvailabilityContext) => subagentsEnabled() &&
     (principal.medium !== "cli" || lane === "subagent" ||
       ((lane === "user" || lane === "cli") && cfg.subagents.cliOrchestration === true && engine.hasCompletionSink(principal)));
-  const startOrchestrator = orchestratorStarter(subagents, engine, cfg);
+  const startOrchestrator = orchestratorStarter(subagents, cfg);
   const workerFields = {
     objective: Type.Optional(Type.String({ minLength: 1, description: "Optional done criteria the worker's final turn is checked against. Defaults to task." })),
     fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
@@ -268,7 +259,7 @@ export function createSubagentAndSessionTools(
   };
   const spawnWorker = (params: Static<TObject<typeof workerFields>> & { task?: string }, ctx: ToolCallContext) => {
     if (params.profile === "orchestrator") return fail("A worker cannot use the orchestrator profile: start one with objectives start (or spawn_orchestrator)");
-    // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
+    // Explicit allowlist: a worker can never inject caller, objectiveId, or isOrchestrator.
     const { task, objective, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
     const { runId, childSessionId, status, telemetry } = subagents.spawn({
       task, objective, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
@@ -367,7 +358,7 @@ export function createSubagentAndSessionTools(
       }
       if (action === "wait") {
         if (ctx.isCodemodeNested) return fail("Call subagents wait directly so it does not hold a codemode worker");
-        if (runId && runIds?.length) return fail("Use runId or runIds, not both");
+        if (runId && runIds?.some(id => id !== runId)) return fail("Use runIds: [...] (do not pass a conflicting runId)");
         const timeoutMs = checkInSec === undefined ? raw.timeoutMs : undefined;
         if (timeoutMs !== undefined && (typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 0)) {
           return fail("timeoutMs must be a non-negative integer");

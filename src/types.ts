@@ -157,7 +157,6 @@ export interface ChildRunTelemetry {
   parentAccountId?: string | null;
   originPrincipal?: Principal;
   wakeOnComplete?: boolean;
-  suppressOriginWake?: boolean;
   turnRunId?: string;
   unconsumedParentMessages?: string[];
   unconsumedParentMessageAuthors?: (ControlAuthoritySnapshot | null)[];
@@ -206,8 +205,6 @@ export const objectiveBlockerKinds = [
 ] as const satisfies readonly ObjectiveBlockerKind[];
 export const objectiveCrossThreadScopes = ["off", "thread_only", "private_same_principal", "same_principal_all"] as const;
 export type ObjectiveCrossThreadScope = typeof objectiveCrossThreadScopes[number];
-export const objectiveOutreachPolicies = ["agentic", "origin_and_owner_only", "owner_only", "none"] as const;
-export type ObjectiveOutreachPolicy = typeof objectiveOutreachPolicies[number];
 /** Objective modes (config default and per-job). The legacy "always" value never had distinct behavior and is not accepted. */
 export const cronObjectiveModes = ["on_failure", "off"] as const;
 export type CronObjectiveMode = typeof cronObjectiveModes[number];
@@ -333,32 +330,8 @@ export interface ObjectivesConfig {
     maxCrossThreadItems: number; // 0 = unlimited
     maxObjectiveChars?: number; // 0 = unlimited
   };
-  judge: {
-    enabled: boolean;
-    minConfidence: number;
-    timeoutMs: number; // 0 = unlimited (still aborted on daemon shutdown)
-  };
-  steward: {
-    enabled: boolean;
-    intervalSec: number; // 0 = disabled
-    minRecheckSec: number; // 0 = no floor
-    initialCheckDelaySec: number;
-    maxBackoffSec: number; // 0 = uncapped
-    profile: string;
-    thinkingLevel: ThinkingLevel;
-    maxAutoAttempts: number; // 0 = unlimited
-    maxNotesPerObjective: number; // 0 = all
-    outreachPolicy: ObjectiveOutreachPolicy;
-    outreachCooldownSec: number; // 0 = model decides
-    autoParkAfterDays: number; // 0 = never auto-park
-    parkGraceHours: number;
-    watchPokeDebounceMs?: number; // 0 = immediate
-    judgeMaxTextChars?: number; // 0 = unlimited
-    maxFieldChars?: number; // 0 = unlimited
-  };
-  /** Mouth directs every goal from a durable inbox. Boot-only; replaces the Steward, judge, and ledger reminders. */
   director: {
-    enabled: boolean;
+    maxNotesPerObjective: number; // 0 = all
     thinkingLevel: ThinkingLevel; // blocked-challenge wakes
     maxIterations: number; // passes per goal; 0 = unlimited
     maxDecisionReminders: number; // in-turn reminders; 0 = until one changes nothing
@@ -548,16 +521,9 @@ export interface SubagentsConfig {
   monitor: {
     pollStreakThreshold: number; // Consecutive polling/sleep calls before a [STALL] badge; 0 = off
     consecErrThreshold: number; // Consecutive failed tool calls before an [ERROR_LOOP] badge; 0 = off
-    recentSteps: number; // Steps kept for an async health monitor; 0 = unlimited
-    excerptChars: number; // Chars kept per step / error excerpt; 0 = unlimited
+    excerptChars: number; // Chars kept per error excerpt; 0 = unlimited
   };
-  ledger: {
-    enabled: boolean;
-    sweepIntervalSec: number; // 0 = no periodic timer
-    staleRunningSec: number; // 0 = no stale-running reminders
-    remindCooldownSec: number; // 0 = remind once only
-    maxRemindersPerRun: number; // 0 = unlimited
-  };
+  evidence: { maxShellCommands: number; shellCommandChars: number; maxClassifiedChars: number }; // 0 = unlimited
   profiles: Record<string, SubagentProfileConfig>;
 }
 

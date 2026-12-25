@@ -15,7 +15,7 @@ import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock 
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
-  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, InboxItem, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig,
+  ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, InboxItem, ObjectiveRecord, OodaConfig,
   OrchestratorResolution, RunnerTurnRequest, StorageConfig,
 } from "../types.ts";
 import * as inbox from "./inbox.ts";
@@ -484,7 +484,7 @@ export class StateDb {
     for (const [table, column] of Object.entries(cronOwnershipColumns)) {
       this.addMissingColumns(table, [[column, "TEXT"]]);
     }
-    this.addMissingColumns("cron_jobs", [["skip_if_scratch_empty", "INTEGER"]]);
+    this.addMissingColumns("cron_jobs", [["skip_if_scratch_empty", "INTEGER"], ["failure_notified", "INTEGER NOT NULL DEFAULT 0"]]);
     this.addMissingColumns("cron_jobs", cronAuthorityColumns.map((name) => [name, "TEXT"]));
     // Older run rows have no provable owner, even when their timestamp overlaps a current job.
     this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
@@ -1318,18 +1318,11 @@ export class StateDb {
     });
   }
 
-  /**
-   * Commit a child's terminal row and, in the same transaction, the pessimistic objective transition.
-   * Omit `objective` to leave goal state untouched (e.g. when objectives are disabled).
-   */
-  finishChildRun(run: ChildRunRecord, objective?: objectives.ObjectiveTerminalOptions & {
-    declaredOutcome?: ObjectiveOutcomeDeclaration | null;
-  }): { child: ChildRunRecord; objective: ObjectiveRecord | null } {
+  /** A tracked assignment and its decision request commit together. */
+  finishChildRun(run: ChildRunRecord) {
     return this.write(() => {
       const child = this.upsertChildRun(run);
-      const updated = objective?.director ? objectives.recordDirectedRunEnded(this.db, child, objective.now)
-        : objective && child.status !== "running" ? objectives.recordChildOutcomeOnTerminal(this.db, child.runId, child.status, objective.declaredOutcome, objective)
-        : null;
+      const updated = child.objectiveId ? objectives.recordDirectedRunEnded(this.db, child, child.endedAt ?? Date.now()) : null;
       return { child, objective: updated };
     });
   }
@@ -1542,7 +1535,7 @@ export class StateDb {
   recordOutboundIntent(intent: OutboundIntent): void {
     // Persist the platform effect first. A failed mirror can be retried without resending.
     const row = this.upsertOutboundIntent(intent);
-    if (intent.status !== "committed" || intent.operationId.startsWith("obj_steward:")) return;
+    if (intent.status !== "committed") return;
     try {
       const write = outboundDelivery(row.platform_receipt_json);
       if (write.action !== "post" && write.action !== "send" && write.action !== "upload") return;
@@ -1796,18 +1789,14 @@ export class StateDb {
     });
   }
 
-  /**
-   * Settle a terminal cron run and its failure/recovery objective in one transaction. The objective follows the
-   * live job row (same incarnation, operator `enabled`, objective mode) at settle time; a fired one-shot
-   * (`enabled = 1`, `next_run_at = NULL`) still captures its failure.
-   */
+  /** Commit the run and any notification for its still-enabled job incarnation together. */
   settleCronRun(run: CronRunRecord, job: CronJobInstance, opts: {
     skip?: { from: number; to: number | null };
     /** Re-arm a one-shot whose claimed slot was paused (shutdown/maintenance), unless the job changed since the claim. */
     rearm?: number;
-    objective?: { kind: "success" } | { kind: "failure"; input: objectives.CronFailureObjectiveInput; defaultMode: CronObjectiveMode };
-  } = {}): { closed: ObjectiveRecord | null; upserted: { objective: ObjectiveRecord; created: boolean } | null } {
-    return this.write(() => {
+    failure?: { item: inbox.InboxInput; defaultMode: CronObjectiveMode };
+  } = {}): void {
+    this.write(() => {
       this.recordCronRun(run, job.instanceId);
       this.db.prepare("UPDATE cron_jobs SET last_run_at = ?, last_status = ?, last_error = ? WHERE id = ? AND instance_id = ?")
         .run(run.startedAt, run.status, run.error, job.id, job.instanceId);
@@ -1819,21 +1808,21 @@ export class StateDb {
       if (opts.rearm !== undefined && job.scheduleKind === "at") this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?
         WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at IS NULL AND schedule_kind = 'at' AND updated_at = ?`)
         .run(opts.rearm, job.id, job.instanceId, job.updatedAt);
-      const result = { closed: null as ObjectiveRecord | null, upserted: null as { objective: ObjectiveRecord; created: boolean } | null };
-      const objective = opts.objective;
-      if (!objective) return result;
-      if (objective.kind === "success") {
-        result.closed = objectives.resolveCronObjectiveOnSuccess(this.db, job.id, job.instanceId, run.id, Date.now());
-        return result;
+      // The flag survives inbox pruning and job edits. A fail-open trigger error is still a failure.
+      if (run.status === "ok" && run.error === null) {
+        this.db.prepare("UPDATE cron_jobs SET failure_notified = 0 WHERE id = ? AND instance_id = ? AND failure_notified = 1")
+          .run(job.id, job.instanceId);
+      } else if (opts.failure) {
+        // Builtin heartbeats have no cron_jobs row. Only a pending notice suppresses another one.
+        const first = job.id === HEARTBEAT_CRON_ID ? opts.failure.defaultMode !== "off"
+          : this.db.prepare(`UPDATE cron_jobs SET failure_notified = 1
+            WHERE id = ? AND instance_id = ? AND enabled = 1 AND failure_notified = 0 AND COALESCE(objective_mode, ?) <> 'off'`)
+            .run(job.id, job.instanceId, opts.failure.defaultMode).changes > 0;
+        // A previous incident may still be awaiting its first Mouth turn.
+        if (first && !this.db.prepare(`SELECT 1 FROM inbox WHERE done_at IS NULL AND kind = 'cron_result'
+          AND json_extract(payload_json, '$.jobId') = ? AND json_extract(payload_json, '$.jobInstanceId') = ? LIMIT 1`)
+          .get(job.id, job.instanceId)) inbox.enqueueInboxItem(this.db, opts.failure.item);
       }
-      // The builtin heartbeat has no persisted row; every other job must still be this enabled incarnation.
-      const live = job.id === HEARTBEAT_CRON_ID ? { enabled: 1, objective_mode: job.objectiveMode ?? null }
-        : this.db.prepare("SELECT enabled, objective_mode FROM cron_jobs WHERE id = ? AND instance_id = ?").get(job.id, job.instanceId);
-      if (!live || Number(live.enabled) !== 1) return result;
-      const mode = typeof live.objective_mode === "string" ? live.objective_mode : objective.defaultMode;
-      if (mode === "off") return result;
-      result.upserted = objectives.upsertCronFailureObjective(this.db, objective.input);
-      return result;
     });
   }
 
@@ -1892,19 +1881,9 @@ export class StateDb {
   markChildWakeDelivered(runId: string) { ledger.markChildWakeDelivered(this.db, runId); }
   setChildCardMessageId(runId: string, cardMessageId: string) { ledger.setChildCardMessageId(this.db, runId, cardMessageId); }
 
-  /**
-   * Resolving an interrupted attempt releases ledger ownership; reschedule its objective in the same transaction.
-   * `skipLegacyReschedule`: in director mode Mouth's own decision (or the inbox) owns what happens next.
-   */
   resolveLedgerEntry(runId: string, resolution: OrchestratorResolution, note?: string | null,
-    { initialCheckDelaySec, skipLegacyReschedule, ...opts }: { parentSessionId?: string; initialCheckDelaySec?: number; skipLegacyReschedule?: boolean } = {}) {
-    const entry = this.write(() => {
-      const resolved = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
-      if (resolved?.status === "interrupted" && !skipLegacyReschedule) {
-        objectives.scheduleObjectiveAfterInterruptedResolution(this.db, runId, Date.now(), initialCheckDelaySec);
-      }
-      return resolved;
-    });
+    opts?: { parentSessionId?: string }) {
+    const entry = ledger.resolveLedgerEntry(this.db, runId, resolution, note, opts);
     return entry ? ledger.resolutionReceipt(entry) : null;
   }
 
@@ -1915,17 +1894,6 @@ export class StateDb {
     finally { db.close(); }
   }
   countUnresolvedOrchestrators() { return ledger.countUnresolvedOrchestrators(this.db); }
-
-  claimOrchestratorReminders(opts: ledger.ReminderClaim) {
-    return ledger.claimOrchestratorReminders(this.db, (query) => this.write(query), opts);
-  }
-  refundOrchestratorReminder(claimed: Parameters<typeof ledger.refundOrchestratorReminder>[1], lastRemindedAt: number | null) {
-    return this.write(() => ledger.refundOrchestratorReminder(this.db, claimed, lastRemindedAt));
-  }
-  listUnlinkedUnresolvedOrchestrators(limit = 0) { return ledger.listUnlinkedUnresolvedOrchestrators(this.db, limit); }
-  adoptLegacyOrchestrator(runId: string, input: objectives.AdoptLegacyOrchestratorInput) {
-    return this.write(() => objectives.adoptLegacyOrchestrator(this.db, runId, input));
-  }
 
   listChildStatus(parentSessionId: string, history: number, orchestratorsOnly = false) {
     return ledger.listChildStatus(this.db, parentSessionId, history, orchestratorsOnly);
@@ -1942,12 +1910,6 @@ export class StateDb {
   getObjectiveForRun(runId: string) { return objectives.getObjectiveForRun(this.db, runId); }
   listObjectives(filter?: objectives.ObjectiveListFilter) { return objectives.listObjectives(this.db, filter); }
   listObjectiveNotes(objectiveId: string, limit = 0) { return objectives.listObjectiveNotes(this.db, objectiveId, limit); }
-  hasObjectiveExternalNoteAfter(objectiveId: string, since: number) {
-    return objectives.hasObjectiveExternalNoteAfter(this.db, objectiveId, since);
-  }
-  hasObjectiveConversationNoteSince(objectiveId: string, conversationId: string, since: number) {
-    return objectives.hasObjectiveConversationNoteSince(this.db, objectiveId, conversationId, since);
-  }
   listObjectiveConversations(objectiveId: string) { return objectives.listObjectiveConversations(this.db, objectiveId); }
   listLinkedObjectiveIdsForConversation(conversationId: string) {
     return objectives.listLinkedObjectiveIdsForConversation(this.db, conversationId);
@@ -1963,42 +1925,43 @@ export class StateDb {
       return objectives.addObjectiveNote(this.db, note);
     });
   }
-  applyJudgeVerdictCas(input: objectives.JudgeVerdictInput) { return this.write(() => objectives.applyJudgeVerdictCas(this.db, input)); }
-  recordHumanIngressForConversation(conversationId: string, now = Date.now(), opts?: objectives.HumanIngressOptions) {
-    return this.write(() => objectives.recordHumanIngressForConversation(this.db, conversationId, now, opts));
-  }
-  reconcileObjectivesOnStartup(now: number, initialCheckDelaySec: number) {
-    return this.write(() => objectives.reconcileObjectivesOnStartup(this.db, now, initialCheckDelaySec));
-  }
-
-  upsertCronFailureObjective(input: objectives.CronFailureObjectiveInput) {
-    return this.write(() => objectives.upsertCronFailureObjective(this.db, input));
-  }
-  resolveCronObjectiveOnSuccess(cronJobId: string, cronJobInstanceId: string, runId: string, now = Date.now()) {
-    return this.write(() => objectives.resolveCronObjectiveOnSuccess(this.db, cronJobId, cronJobInstanceId, runId, now));
-  }
-  closeCronObjectivesForJob(cronJobId: string, reason: string, now = Date.now()) {
-    return this.write(() => objectives.closeCronObjectivesForJob(this.db, cronJobId, reason, now));
-  }
-
-  claimDueObjectives(opts: objectives.ClaimDueObjectivesOptions) { return this.write(() => objectives.claimDueObjectives(this.db, opts)); }
-  refundObjectiveCheck(input: Parameters<typeof objectives.refundObjectiveCheck>[1]) {
-    return this.write(() => objectives.refundObjectiveCheck(this.db, input));
-  }
-  listStaleObjectivesForCheckinOrPark(opts: objectives.StaleObjectiveOptions) {
-    return objectives.listStaleObjectivesForCheckinOrPark(this.db, opts);
-  }
-  markFinalCheckinSentCas(input: Parameters<typeof objectives.markFinalCheckinSentCas>[1]) {
-    return this.write(() => objectives.markFinalCheckinSentCas(this.db, input));
-  }
-  recordObjectiveOutreach(input: Parameters<typeof objectives.recordObjectiveOutreach>[1]) {
-    return this.write(() => objectives.recordObjectiveOutreach(this.db, input));
-  }
-  autoParkObjectiveCas(input: Parameters<typeof objectives.autoParkObjectiveCas>[1]) {
-    return this.write(() => objectives.autoParkObjectiveCas(this.db, input));
+  /** Idempotent handoff from older writers, including a crash between a child commit and its wake. */
+  reconcileOnStartup(now = Date.now(), except: readonly number[] = []) {
+    this.write(() => {
+      inbox.releaseClaimedInbox(this.db, { except });
+      for (const run of ledger.listOrchestratorLedger(this.db, { unresolvedOnly: true })) {
+        if (run.status === "running") continue;
+        const goal = run.objectiveId ? this.getObjective(run.objectiveId) : null;
+        if (run.wakeDelivered && (goal?.status !== "open" || goal.parkedAt !== null)) {
+          ledger.resolveLedgerEntry(this.db, run.runId, "resolved", "Previously delivered");
+          continue;
+        }
+        if (goal && !objectives.isActiveObjective(goal)) continue;
+        const parent = this.getSessionById(run.parentSessionId);
+        if (!parent) continue;
+        const siblings = goal && run.assignmentGroupId ? this.listObjectiveRuns(goal.objectiveId, run.assignmentGroupId) : [run];
+        inbox.enqueueRunEnded(this.db, run, siblings, parent.conversationId, now);
+      }
+      objectives.enqueueScheduledChecks(this.db, now);
+      for (const goal of this.listUndecidedObjectives()) {
+        inbox.enqueueInboxItem(this.db, { conversationId: goal.originConversationId, kind: "stall",
+          eventKey: `recovery:${goal.objectiveId}:${now}`, objectiveId: goal.objectiveId, dueAt: now, now,
+          payload: { reason: "The service restarted while this goal had no recorded decision" } });
+      }
+    });
   }
 
   // --- Mouth's inbox (see ./inbox.ts) ---
+  commitDirectorTurn(ids: number[], runIds: string[]) {
+    this.write(() => {
+      const now = Date.now();
+      inbox.markInboxDone(this.db, ids, now);
+      // The turn may already have retried or dismissed some of these assignments.
+      if (runIds.length) this.db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolution_note = 'Handled by Mouth', resolved_at = ?
+        WHERE resolution IS NULL AND run_id IN (SELECT value FROM json_each(?)) AND ${ledger.LEDGER_SCOPE_SQL}`).run(now, JSON.stringify(runIds));
+    });
+  }
+
   enqueueInboxItem(item: inbox.InboxInput) { return this.write(() => inbox.enqueueInboxItem(this.db, item)); }
   listDueInboxItems(now = Date.now(), conversationId?: string) { return inbox.listDueInboxItems(this.db, now, conversationId); }
   claimDueInboxForConversation(conversationId: string, now = Date.now(), accept?: (item: InboxItem) => boolean) {
@@ -2012,7 +1975,6 @@ export class StateDb {
   countPendingInbox() { return inbox.countPendingInbox(this.db); }
   hasPendingInboxForObjective(objectiveId: string) { return inbox.hasPendingInboxForObjective(this.db, objectiveId); }
   listUndecidedObjectives(opts?: Parameters<typeof objectives.listUndecidedObjectives>[1]) { return objectives.listUndecidedObjectives(this.db, opts); }
-  releaseDirectedObjectives(now = Date.now()) { this.write(() => objectives.releaseDirectedObjectives(this.db, now)); }
   enqueueScheduledChecks(now = Date.now()) { return this.write(() => objectives.enqueueScheduledChecks(this.db, now)); }
   listObjectiveRuns(objectiveId: string, groupId?: string) { return ledger.listObjectiveRuns(this.db, objectiveId, groupId); }
 
@@ -2257,7 +2219,7 @@ export class StateDb {
       if (!signals.markWatchFired(this.db, input.watchId, input.seq, input.now)) return false;
       objectives.updateObjective(this.db, {
         objectiveId: input.objectiveId, now: input.now, author: objectives.HARNESS_AUTHOR, note: input.note, noteKind: "watch_fired",
-        noteDetail: input.noteDetail, nextCheckAt: input.now, minRecheckSec: 0,
+        noteDetail: input.noteDetail, nextCheckAt: input.now,
       });
       if (input.seq !== null) signals.updateSignalDisposition(this.db, input.seq, "watched", { tier: 1, watchId: input.watchId });
       return true;

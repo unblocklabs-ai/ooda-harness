@@ -236,6 +236,21 @@ function gateFacts(...calls: Array<{ edit: string } | { run: string; exit?: numb
   return { full: harnessFacts(facts, { shellEvidence: true }), counts: harnessFacts(facts) };
 }
 
+test("zero evidence limits keep all commands, full masked text and long-command verification", () => {
+  const { monitor, evidence } = loadConfig(undefined, { authored: JSON.stringify({ subagents: {
+    evidence: { maxShellCommands: 0, shellCommandChars: 0, maxClassifiedChars: 0 },
+  } }) }).config.subagents;
+  const facts = createFacts("run", evidence);
+  observeTool(facts, "edit_file", { path: "a.ts" }, { content: [] }, "/work", monitor);
+  const command = "npm test " + "x".repeat(20_001);
+  for (let i = 0; i < 21; i++) observeTool(facts, "process", { command: i ? "pwd" : command },
+    { content: [], details: { exitCode: 0 } }, "/work", monitor);
+  const result = harnessFacts(facts, { shellEvidence: true });
+  assert.equal(result.shellCommands?.length, 21);
+  assert.equal(result.shellCommands?.[0]?.command, command);
+  assert.equal(result.editedAfterLastShellCheck, false);
+});
+
 test("harnessFacts tells a trivial command, a passing check, and a failing check apart", () => {
   const commands = (run: string, exit = 0) => gateFacts({ run, exit }).full.shellCommands;
   assert.deepEqual(commands("pwd"), [{ command: "pwd", exitCode: 0 }]);

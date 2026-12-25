@@ -122,14 +122,11 @@ test("a live session keeps its static prompt until reload, compaction, archive, 
   // Archive also drops the runner's sticky pruning and image-eviction state for the session.
   pi["prunedToolResults"].set(sessionId, new Set(["call"]));
   pi["evictedImages"].set(sessionId, new Set(["tool:call#0"]));
-  daemon["steward"]["options"].onSessionArchived?.(sessionId, "snap");
+  daemon.bus.emit("session.ephemeralEnded", { sessionId, sessionKey: "snap", lane: "user" });
   assert.equal(engine.hasPromptSnapshot(sessionId), false);
   assert.equal(pi["prunedToolResults"].has(sessionId), false);
   assert.equal(pi["evictedImages"].has(sessionId), false);
 
-  pi["evictedImages"].set(sessionId, new Set(["tool:call#0"]));
-  daemon.bus.emit("session.ephemeralEnded", { sessionId, sessionKey: "snap", lane: "user" });
-  assert.equal(pi["evictedImages"].has(sessionId), false);
 });
 
 test("Pi sends the cache-affinity session id upstream, defaulting to the session's own id", { timeout: 10_000 }, async (t) => {

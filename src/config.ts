@@ -8,7 +8,7 @@ import { Check } from "typebox/value";
 import { getBuiltinModel, getBuiltinProviders, type BuiltinProvider } from "@earendil-works/pi-ai/providers/all";
 import type { ConversationRecord, TurnLane } from "@unblocklabs/ooda-sdk";
 import {
-  cronObjectiveModes, objectiveCrossThreadScopes, objectiveOutreachPolicies,
+  cronObjectiveModes, objectiveCrossThreadScopes,
   type CodemodeConfig, type FallbackTarget, type OodaConfig, type Principal, type SubagentProfileConfig, type ThinkingLevel,
 } from "./types.ts";
 import { MAX_TIMER_MS } from "./core/timer.ts";
@@ -31,9 +31,6 @@ export function laneThinkingLevel(runtime: Pick<OodaConfig["runtime"], "thinking
   const fallback = defaultThinkingByLane[lane];
   return fallback && thinkingLevels.indexOf(fallback) < thinkingLevels.indexOf(runtime.thinkingLevel) ? fallback : runtime.thinkingLevel;
 }
-
-/** Mouth directs goals from its inbox (boot-only). */
-export const directorEnabled = ({ objectives }: Pick<OodaConfig, "objectives">): boolean => objectives.enabled && objectives.director.enabled;
 
 /** A string-enum schema: one `Type.Literal` per value (typed as a tuple, so `Static` stays the literal union). */
 export function literals<const T extends readonly string[]>(values: T, options?: { description?: string }):
@@ -116,6 +113,8 @@ export function applyConfigPreset(example: unknown, preset: ConfigPreset): unkno
     } : {}),
   });
 }
+
+export const defaultEvidence = { maxShellCommands: 20, shellCommandChars: 200, maxClassifiedChars: 20_000 };
 
 export function defaultConfig(): OodaConfig {
   return {
@@ -259,8 +258,8 @@ export function defaultConfig(): OodaConfig {
       labelMaxWords: 8,
       labelMaxChars: 60,
       cliOrchestration: false,
-      monitor: { pollStreakThreshold: 3, consecErrThreshold: 3, recentSteps: 12, excerptChars: 300 },
-      ledger: { enabled: true, sweepIntervalSec: 3600, staleRunningSec: 1800, remindCooldownSec: 3600, maxRemindersPerRun: 3 },
+      monitor: { pollStreakThreshold: 3, consecErrThreshold: 3, excerptChars: 300 },
+      evidence: { ...defaultEvidence },
       profiles: {},
     },
     api: {
@@ -276,15 +275,7 @@ export function defaultConfig(): OodaConfig {
       enabled: true,
       cron: { mode: "on_failure" },
       wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10, maxObjectiveChars: 0 },
-      // ooda-decisions runs 2+ sequential d1 calls (15 s each by default); 0 = unlimited.
-      judge: { enabled: true, minConfidence: 0.7, timeoutMs: 15_000 },
-      steward: {
-        enabled: true, intervalSec: 900, minRecheckSec: 300, initialCheckDelaySec: 900, maxBackoffSec: 43_200,
-        profile: "orchestrator", thinkingLevel: "high", maxAutoAttempts: 3, maxNotesPerObjective: 8,
-        outreachPolicy: "agentic", outreachCooldownSec: 0, autoParkAfterDays: 5, parkGraceHours: 24,
-        watchPokeDebounceMs: 2000, judgeMaxTextChars: 0, maxFieldChars: 0,
-      },
-      director: { enabled: false, thinkingLevel: "high", maxIterations: 0, maxDecisionReminders: 1, maxWaitSec: 86_400, stallBackoffSec: 300 },
+      director: { maxNotesPerObjective: 8, thinkingLevel: "high", maxIterations: 0, maxDecisionReminders: 1, maxWaitSec: 86_400, stallBackoffSec: 300 },
     },
     signals: { enabled: true, storeText: false, retentionDays: 30, maxPayloadBytes: 65_536 },
     watches: { enabled: true, maxPerObjective: 0, defaultTtlSec: 0 },
@@ -650,28 +641,16 @@ const reloadableSchemas = {
     labelMaxWords: nonnegativeInt, labelMaxChars: nonnegativeInt, wakePrompt: Type.Optional(Type.String()),
     cliOrchestration: Type.Optional(Type.Boolean()),
     monitor: Type.Object({ pollStreakThreshold: nonnegativeInt, consecErrThreshold: nonnegativeInt,
-      recentSteps: nonnegativeInt, excerptChars: nonnegativeInt }),
-    ledger: Type.Object({ enabled: Type.Boolean(), sweepIntervalSec: seconds, staleRunningSec: seconds,
-      remindCooldownSec: seconds, maxRemindersPerRun: nonnegativeInt }),
+      excerptChars: nonnegativeInt }),
+    evidence: Type.Object({ maxShellCommands: nonnegativeInt, shellCommandChars: nonnegativeInt, maxClassifiedChars: nonnegativeInt }),
     profiles: Type.Record(nonempty, subagentProfileSchema) }),
   objectives: Type.Object({
     enabled: Type.Boolean(),
     cron: Type.Object({ mode: literals(cronObjectiveModes) }),
     wake: Type.Object({ crossThreadScope: literals(objectiveCrossThreadScopes),
       maxThreadItems: nonnegativeInt, maxCrossThreadItems: nonnegativeInt, maxObjectiveChars: Type.Optional(nonnegativeInt) }),
-    judge: Type.Object({ enabled: Type.Boolean(), minConfidence: Type.Number({ minimum: 0, maximum: 1 }),
-      timeoutMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }) }),
-    steward: Type.Object({
-      enabled: Type.Boolean(), intervalSec: seconds, minRecheckSec: seconds, initialCheckDelaySec: seconds, maxBackoffSec: seconds,
-      profile: nonempty, thinkingLevel: thinkingLevelSchema, maxAutoAttempts: nonnegativeInt, maxNotesPerObjective: nonnegativeInt,
-      outreachPolicy: literals(objectiveOutreachPolicies), outreachCooldownSec: seconds,
-      autoParkAfterDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
-      parkGraceHours: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 3_600_000 }),
-      watchPokeDebounceMs: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS })),
-      judgeMaxTextChars: Type.Optional(nonnegativeInt), maxFieldChars: Type.Optional(nonnegativeInt),
-    }),
     director: Type.Object({
-      enabled: Type.Boolean(), thinkingLevel: thinkingLevelSchema, maxIterations: nonnegativeInt, maxDecisionReminders: nonnegativeInt,
+      maxNotesPerObjective: nonnegativeInt, thinkingLevel: thinkingLevelSchema, maxIterations: nonnegativeInt, maxDecisionReminders: nonnegativeInt,
       maxWaitSec: seconds, stallBackoffSec: seconds,
     }),
   }),
@@ -823,13 +802,6 @@ function applyEnv(config: OodaConfig): void {
       maxStatusHistory: numberEnv(env.OODA_SUBAGENTS_MAX_STATUS_HISTORY),
       historyDefaultLimit: numberEnv(env.OODA_SUBAGENTS_HISTORY_DEFAULT_LIMIT),
       wakePrompt: env.OODA_SUBAGENTS_WAKE_PROMPT,
-      ledger: {
-        enabled: boolEnv(env.OODA_LEDGER_ENABLED),
-        sweepIntervalSec: numberEnv(env.OODA_LEDGER_SWEEP_SEC),
-        staleRunningSec: numberEnv(env.OODA_LEDGER_STALE_SEC),
-        remindCooldownSec: numberEnv(env.OODA_LEDGER_REMIND_COOLDOWN_SEC),
-        maxRemindersPerRun: numberEnv(env.OODA_LEDGER_MAX_REMINDERS),
-      },
     },
   };
   function mergeEnv(target: unknown, fields: Record<string, unknown>): void {
@@ -864,6 +836,17 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   for (const section of ["slack", "memory", "browser", "mcp", "otel"]) {
     if (Object.hasOwn(parsed, section)) throw new Error(`Move legacy ${section} configuration into plugins`);
   }
+  const deprecated: string[] = [];
+  const ignore = (section: unknown, prefix: string, key: string) => {
+    if (!isPlainObject(section) || !Object.hasOwn(section, key)) return;
+    deprecated.push(`${prefix}.${key}`);
+    delete section[key];
+  };
+  if (isPlainObject(parsed.objectives)) ignore(parsed.objectives.director, "objectives.director", "enabled");
+  ignore(parsed.objectives, "objectives", "steward");
+  ignore(parsed.objectives, "objectives", "judge");
+  ignore(parsed.subagents, "subagents", "ledger");
+  if (isPlainObject(parsed.subagents)) ignore(parsed.subagents.monitor, "subagents.monitor", "recentSteps");
   const retired: string[] = [];
   const runtime = isPlainObject(parsed.runtime) ? parsed.runtime : undefined;
   for (const [key, env] of Object.entries(retiredMouthEnvVars)) {
@@ -935,6 +918,7 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   }
 
   const warnings = retired.length ? [`Retired Mouth settings are ignored; remove ${retired.join(", ")}`] : [];
+  if (deprecated.length) warnings.push(`Deprecated settings ignored: ${deprecated.join(", ")}`);
   // Return diagnostics for authored candidates without polluting CLI error envelopes.
   if (authored === undefined) for (const warning of warnings) console.warn(`[config] ${warning}`);
   return { config: cfg, configPath, configFingerprint: raw === undefined ? null : createHash("sha256").update(raw).digest("hex"), warnings };
@@ -960,6 +944,15 @@ export function normalizePiModelRef(cfg: Pick<OodaConfig, "runtime">, provider: 
     : getBuiltinModel(target as BuiltinProvider, model as never) !== undefined);
   if (!split || whole) return provider === undefined ? { model } : { provider, model };
   return { provider: prefix, model: model.slice(slash + 1) };
+}
+
+/** Only an explicit Pi override is checked. Uncatalogued providers can still resolve their own IDs. */
+export function validatePiModel(cfg: OodaConfig, ref: { provider?: string; model: string }): void {
+  const provider = ref.provider ?? cfg.runtime.provider;
+  const models = cfg.runtime.providers?.[provider]?.models;
+  if (models?.length && !models.some(({ id }) => id === ref.model)) {
+    throw new Error(`Unknown model "${ref.model}" for ${provider}. Valid IDs: ${models.map(({ id }) => id).join(", ")}. Omit model to use the profile default.`);
+  }
 }
 
 /**

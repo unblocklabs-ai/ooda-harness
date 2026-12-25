@@ -6,7 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { test, type TestContext } from "node:test";
 import { Check } from "typebox/value";
-import { defaultConfig, loadConfig } from "../src/config.ts";
+import { defaultConfig, loadConfig, validatePiModel } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
 import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
@@ -14,6 +14,7 @@ import { emptyChecklist, scratchPath } from "../src/cron/scratch.ts";
 import { CronScheduler } from "../src/cron/scheduler.ts";
 import { createCronTools } from "../src/cron/tools.ts";
 import { loadIdentities } from "../src/identities.ts";
+import { ObjectiveDirector } from "../src/objectives/director.ts";
 import { createObjectiveTools } from "../src/objectives/tools.ts";
 import { createObjectivesWakeContributor } from "../src/objectives/wake.ts";
 import { ToolPolicyResolver } from "../src/tool-policy.ts";
@@ -88,7 +89,10 @@ async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof Su
     db.close();
     await rm(workspace, { recursive: true, force: true });
   });
-  return { cfg, db, bus, engine, subagents, scheduler, requests, deliveries, steering, call, parent, registry, ctx,
+  const director = new ObjectiveDirector({ cfg, db, engine, subagents, canDispatch: () => cfg.objectives.enabled,
+    isStopping: () => false, queueReply: reply => db.enqueuePendingDelivery(reply) });
+  engine.onTurnCommitted = (_, runId) => director.committed(runId);
+  return { cfg, db, bus, engine, director, subagents, scheduler, requests, deliveries, steering, call, parent, registry, ctx,
     setSteering: (accepted: boolean) => { acceptsSteering = accepted; },
     setResponse: (next: typeof respond) => { respond = next; } };
 }
@@ -110,8 +114,6 @@ test("delegation config validates partial profiles and preserves explicit zero a
   const configPath = join(f.cfg.agent.workspace, "ooda.json");
   for (const [key, value] of Object.entries({
     OODA_CODEMODE_DIRECT_TOOLS: "",
-    OODA_LEDGER_ENABLED: "false", OODA_LEDGER_SWEEP_SEC: "0", OODA_LEDGER_STALE_SEC: "0",
-    OODA_LEDGER_REMIND_COOLDOWN_SEC: "0", OODA_LEDGER_MAX_REMINDERS: "0",
     OODA_SHUTDOWN_TIMEOUT_MS: "0", OODA_FOREIGN_CONTEXT_MAX_CHARS: "0", OODA_FOREIGN_CONTEXT_MAX_EXCERPT_CHARS: "256",
     OODA_FOREIGN_CONTEXT_MAX_LABEL_CHARS: "32", OODA_FLEET_FETCH_TIMEOUT_MS: "0", OODA_FLEET_CACHE_TTL_MS: "20",
     OODA_FLEET_ERROR_BACKOFF_MS: "0", OODA_SUBAGENTS_HISTORY_DEFAULT_LIMIT: "0", OODA_CRON_COMMAND_MAX_OUTPUT_CHARS: "128",
@@ -125,7 +127,7 @@ test("delegation config validates partial profiles and preserves explicit zero a
     codemode: { mode: "only", inlineBudget: 0 }, timeoutSec: 0, toolsAllow: [], directTools: ["report_progress"],
   } };
   const write = (maxDepth: number) => writeFile(configPath, JSON.stringify({
-    subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles, ledger: { sweepIntervalSec: 10 } },
+    subagents: { maxDepth, defaultWaitCheckInSec: 0, profiles },
   }));
   await write(0);
   const { runtime, prompt, subagents, cron } = loadConfig(configPath).config;
@@ -138,7 +140,6 @@ test("delegation config validates partial profiles and preserves explicit zero a
   assert.equal(subagents.maxDepth, 0);
   assert.equal(subagents.defaultWaitCheckInSec, 0);
   assert.equal(subagents.historyDefaultLimit, 0);
-  assert.deepEqual(subagents.ledger, { enabled: false, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 0, maxRemindersPerRun: 0 });
   await write(-1);
   assert.throws(() => loadConfig(configPath), /Invalid ooda config section: subagents/);
 });
@@ -378,7 +379,6 @@ test("terminating an orchestrator aborts active workers, kills queued workers, a
   assert.deepEqual(killed.map((run) => [run?.status, run?.error]), Array(4).fill(["killed", "changed plans"]));
   assert.equal(killed[0]?.resolution, "dismissed");
   assert.equal(killed[0]?.resolutionNote, "changed plans");
-  assert.deepEqual(await f.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
   await nextTick();
   assert.equal(wakeReason, "aborted");
   assert.equal(f.requests.length, 3);
@@ -400,6 +400,7 @@ function rejectTerminalWrite(db: StateDb, runId: string) {
 test("a rejected wait-all releases its successful sibling's completion wake", { timeout: 5000 }, async (t) => {
   const delivered: string[] = [];
   const f = await fixture(t, async (_medium, _target, text) => { delivered.push(text); return {}; });
+  f.cfg.objectives.enabled = false;
   const finishRight = gate();
   f.setResponse(async ({ prompt, lane }) => {
     if (lane === "user") return { text: "Recovered left receipt" };
@@ -525,110 +526,6 @@ test("tree stop fences premarked queued children even if abort listeners reenter
   assert.deepEqual(f.requests.map(({ prompt }) => prompt), ["hold permit", "independent"]);
 });
 
-test("a delivered completion resolves; failed delivery and stale work get grouped, bounded reminders", { timeout: 5000 }, async (t) => {
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-  let completionDeliveryFails = false;
-  const delivered: string[] = [];
-  const f = await fixture(t, async (_medium, _target, text) => {
-    if (completionDeliveryFails && text === "Completion acknowledged") throw new Error("medium offline");
-    delivered.push(text);
-    return {};
-  });
-  Object.assign(f.cfg.subagents.ledger, { staleRunningSec: 5, remindCooldownSec: 10, maxRemindersPerRun: 2 });
-  const empty = { notifiedRuns: 0, entries: [] };
-  assert.deepEqual(await f.subagents.sweepLedger(), empty);
-  assert.equal(f.requests.length, 0);
-
-  const ledgerTurns: TurnRequest[] = [];
-  const running = new Map<string, TurnRequest>();
-  let dismiss = false;
-  f.setResponse(async (req) => {
-    if (req.prompt.startsWith("Objective:")) {
-      if (req.prompt.includes("Hold work")) {
-        running.set(req.prompt.split("\n")[1], req);
-        return new Promise(() => {});
-      }
-      return { text: "Child finished" };
-    }
-    if (req.prompt === "Fail work") throw new Error("fixture failed");
-    if (req.prompt.startsWith("Internal orchestrator ledger reminder.")) {
-      ledgerTurns.push(req);
-      if (!dismiss) return { text: ledgerTurns.length === 1 ? "Work needs attention" : "NO_REPLY" };
-      const items: Array<{ runId: string }> = JSON.parse(req.prompt.split("\n")[1]);
-      for (const { runId } of items) {
-        const resolved = await f.engine.executeTool("resolve_orchestrator", { runId, note: "No follow-up needed" }, req);
-        assert.deepEqual(resolved.structuredContent, { resolved: true, runId, resolution: "dismissed", note: "No follow-up needed" });
-        assert.ok(Check(f.registry.list().find(({ name }) => name === "resolve_orchestrator")!.outputSchema!, resolved.structuredContent));
-      }
-      return { text: "NO_REPLY" };
-    }
-    return { text: "Completion acknowledged" };
-  });
-  const spawn = async (objective: string) => spawnedId(await f.call("spawn_orchestrator", { objective, context: "" }));
-  const completed = await spawn("Deliver cleanly");
-  await f.subagents.settleSession(f.parent.sessionId);
-  assert.equal(f.db.getChildRun(completed)?.resolution, "resolved");
-  assert.equal(f.db.getChildRun(completed)?.wakeDelivered, true);
-  assert.ok(f.db.getChildRun(completed)?.resolvedAt);
-  assert.deepEqual(await f.subagents.sweepLedger(), empty);
-
-  completionDeliveryFails = true;
-  const undelivered = await spawn("Delivery goes offline");
-  await f.subagents.settleSession(f.parent.sessionId);
-  assert.equal(f.db.getChildRun(undelivered)?.wakeDelivered, false);
-  assert.equal(f.db.getChildRun(undelivered)?.resolution, null);
-  assert.deepEqual((await f.call("subagents", { action: "wait" })).structuredContent?.completed, []);
-  const failed = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
-    isOrchestrator: true, task: "Fail work", wakeOnComplete: false }).runId;
-  assert.equal((await waitForChild(f.subagents, failed))?.status, "failed");
-  await f.subagents.settleSession(f.parent.sessionId);
-  const failedRow = f.db.getChildRun(failed);
-  assert.equal(failedRow?.resolution, null);
-  assert.equal(failedRow?.remindCount, 0);
-  assert.equal(ledgerTurns.length, 0);
-  const stale = await spawn("Hold work stale");
-  const active = await spawn("Hold work active");
-  await nextTick();
-  t.mock.timers.tick(6000);
-  running.get("Hold work active")!.onEvent!({ type: "tool_start", toolCallId: "live-tool", toolName: "read", args: {} });
-  assert.ok(Date.now() - f.db.getChildRun(active)!.telemetry!.lastActivityAt >= 5000);
-  const before = f.db.listOrchestratorLedger({ unresolvedOnly: true, parentSessionId: f.parent.sessionId, limit: 0 });
-  assert.deepEqual(new Set(before.map(({ runId }) => runId)), new Set([undelivered, failed, stale, active]));
-  const otherParent = f.db.ensureSession({ sessionKey: "another-parent", principal: f.ctx.principal });
-  const unauthorized = await f.registry.execute("resolve_orchestrator", { runId: failed }, { ...f.ctx, sessionId: otherParent.sessionId });
-  assert.equal(unauthorized.isError, true);
-
-  const first = await f.subagents.sweepLedger();
-  assert.equal(first.notifiedRuns, 3);
-  assert.deepEqual(new Set(first.entries.map(({ runId }) => runId)), new Set([undelivered, stale, failed]));
-  assert.equal(f.db.getChildRun(failed)?.lastRemindedAt, Date.now());
-  assert.equal(f.db.getChildRun(active)?.remindCount, 0);
-  assert.equal(ledgerTurns.length, 1);
-  const summary = JSON.parse(ledgerTurns[0].prompt.split("\n")[1]);
-  assert.deepEqual(summary.find(({ runId }: { runId: string }) => runId === stale), {
-    runId: stale, status: "running", label: "Hold work stale", error: null, lastPhase: "observe",
-    progressNote: null, elapsedSec: 6, remindCount: 1, deliveredToUser: false,
-  });
-  assert.equal(summary.find(({ runId }: { runId: string }) => runId === failed)?.error, "fixture failed");
-  assert.deepEqual(delivered, ["Completion acknowledged", "Work needs attention"]);
-  assert.deepEqual(await f.subagents.sweepLedger(), empty);
-  assert.equal(ledgerTurns.length, 1);
-
-  await f.call("terminate_orchestrator", { runId: active });
-  assert.equal(f.db.getChildRun(active)?.resolutionNote, "Terminated by parent");
-  t.mock.timers.tick(10000);
-  assert.equal((await f.subagents.sweepLedger()).notifiedRuns, 3);
-  t.mock.timers.tick(10000);
-  assert.deepEqual(await f.subagents.sweepLedger(), empty);
-  assert.equal(f.db.getChildRun(failed)?.remindCount, 2);
-
-  // Ledger→Steward handoff: the last meaningful reminder made each run's objective due for the Steward.
-  for (const runId of [undelivered, stale, failed]) {
-    const objectiveId = f.db.getChildRun(runId)?.objectiveId;
-    assert.ok(objectiveId && f.db.getObjective(objectiveId)?.nextCheckAt !== null, runId);
-  }
-});
-
 test("ledger resolution rejects workers and orchestrator tools reject nested orchestrators", async (t) => {
   const f = await fixture(t);
   f.cfg.subagents.allowWorkerSpawns = true; // A worker parents the nested orchestrator.
@@ -652,8 +549,9 @@ test("ledger resolution rejects workers and orchestrator tools reject nested orc
   }
 });
 
-test("ledger reminders separate users, unknown origins, and accounts in one shared thread", async (t) => {
+test("recovered inbox items separate users, unknown origins, and accounts in one shared thread", async (t) => {
   const f = await fixture(t);
+  f.cfg.objectives.enabled = false;
   const spawn = (userId?: string, accountId = "work") => f.subagents.spawn({
     parentSessionId: f.parent.sessionId, principal: { ...f.ctx.principal, userId, accountId },
     task: "Complete", isOrchestrator: true,
@@ -663,10 +561,12 @@ test("ledger reminders separate users, unknown origins, and accounts in one shar
   const otherAccount = spawn("alice", "other");
   const anonymous = [spawn(), spawn()];
   await f.subagents.settleSession(f.parent.sessionId);
-  assert.equal((await f.subagents.sweepLedger()).notifiedRuns, 6);
+  f.cfg.objectives.enabled = true;
+  f.director.reconcileOnStartup();
+  await f.subagents.settleSession(f.parent.sessionId);
   const groups = f.requests.filter(({ lane }) => lane === "user").map(({ prompt, principal }) => ({
     user: principal.userId, account: principal.accountId,
-    runs: (JSON.parse(prompt.split("\n")[1]) as Array<{ runId: string }>).map(({ runId }) => runId).sort(),
+    runs: [...alice, bob, otherAccount, ...anonymous].filter(id => prompt.includes(id)).sort(),
   }));
   assert.deepEqual(new Set(groups), new Set([
     { user: "alice", account: "work", runs: alice.sort() },
@@ -676,31 +576,9 @@ test("ledger reminders separate users, unknown origins, and accounts in one shar
   ]));
 });
 
-test("restart opt-out suppresses interrupted runs at boot and in the periodic ledger sweep", { timeout: 5000 }, async (t) => {
-  const f = await fixture(t);
-  f.cfg.subagents.notifyOnRestartInterrupt = false;
-  f.cfg.subagents.ledger.sweepIntervalSec = 0.01;
-  const spawn = () => f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
-    isOrchestrator: true, task: "Complete" }).runId;
-  const interrupted = spawn();
-  const eligible = spawn();
-  await f.subagents.settleSession(f.parent.sessionId);
-  f.db.upsertChildRun({ ...f.db.getChildRun(interrupted)!, status: "running", endedAt: null });
-  f.db.sweepInterruptedOnBoot();
-  await f.subagents.recoverInterrupted();
-  assert.equal(f.db.getChildRun(interrupted)?.remindCount, 0);
-  const swept = gate();
-  f.setResponse(async () => { swept.release(); return { text: "NO_REPLY" }; });
-  f.subagents.startLedgerSweeper();
-  await swept.done;
-  await f.subagents.settleSession(f.parent.sessionId);
-  assert.equal(f.db.getChildRun(eligible)?.remindCount, 1);
-  assert.equal(f.db.getChildRun(interrupted)?.remindCount, 0);
-  assert.ok(f.requests.filter(({ lane }) => lane === "user").every(({ prompt }) => !prompt.includes(interrupted)));
-});
-
 test("interrupted-run recovery wakes the parent with its saved origin and no user text", async (t) => {
   const f = await fixture(t);
+  f.cfg.objectives.enabled = false;
   const originPrincipal = { ...f.ctx.principal, userId: "original-user", messageId: "102.0" };
   const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
     originPrincipal, task: "Continue work", isOrchestrator: true });
@@ -712,12 +590,12 @@ test("interrupted-run recovery wakes the parent with its saved origin and no use
     cleanTexts.push(cleanUserText);
     return null;
   } });
-  const restarted = new SubagentManager(f.cfg, f.db, f.engine, f.bus);
-  try { await restarted.recoverInterrupted(); }
-  finally { await restarted.dispose(); }
+  f.cfg.objectives.enabled = true;
+  f.director.reconcileOnStartup();
+  await f.subagents.settleSession(f.parent.sessionId);
   const wake = f.requests.at(-1);
   assert.equal(wake?.sessionId, f.parent.sessionId);
-  assert.match(wake.prompt, /Internal orchestrator ledger reminder/);
+  assert.match(wake.prompt, /Director/);
   assert.deepEqual(wake.originPrincipal, originPrincipal);
   assert.deepEqual(cleanTexts, [""]);
 });
@@ -1121,32 +999,6 @@ test("cron wake honors the claim's creator, execution venue and exact announceme
   assert.doesNotMatch(f.requests.at(-1)!.wakeContextBlocks.join(""), /OWNER_ONLY/);
 });
 
-test("a Steward worker cannot pin its own route through sessions_spawn", { timeout: 5000 }, async t => {
-  const f = await fixture(t);
-  f.cfg.objectives.steward.profile = "steward-route";
-  f.cfg.subagents.profiles["steward-route"] = { runner: "fixture", provider: "configured", model: "configured-model",
-    thinkingLevel: "low", fallbacks: [] };
-  const parent = f.db.ensureSession({ sessionKey: "objective-steward:test", principal: f.ctx.principal, lane: "heartbeat" });
-  const result = await f.registry.execute("sessions_spawn", { task: "Check", profile: "worker", runner: "missing",
-    model: "wrong-model", provider: "wrong", thinkingLevel: "high", wakeOnComplete: false }, { ...f.ctx, ...parent, lane: "heartbeat" });
-  const child = f.db.getChildRun(spawnedId(result))!;
-  assert.equal(child.runner, "fixture");
-  while (!f.requests.length) await nextTick();
-  const [turn] = f.requests;
-  assert.deepEqual([turn.provider, turn.model, turn.thinkingLevel], ["configured", "configured-model", "low"]);
-  assert.deepEqual(f.subagents.parentTurnOptions(child.childSessionId)?.fallbacks, []);
-  await waitForChild(f.subagents, child.runId);
-  // A later continuation has only the durable child as its parent; keep the worker's tool profile, not its route.
-  f.cfg.subagents.profiles.worker = { toolsAllow: ["report_progress"], runner: "missing", model: "worker-default" };
-  f.cfg.subagents.allowWorkerSpawns = true;
-  const nested = f.subagents.spawn({ parentSessionId: child.childSessionId, principal: turn.principal,
-    isOrchestrator: false, task: "Nested check", profile: "worker", model: "wrong", thinkingLevel: "high" });
-  await waitForChild(f.subagents, nested.runId);
-  assert.equal(nested.telemetry?.profile, "worker");
-  assert.deepEqual([nested.runner, f.requests[1].model, f.requests[1].provider, f.requests[1].thinkingLevel],
-    ["fixture", "configured-model", "configured", "low"]);
-});
-
 test("command cron executes in the workspace without a model and records failures", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "5m", payloadKind: "command",
@@ -1501,6 +1353,7 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger,
 
 test("a pre-ledger SQLite database opens read-only, then migrates in place without losing child data", async (t) => {
   const f = await fixture(t);
+  f.cfg.objectives.enabled = false;
   const runId = spawnedId(await f.call("spawn_orchestrator", { objective: "Preserve this run", context: "Keep me" }));
   await f.subagents.settleSession(f.parent.sessionId);
   f.db.setChildCardMessageId(runId, "existing-card");
@@ -1536,12 +1389,8 @@ test("a pre-ledger SQLite database opens read-only, then migrates in place witho
     assert.equal(entry.wakeDelivered, false);
     const notified = migrated.getChildRun(notifiedId)!;
     assert.deepEqual([notified.remindCount, notified.lastRemindedAt], [1, 10]);
-    const beforeWake = f.requests.length;
-    await f.subagents.recoverInterrupted();
-    assert.equal(f.requests.length, beforeWake + 1);
-    assert.match(f.requests.at(-1)!.prompt, new RegExp(unnotifiedId));
-    assert.doesNotMatch(f.requests.at(-1)!.prompt, new RegExp(notifiedId));
-    assert.equal(migrated.getChildRun(notifiedId)?.remindCount, 1);
+    migrated.reconcileOnStartup();
+    assert.deepEqual(new Set(migrated.listDueInboxItems().map(item => item.runId)), new Set([runId, notifiedId, unnotifiedId]));
     const raw = new DatabaseSync(filename, { readOnly: true });
     try {
       const stored = raw.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId)!;
@@ -1586,17 +1435,22 @@ test("legacy direct-message reminders check the stored peer against current poli
     delivered.push(channelId);
     return { messageId: "reminder" };
   });
+  f.cfg.objectives.enabled = false;
   for (const userId of ["allowed-peer", "denied-peer"]) {
     const principal = { medium: "slack", chatType: "direct", userId, channelId: `dm-${userId}` } as const;
     const session = f.db.ensureSession({ sessionKey: principal.channelId, principal });
     const { runId } = f.subagents.spawn({ parentSessionId: session.sessionId, principal, task: "Legacy task", isOrchestrator: true });
     await f.subagents.settleSession(session.sessionId);
     const row = f.db.getChildRun(runId)!;
-    f.db.upsertChildRun({ ...row, status: "interrupted", telemetry: { ...row.telemetry!, parentUserId: undefined } });
+    f.db.upsertChildRun({ ...row, status: "interrupted", telemetry: { ...row.telemetry!, parentUserId: undefined, originPrincipal: undefined } });
   }
   f.cfg.permissions.deny = ["denied-peer"];
   const before = f.requests.length;
-  await f.subagents.recoverInterrupted();
+  f.cfg.objectives.enabled = true;
+  f.director.reconcileOnStartup();
+  for (const userId of ["allowed-peer", "denied-peer"]) {
+    await f.subagents.settleSession(f.db.getSessionByKey(`dm-${userId}`)!.sessionId);
+  }
   assert.deepEqual(f.requests.slice(before).map(({ principal }) => principal.userId), ["allowed-peer"]);
   assert.deepEqual(delivered, ["dm-allowed-peer"]);
 });
@@ -2136,15 +1990,31 @@ test("sessions_send rejects archived IDs and cannot retarget a queued prompt aft
 });
 
 /** Fires the builtin heartbeat job directly, bypassing the schedule. */
-function heartbeatFire(f: Awaited<ReturnType<typeof fixture>>) {
+function heartbeatFire(f: Awaited<ReturnType<typeof fixture>>, announce = false) {
   const now = Date.now();
   const job = { id: HEARTBEAT_CRON_ID, instanceId: HEARTBEAT_CRON_ID, name: "Heartbeat", enabled: true, timezone: "UTC",
     scheduleKind: "every", scheduleExpr: "3600", payloadKind: "heartbeat", payloadText: "", sessionTarget: "main",
-    deliveryMode: "none", deliveryChannel: null, deliveryThreadTs: null, deliveryMedium: null, runner: null, model: null,
+    deliveryMode: announce ? "announce" : "none", deliveryChannel: announce ? "C2" : null, deliveryThreadTs: null,
+    deliveryMedium: announce ? "slack" : null, runner: null, model: null,
     thinking: null, createdBy: null, ownerPluginId: null, createdAt: now, updatedAt: now, lastRunAt: null, nextRunAt: null,
     lastStatus: null, lastError: null };
   return () => (f.scheduler as unknown as { execute(job: unknown): Promise<{ status: string; summary: string | null }> }).execute(job);
 }
+
+test("builtin heartbeat failures notify the target once while pending and respect mode off", async t => {
+  const f = await fixture(t);
+  const { conversationId } = f.db.ensureSession({ sessionKey: "slack:C2", principal: { ...f.ctx.principal, channelId: "C2", threadId: undefined } });
+  await writeFile(join(f.cfg.agent.workspace, "HEARTBEAT.md"), "Check the queue");
+  f.setResponse(async () => { throw new Error("queue offline"); });
+  const fire = heartbeatFire(f, true);
+  for (let i = 0; i < 2; i++) assert.equal((await fire()).status, "error");
+  const items = f.db.listDueInboxItems(Date.now(), conversationId);
+  assert.deepEqual(items.map(item => item.payload.jobId), [HEARTBEAT_CRON_ID]);
+  f.db.markInboxDone([items[0].id]);
+  f.cfg.objectives.cron.mode = "off";
+  assert.equal((await fire()).status, "error");
+  assert.deepEqual(f.db.listDueInboxItems(), []);
+});
 
 test("the builtin heartbeat skips its model turn while instructions, routing, and open work are unchanged", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
@@ -2188,6 +2058,49 @@ test("work that lands during a heartbeat turn is not skipped on the next tick", 
   assert.equal((await fire()).status, "ok", "the mid-turn inbox change was never seen by a heartbeat");
   assert.equal((await fire()).status, "skipped");
   assert.equal(f.requests.length, 2);
+});
+
+test("a pending cron notice spans a green run but never suppresses a replacement job", async t => {
+  const { scheduler, db, parent } = await fixture(t);
+  const spec = { id: "replace-me", name: "Check", scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command",
+    payloadText: "false", deliveryMode: "announce", deliveryMedium: "slack", deliveryChannel: "C1", deliveryThreadTs: "102.1" } as const;
+  const run = async (payloadText: string) => {
+    scheduler.upsertJob({ ...spec, payloadText });
+    return scheduler.runNow(spec.id);
+  };
+  const first = await run("false");
+  assert.equal(first.status, "error");
+  assert.equal((await run("true")).status, "ok");
+  assert.equal((await run("false")).status, "error");
+  const pending = () => db.listDueInboxItems(Date.now(), parent.conversationId).map(item => item.payload.cronRunId);
+  assert.deepEqual(pending(), [first.id]);
+  assert.ok(scheduler.removeJob(spec.id));
+  const replacement = await run("false");
+  assert.deepEqual(pending(), [first.id, replacement.id]);
+});
+
+test("Pi model validation lists the configured IDs and permits providers without a catalog", () => {
+  const cfg = defaultConfig();
+  const provider = "custom-pi";
+  const ref = { provider, model: "unpublished" };
+  cfg.runtime.providers[provider] = { baseUrl: "https://example.invalid", api: "openai-responses", models: [{ id: "alpha" }, { id: "beta" }] };
+  assert.throws(() => validatePiModel(cfg, ref), /unpublished.*custom-pi.*alpha.*beta.*omit model/i);
+  cfg.runtime.providers[provider].models = [];
+  assert.doesNotThrow(() => validatePiModel(cfg, ref));
+});
+
+test("invalid explicit Pi IDs fail before child or cron admission with provider choices", async (t) => {
+  const f = await fixture(t);
+  const model = "codex-lb/gpt-6.3-terra";
+  const hint = /gpt-6.3-terra.*codex-lb.*gpt-6.2-sol.*gpt-6.1-terra.*omit.*model.*profile default/i;
+  assert.throws(() => f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
+    task: "Check", backend: "pi", model }), hint);
+  assert.deepEqual(f.db.listChildRuns(), []);
+  f.cfg.runtime.backend = "pi";
+  const result = await f.call("cron", { action: "add", model, scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "agentTurn", payloadText: "Check" });
+  assert.match(JSON.stringify(result.content), hint);
+  assert.deepEqual(f.scheduler.listJobs(), []);
 });
 
 test("config load splits OpenClaw-style Pi model refs and keeps vendor IDs under an explicit provider intact", async (t) => {
@@ -2240,8 +2153,8 @@ test("cron upsert splits a Pi job's OpenClaw-style model ref, including when a r
   assert.deepEqual([redundant.provider, redundant.model], ["codex-lb", "gpt-6.1-terra"]);
   const auto = f.scheduler.upsertJob({ ...agent, runner: "pi", provider: "openrouter", model: "openrouter/auto" });
   assert.deepEqual([auto.provider, auto.model], ["openrouter", "openrouter/auto"]);
-  const vendor = f.scheduler.upsertJob({ ...agent, runner: "pi", model: "liquid/d1.2-ultra" });
-  assert.deepEqual([vendor.provider, vendor.model], [undefined, "liquid/d1.2-ultra"]);
+  const vendor = f.scheduler.upsertJob({ ...agent, runner: "pi", provider: "openrouter", model: "liquid/d1.2-ultra" });
+  assert.deepEqual([vendor.provider, vendor.model], ["openrouter", "liquid/d1.2-ultra"]);
   // The fixture backend is not Pi: its model string is the runner's own.
   const cli = f.scheduler.upsertJob({ ...agent, model: "codex-lb/gpt-6.2-sol" });
   assert.deepEqual([cli.provider, cli.model], [undefined, "codex-lb/gpt-6.2-sol"]);
@@ -2273,7 +2186,7 @@ test("a Pi subagent spawn splits an OpenClaw-style model ref and keeps a vendor 
   assert.deepEqual([f.requests[0].provider, f.requests[0].model], ["codex-lb", "gpt-6.2-sol"]);
   const continuation = f.subagents.parentTurnOptions(child.childSessionId);
   assert.deepEqual([continuation?.provider, continuation?.model], ["codex-lb", "gpt-6.2-sol"]);
-  await waitForChild(f.subagents, spawn("liquid/d1.2-ultra").runId);
+  await waitForChild(f.subagents, spawn("liquid/d1.2-ultra", "openrouter").runId);
   assert.equal(f.requests[1].model, "liquid/d1.2-ultra");
   await waitForChild(f.subagents, spawn("anthropic/claude-opus-5-5", "openrouter").runId);
   assert.deepEqual([f.requests[2].provider, f.requests[2].model], ["openrouter", "anthropic/claude-opus-5-5"]);

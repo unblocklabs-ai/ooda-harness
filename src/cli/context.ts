@@ -77,7 +77,7 @@ export async function optionalIpc<T>(request: Promise<T>): Promise<T | undefined
   catch (err) { if (!isUnreachable(err)) throw err; }
 }
 
-/** Legacy turn/cron/ledger behavior: fall back only if the socket cannot be reached. */
+/** Legacy turn/cron behavior: fall back only if the socket cannot be reached. */
 export async function unixRequest<T>(socket: string | null, endpoint: string, body?: object): Promise<T | undefined> {
   try { return await ipcJson<T>(socket, body === undefined ? "GET" : "POST", endpoint, body); }
   catch (err) {

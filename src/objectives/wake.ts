@@ -1,12 +1,12 @@
 import { createHash } from "node:crypto";
 import type { WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
-import { directorEnabled, isSharedAudience } from "../config.ts";
+import { isSharedAudience } from "../config.ts";
 import type { CronJobInstance } from "../cron/read.ts";
 import { cronDelivery } from "../cron/schema.ts";
 import type { ObjectiveRecord } from "../types.ts";
 import {
   canDiscloseObjectiveToBackgroundWake, canDiscloseObjectiveToConversation, canonicalChatType, canReadObjective, isPrivateChat,
-  isSamePrincipal, live, objectiveCallerFromContext, STEWARD_SESSION_PREFIX, type BackgroundWakeAudience, type ObjectiveCaller, type ObjectiveRuntimeDeps,
+  isSamePrincipal, live, objectiveCallerFromContext, type BackgroundWakeAudience, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
 
 const OBJECTIVES_WAKE_ID = "ooda-objectives";
@@ -213,10 +213,8 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
       const cfg = live(deps.cfg);
       if (!cfg.objectives.enabled || ctx.signal?.aborted) return null;
       const background = ctx.lane === "heartbeat" || ctx.lane === "cron";
-      // A Steward turn is briefed explicitly with its own scoped objectives; never add a second, wider view.
-      if (background && (deps.stewardScope?.(ctx.sessionKey) !== undefined || ctx.sessionKey.startsWith(STEWARD_SESSION_PREFIX))) return null;
       // Mouth's own transcript already holds every goal it directs; only a session that has none yet needs the list.
-      if (!background && directorEnabled(cfg) && ctx.recentEvents.length > 0) return null;
+      if (!background && ctx.recentEvents.length > 0) return null;
       const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
       const block = background ? renderBackground(ctx, caller) : render(ctx, caller);
       // Only a non-shared append session with persistWakeContext enabled replays its persisted wake context;

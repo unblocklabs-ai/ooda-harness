@@ -224,112 +224,6 @@ test("the durable retry queue claims one turn per session; boot exhausts replays
   assert.equal(db.getTurnRecovery("later")?.nextAt, now + 30);
 });
 
-// --- Claim-first background work: outage refunds & Ledger→Steward handoff ---
-
-test("ledger reminders claim first, refund a clean outage, and hand off to the Steward on exhaustion", (t) => {
-  const { db, spawn } = fixture(t);
-  const { child, objective } = spawn({});
-  const now = Date.now() + 10 * DAY;
-  db.finishChildRun({ ...child, status: "interrupted", endedAt: now - HOUR, resultText: null }, {
-    now: now - HOUR, judgeEnabled: false, initialCheckDelaySec: 900, maxAutoAttempts: 3,
-  });
-  assert.equal(db.getObjective(objective!.objectiveId)?.nextCheckAt, null, "the ledger owns interrupted attempts");
-  const claim = { staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 2 };
-  const due = (at: number) => db.claimDueObjectives({ now: at, minRecheckSec: 0, maxBackoffSec: 0, maxItems: 0, maxRemindersPerRun: 2,
-    remindCooldownSec: 60 });
-
-  const [first] = db.claimOrchestratorReminders({ ...claim, now });
-  assert.deepEqual([first.runId, first.remindCount, first.lastRemindedAt], [child.runId, 1, now]);
-  assert.deepEqual(db.claimOrchestratorReminders({ ...claim, now }), [], "a claim is never double-dispatched");
-  // A proven-clean outage refunds the reminder: the budget comes back, held until the outage may have passed.
-  assert.equal(db.refundOrchestratorReminder(first, now + 5 * MIN - 60 * SEC), true);
-  assert.equal(db.refundOrchestratorReminder(first, null), false, "a refund applies once");
-  assert.equal(db.listOrchestratorLedger()[0].remindCount, 0);
-  assert.deepEqual(db.claimOrchestratorReminders({ ...claim, now: now + MIN }), [], "held");
-  assert.deepEqual(due(now + MIN), [], "still ledger-owned with budget left");
-
-  const [second] = db.claimOrchestratorReminders({ ...claim, now: now + 6 * MIN });
-  assert.equal(second.remindCount, 1);
-  const handoffAt = now + 8 * MIN;
-  const [last] = db.claimOrchestratorReminders({ ...claim, now: handoffAt });
-  assert.equal(last.remindCount, 2);
-  assert.equal(db.getObjective(objective!.objectiveId)?.nextCheckAt, handoffAt, "the last reminder makes the objective due");
-  assert.deepEqual(db.claimOrchestratorReminders({ ...claim, now: handoffAt + HOUR }), [], "an exhausted run is never reminded again");
-  assert.deepEqual(due(handoffAt).map(({ objectiveId }) => objectiveId), [objective!.objectiveId]);
-});
-
-test("a failed run whose wake was already delivered is never re-claimed as a reminder", (t) => {
-  const { db, spawn } = fixture(t);
-  const delivered = spawn({}).child;
-  const pending = spawn({}).child;
-  const now = Date.now() + 10 * DAY;
-  for (const child of [delivered, pending]) {
-    db.finishChildRun({ ...child, status: "failed", endedAt: now - HOUR, resultText: null, error: "boom" }, {
-      now: now - HOUR, judgeEnabled: false, initialCheckDelaySec: 900, maxAutoAttempts: 3,
-    });
-  }
-  db.markChildWakeDelivered(delivered.runId);
-  const claimed = db.claimOrchestratorReminders({ now, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 0 });
-  assert.deepEqual(claimed.map(({ runId }) => runId), [pending.runId]);
-});
-
-test("ledger ownership is derived from live ledger settings, and a v0.0.22 release row is honoured", (t) => {
-  const { db, spawn } = fixture(t);
-  const { child, objective } = spawn({});
-  const now = Date.now() + HOUR;
-  db.finishChildRun({ ...child, status: "failed", endedAt: now, error: "boom" }, {
-    now, judgeEnabled: false, initialCheckDelaySec: 0, maxAutoAttempts: 3,
-  });
-  const due = (opts: { max?: number; ledgerEnabled?: boolean; at?: number } = {}) => db.claimDueObjectives({
-    now: opts.at ?? now + MIN, minRecheckSec: 0, maxBackoffSec: 0, maxItems: 0, maxRemindersPerRun: opts.max ?? 0,
-    ledgerEnabled: opts.ledgerEnabled, remindCooldownSec: 60 }).map(({ objectiveId }) => objectiveId);
-  assert.deepEqual(due({ max: 3 }), [], "unresolved, undelivered, budget left");
-  assert.deepEqual(due({ ledgerEnabled: false }), [objective!.objectiveId], "a disabled ledger hands off at once");
-
-  const second = spawn({});
-  db.finishChildRun({ ...second.child, status: "failed", endedAt: now, error: "boom" }, {
-    now, judgeEnabled: false, initialCheckDelaySec: 0, maxAutoAttempts: 3,
-  });
-  db.claimOrchestratorReminders({ now, staleRunningSec: 0, remindCooldownSec: 0, maxRemindersPerRun: 1, runIds: [second.child.runId] });
-  assert.deepEqual(due({ at: now + 2 * MIN }), [], "0 = unlimited: the ledger still owns it");
-  assert.deepEqual(due({ max: 1, at: now + 3 * MIN }), [second.objective!.objectiveId], "an exhausted budget hands off");
-
-  const third = spawn({});
-  db.finishChildRun({ ...third.child, status: "failed", endedAt: now, error: "boom" }, {
-    now, judgeEnabled: false, initialCheckDelaySec: 0, maxAutoAttempts: 3,
-  });
-  const raw = new DatabaseSync(db.dbPath);
-  try {
-    raw.prepare(`INSERT INTO recovery_work (kind, subject_id, ownership_state, updated_at) VALUES ('ledger_reminder', ?, 'released', ?)`)
-      .run(third.child.runId, now);
-  } finally { raw.close(); }
-  assert.deepEqual(db.claimOrchestratorReminders({ now, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 0,
-    runIds: [third.child.runId] }), [], "a released run is never reminded");
-  assert.deepEqual(due({ at: now + 4 * MIN }), [third.objective!.objectiveId]);
-});
-
-test("a Steward check claims first and a clean-outage refund keeps the backoff interval", (t) => {
-  const { db, origin } = fixture(t);
-  const now = Date.now();
-  const created = db.createObjective({ ...origin, title: "Fix deploy", objective: "Fix the deploy", nextCheckAt: now, now });
-  const claim = (at: number) => db.claimDueObjectives({ now: at, minRecheckSec: 60, maxBackoffSec: 0, initialBackoffSec: 60, maxItems: 0 });
-  const [first] = claim(now);
-  assert.deepEqual(first.previousCheck, { lastCheckedAt: null, nextCheckAt: now });
-  const [second] = claim(first.nextCheckAt!);
-  assert.equal(second.nextCheckAt! - second.lastCheckedAt!, 4 * MIN, "consecutive checks back off");
-  const holdUntil = second.nextCheckAt! + HOUR;
-  assert.equal(db.refundObjectiveCheck({ objectiveId: created.objectiveId, claimedVersion: second.version - 1,
-    previous: second.previousCheck, holdUntil, now: holdUntil }), false, "a stale claim never refunds");
-  assert.equal(db.refundObjectiveCheck({ objectiveId: created.objectiveId, claimedVersion: second.version,
-    previous: second.previousCheck, holdUntil, now: second.lastCheckedAt! }), true);
-  const refunded = db.getObjective(created.objectiveId)!;
-  assert.equal(refunded.nextCheckAt, holdUntil, "held until routes may recover");
-  assert.equal(refunded.nextCheckAt! - refunded.lastCheckedAt!, MIN, "the pre-claim interval is restored, not grown");
-  assert.deepEqual(claim(holdUntil - 1), []);
-  const [third] = claim(holdUntil);
-  assert.equal(third.nextCheckAt! - third.lastCheckedAt!, 4 * MIN, "the outage spent no backoff step");
-});
-
 // --- Health incidents ---
 
 test("health incidents open at the threshold, coalesce, and close only on recovery", (t) => {
@@ -507,49 +401,6 @@ test("a fired one-shot cron stays enabled, consumes its slot, and reports spent"
   assert.deepEqual([disabled.enabled, disabled.spent], [false, false]);
 });
 
-// --- Human ingress ---
-
-test("human ingress refreshes progress without touching parked rows and still bumps the check-in episode", (t) => {
-  const { db, origin, conversationId } = fixture(t);
-  const t0 = Date.now() - 6 * DAY;
-  const create = (title: string) => db.createObjective({ ...origin, title, objective: title, nextCheckAt: t0 + DAY, now: t0 });
-  const active = create("Active");
-  const pending = create("Pending check-in");
-  const parked = create("Parked");
-  const other = db.createObjective({ ...origin, originConversationId: db.commitIngress({
-    eventKey: "other", sessionKey: "other", prompt: "hi",
-    principal: { medium: "slack", accountId: "T1", channelId: "C9", chatType: "channel", userId: "U1" },
-  }).conversationId, title: "Elsewhere", objective: "Elsewhere", now: t0 });
-  const checkinAt = t0 + 5 * DAY;
-  const sent = db.markFinalCheckinSentCas({ objectiveId: pending.objectiveId, episode: pending.episode,
-    expectedLastProgressAt: pending.lastProgressAt, now: checkinAt, parkGraceHours: 24 })!;
-  db.updateObjective({ objectiveId: parked.objectiveId, park: true, author: "test", now: t0 });
-
-  const now = checkinAt + HOUR;
-  const replies = db.recordHumanIngressForConversation(conversationId, now);
-  assert.deepEqual(replies.map(({ objectiveId }) => objectiveId), [pending.objectiveId]);
-  assert.equal(replies[0].episode, sent.episode + 1);
-  assert.equal(replies[0].finalCheckinSentAt, null);
-  assert.ok(db.listObjectiveNotes(pending.objectiveId).some(({ kind }) => kind === "checkin_reply"));
-
-  const refreshed = db.getObjective(active.objectiveId)!;
-  assert.equal(refreshed.lastProgressAt, now);
-  assert.deepEqual([refreshed.version, refreshed.episode], [active.version, active.episode], "a liveness refresh keeps CAS tokens valid");
-  assert.equal(db.listObjectiveNotes(active.objectiveId).some(({ kind }) => kind === "checkin_reply"), false);
-  assert.equal(db.getObjective(parked.objectiveId)?.lastProgressAt, t0, "parked rows are never touched");
-  assert.equal(db.getObjective(other.objectiveId)?.lastProgressAt, t0, "other conversations are not refreshed");
-  const stale = db.listStaleObjectivesForCheckinOrPark({ now, autoParkAfterDays: 5, parkGraceHours: 24 });
-  assert.deepEqual([...stale.checkin, ...stale.park].map(({ title }) => title), ["Elsewhere"]);
-
-  // Restricting to controllable objectives limits the refresh too.
-  const later = now + HOUR;
-  db.recordHumanIngressForConversation(conversationId, later, { allowedObjectiveIds: new Set([pending.objectiveId]) });
-  assert.equal(db.getObjective(active.objectiveId)?.lastProgressAt, now);
-  assert.equal(db.getObjective(pending.objectiveId)?.lastProgressAt, later);
-});
-
-// --- Root sessions & legacy adoption ---
-
 test("the latest active root session for a conversation never returns a child or archived session", (t) => {
   const { db, sessionId, conversationId, spawn } = fixture(t);
   const { session: child } = spawn();
@@ -563,27 +414,6 @@ test("the latest active root session for a conversation never returns a child or
   assert.equal(db.getLatestActiveRootSessionForConversation(conversationId), null, "never falls back to a child");
   assert.equal(db.getLatestActiveSessionForConversation(conversationId)?.sessionId, child.sessionId, "legacy lookup unchanged");
 });
-
-test("legacy unresolved orchestrators can be listed and adopted idempotently", (t) => {
-  const { db, spawn, origin } = fixture(t);
-  const { child: legacy } = spawn();
-  const { child: linked } = spawn({});
-  assert.deepEqual(db.listUnlinkedUnresolvedOrchestrators().map(({ runId }) => runId), [legacy.runId]);
-  const now = Date.now();
-  db.finishChildRun({ ...legacy, status: "failed", endedAt: now, error: "boom" });
-  const adopted = db.adoptLegacyOrchestrator(legacy.runId, { ...origin, title: "Legacy", objective: "Finish legacy work", now });
-  assert.equal(adopted.created, true);
-  assert.deepEqual([adopted.objective.latestRunId, adopted.objective.nextCheckAt], [legacy.runId, now]);
-  assert.equal(db.getChildRun(legacy.runId)?.objectiveId, adopted.objective.objectiveId);
-  assert.ok(db.listObjectiveNotes(adopted.objective.objectiveId).some(({ kind }) => kind === "adopted"));
-  const again = db.adoptLegacyOrchestrator(legacy.runId, { ...origin, title: "Other", objective: "Other", now });
-  assert.deepEqual([again.created, again.objective.objectiveId], [false, adopted.objective.objectiveId]);
-  assert.deepEqual(db.listUnlinkedUnresolvedOrchestrators(), []);
-  assert.throws(() => db.adoptLegacyOrchestrator("missing", { ...origin, title: "x", objective: "x", now }), /Unknown orchestrator run/);
-  assert.ok(linked.objectiveId);
-});
-
-// --- Config, cron schema, SDK & MCP knobs ---
 
 test("fallback and resilience config defaults validate with 0 = unlimited/off knobs", () => {
   const cfg = defaultConfig();

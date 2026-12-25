@@ -4,17 +4,17 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-  ATTENTION_GATE_CAPABILITY, OBJECTIVE_JUDGE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
-  TURN_COMPLETION_GATE_CAPABILITY, WORKER_COMPLETION_AUDITOR_CAPABILITY, WORKER_HEALTH_MONITOR_CAPABILITY,
-  type TurnCompletionGate, type WorkerCompletionAuditor, type WorkerHealthMonitor,
+  ATTENTION_GATE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
+  TURN_COMPLETION_GATE_CAPABILITY,
+  type TurnCompletionGate,
 } from "@unblocklabs/ooda-sdk";
 import type {
-  AttentionGateCapability, MediumDeliveryTarget, ObjectiveOutcomeJudge, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
+  AttentionGateCapability, MediumDeliveryTarget, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
   ToolRelevanceScorer,
 } from "@unblocklabs/ooda-sdk";
 import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
-import { defaultCodemodeSpillRetentionSec, directorEnabled, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
+import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
@@ -27,9 +27,9 @@ import { cronDeliveryTarget } from "./cron/schema.ts";
 import { createCronTools } from "./cron/tools.ts";
 import type { IdentitySnapshot } from "./identities.ts";
 import {
-  canControlObjective, captureAuthorityCeiling, createObjectivesOperatorApi, createObjectivesWakeContributor,
-  createObjectiveTools, objectiveCallerFromContext, ObjectiveSteward, resolveLiveObjectiveAuthority,
-  type ObjectiveDeliveryReceipt, type ObjectiveDeliveryRequest, type ObjectiveDeliveryStatus, type ObjectiveRuntimeDeps,
+  canControlObjective, createObjectivesOperatorApi, createObjectivesWakeContributor,
+  createObjectiveTools, objectiveCallerFromContext,
+  type ObjectiveRuntimeDeps,
   type ObjectivesWakeContributor,
 } from "./objectives/index.ts";
 import { ObjectiveDirector, openGoalsPin } from "./objectives/director.ts";
@@ -38,11 +38,10 @@ import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
 import { StateDb } from "./store/db.ts";
-import { HARNESS_AUTHOR, isActiveObjective, originFromConversation } from "./store/objectives.ts";
 import type { EnqueuePendingDeliveryInput, HealthIncidentRecord, PendingDeliveryRecord, TurnRecoveryRecord } from "./store/resilience.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
-import { wakeOperationId } from "./subagents/ledger-coordinator.ts";
-import { OBJECTIVE_CONTROL_DENIED, SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
+import { wakeOperationId } from "./subagents/parent-wake.ts";
+import { OBJECTIVE_CONTROL_DENIED, SubagentManager } from "./subagents/manager.ts";
 import { createSubagentAndSessionTools, orchestratorStarter } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
@@ -122,9 +121,7 @@ export class OodaDaemon {
   readonly tools: ToolRegistry;
   readonly engine: OodaEngine;
   readonly subagents: SubagentManager;
-  readonly steward: ObjectiveSteward;
-  /** Set only in director mode, where it replaces the Steward, the outcome judge, and the ledger sweeper. */
-  readonly director?: ObjectiveDirector;
+  readonly director: ObjectiveDirector;
   private readonly objectivesWake: ObjectivesWakeContributor;
   private readonly toolWhisperer: ToolWhispererWakeContributor;
   private warnedOwnerDeliveryMedium?: string;
@@ -231,35 +228,17 @@ export class OodaDaemon {
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
     piRunner.completionGate = () => this.capabilities.get(TURN_COMPLETION_GATE_CAPABILITY)?.impl as TurnCompletionGate | undefined;
     this.tools.observeToolResults((name, params, ctx, result) => this.subagents.observeToolResult(name, params, ctx, result));
-    this.subagents.completionAuditor = () =>
-      this.capabilities.get(WORKER_COMPLETION_AUDITOR_CAPABILITY)?.impl as WorkerCompletionAuditor | undefined;
-    this.subagents.workerMonitor = () => this.capabilities.get(WORKER_HEALTH_MONITOR_CAPABILITY)?.impl as WorkerHealthMonitor | undefined;
-    this.steward = new ObjectiveSteward({
-      cfg: () => this.cfg,
-      db: this.db,
-      engine: this.engine,
-      identities: () => this.identities,
-      policyResolver: () => this.policyResolver(),
-      isQuiescing: () => this.isQuiesced(),
-      getActiveConversationIds: () => this.engine.activeConversationIds(),
-      getJudgeCapability: () => this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl as ObjectiveOutcomeJudge | undefined,
-      deliverToTarget: (req) => this.deliverObjective(req),
-      onSessionArchived: (sessionId) => {
-        this.objectivesWake.forget(sessionId); this.observe.situation.forget(sessionId); this.toolWhisperer.forget(sessionId);
-        this.forgetSessionCaches(sessionId);
-      },
-      armProposedWatches: (objective, proposals) => this.observe.watches.armProposed(objective, proposals),
-    });
-    // Boot-only: a reload never switches a running daemon between the two goal lifecycles.
-    this.director = directorEnabled(cfg) ? new ObjectiveDirector({ cfg, db: this.db, engine: this.engine, subagents: this.subagents,
+    this.director = new ObjectiveDirector({ cfg, db: this.db, engine: this.engine, subagents: this.subagents,
+      localOnly: options.localOnly,
       canDispatch: () => !this.isQuiesced() && cfg.objectives.enabled,
       isStopping: () => this.admission.kind === "stopping",
       queueReply: (reply) => {
         this.db.enqueuePendingDelivery(reply);
         this.scheduleDeliveries();
-      } }) : undefined;
-    this.subagents.onDirectedRunEnded = (child) => this.director?.runEnded(child);
-    piRunner.decisionGuard = (runId) => this.director?.guard(runId);
+      } });
+    this.subagents.drainInbox = (sessionId) => this.director.settleSession(sessionId);
+    this.subagents.onDirectedRunEnded = (child) => this.director.runEnded(child);
+    piRunner.decisionGuard = (runId) => this.director.guard(runId);
     piRunner.compactionPin = (sessionId, conversationId) => openGoalsPin(cfg, this.db, sessionId, conversationId);
     const objectiveDeps: ObjectiveRuntimeDeps = {
       cfg: () => this.cfg,
@@ -267,39 +246,12 @@ export class OodaDaemon {
       identities: () => this.identities,
       policyResolver: () => this.policyResolver(),
       runAuthority: this.engine,
-      stewardScope: this.steward.stewardScope,
     };
     this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
-    // A root work turn the completion gate released unfinished becomes an Objective, so the Steward follows up.
-    if (!this.director) this.engine.onUnfinishedTurn = (ctx, goal, verdict, jobId) => {
-      const { objectives, subagents: { labelMaxWords, labelMaxChars } } = this.cfg;
-      const conversation = this.db.getConversation(ctx.conversationId);
-      if (!objectives.enabled || !conversation || !goal.trim()) return;
-      // A cron job's objective follows its objective mode, and is one per job: isolated runs each get a fresh conversation.
-      const cronJobId = ctx.lane === "cron" ? jobId : undefined;
-      if (cronJobId !== undefined) {
-        if ((this.db.getCronJob(cronJobId)?.objectiveMode ?? objectives.cron.mode) === "off") return;
-        if (this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, cronJobId }).length) return;
-      }
-      // One tracked goal per conversation: an open objective here already has the Steward's attention.
-      if (this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: true, conversationId: ctx.conversationId }).length) return;
-      const caller = objectiveCallerFromContext(objectiveDeps, ctx);
-      if (caller.stewardObjectiveIds) return;
-      const words = goal.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
-      const title = words.slice(0, labelMaxWords || undefined).join(" ").slice(0, labelMaxChars || undefined) || "Unfinished request";
-      const now = Date.now();
-      this.db.createObjective({
-        source: "manual", title, objective: goal, status: verdict.outcome === "blocked" ? "blocked" : "open",
-        ...(cronJobId !== undefined && { cronJobId }),
-        ...originFromConversation(conversation), originPrincipal: ctx.principal,
-        authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
-        nextCheckAt: now + objectives.steward.initialCheckDelaySec * 1000, author: HARNESS_AUTHOR, now,
-      });
-    };
     this.engine.registerWakeContributor(this.objectivesWake);
     this.observe = new ObserveRuntime({
       db: this.db, bus: this.bus, cfg: () => this.cfg, identities: () => this.identities, objectiveDeps,
-      wakeObjectives: () => this.director ? this.director.drain() : this.steward.poke(),
+      wakeObjectives: () => this.director.drain(),
       getGate: () => this.capabilities.get(ATTENTION_GATE_CAPABILITY)?.impl as AttentionGateCapability | undefined,
       escalate: (operationId, text) => this.enqueueOwnerAlert(operationId, text, Date.now()),
     });
@@ -318,7 +270,7 @@ export class OodaDaemon {
       this.objectivesWake.confirm(sessionId, runId);
       this.observe.situation.confirm(sessionId, runId);
       this.toolWhisperer.confirm(sessionId, runId);
-      this.director?.committed(runId);
+      this.director.committed(runId);
     };
     this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
       this.objectivesWake.forget(sessionId);
@@ -326,12 +278,9 @@ export class OodaDaemon {
       this.toolWhisperer.forget(sessionId);
       this.forgetSessionCaches(sessionId);
     });
-    // A human message is a check-in reply only for objectives in that conversation the speaker may control.
-    this.engine.canControlObjectiveForIngress = (ctx, objective) =>
-      canControlObjective(objectiveCallerFromContext(objectiveDeps, ctx), objective);
     this.tools.registerMany(createObjectiveTools({
       ...objectiveDeps,
-      orchestrators: { start: orchestratorStarter(this.subagents, this.engine, cfg), runs: this.subagents,
+      orchestrators: { start: orchestratorStarter(this.subagents, cfg), runs: this.subagents,
         denial: (name, params, ctx) => this.engine.actionDenial(name, params, ctx) },
       watches: this.observe.watches,
       onCancelObjective: async (objectiveId, reason, ctx) => {
@@ -341,83 +290,27 @@ export class OodaDaemon {
         this.subagents.recordChildOutcomeDeclaration(runId, declaration, turnRunId);
       },
     }));
-    this.subagents.hasJudgeCapability = () => Boolean(this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl);
-    if (!this.director) this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome, gate) => {
-      void this.steward.judgeTerminalRun({
-        runId: child.runId,
-        objectiveId: objective.objectiveId,
-        expectedVersion: objective.version,
-        runStatus: child.status,
-        resultText: child.resultText,
-        error: child.error,
-        lastPhase: child.telemetry?.phase ?? null,
-        progressNote: child.telemetry?.progressNote ?? null,
-        declaredOutcome,
-        gate,
-      });
-    };
     this.subagents.assertObjectiveControl = (ctx, objective) => {
       const caller = objectiveCallerFromContext(objectiveDeps, ctx);
       if (!canControlObjective(caller, objective)) {
         throw new Error(OBJECTIVE_CONTROL_DENIED);
       }
     };
-    this.subagents.resolveStewardOrigin = (ctx, objectiveId): StewardOrigin | undefined => {
-      const scope = this.steward.stewardScope(ctx.sessionKey);
-      if (!scope) return undefined;
-      if (!objectiveId || !scope.has(objectiveId)) {
-        throw new Error("A steward turn may only spawn an orchestrator for an assigned objectiveId");
-      }
-      const objective = this.db.getObjective(objectiveId);
-      if (!objective || !isActiveObjective(objective)) {
-        throw new Error(`Objective ${objectiveId} is not active`);
-      }
-      // Someone else moved the objective on since this steward check claimed it: act on fresh state next sweep.
-      if (this.steward.stewardClaimedVersion(ctx.sessionKey, objectiveId) === undefined
-        || this.steward.stewardClaimIsStale(ctx.sessionKey, objective)) {
-        throw new Error(`Objective ${objectiveId} changed since this steward check; skipping`);
-      }
-      const authority = resolveLiveObjectiveAuthority(this.cfg, this.policyResolver(), this.identities, objective);
-      if (!authority) throw new Error(`Objective ${objectiveId} has no live authority`);
-      // Route by durable conversation_id: the newest active *root* there, or a fresh root minted on that exact
-      // conversation when every earlier root was archived (rotated). Never a child session.
-      const originSession = this.db.getLatestActiveRootSessionForConversation(objective.originConversationId)
-        ?? this.db.mintRootSessionForConversation(objective.originConversationId, { title: "Objective origin" });
-      if (originSession.conversationId !== objective.originConversationId || originSession.parentSessionId !== null) {
-        throw new Error(`Objective ${objectiveId} has no active origin session`);
-      }
-      const { outreachPolicy } = this.cfg.objectives.steward;
-      const sessionKey = ctx.sessionKey;
-      return {
-        suppressOriginWake: outreachPolicy === "owner_only" || outreachPolicy === "none",
-        onSpawned: () => this.steward.recordStewardAction(sessionKey, objectiveId),
-        parentSessionId: originSession.sessionId,
-        originConversationId: objective.originConversationId,
-        principal: objective.originPrincipal,
-        originPrincipal: objective.originPrincipal,
-        authorityCeiling: captureAuthorityCeiling(authority.toolAuthority, authority.toolConstraints, authority.grant),
-        isOwner: authority.grant.isOwner,
-      };
-    };
     this.cron = new CronScheduler(cfg, this.db, this.engine, (job, run, text, signal, turnRunId) =>
       this.deliverCron(job, run, text, signal, turnRunId), this.bus,
       async (id, target, signal) => this.cronMedium(id).previewDelivery?.(target, { signal }), () => this.isQuiesced());
-    // A deleted, disabled, or opted-out cron job closes its objective; stop any attempt still working on it.
-    this.cron.onCronObjectiveClosed = (objectiveId, reason) => {
-      this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
+    this.cron.onRunSettled = (job, run) => {
+      this.observe.emitCronRun(job, run);
+      try { this.director.drain(); }
+      catch (err) { console.error("[cron] Director drain failed", { jobId: job.id, runId: run.id, error: errorMessage(err) }); }
     };
-    this.cron.onRunSettled = (job, run) => { this.observe.emitCronRun(job, run); };
-    if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg, (sessionKey) => this.steward.stewardCronJobs(sessionKey)));
+    if (cfg.cron.enabled) this.tools.registerMany(createCronTools(this.cron, cfg));
     this.api = new LocalApiServer(cfg, this.engine, this.db, this.transcripts, {
       reloadConfig: options.configPath ? () => this.reloadConfig() : undefined,
       quiesce: (options) => this.quiesce(options),
       unquiesce: (options) => this.unquiesce(options),
       signals: this.observe.signals,
       cron: this.cron,
-      subagents: { sweepLedger: () => {
-        this.assertAdmission();
-        return this.subagents.sweepLedger();
-      } },
       objectives: this.objectivesOperatorApi(),
       getStatus: () => this.status(),
       settleCliSession: (sessionId) => this.settleCliSession(sessionId),
@@ -573,7 +466,7 @@ export class OodaDaemon {
       activeRpcs: this.activeRpcs.size,
       activeReloads: this.activeReloads,
       pendingWakes: this.subagents.pendingWakeCount,
-      pendingObjectives: this.steward.pendingCount,
+      pendingObjectives: this.director.pendingCount,
       // Resilience workers report only while busy, so an idle daemon's quiesce/status shape is unchanged.
       ...(this.activeTurnRecoveries > 0 && { activeTurnRecoveries: this.activeTurnRecoveries }),
       ...(this.activeDeliveries > 0 && { activeDeliveries: this.activeDeliveries }),
@@ -595,7 +488,7 @@ export class OodaDaemon {
     // Work held during maintenance resumes now, not on the next tick.
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
-    if (this.started) this.director?.resume();
+    if (this.started) this.director.resume();
   }
 
   private assertAdmission(): void {
@@ -759,7 +652,8 @@ export class OodaDaemon {
       db: this.db,
       sweep: async () => {
         this.assertAdmission();
-        return this.director ? this.director.drain() : this.steward.sweep();
+        this.director.drain();
+        return { pending: this.director.pendingCount };
       },
       onCancelObjective: async (objectiveId, reason) => {
         this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
@@ -804,79 +698,6 @@ export class OodaDaemon {
     const dm = findOwnerDirectConversation(verified, (principal) => this.isVerifiedOwner(principal), (medium) => this.mediums.has(medium));
     return dm ? { medium: dm.medium, conversationId: dm.conversationId,
       target: { channelId: dm.nativeChannelId!, threadId: dm.threadId, accountId: dm.accountId } } : null;
-  }
-
-  private async deliverObjective(req: ObjectiveDeliveryRequest): Promise<ObjectiveDeliveryStatus | ObjectiveDeliveryReceipt> {
-    const existing = this.db.getOutboundIntent(req.operationId);
-    if (existing?.status === "committed") {
-      // Not resent; still report where it landed so the Steward's reply mirror runs (idempotently) after a crash.
-      return { status: "already_committed", conversationId: this.committedDestination(req, existing) };
-    }
-    if (existing?.status === "unknown" || existing?.status === "in_flight") return "unknown";
-    // Aborted before dispatch: nothing was sent, so record no intent (an in_flight row would read as unknown forever).
-    if (req.signal.aborted) return "unreachable";
-    let medium = req.medium;
-    let target = req.target;
-    // The conversation the message lands in, so a committed Steward reply can be mirrored into its transcript.
-    let destination: string | null = req.route === "origin" ? req.conversationId : null;
-    if (req.route === "owner") {
-      const first = req.objectives[0];
-      const originMatchesDest = Boolean(first && first.originPrincipal
-        && ((first.originPrincipal.channelId != null && first.originPrincipal.channelId === first.originChannelId)
-          || (first.originPrincipal.userId != null && first.originPrincipal.userId === this.db.getConversation(first.originConversationId)?.nativePeerId)));
-      const originIsOwnerDm = Boolean(first && first.originChatType === "direct"
-        && first.originMedium && first.originChannelId && this.mediums.has(first.originMedium)
-        && first.originPrincipal?.medium === first.originMedium && originMatchesDest && this.isVerifiedOwner(first.originPrincipal));
-      // An explicit, usable ownerDelivery wins; otherwise a reply stays in the owner DM it came from.
-      if (originIsOwnerDm && first && !this.ownerDeliveryOverride()) {
-        medium = first.originMedium;
-        target = { channelId: first.originChannelId!, threadId: first.originThreadId, accountId: first.originAccountId };
-        destination = first.originConversationId;
-      } else {
-        const ownerTarget = this.findOwnerTarget();
-        if (!ownerTarget) return "unreachable";
-        medium = ownerTarget.medium;
-        target = ownerTarget.target;
-        destination = ownerTarget.conversationId;
-      }
-    }
-    if (!medium || !target) return "unreachable";
-    const adapter = this.mediums.get(medium);
-    if (!adapter) return "unreachable";
-    const sessionId = req.source?.sessionId
-      ?? this.db.getLatestActiveSessionForConversation(req.conversationId)?.sessionId
-      ?? this.db.ensureSession({
-        sessionKey: `objective-delivery:${req.conversationId}`,
-        lane: "heartbeat",
-        principal: { medium: "heartbeat", chatType: "internal", isBot: true },
-      }).sessionId;
-    try {
-      await this.deliverWithIntent(
-        { operationId: req.operationId, sessionId, ...(req.source?.runId && { runId: req.source.runId }), medium, target },
-        () => adapter.deliver(target!, req.text, { signal: req.signal, operationId: req.operationId,
-          ...(req.source?.runId && { runId: req.source.runId }) }),
-      );
-      return { status: "committed", conversationId: destination };
-    } catch (err) {
-      if (this.db.getOutboundIntent(req.operationId)?.status === "unknown") {
-        console.warn(`[objective delivery] ${req.operationId} failed with unknown outcome:`, errorMessage(err));
-        return "unknown";
-      }
-      throw err;
-    }
-  }
-
-  /** The conversation an already-committed objective delivery landed in (from its recorded intent target). */
-  private committedDestination(req: ObjectiveDeliveryRequest,
-    intent: { medium: string; target: MediumDeliveryTarget }): string | null {
-    if (req.route === "origin") return req.conversationId;
-    const first = req.objectives[0];
-    const same = (medium: string | null | undefined, channelId: string | null | undefined, threadId?: string | null,
-      accountId?: string | null) => medium === intent.medium && channelId === intent.target.channelId
-      && (threadId ?? null) === (intent.target.threadId ?? null) && (accountId ?? null) === (intent.target.accountId ?? null);
-    if (first && same(first.originMedium, first.originChannelId, first.originThreadId, first.originAccountId)) return first.originConversationId;
-    const owner = this.findOwnerTarget();
-    return owner && same(owner.medium, owner.target.channelId, owner.target.threadId, owner.target.accountId) ? owner.conversationId : null;
   }
 
   private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {
@@ -1050,7 +871,6 @@ export class OodaDaemon {
       controlBundle: next.controlBundle, identities: next.identities, ownerDelivery: next.ownerDelivery, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
-    applied.objectives = { ...applied.objectives, director: { ...applied.objectives.director, enabled: this.director !== undefined } };
     const candidatePolicy = this.policyResolver(applied, identities);
     candidatePolicy.validateCatalog(this.degradedMcpNamespaces());
     const reloaded: string[] = [];
@@ -1088,8 +908,7 @@ export class OodaDaemon {
       // Plugins receive the Signal Bus handle only at load: enabling signals live still needs a restart for them.
       || (section === "signals" && !bootConfig.signals.enabled && next.signals.enabled));
     const retentionChanged = cfg.runtime.codemode.spillRetentionSec !== applied.runtime.codemode.spillRetentionSec;
-    const stewardChanged = cfg.objectives.enabled !== applied.objectives.enabled
-      || !isDeepStrictEqual(cfg.objectives.steward, applied.objectives.steward);
+    const enabling = !cfg.objectives.enabled && applied.objectives.enabled;
     Object.assign(cfg, applied);
     this.cachedPolicy = undefined;
     this.retireUnconfiguredEndpoints();
@@ -1101,7 +920,7 @@ export class OodaDaemon {
     this.engine.updateToolPolicy(this.policyResolver());
     for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
-    if (stewardChanged && this.started && !this.options.localOnly && !this.director) this.steward.restart();
+    if (enabling) this.director.reconcileOnStartup();
     // Apply observe edits now (both no-ops until started): sensors re-read definitions, watches/gate drain any backlog.
     this.observe.sensors.wake();
     this.observe.watches.pump();
@@ -1197,7 +1016,6 @@ export class OodaDaemon {
     validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
     const { interruptedChildren } = this.db.sweepInterruptedOnBoot();
     this.recoverResilienceOnBoot();
-    this.db.reconcileObjectivesOnStartup(Date.now(), this.director ? 0 : this.cfg.objectives.steward.initialCheckDelaySec);
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
@@ -1221,7 +1039,10 @@ export class OodaDaemon {
     // An MCP server that is down at boot has no tools yet: an exact deny on its namespace stays valid.
     policy.validateCatalog(this.degradedMcpNamespaces());
     for (const warning of policy.diagnostics(true)) console.warn(`[policy] ${warning}`);
-    if (this.options.localOnly) return { apiPort: null, apiSocket: null };
+    if (this.options.localOnly) {
+      if (this.cfg.objectives.enabled) this.db.reconcileOnStartup();
+      return { apiPort: null, apiSocket: null };
+    }
     for (const medium of this.mediums.values()) {
       checkStopping();
       this.startedMedia.add(medium);
@@ -1230,20 +1051,14 @@ export class OodaDaemon {
     checkStopping();
     const bound = await this.api.start();
     checkStopping();
-    if (!this.director) this.subagents.startLedgerSweeper();
     // Best-effort boot replay so mediums can settle open progress cards left running before a crash/restart.
     for (const child of interruptedChildren) {
+      if (!this.cfg.objectives.enabled && this.cfg.subagents.notifyOnRestartInterrupt) this.subagents.notifyInterrupted(child);
       if (child.cardMessageId) this.bus.emit("child.lifecycle", { type: "ended", child });
     }
-    if (!this.director) void this.subagents.recoverInterrupted()
-      .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
-    if (!this.director) {
-      this.db.releaseDirectedObjectives();
-      this.steward.start();
-    }
     this.observe.start();
-    this.director?.recover();
+    this.director.reconcileOnStartup();
     this.startResilienceWorkers();
     this.started = true;
     this.watchConfig();
@@ -1257,7 +1072,6 @@ export class OodaDaemon {
   private async shutdown(): Promise<void> {
     this.admission = { kind: "stopping" };
     this.stopResilienceWorkers();
-    this.steward.stop();
     const observeStopped = this.observe.stop();
     this.cancelLeaseExpiry?.();
     for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
@@ -1275,7 +1089,7 @@ export class OodaDaemon {
     const mediaStopped = this.reloadTail.then(() => Promise.all([...this.startedMedia].reverse().map(async (medium) => {
       try { await medium.stop(); } catch (err) { console.warn(`[medium stop:${medium.id}]`, err); }
     })));
-    await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.steward.drain(), this.engine.dispose(),
+    await Promise.allSettled([mediaStopped, rpcsDrained, this.api.stop(), this.subagents.dispose(), this.engine.dispose(),
       cronDrained, this.processes.stop(), observeStopped, ...this.workerTasks]);
     await this.piSpillCleanup?.stop();
     for (const stop of this.cleanups.reverse()) {
@@ -1352,7 +1166,7 @@ export class OodaDaemon {
     this.pruneStorage(now);
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
-    this.director?.drain(now);
+    this.director.drain(now);
   }
 
   private pruningStorage = false;

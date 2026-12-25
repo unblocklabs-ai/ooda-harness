@@ -16,13 +16,12 @@ import { daemonHealthCheck } from "../src/cli/checks.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon, TURN_RETRY_FAILED_NOTICE, TURN_RETRY_NOTICE } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
-import { completionDirective } from "../src/subagents/ledger-coordinator.ts";
-import { stewardReplyMirrorKey } from "../src/objectives/steward.ts";
+import { completionDirective } from "../src/subagents/parent-wake.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { responsesServer } from "./helpers/responses-server.ts";
 
 // Release-gate end-to-end proofs for ooda-harness v0.0.22 (resilience, provider failover, zero dropped balls).
-// Every test drives a real OodaDaemon (engine, SubagentManager, ObjectiveSteward, CronScheduler, LocalApiServer,
+// Every test drives a real OodaDaemon (engine, SubagentManager, ObjectiveDirector, CronScheduler, LocalApiServer,
 // StateDb, resilience workers) through an in-process fixture plugin. Pi scenarios hit a scripted local
 // OpenAI-Responses endpoint. No external network and no wall-clock sleeps beyond event-loop turns.
 
@@ -251,8 +250,6 @@ async function fixture(t: TestContext, opts: FixtureOptions = {}) {
   cfg.runtime.codemode.mode = "off";
   cfg.runtime.timeoutSec = 20;
   cfg.permissions.admin = ["U-owner"];
-  cfg.subagents.ledger.enabled = false;
-  Object.assign(cfg.objectives.steward, { intervalSec: 0, minRecheckSec: 0, initialCheckDelaySec: 0 });
   cfg.plugins = [{ id: PLUGIN_ID, package: PLUGIN_ID }];
   opts.configure?.(cfg);
   const pkg = join(root, "node_modules", PLUGIN_ID);
@@ -506,103 +503,8 @@ test("a durable retry: notice, survives a deploy, answers once via the outbox; a
 });
 
 // ---------------------------------------------------------------------------
-// 4. Claim-first Ledger→Steward handoff, clean-outage refunds, unlimited budget
+// 4. Completion wake wording
 // ---------------------------------------------------------------------------
-
-test("ledger reminders and Steward checks claim first: a clean outage refunds, exhaustion hands off, 0 is unlimited", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 1 });
-    cfg.runtime.turnRetry.enabled = false;
-    cfg.runtime.failover = { cooldownBaseSec: 30, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness, raw } = f;
-  const db = () => f.daemon.db;
-  let reminderOutage = false;
-  let stewardOutage = false;
-  const completionPrompts: string[] = [];
-  harness.handlers.push((req) => {
-    if (req.lane === "subagent") throw new Error("child crashed");
-    if (req.prompt.startsWith("Internal orchestrator ledger reminder.")) {
-      if (reminderOutage) throw poolFailure();
-      return "NO_REPLY";
-    }
-    if (req.sessionKey.startsWith("objective-steward:")) {
-      if (stewardOutage) throw poolFailure();
-      return "NO_REPLY";
-    }
-    if (req.prompt.includes("Internal child completion:")) {
-      completionPrompts.push(req.prompt);
-      return "NO_REPLY";
-    }
-    return undefined;
-  });
-  const spawnFailing = async (objective: string) => {
-    const out = await f.toolAs(owner, "spawn_orchestrator", { objective, context: "" });
-    assert.ok(!out.isError, JSON.stringify(out.content));
-    const { runId } = out.details as { runId: string };
-    await until(() => db().getChildRun(runId)?.status === "failed", 5_000, "child failure");
-    await until(() => f.daemon.subagents.pendingWakeCount === 0, 5_000, "completion wake");
-    return runId;
-  };
-  const reminders = () => harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length;
-
-  const runId = await spawnFailing("Renew the passport");
-  // Honest completion wording: a failed child is never described as completed.
-  assert.match(completionPrompts.at(-1)!, /^A child failed\./);
-  assert.doesNotMatch(completionPrompts.at(-1)!, /A child completed/);
-  const objectiveId = db().getChildRun(runId)!.objectiveId!;
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "the ledger owns a fresh failure");
-
-  // Outage: the claimed reminder is refunded (its budget comes back) and held until the route may recover.
-  reminderOutage = true;
-  assert.deepEqual(await f.daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
-  assert.equal(db().getChildRun(runId)?.remindCount, 0);
-  const attempted = reminders();
-  assert.deepEqual(await f.daemon.subagents.sweepLedger(), { notifiedRuns: 0, entries: [] });
-  assert.equal(reminders(), attempted, "a held reminder makes no model call");
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "still the ledger's (budget unspent)");
-
-  // Recovery (wall-clock travel past the hold): the last meaningful reminder lands and hands off to the Steward.
-  reminderOutage = false;
-  raw.prepare("UPDATE child_runs SET last_reminded_at = ? WHERE run_id = ?").run(Date.now() - 2 * MIN, runId);
-  assert.equal((await f.daemon.subagents.sweepLedger()).notifiedRuns, 1);
-  assert.equal(db().getChildRun(runId)?.remindCount, 1);
-  assert.ok(db().getObjective(objectiveId)!.nextCheckAt! <= Date.now(), "due for the Steward now");
-
-  // A Steward check during an outage is refunded too: held, with no backoff step spent and no model call while held.
-  stewardOutage = true;
-  const deferred = await f.daemon.steward.sweep();
-  assert.deepEqual([deferred.claimed, deferred.deferred, deferred.dispatched], [1, 1, 0]);
-  const refunded = db().getObjective(objectiveId)!;
-  assert.equal(refunded.lastCheckedAt, null, "the claim's backoff step was given back");
-  assert.ok(refunded.nextCheckAt! > Date.now(), "held until the route may recover");
-  const stewardTurns = harness.turnsFor("objective-steward:").length;
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "held: no claim, no model call");
-  assert.equal(harness.turnsFor("objective-steward:").length, stewardTurns);
-
-  stewardOutage = false;
-  f.due(objectiveId);
-  const checked = await f.daemon.steward.sweep();
-  assert.deepEqual([checked.claimed, checked.dispatched], [1, 1]);
-  assert.ok(db().getObjective(objectiveId)!.lastCheckedAt !== null, "a check that ran is spent");
-
-  // maxRemindersPerRun: 0 = unlimited: the ledger keeps reminding and never hands off.
-  f.daemon.cfg.subagents.ledger.maxRemindersPerRun = 0;
-  const unlimited = await spawnFailing("Keep chasing the visa");
-  for (let n = 1; n <= 3; n++) {
-    raw.prepare("UPDATE child_runs SET last_reminded_at = ? WHERE run_id = ?").run(Date.now() - 2 * MIN, unlimited);
-    const sweep = await f.daemon.subagents.sweepLedger();
-    assert.deepEqual(sweep.entries.map((entry) => entry.runId), [unlimited]);
-    assert.equal(db().getChildRun(unlimited)?.remindCount, n);
-  }
-  const unlimitedObjective = db().getChildRun(unlimited)!.objectiveId!;
-  f.due(unlimitedObjective);
-  const versionBefore = db().getObjective(unlimitedObjective)!.version;
-  await f.daemon.steward.sweep();
-  const after = db().getObjective(unlimitedObjective)!;
-  assert.deepEqual([after.version, after.lastCheckedAt], [versionBefore, null], "an unlimited ledger keeps ownership: the Steward never claims it");
-});
 
 test("completion wake wording is status-aware for failed, interrupted, killed, and mixed batches", () => {
   const child = (label: string, status: "completed" | "failed" | "interrupted" | "killed") => ({ label, runId: `run-${label}`, status });
@@ -623,7 +525,7 @@ test("completion wake wording is status-aware for failed, interrupted, killed, a
 // 5. One-shot `at` cron failure capture
 // ---------------------------------------------------------------------------
 
-test("a fired one-shot `at` job stays enabled, is marked spent, and still captures its failure objective", async (t) => {
+test("a fired one-shot `at` job stays enabled, is marked spent, and creates no goal for a creatorless failure", async (t) => {
   const f = await fixture(t);
   const { harness, raw } = f;
   let cronBroken = true;
@@ -642,24 +544,18 @@ test("a fired one-shot `at` job stays enabled, is marked spent, and still captur
   const row = raw.prepare("SELECT enabled, next_run_at FROM cron_jobs WHERE id = ?").get(job.id)!;
   assert.deepEqual([Number(row.enabled), row.next_run_at], [1, null], "operator intent kept; slot consumed");
   assert.equal(f.daemon.cron.getJob(job.id)?.spent, true);
-  const [run] = f.daemon.db.listCronRuns(job.id, 1);
-  const objective = f.daemon.db.listObjectives({ statuses: ["open", "blocked"] }).find(({ cronJobId }) => cronJobId === job.id);
-  assert.ok(objective, "a failed one-shot is not discarded as disabled");
-  assert.equal(objective.source, "cron");
-  assert.notEqual(objective.nextCheckAt, null);
-  const note = f.daemon.db.listObjectiveNotes(objective.objectiveId).find(({ kind }) => kind === "cron_failure")!;
-  assert.equal((note.detail as { cronRunId: string }).cronRunId, run.id);
+  assert.deepEqual(f.daemon.db.listObjectives({ statuses: ["open", "blocked"] }), []);
+  assert.deepEqual(f.daemon.db.listDueInboxItems(), [], "no creator conversation");
 
   // A spent slot never fires again.
   poll();
   await new Promise((resolve) => setTimeout(resolve, 20));
   assert.equal(f.daemon.db.listCronRuns(job.id, 10).length, 1);
 
-  // An operator-disabled one-shot is unambiguous: failures there capture nothing new.
+  // A manual run remains possible.
   cronBroken = false;
   const green = await f.daemon.cron.runNow(job.id);
   assert.equal(green.status, "ok");
-  assert.equal(f.daemon.db.getObjective(objective.objectiveId)?.status, "achieved", "a green run resolves the recovery objective");
 });
 
 // ---------------------------------------------------------------------------
@@ -793,92 +689,7 @@ test("builtin:heartbeat keeps its clock across restarts, coalesces missed slots 
 });
 
 // ---------------------------------------------------------------------------
-// 9. Steward: profile routing, rotated origins, and model-visible mirrored replies
-// ---------------------------------------------------------------------------
-
-test("a committed Steward reply is mirrored into the destination transcript, never as a delivery mirror or briefing", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.subagents.profiles["steward-route"] = { runner: "fixture-model", model: "steward-model" };
-    cfg.objectives.steward.profile = "steward-route";
-  } });
-  const { harness } = f;
-  let stewardReply = "Steward update: the deck ships Friday.";
-  harness.handlers.push((req) => req.sessionKey.startsWith("objective-steward:") ? stewardReply : undefined);
-  await f.userTurn(owner, "Hi");
-  const deckId = await f.createObjective(ownerInShared, "Ship the deck");
-  f.due(deckId);
-  const swept = await f.daemon.steward.sweep();
-  assert.equal(swept.delivered, 1);
-  const stewardTurn = harness.turnsFor("objective-steward:").at(-1)!;
-  assert.equal(stewardTurn.model, "steward-model", "the check routes through steward.profile");
-  assert.ok(!stewardTurn.wakeContextBlocks.some((block) => block.includes("<open_objectives>")), "no second, wider objective view");
-  const delivered = await harness.waitDelivery(({ text }) => text === stewardReply);
-  assert.equal(delivered.target.channelId, "C-shared");
-
-  const deck = f.daemon.db.getObjective(deckId)!;
-  const sharedRoot = f.daemon.db.getLatestActiveRootSessionForConversation(deck.originConversationId)!;
-  const mirrored = (sessionId: string) => (f.daemon.transcripts.readActiveBranch(sessionId, { forContext: true })?.events ?? [])
-    .filter((event) => event.kind === "assistant" && event.payload.source === "objective_steward");
-  const [copy] = mirrored(sharedRoot.sessionId);
-  assert.ok(copy, "visible to the Mouth on the active branch (forContext excludes delivery mirrors)");
-  assert.equal(copy.payload.text, stewardReply);
-  assert.notEqual(copy.visibility.deliveryMirror, true);
-  assert.equal(copy.idempotencyKey, stewardReplyMirrorKey(String(copy.payload.operationId)));
-  assert.equal(mirrored(sharedRoot.sessionId).length, 1);
-  const transcript = JSON.stringify(f.daemon.transcripts.readActiveBranch(sharedRoot.sessionId)?.events ?? []);
-  assert.doesNotMatch(transcript, /Internal objective steward check/, "the private briefing never enters the origin transcript");
-  // The next human turn in that conversation sees what the Steward said.
-  await f.userTurn(ownerInShared, "What did you tell us?");
-  assert.ok(harness.turnsFor(sessionKeyOf(ownerInShared)).at(-1)!.recentTexts.includes(stewardReply));
-
-  // owner_only: delivered to (and mirrored into) the verified owner DM, never the shared origin.
-  f.daemon.cfg.objectives.steward.outreachPolicy = "owner_only";
-  stewardReply = "Owner-only: the venue is still pending.";
-  const venueId = await f.createObjective(ownerInShared, "Book the venue");
-  f.due(venueId);
-  assert.equal((await f.daemon.steward.sweep()).delivered, 1);
-  assert.equal((await harness.waitDelivery(({ text }) => text === stewardReply)).target.channelId, "D-owner");
-  const ownerDm = f.daemon.db.getSessionByKey(sessionKeyOf(owner))!;
-  const dmRoot = f.daemon.db.getLatestActiveRootSessionForConversation(ownerDm.conversationId)!;
-  assert.deepEqual(mirrored(dmRoot.sessionId).map((event) => event.payload.text), [stewardReply]);
-  assert.ok(!mirrored(sharedRoot.sessionId).some((event) => event.payload.text === stewardReply));
-});
-
-test("steward spawns enforce steward.profile and route to a fresh root when every origin root was archived", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    cfg.subagents.profiles["steward-route"] = { runner: "fixture-model", model: "steward-model" };
-    cfg.objectives.steward.profile = "steward-route";
-  } });
-  const { harness } = f;
-  const id = await f.createObjective(owner, "Renew the passport");
-  const objective = f.daemon.db.getObjective(id)!;
-  const originalRoot = f.daemon.db.getLatestActiveRootSessionForConversation(objective.originConversationId)!;
-  f.daemon.db.archiveSession(originalRoot.sessionId);
-  assert.equal(f.daemon.db.getLatestActiveRootSessionForConversation(objective.originConversationId), null);
-  let spawned: { runId: string } | undefined;
-  harness.handlers.push(async (req, call) => {
-    if (!req.sessionKey.startsWith("objective-steward:")) return req.lane === "subagent" ? "done" : undefined;
-    const out = await call("spawn_orchestrator", { objectiveId: id, profile: "worker", objective: "Renew it" });
-    assert.ok(!out.isError, JSON.stringify(out.content));
-    spawned = out.details as { runId: string };
-    return "NO_REPLY";
-  });
-  f.due(id);
-  await f.daemon.steward.sweep();
-  assert.ok(spawned);
-  const child = f.daemon.db.getChildRun(spawned.runId)!;
-  assert.equal(child.telemetry?.profile, "steward-route", "the model's profile choice is overridden");
-  assert.equal(child.model, "steward-model");
-  assert.equal(child.surface, "none", "a Steward attempt stays in the background even when pinned to a user root");
-  const parent = f.daemon.db.getSessionById(child.parentSessionId)!;
-  assert.equal(parent.conversationId, objective.originConversationId);
-  assert.equal(parent.parentSessionId, null, "a root session, never a child");
-  assert.notEqual(parent.sessionId, originalRoot.sessionId);
-  assert.notEqual(parent.status, "archived");
-});
-
-// ---------------------------------------------------------------------------
-// 10. heartbeat & cron wake lanes
+// 9. Background wake privacy
 // ---------------------------------------------------------------------------
 
 test("heartbeat and cron wakes inject <open_objectives> gated by creator, policy, and delivery audience", async (t) => {
@@ -937,7 +748,7 @@ test("heartbeat and cron wakes inject <open_objectives> gated by creator, policy
 });
 
 // ---------------------------------------------------------------------------
-// 13. Degraded MCP namespaces, Steward ownership, and background wake ACLs
+// 13. Degraded MCP namespaces and background wake ACLs
 // ---------------------------------------------------------------------------
 
 
@@ -993,35 +804,6 @@ test("B2: an exact deny on a degraded MCP namespace boots cleanly and blocks the
   assert.equal(f.daemon.db.listHealthIncidents({ scopeKey: "mcp:github" })[0]?.state, "open", "pending is not a recovery");
 });
 
-test("B2: with subagents.ledger.enabled false the Steward still claims and checks ledger-owned objectives", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 0 });
-    cfg.runtime.turnRetry.enabled = false;
-    cfg.runtime.healthAlerts.enabled = false;
-  } });
-  const { harness } = f;
-  harness.handlers.push((req) => {
-    if (req.lane === "subagent") throw new Error("child crashed");
-    if (req.sessionKey.startsWith("objective-steward:") || req.prompt.includes("Internal child completion:")) return "NO_REPLY";
-    return undefined;
-  });
-  const out = await f.toolAs(owner, "spawn_orchestrator", { objective: "Renew the lease", context: "" });
-  assert.ok(!out.isError, JSON.stringify(out.content));
-  const { runId } = out.details as { runId: string };
-  await until(() => f.daemon.db.getChildRun(runId)?.status === "failed", 5_000, "child failure");
-  await until(() => f.daemon.subagents.pendingWakeCount === 0, 5_000, "completion wake");
-  const objectiveId = f.daemon.db.getChildRun(runId)!.objectiveId!;
-  f.due(objectiveId);
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "an enabled, unlimited ledger owns it");
-
-  f.daemon.cfg.subagents.ledger.enabled = false;
-  const stewardTurns = harness.turnsFor("objective-steward:").length;
-  const sweep = await f.daemon.steward.sweep();
-  assert.deepEqual([sweep.claimed, sweep.dispatched], [1, 1]);
-  assert.equal(harness.turnsFor("objective-steward:").length, stewardTurns + 1);
-  assert.ok(f.daemon.db.getObjective(objectiveId)!.lastCheckedAt !== null, "the check was spent");
-});
-
 test("background wakes are ACL-isolated: a creator-less job sees no owner objectives; a re-targeted job keeps its session but not the DM's objectives", async (t) => {
   const f = await fixture(t);
   const { harness } = f;
@@ -1054,62 +836,6 @@ test("background wakes are ACL-isolated: a creator-less job sees no owner object
   assert.equal(shared.sessionKey, privateTurn.sessionKey, "a config edit never mints a new session");
   assert.doesNotMatch(blockOf(shared), /OWNER_SECRET_GOAL/, "the wake ACL follows the live delivery audience: no DM objective in a shared announcement");
 });
-
-test("an effect-barrier-tripped Ledger reminder or Steward check is spent, never refunded as a fresh retry", async (t) => {
-  const f = await fixture(t, { configure: (cfg) => {
-    Object.assign(cfg.subagents.ledger, { enabled: true, sweepIntervalSec: 0, staleRunningSec: 0, remindCooldownSec: 60, maxRemindersPerRun: 3 });
-    cfg.runtime.turnRetry.enabled = false;
-    cfg.runtime.failover = { cooldownBaseSec: 0, cooldownMaxSec: 0 };
-    cfg.runtime.healthAlerts.enabled = false;
-    cfg.objectives.steward.minRecheckSec = 3600;
-  } });
-  const { harness } = f;
-  const db = () => f.daemon.db;
-  let mutateThenFail = true;
-  harness.handlers.push(async (req, call) => {
-    if (req.lane === "subagent") throw new Error("child crashed");
-    if (req.prompt.includes("Internal child completion:")) return "NO_REPLY";
-    const reminder = req.prompt.startsWith("Internal orchestrator ledger reminder.");
-    const steward = req.sessionKey.startsWith("objective-steward:");
-    if (!reminder && !steward) return undefined;
-    if (mutateThenFail) {
-      await call("update_record", { id: reminder ? "ledger" : "steward" });
-      throw poolFailure();
-    }
-    return "NO_REPLY";
-  });
-
-  // Ledger: the reminder mutated, then the route failed. Spending it is the only safe outcome.
-  const out = await f.toolAs(owner, "spawn_orchestrator", { objective: "File the taxes", context: "" });
-  const { runId } = out.details as { runId: string };
-  await until(() => db().getChildRun(runId)?.status === "failed", 5_000, "child failure");
-  await until(() => f.daemon.subagents.pendingWakeCount === 0, 5_000, "completion wake");
-  await f.daemon.subagents.sweepLedger();
-  assert.deepEqual(harness.executed.filter((entry) => entry.startsWith("update_record")), ["update_record:ledger"]);
-  assert.equal(db().getChildRun(runId)?.remindCount, 1, "spent, not refunded");
-  const reminders = harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length;
-  await f.daemon.subagents.sweepLedger();
-  assert.equal(harness.turns.filter(({ prompt }) => prompt.startsWith("Internal orchestrator ledger reminder.")).length, reminders,
-    "no fresh reminder turn inside the cooldown");
-
-  // Steward: same rule. The check is spent (backoff advances), no outage hold, no immediate re-run.
-  const objectiveId = await f.createObjective(owner, "Steward barrier goal");
-  f.due(objectiveId);
-  const sweep = await f.daemon.steward.sweep();
-  assert.equal(sweep.claimed, 1);
-  assert.equal(sweep.deferred ?? 0, 0, "never refunded");
-  assert.ok(harness.executed.includes("update_record:steward"));
-  const checked = db().getObjective(objectiveId)!;
-  assert.ok(checked.lastCheckedAt !== null && checked.nextCheckAt! > Date.now(), "backoff advanced");
-  const stewardTurns = harness.turnsFor("objective-steward:").length;
-  mutateThenFail = false;
-  assert.equal((await f.daemon.steward.sweep()).claimed, 0, "not re-claimed as a fresh retry");
-  assert.equal(harness.turnsFor("objective-steward:").length, stewardTurns);
-});
-
-// ---------------------------------------------------------------------------
-// 14. MCP exact-deny continuity, route-recovery wake, retired MCP incidents
-// ---------------------------------------------------------------------------
 
 test("R2 P0 #4: the host fails a recovered namespace closed when an exact deny no longer names one of its tools", async (t) => {
   const f = await fixture(t, {

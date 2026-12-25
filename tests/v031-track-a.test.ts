@@ -27,7 +27,6 @@ async function fixture(t: TestContext, configure?: (cfg: ReturnType<typeof defau
   cfg.agent.bootstrapFiles = [];
   cfg.api.enabled = cfg.cron.enabled = false;
   cfg.runtime.backend = "fixture";
-  cfg.subagents.ledger.sweepIntervalSec = 0;
   cfg.permissions.admin = ["slack:TTEST:UOWNER"];
   cfg.identities = { files: [] };
   configure?.(cfg);

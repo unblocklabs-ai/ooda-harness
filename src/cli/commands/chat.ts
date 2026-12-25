@@ -60,8 +60,9 @@ export async function chat(args: string[], { configPath: configPathArg, json }: 
     });
     if (!json) print(first);
     await daemon.subagents.settleSession(first.sessionId);
-    if (json) print(replies.at(-1) ?? first);
-    else for (const reply of replies) print(reply);
+    const own = replies.filter(reply => reply.sessionId === first.sessionId);
+    if (json) print(own.at(-1) ?? first);
+    else for (const reply of own) print(reply);
   } finally {
     await daemon.stop();
   }
