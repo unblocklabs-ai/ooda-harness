@@ -513,6 +513,13 @@ export class SubagentManager {
     const label = input.label ?? (derivedLabel || (isOrchestrator ? "orchestrator" : "subagent"));
     const { medium, channelId, threadId } = parentPrincipal;
     const suppressOriginWake = steward?.suppressOriginWake === true;
+    // Cron can run in a user session, and Steward can pin an attempt to a human root.
+    const parentLane = input.caller?.lane ?? parentSession?.lane;
+    const surface = isOrchestrator && depth === 1 && !suppressOriginWake && !directSteward
+      && (parentLane === "user" || parentLane === "cli")
+      && (parentSession?.lane === "user" || parentSession?.lane === "cli")
+      && !parentSession.parentSessionId && !/^(cron|heartbeat|steward):/.test(parentSession.sessionKey)
+      && parentTelemetry?.surface !== "none" && input.profile !== "reviewer" ? "card" : "none";
     const chatType = parentConversation && isSharedAudience(parentConversation.chatType) ? parentConversation.chatType : parentPrincipal.chatType;
     const principal: Principal = {
       ...parentPrincipal, medium: "subagent",
@@ -524,7 +531,7 @@ export class SubagentManager {
     const originPrincipal = durableOrigin(steward?.originPrincipal ?? input.originPrincipal ?? parentTelemetry?.originPrincipal ?? input.principal, !parentGrant);
     const telemetryInput: ChildRunTelemetry = {
       ...(routeName !== undefined && { stewardRouteProfile: routeName }),
-      depth, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
+      depth, surface, profile: input.profile ?? null, isOrchestrator, phase: isOrchestrator ? "observe" : null,
       lastActivityAt: now, progressNote: null, lastTool: null,
       ...(isOrchestrator && parentPrincipal.userId && { parentUserId: parentPrincipal.userId }),
       parentAccountId: parentPrincipal.accountId ?? null,
@@ -555,7 +562,7 @@ export class SubagentManager {
     } : undefined;
     const resumeBlock = resumed ? this.objectiveBlock(resumed, true, chatType) : "";
     const { child, session, forked, objective } = this.db.createChildRun(sessionInput, {
-      runId, parentSessionId, label, task,
+      runId, parentSessionId, label, task, surface,
       // A suppressed Steward attempt has no delivery route, so no medium posts a card or completion to the origin.
       runner: backend, model, status: "running", medium: suppressOriginWake ? null : medium,
       accountId: suppressOriginWake ? null : telemetryInput.parentAccountId,
@@ -1620,8 +1627,8 @@ export class SubagentManager {
   }
 
   private progress(work: ChildWork, event: TurnEvent, statusKind: "routine" | "milestone" = "routine", plan?: ProgressPlan): void {
-    const { runId, childSessionId, parentSessionId, label } = work.child;
-    const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label };
+    const { runId, childSessionId, parentSessionId, label, surface } = work.child;
+    const ids = { type: "progress" as const, runId, childSessionId, parentSessionId, label, surface };
     work.telemetry.lastActivityAt = Date.now();
     if (event.type === "delta") observeText(work.facts, event.text, this.cfg.subagents.monitor);
     if (event.type === "tool_start" || event.type === "tool_end") work.telemetry.lastTool = event.toolName;

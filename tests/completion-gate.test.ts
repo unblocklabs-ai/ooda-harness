@@ -37,9 +37,9 @@ async function delegated(calls: RunnerRecordedToolCall[], childrenRunning = fals
   return await gated.check("on it") === undefined && seen.length === 0;
 }
 
-test("completion gate defaults: on, every work lane, skips plain chat, 0.65 threshold, 2 bounces, 15 s", () => {
+test("completion gate defaults: on for CLI, subagent and cron only, 0.65 threshold, 2 bounces, 15 s", () => {
   assert.deepEqual(defaultConfig().completionGate,
-    { enabled: true, lanes: ["user", "cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65, maxBounces: 2, timeoutMs: 15_000 });
+    { enabled: true, lanes: ["cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65, maxBounces: 2, timeoutMs: 15_000 });
 });
 
 test("completion gate skips a 0-tool chat turn and a delegation ack without any d1 call", async () => {

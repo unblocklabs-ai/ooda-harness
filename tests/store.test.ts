@@ -209,6 +209,57 @@ test("public outbound intents expose the receipt action when present", (t) => {
   } finally { reader.close(); }
 });
 
+test("legacy posts count as answers until deleted, while uploads require explicit text", (t) => {
+  const { db } = fixture(t);
+  const { sessionId } = db.commitIngress(ingress);
+  const target = { channelId: "C123" };
+  const record = (operationId: string, platformReceipt: Record<string, unknown> | null, runId = operationId) =>
+    db.recordOutboundIntent({ operationId, sessionId, runId, medium: "slack", target, status: "committed", platformReceipt });
+  const answered = (runId: string) => db.hasSurvivingAnswerDelivery(sessionId, runId, "slack", target);
+  record("empty", null);
+  assert.equal(answered("empty"), true);
+  record("legacy", { messageId: "m1" });
+  assert.equal(answered("legacy"), true);
+  record("delete", { action: "delete", messageId: "m1" });
+  assert.equal(answered("legacy"), false);
+  record("bare", { action: "upload" });
+  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "bare", "slack", target), true);
+  assert.equal(answered("bare"), false);
+  record("captioned", { action: "upload", hasText: true });
+  assert.equal(answered("captioned"), true);
+  record("no-text", { action: null, hasText: false });
+  assert.equal(answered("no-text"), false);
+});
+
+test("a failed transcript mirror preserves the committed delivery and can be retried", (t) => {
+  const { db, reader } = fixture(t);
+  const root = db.commitIngress(ingress);
+  const { sessionId } = db.ensureSession({ sessionKey: "cron:export", lane: "cron", principal: ingress.principal });
+  const intent = { operationId: "export", sessionId, medium: ingress.principal.medium, status: "committed" as const,
+    target: { channelId: "C123", accountId: "work", threadId: "100.0" }, platformReceipt: { action: "upload", fileName: "export.zip" } };
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  sql.exec("CREATE TRIGGER fail_mirror BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT, 'mirror unavailable'); END");
+  const warn = t.mock.method(console, "warn", () => {});
+  db.recordOutboundIntent(intent);
+  assert.equal(reader.listOutboundIntents({ sessionId })[0]?.status, "committed");
+  assert.equal(warn.mock.callCount(), 1);
+  sql.exec("DROP TRIGGER fail_mirror");
+  db.recordOutboundIntent(intent);
+  assert.equal(reader.readActiveBranch(root.sessionId)?.events.at(-1)?.payload.operationId, "export");
+});
+
+test("replaying an archived conversation receipt does not mint an empty root", (t) => {
+  const { db } = fixture(t);
+  const { conversationId, sessionId } = db.commitIngress(ingress);
+  const append = (key: string) => db.appendConversationReceipt(conversationId, key, "Delivered", "objective_steward");
+  const first = append("original");
+  assert.ok(db.archiveSession(sessionId));
+  assert.equal(append("original").eventId, first.eventId);
+  assert.equal(db.getLatestActiveRootSessionForConversation(conversationId), null);
+  assert.notEqual(append("new").sessionId, sessionId);
+});
+
 test("outbound metadata backfill cannot resurrect a deleted post or reassign its owner", (t) => {
   const { db, reader } = fixture(t);
   t.mock.timers.enable({ apis: ["Date"] });
@@ -223,9 +274,9 @@ test("outbound metadata backfill cannot resurrect a deleted post or reassign its
     target: { channelId: "C123", accountId: "work" }, platformReceipt: { action: "delete", externalId: "message" } });
   t.mock.timers.tick(1);
   db.recordOutboundIntent({ ...post, runId: "answer", platformReceipt: { ...post.platformReceipt, note: "backfilled" } });
-  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  assert.equal(db.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), false);
   db.recordOutboundIntent({ ...post, platformReceipt: { error: "metadata only" } });
-  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  assert.equal(db.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), false);
   const [intent] = reader.listOutboundIntents({ runId: "answer", sinceMs: Date.now() - 1 });
   assert.equal(intent?.updatedAt, Date.now(), "metadata updates must remain visible to transcript readers");
   assert.equal(intent?.error, "metadata only");
@@ -247,12 +298,12 @@ test("same-tick outbound effects compare commit order, not intent insertion orde
   effect("delete", "in_flight");
   effect("post", "in_flight");
   effect("post", "committed");
-  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), true);
+  assert.equal(db.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), true);
   effect("delete", "committed");
-  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+  assert.equal(db.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), false);
   db.recordOutboundIntent({ operationId: "repost", sessionId, runId: "answer", medium: "slack", target,
     status: "committed", platformReceipt: { messageId: "message" } });
-  assert.equal(db.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), true);
+  assert.equal(db.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), true);
 });
 
 test("legacy outbound metadata timestamps cannot certify a deleted post on upgrade or reopen", (t) => {
@@ -271,7 +322,7 @@ test("legacy outbound metadata timestamps cannot certify a deleted post on upgra
   for (let reopen = 0; reopen < 2; reopen++) {
     const upgraded = new StateDb(db.dbPath);
     try {
-      assert.equal(upgraded.hasSurvivingOutboundDelivery(sessionId, "answer", "slack", target), false);
+      assert.equal(upgraded.hasSurvivingAnswerDelivery(sessionId, "answer", "slack", target), false);
       upgraded.recordOutboundIntent({ operationId: "post", sessionId, runId: "answer", medium: "slack", target,
         status: "committed", platformReceipt: { note: "late metadata" } });
     } finally { upgraded.close(); }

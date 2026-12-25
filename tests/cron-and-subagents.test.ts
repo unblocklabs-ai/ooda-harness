@@ -1601,6 +1601,24 @@ test("legacy direct-message reminders check the stored peer against current poli
   assert.deepEqual(delivered, ["dm-allowed-peer"]);
 });
 
+test("a cron targeting an interactive session cannot surface its orchestrator as a user card", async (t) => {
+  const f = await fixture(t);
+  let runId: string | undefined;
+  f.setResponse(async (req) => {
+    if (req.lane === "cron") {
+      runId = spawnedId(await f.engine.executeTool("spawn_orchestrator", { objective: "Review the export" }, req));
+    }
+    return { text: "Done" };
+  });
+  const job = f.scheduler.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "Check this thread", sessionTarget: f.parent.sessionId });
+  const run = await f.scheduler.runNow(job.id);
+  assert.equal(run.status, "ok", run.error ?? undefined);
+  assert.equal(run.sessionId, f.parent.sessionId);
+  assert.ok(runId);
+  assert.equal((await waitForChild(f.subagents, runId))?.surface, "none");
+});
+
 test("an interval cron skips missed ticks without shifting cadence and can target an existing session", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
   const now = Date.parse("2026-01-15T14:29:50Z");

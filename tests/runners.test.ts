@@ -5397,6 +5397,7 @@ function scriptGate(engine: { getRunner(id?: string): unknown }, verdicts: Array
 test("Pi completion gate continues an unfinished turn in the same session with one tail bounce, and keeps it in history",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.completionGate.lanes = ["user"];
     cfg.runtime.codemode.mode = "off";
     const bodies: PiFixtureRequest[] = [];
     configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
@@ -5430,6 +5431,7 @@ test("Pi completion gate continues an unfinished turn in the same session with o
 
 test("Pi completion gate releases when a bounce runs no new tools, and the root turn opens an Objective", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start } = await fixture(t, "pi");
+  cfg.completionGate.lanes = ["user"];
   cfg.runtime.codemode.mode = "off";
   const bodies: PiFixtureRequest[] = [];
   configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
@@ -5458,6 +5460,7 @@ test("Pi completion gate releases when a bounce runs no new tools, and the root 
 test("Pi completion gate skips an internal wake's tool-using turn: no gate call, no Objective from its wake prompt",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.completionGate.lanes = ["user"];
     cfg.runtime.codemode.mode = "off";
     let requests = 0;
     configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Relayed."));
@@ -5495,6 +5498,7 @@ test("Pi completion gate: isolated runs of one cron job open at most one Objecti
 
 test("Pi completion gate fails open: with no registered gate or a failing one, the turn ends normally", { timeout: 10_000 }, async (t) => {
   const { cfg, engine, start } = await fixture(t, "pi");
+  cfg.completionGate.lanes = ["user"];
   cfg.runtime.codemode.mode = "off";
   let requests = 0;
   configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Done."));
@@ -5603,6 +5607,7 @@ test("Pi custom provider models pass xhigh/max through when reasoning is true, h
 
 test("Pi does not credit a parallel check that started before an edit landed", { timeout: 10_000 }, async (t) => {
   const { cfg, dir, engine, start } = await fixture(t, "pi");
+  cfg.completionGate.lanes = ["user"];
   cfg.runtime.codemode.mode = "off";
   await writeFile(join(dir, "a.ts"), "old");
   let request = 0;

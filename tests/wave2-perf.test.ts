@@ -877,7 +877,7 @@ test("SQLite additive indexes tolerate corrupt JSON, keep EXPLAIN QUERY PLAN ind
 
   const reopened = new StateDb(db.dbPath);
   t.after(() => reopened.close());
-  // Capture the actual production SQL from listVerifiedDirectConversations and hasSurvivingOutboundDelivery
+  // Capture the actual production SQL from listVerifiedDirectConversations and hasSurvivingAnswerDelivery
   // so EXPLAIN QUERY PLAN checks cannot drift from the real queries.
   const reopenedRaw = (reopened as unknown as { db: DatabaseSync }).db;
   const origPrepare = reopenedRaw.prepare.bind(reopenedRaw);
@@ -890,7 +890,7 @@ test("SQLite additive indexes tolerate corrupt JSON, keep EXPLAIN QUERY PLAN ind
   }) as typeof reopenedRaw.prepare;
   try {
     assert.equal(reopened.listVerifiedDirectConversations().length, 1);
-    reopened.hasSurvivingOutboundDelivery(dm.sessionId, "run-1", "slack", { channelId: "C1" });
+    assert.equal(reopened.hasSurvivingAnswerDelivery(dm.sessionId, "run-1", "slack", { channelId: "C1" }), false);
   } finally {
     reopenedRaw.prepare = origPrepare;
   }

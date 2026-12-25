@@ -869,6 +869,7 @@ test("steward spawns enforce steward.profile and route to a fresh root when ever
   const child = f.daemon.db.getChildRun(spawned.runId)!;
   assert.equal(child.telemetry?.profile, "steward-route", "the model's profile choice is overridden");
   assert.equal(child.model, "steward-model");
+  assert.equal(child.surface, "none", "a Steward attempt stays in the background even when pinned to a user root");
   const parent = f.daemon.db.getSessionById(child.parentSessionId)!;
   assert.equal(parent.conversationId, objective.originConversationId);
   assert.equal(parent.parentSessionId, null, "a root session, never a child");
@@ -1338,10 +1339,55 @@ test("a cron job's session key is identical before and after an MCP namespace de
   assert.ok(lastCron().recentTexts.filter((text) => text.startsWith("CRON")).length >= 2, "the job's history survives the flap");
 });
 
+test("a silent cron upload leaves one searchable assistant receipt in the exact user thread", async (t) => {
+  const provider = await responsesServer(t, () => "Acknowledged");
+  const f = await fixture(t, { pi: true, configure: (cfg) => {
+    cfg.runtime.providers["codex-lb"] = { baseUrl: provider.baseUrl, api: "openai-responses", models: [{ id: "gpt-5.5" }] };
+  } });
+  const { harness, daemon } = f;
+  const target = { accountId: "work", channelId: "C-shared", threadId: "T1" };
+  const principal = { ...ownerInShared, ...target };
+  const piTurn = (prompt: string) => daemon.engine.runTurn({ sessionKey: sessionKeyOf(principal), principal, prompt,
+    lane: "user", runner: "pi", provider: "codex-lb", model: "gpt-5.5" });
+  const root = await piTurn("Prepare the export");
+  const sibling = await f.userTurn({ ...ownerInShared, ...target, threadId: "T2" }, "Other thread");
+  const fileName = "payloadstudy.zip";
+  const matches = (id: string) => daemon.transcripts.readActiveBranch(id, { forContext: true })!.events
+    .filter(({ payload }) => String(payload.text).includes(fileName));
+  harness.handlers.push((req) => {
+    if (req.lane !== "cron") return;
+    const intent = { operationId: `upload:${req.runId}`, sessionId: req.sessionId, runId: req.runId,
+      medium: MEDIUM, target, status: "committed" as const, platformReceipt: { action: "upload", fileName, hasText: false } };
+    harness.api.host.recordOutboundIntent({ ...intent, status: "in_flight" });
+    assert.deepEqual(matches(root.sessionId), []);
+    harness.api.host.recordOutboundIntent(intent);
+    harness.api.host.recordOutboundIntent(intent);
+    return "NO_REPLY";
+  });
+  const job = daemon.cron.upsertJob({ name: "export", scheduleKind: "every", scheduleExpr: "86400", payloadKind: "agentTurn",
+    payloadText: "Export data", deliveryMode: "none", creatorPrincipal: { principal: ownerInShared, lane: "user" } });
+  assert.equal((await daemon.cron.runNow(job.id)).status, "ok");
+  assert.deepEqual(harness.deliveries, []);
+  const [cron] = harness.turns.filter(({ lane }) => lane === "cron");
+  assert.deepEqual(matches(sibling.sessionId), []);
+  const receipts = matches(root.sessionId);
+  assert.equal(receipts.length, 1);
+  assert.equal(receipts[0].kind, "assistant");
+  const text = String(receipts[0].payload.text);
+  assert.match(text, /cron.*upload.*without text/i);
+  assert.ok(text.includes(cron.sessionId) && text.includes(cron.runId));
+  assert.equal((await piTurn("What arrived?")).sessionId, root.sessionId);
+  assert.ok(wire(provider.requests).includes(fileName), "Pi catches up on the receipt before the next user turn");
+  const search = await f.toolAs(owner, "sessions_search", { query: "payloadstudy" });
+  assert.ok(!search.isError, JSON.stringify(search.content));
+  assert.ok(Array.isArray(search.details?.results) && search.details.results.some(({ session }) => session.sessionId === root.sessionId));
+});
+
 test("a cron announcement is skipped when its turn already posted to that exact destination, never for another one", async (t) => {
   const f = await fixture(t);
   const { harness } = f;
   let sendTo: { channelId: string; threadId?: string } | undefined;
+  let receipt: Record<string, unknown> = { action: "send" };
   // What a medium's `message` tool does: post, then commit an outbound intent under the turn's session and run.
   harness.handlers.push(async (req) => {
     if (req.lane !== "cron") return;
@@ -1349,7 +1395,7 @@ test("a cron announcement is skipped when its turn already posted to that exact 
       const posted = { target: { channelId: sendTo.channelId, threadId: sendTo.threadId ?? null }, text: `sent ${req.runId}` };
       harness.deliveries.push(posted);
       harness.api.host.recordOutboundIntent({ operationId: `message:${req.runId}`, sessionId: req.sessionId, runId: req.runId,
-        medium: MEDIUM, target: sendTo, status: "committed", platformReceipt: { action: "send", messageId: `m-${req.runId}` } });
+        medium: MEDIUM, target: sendTo, status: "committed", platformReceipt: { ...receipt, messageId: `m-${req.runId}` } });
     }
     return "Digest summary";
   });
@@ -1377,6 +1423,13 @@ test("a cron announcement is skipped when its turn already posted to that exact 
   sendTo = { channelId: "C-shared" };
   assert.equal((await f.daemon.cron.runNow(job.id)).status, "ok");
   assert.equal(announced().length, 3);
+
+  receipt = { action: "upload", fileName: "digest.zip" };
+  assert.equal((await f.daemon.cron.runNow(job.id)).status, "ok");
+  assert.equal(announced().length, 4, "a file alone cannot replace the announcement");
+  receipt = { ...receipt, hasText: true };
+  assert.equal((await f.daemon.cron.runNow(job.id)).status, "ok");
+  assert.equal(announced().length, 4, "an upload with text can carry the announcement");
 });
 
 // ---------------------------------------------------------------------------

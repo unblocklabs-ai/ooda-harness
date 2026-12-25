@@ -937,7 +937,12 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
 
   const captured = (await call("fixture_capture")).details;
   assert.deepEqual(captured?.wake, ["user", "user", "user", "cron", "subagent"]);
-  assert.deepEqual(captured?.committed, Array.from({ length: 6 }, () => [["user", true], ["assistant", true]]).flat());
+  const turnCommits = [["user", true], ["assistant", true]];
+  assert.deepEqual(captured?.committed, [
+    ...Array(5).fill(turnCommits).flat(), ["assistant", true], ...turnCommits,
+  ], "the cron announcement commits its visible receipt before the child turn");
+  assert.equal(daemon.transcripts.readActiveBranch(canonical.sessionId, { forContext: true })?.events.at(-1)?.payload.operationId,
+    `cron:${cronRun.id}`);
   assert.deepEqual((captured?.handles as unknown[]).slice(1, 4), [
     ["codex-cli", null], ["claude-cli", null], ["codex-cli", "codex-cli-thread"],
   ]);

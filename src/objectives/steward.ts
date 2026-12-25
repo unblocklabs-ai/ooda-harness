@@ -776,12 +776,7 @@ export class ObjectiveSteward {
   private mirrorReply(conversationId: string, operationId: string, text: string): void {
     const { db } = this.options;
     try {
-      const root = db.getLatestActiveRootSessionForConversation(conversationId)
-        ?? db.mintRootSessionForConversation(conversationId);
-      db.appendEvent(root.sessionId, {
-        kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text },
-        payload: { text, source: "objective_steward", operationId }, idempotencyKey: stewardReplyMirrorKey(operationId),
-      });
+      db.appendConversationReceipt(conversationId, stewardReplyMirrorKey(operationId), text, { source: "objective_steward", operationId });
     } catch (err) {
       this.log.warn("[objective steward] could not mirror delivered reply", { conversationId, operationId, error: errorMessage(err) });
     }

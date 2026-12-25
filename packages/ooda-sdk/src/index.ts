@@ -1170,6 +1170,8 @@ export interface DispatchAcceptedTurnInput {
 
 export interface ChildRunInfo {
   runId: string;
+  /** Presentation eligibility fixed at spawn. Absent for runs from older harnesses. */
+  surface?: "card" | "none";
   childSessionId: string;
   parentSessionId: string;
   label: string;
@@ -1205,6 +1207,7 @@ export type ChildLifecycleEvent =
   | {
       type: "progress";
       runId: string;
+      surface?: ChildRunInfo["surface"];
       childSessionId: string;
       parentSessionId: string;
       label: string;
