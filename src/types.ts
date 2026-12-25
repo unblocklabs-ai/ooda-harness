@@ -1,4 +1,5 @@
 import type { ChildProgressStep, ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane, WorkerAuditFlag, WorkerHarnessFacts } from "@unblocklabs/ooda-sdk";
+import type { ControlBundleAccessRule, ControlBundleSurfaceCeiling, ControlBundleToolPolicy } from "@unblocklabs/ooda-sdk/control-bundle";
 import type { ToolAuthority } from "./tool-policy.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
@@ -517,18 +518,8 @@ export interface ApiConfig {
   policyName?: string;
 }
 
-export interface ToolPolicyConfig {
-  allow: string[];
-  deny?: string[];
-  guard?: string[];
-  allowUnenforcedRunners?: boolean;
-}
-
-export interface ToolAccessRule {
-  who?: string[];
-  where?: string[];
-  policy: string;
-}
+export type ToolPolicyConfig = ControlBundleToolPolicy;
+export type ToolAccessRule = ControlBundleAccessRule;
 
 export interface OodaConfig {
   controlBundle?: { file: string; publicKeyPem?: string; requireSignature?: boolean; required?: boolean; workspaceId?: string; profileId?: string };
@@ -537,7 +528,7 @@ export interface OodaConfig {
   ownerDelivery?: { medium: string; channelId: string; accountId?: string; threadId?: string };
   toolPolicies?: Record<string, ToolPolicyConfig>;
   toolAccess?: ToolAccessRule[];
-  surfaceCeilings?: Array<{ where: string[]; policy: string }>;
+  surfaceCeilings?: ControlBundleSurfaceCeiling[];
   config: {
     hotReload: boolean;
     reloadDebounceMs: number;
