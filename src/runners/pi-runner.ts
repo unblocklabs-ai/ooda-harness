@@ -1000,7 +1000,7 @@ export class PiRunner implements OodaRunner {
       signal.addEventListener("abort", abort, { once: true });
       const toolCalls: RunnerRecordedToolCall[] = [];
       // Harness-counted facts for this turn (root or child), for the completion gate.
-      const facts = createFacts(req.runId);
+      const facts = createFacts(req.runId, this.cfg.subagents.evidence);
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
         objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts, { shellEvidence: true }), signal,
         mustSettleChildren: req.lane === "subagent",

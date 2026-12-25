@@ -3,7 +3,7 @@ import { IngressDeniedError, isOodaRunnerError, isRecord, OodaRunnerError } from
 import type {
   CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
   MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
-  ThinkingLevel, ToolCallContext, TurnCompletionGateVerdict, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution,
+  ThinkingLevel, ToolCallContext, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution,
   WakeContributor,
 } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
@@ -17,8 +17,8 @@ import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-po
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
-import { directorEnabled, identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
-import type { CodemodeConfig, ForkToolSurface, ObjectiveRecord, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
+import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
+import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
 import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
@@ -309,16 +309,6 @@ export class OodaEngine {
   readonly hasCompletionSink: (principal: Principal) => boolean;
   /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
   onTurnCommitted?: (sessionId: string, runId: string) => void;
-  /**
-   * A committed user or cron turn the completion gate released as blocked or incomplete (e.g. to open an Objective the
-   * Steward follows up). Runs while the run is still active, so its authority resolves live. `jobId` is a cron turn's job.
-   */
-  onUnfinishedTurn?: (ctx: ToolCallContext, objective: string, verdict: TurnCompletionGateVerdict, jobId?: string) => void;
-  /**
-   * Whether a human speaking in a conversation may control an objective there; only those objectives treat
-   * the message as a check-in reply. Without it, human ingress touches no objective.
-   */
-  canControlObjectiveForIngress?: (ctx: ToolCallContext, objective: ObjectiveRecord) => boolean;
   /**
    * Route health signal for every attempt that reached a provider/runner (success, or an outage-shaped failure).
    * Feeds zero-model health incidents and owner alerts; never carries secrets or user content.
@@ -850,9 +840,6 @@ export class OodaEngine {
       unFence = this.tools.scopeRunEffects(runId, fence);
       signal.throwIfAborted();
       const humanIngress = mainTurn && humanAuthored;
-      // Once per ingress event: an automatic replay never refreshes progress again or clears a newer check-in.
-      // In director mode chat is not progress: only assignments and Mouth's own decisions move a goal.
-      if (cfg.objectives.enabled && !directorEnabled(cfg) && humanIngress && !input.recovery) this.recordHumanIngress(context, started);
       // A newer human message answers for any older turn still waiting on a durable retry in this session.
       if (humanIngress && !input.recovery) this.supersedeTurnRecoveries(sessionId, ingress.eventId);
       this.observe({ kind: "turn", phase: "start", ...turn, timestampMs: started });
@@ -926,7 +913,7 @@ export class OodaEngine {
           ...styles(attemptModel),
         ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
         return {
-          text: [base.text, delegate ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && directorEnabled(cfg) }) : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
+          text: [base.text, delegate ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && cfg.objectives.enabled }) : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
             .filter(Boolean).join("\n\n"),
           bootstrapPaths: base.bootstrapPaths, additions: [...(inherited?.additions ?? []), ...additions],
         };
@@ -1152,12 +1139,6 @@ export class OodaEngine {
       const runner = active.runner;
       if (!result.aborted && this.onTurnCommitted) {
         try { this.onTurnCommitted(sessionId, runId); } catch (err) { console.warn("[turn commit callback]", err); }
-      }
-      const gated = result.completionGateVerdict;
-      if (!result.aborted && gated && gated.outcome !== "achieved" && (lane === "user" || lane === "cron") && gateObjective
-        && this.onUnfinishedTurn) {
-        try { this.onUnfinishedTurn({ ...active.context, runId }, gateObjective, gated, jobId); }
-        catch (err) { console.warn("[unfinished turn callback]", err); }
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
         if (!actions.get(toolCallId)) recordAction({
@@ -1463,37 +1444,6 @@ export class OodaEngine {
       sessionId: context.sessionId, sessionKey: context.sessionKey, runId: context.runId,
       runner: runner.id, startedAt, lastActivityAt,
     }));
-  }
-
-  /** A genuine human message is a check-in reply for objectives the speaker controls (in this thread, or in an owner DM for owner_only check-ins). */
-  private recordHumanIngress(ctx: ToolCallContext, now: number): void {
-    const canControl = this.canControlObjectiveForIngress;
-    if (!canControl) return;
-    const conv = this.db.getConversation(ctx.conversationId);
-    const ownerDmCross = (conv?.chatType ?? ctx.principal.chatType) === "direct"
-      && ctx.principal.trustTier === "trusted_operator"
-      && this.cfg.objectives.steward.outreachPolicy === "owner_only";
-    const controllable = (objective: ObjectiveRecord) => { try { return canControl(ctx, objective); } catch { return false; } };
-    // Every controllable active objective in this conversation: an ordinary human message refreshes its progress
-    // (and answers its check-in, if one is pending).
-    const local = this.db.listObjectives({ originConversationId: ctx.conversationId, statuses: ["open", "blocked"], includeParked: false })
-      .filter(controllable);
-    // Cross-conversation (owner DM) only for objectives actually waiting on a check-in reply.
-    const cross = ownerDmCross
-      ? this.db.listObjectives({ statuses: ["open", "blocked"], includeParked: false }).filter((objective) =>
-        objective.originConversationId !== ctx.conversationId && objective.finalCheckinSentAt !== null && controllable(objective))
-      : [];
-    const allowedObjectiveIds = new Set([...local, ...cross].map(({ objectiveId }) => objectiveId));
-    if (!allowedObjectiveIds.size) return;
-    this.db.recordHumanIngressForConversation(ctx.conversationId, now, {
-      initialCheckDelaySec: this.cfg.objectives.steward.initialCheckDelaySec,
-      allowedObjectiveIds,
-      includeCrossConversation: ownerDmCross,
-    });
-  }
-
-  activeConversationIds(): ReadonlySet<string> {
-    return new Set([...this.active.values()].map(({ context }) => context.conversationId));
   }
 
   async executeTool(

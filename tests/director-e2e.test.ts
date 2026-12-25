@@ -76,9 +76,6 @@ async function fixture(t: TestContext, { mouth, orchestrator, configure, options
     models: [{ id: "fixture", reasoning: true }] } as OodaConfig["runtime"]["providers"][string];
   cfg.cron.heartbeat.enabled = false;
   cfg.permissions.admin = ["U-owner"];
-  cfg.objectives.director.enabled = true;
-  // The legacy breaker would stop the second automatic attempt.
-  cfg.objectives.steward.maxAutoAttempts = 1;
   cfg.plugins = [{ id: "director-e2e", package: "director-e2e" }];
   configure?.(cfg);
   const pkg = join(root, "node_modules", "director-e2e");
@@ -288,7 +285,7 @@ test("a wait holds until its time, survives a restart, and only Mouth's own word
   assert.equal(f.objectives(restarted.db)[0].terminalOutcome, "cancelled");
 });
 
-test("a restart mid-pass wakes Mouth for the interrupted goal, and switching back hands open goals to the Steward", { timeout: 20_000 }, async (t) => {
+test("a restart mid-pass wakes Mouth for the interrupted goal, then preserves the wait across another restart", { timeout: 20_000 }, async (t) => {
   const f = await fixture(t, {
     mouth: (step) => {
       if (!isWake(step)) return step.outputs.length ? "on it" : goals("start", { assignments: [{ task: "Pass 1" }] });
@@ -301,16 +298,11 @@ test("a restart mid-pass wakes Mouth for the interrupted goal, and switching bac
   const restarted = await f.boot();
   await until("the recovery wake", () => f.posts.includes("Picked it back up."));
   assert.equal(f.mouthSteps.filter((step) => isWake(step) && !step.outputs.length).length, 1);
-  const { objectiveId, originConversationId: conversationId } = f.objectives(restarted.db)[0];
-  // Rolling back the flag: nothing would ever read this inbox again, so the Steward must own the goal.
-  restarted.db.enqueueInboxItem({ conversationId, kind: "alert", eventKey: "late", objectiveId, dueAt: Date.now(), now: Date.now() });
+  const [goal] = f.objectives(restarted.db);
   await restarted.stop();
-  f.cfg.objectives.director.enabled = false;
-  f.cfg.objectives.steward.intervalSec = 0;
-  const legacy = await f.boot();
-  assert.equal(legacy.director, undefined);
-  assert.equal(legacy.db.countPendingInbox(), 0);
-  assert.notEqual(legacy.db.getObjective(objectiveId)!.nextCheckAt, null);
+  const again = await f.boot();
+  assert.equal(again.db.getObjective(goal.objectiveId)?.status, "blocked");
+  assert.equal(f.mouthSteps.filter((step) => isWake(step) && !step.outputs.length).length, 1);
 });
 
 test("chat turns never carry an objectives block; compaction pins the open goals once", { timeout: 20_000 }, async (t) => {
@@ -534,6 +526,10 @@ test("a moved deadline replaces its alarm, and a goal closed before its deadline
   await settled();
   const { objectiveId } = f.objectives()[0];
   assert.deepEqual(alarms(), [late]);
+  await f.say(JSON.stringify({ action: "update", objectiveId, park: true }));
+  assert.deepEqual(alarms(), []);
+  await f.say(JSON.stringify({ action: "update", objectiveId, unpark: true }));
+  assert.deepEqual(alarms(), [late], "unparking restores the future alarm");
   await f.say(JSON.stringify({ action: "finish", objectiveId, summary: "Good enough" }));
   assert.deepEqual(alarms(), []);
   await f.say(JSON.stringify({ action: "continue", objectiveId }));

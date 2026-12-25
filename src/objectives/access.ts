@@ -5,14 +5,14 @@ import { rawPrincipal, verifiedHandle, type IdentitySnapshot } from "../identiti
 import type { StateDb } from "../store/db.ts";
 import { HARNESS_AUTHOR, isActiveObjective } from "../store/objectives.ts";
 import {
-  authoritySnapshot, childCeiling, dominatesToolAuthority, intersectTools, rawAuthority, readAuthoritySnapshot, resolveRunCaller,
+  authoritySnapshot, dominatesToolAuthority, intersectTools, rawAuthority, readAuthoritySnapshot, resolveRunCaller,
   unionTools, type ControlAuthoritySnapshot,
 } from "../subagents/tool-authority.ts";
 import type { ToolAuthority, ToolPolicyResolver } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
 import type { ObjectiveAuthorityCeiling, ObjectiveNoteRecord, ObjectiveRecord, OodaConfig } from "../types.ts";
 
-// One host-side gate for every objective surface: wake injection, the objectives tool, Steward turns,
+// One host-side gate for every objective surface: wake injection, the objectives tool,
 // and operator RPC. A conversation link records relevance only; it never grants read or control.
 
 /** A value fixed at construction, or a getter that follows config/identity/policy hot reloads. */
@@ -44,8 +44,6 @@ export interface ObjectiveRuntimeDeps {
   policyResolver: Live<ToolPolicyResolver>;
   /** Narrows a caller to its active run's live grant; without it the caller's child ceiling still applies. */
   runAuthority?: RunAuthoritySource;
-  /** Objectives an in-flight Steward turn (keyed by session key) was dispatched to handle. */
-  stewardScope?: (sessionKey: string) => ReadonlySet<string> | undefined;
 }
 
 export interface ObjectiveCaller {
@@ -62,10 +60,6 @@ export interface ObjectiveCaller {
   authority: ControlAuthority;
   /** Attested local operator (private Unix socket / CLI). */
   operator?: boolean;
-  /** Set only for a Steward turn: the objectives it was claimed to handle. */
-  stewardObjectiveIds?: ReadonlySet<string>;
-  /** Live resolver, used to re-resolve a stewarded objective's authority at control time. */
-  policyResolver?: ToolPolicyResolver;
 }
 
 // --- Identity ---
@@ -132,62 +126,13 @@ export function canonicalChatType(value: string | null | undefined): ChatType {
 
 // --- Authority ---
 
-export interface LiveObjectiveAuthority {
-  /** frozenCeiling ∩ liveOriginAuthority. */
-  grant: RunToolGrant;
-  capToolNames: string[];
-  guardToolNames: string[];
-  toolAuthority: ToolAuthority;
-  toolConstraints: ToolAuthority[];
-  /** Stable key of the effective ceiling, for grouping Steward turns. */
-  key: string;
-}
-
-/**
- * Intersects an objective's frozen spawn-time ceiling with live policy: identities, denies, named policies,
- * surface ceilings, and guards are all re-resolved now. Returns null when the authority is malformed,
- * denied, revoked, or references a policy that no longer resolves; callers must then take no autonomous action.
- */
-export function resolveLiveObjectiveAuthority(
-  cfg: OodaConfig, policyResolver: ToolPolicyResolver, identities: IdentitySnapshot, objective: ObjectiveRecord,
-): LiveObjectiveAuthority | null {
-  const ceiling = objective.authorityCeiling;
-  if (!ceiling || typeof ceiling !== "object") return null;
-  const frozen = childCeiling(ceiling);
-  const { toolAuthority } = frozen;
-  if (!toolAuthority?.principal || typeof toolAuthority.principal.medium !== "string" || !toolAuthority.lane) return null;
-  if (frozen.capToolNames !== undefined && !Array.isArray(frozen.capToolNames)) return null;
-  const toolConstraints = (frozen.toolConstraints ?? []).map(rawAuthority);
-  for (const authority of [toolAuthority, ...toolConstraints]) {
-    if (resolveLivePrincipalIdentity(cfg, identities, authority.principal).denied) return null;
-  }
-  if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal).denied) return null;
-  let current: RunToolGrant;
-  try { current = policyResolver.resolveAuthority(toolAuthority, toolConstraints); }
-  catch { return null; }
-  const capToolNames = intersectTools(current.allowed, frozen.capToolNames).sort();
-  // Nothing left to act with: every frozen tool was revoked, or the ceiling was frozen empty
-  // (e.g. a cron policy that failed to resolve). A zero-tool objective never dispatches.
-  if (!capToolNames.length) return null;
-  const allowed = new Set(capToolNames);
-  const guardToolNames = intersectTools(unionTools(current.guarded, frozen.guardToolNames), allowed).sort();
-  const isOwner = current.isOwner && ceiling.spawnerPrincipal?.isOwner !== false;
-  const grant: RunToolGrant = { ...current, allowed, guarded: new Set(guardToolNames), isOwner };
-  const key = JSON.stringify([isOwner, capToolNames, guardToolNames, toolAuthority, toolConstraints, grant.policyName ?? null]);
-  return { grant, capToolNames, guardToolNames, toolAuthority, toolConstraints, key };
-}
-
-/**
- * The objective's control ceiling. Prefers the frozen cap; without one it falls back to the live
- * authority, and with neither only an owner dominates it.
- */
-export function objectiveCeilingAuthority(objective: ObjectiveRecord, liveAuthority?: LiveObjectiveAuthority | null): ControlAuthority {
+/** An objective without a frozen ceiling can only be controlled by an owner. */
+export function objectiveCeilingAuthority(objective: ObjectiveRecord): ControlAuthority {
   const ceiling: Partial<ObjectiveAuthorityCeiling> = objective.authorityCeiling ?? {};
   if (Array.isArray(ceiling.toolCap)) {
     return { allowed: new Set(ceiling.toolCap), guarded: new Set(ceiling.guardTools ?? []),
       isOwner: ceiling.spawnerPrincipal?.isOwner !== false };
   }
-  if (liveAuthority) return liveAuthority.grant;
   return { allowed: new Set(), guarded: new Set(), isOwner: true };
 }
 
@@ -232,13 +177,11 @@ export function objectiveCallerFromContext(
 ): ObjectiveCaller & { grant: RunToolGrant; toolAuthority: ToolAuthority; toolConstraints: ToolAuthority[] } {
   const { authority, constraints, grant } = resolveCallerAuthority(deps, ctx, opts.allowedToolNames);
   const conversation = deps.db.getConversation(ctx.conversationId);
-  const stewardObjectiveIds = deps.stewardScope?.(ctx.sessionKey);
   return {
     cfg: live(deps.cfg), db: deps.db, identities: live(deps.identities),
     principal: ctx.principal, lane: ctx.lane, sessionId: ctx.sessionId, conversationId: ctx.conversationId,
     chatType: canonicalChatType(conversation?.chatType ?? ctx.principal.chatType),
-    authority: grant, grant, toolAuthority: authority, toolConstraints: constraints, policyResolver: live(deps.policyResolver),
-    ...(stewardObjectiveIds && { stewardObjectiveIds }),
+    authority: grant, grant, toolAuthority: authority, toolConstraints: constraints,
   };
 }
 
@@ -274,11 +217,6 @@ export function canReadObjective(caller: ObjectiveCaller, objective: ObjectiveRe
 
 /** Request-local hoisted objective reader: computes caller identity once and lazily caches session-tree/child lookups. */
 export function createObjectiveReader(caller: ObjectiveCaller): (objective: ObjectiveRecord) => boolean {
-  // A Steward turn sees exactly the objectives it was dispatched for, whatever its principal or session.
-  if (caller.stewardObjectiveIds !== undefined) {
-    const allowed = caller.stewardObjectiveIds;
-    return (objective) => allowed.has(objective.objectiveId);
-  }
   if (isLocalOperator(caller)) return () => true;
   const resolved = resolveLivePrincipalIdentity(caller.cfg, caller.identities, caller.principal);
   if (resolved.denied) return () => false;
@@ -328,54 +266,12 @@ export function createObjectiveReader(caller: ObjectiveCaller): (objective: Obje
   };
 }
 
-const outboundVerbs = "send|post|reply|dm|notify|deliver|message|email|sms";
-const readVerbList = "read|list|get|search|history|fetch|status";
-/** snake/kebab segments: `slack_send`, `post-message`. */
-const sendSegment = new RegExp(`(?:^|[_-])(?:${outboundVerbs})(?:$|[_-])`, "i");
-const readSegment = new RegExp(`(?:^|[_-])(?:${readVerbList})(?:$|[_-])`, "i");
-/** camelCase words: `sendMessage`, `postMessage`, `replyThread`, `sendEmail`, `slackSend`. */
-const sendCamel = new RegExp(`(?:^|[a-z0-9])(?:${outboundVerbs.split("|").map((verb) => `${verb[0]!.toUpperCase()}${verb.slice(1)}`).join("|")})(?:$|[A-Z0-9_-])|^(?:${outboundVerbs})(?:[A-Z0-9_-]|$)`);
-const readCamel = new RegExp(`(?:^|[a-z0-9])(?:${readVerbList.split("|").map((verb) => `${verb[0]!.toUpperCase()}${verb.slice(1)}`).join("|")})(?:$|[A-Z0-9_-])|^(?:${readVerbList})(?:[A-Z0-9_-]|$)`);
-/** Schedulers can deliver later on the Steward's behalf. */
-const schedulingTools = new Set(["cron", "automations"]);
-/** Local child mailboxes, not external outreach. */
-const localMessagingTools = new Set(["message_orchestrator"]);
-
-/** General outbound messaging tools withheld from locked-down Steward turns (best effort for shell/MCP). */
-export function isOutboundSendTool(name: string): boolean {
-  if (localMessagingTools.has(name)) return false;
-  if (schedulingTools.has(name.toLowerCase())) return true;
-  const send = sendSegment.test(name) || sendCamel.test(name);
-  const read = readSegment.test(name) || readCamel.test(name);
-  return send && !read;
-}
-
-/** Never in a Steward turn: workers would parent to the ephemeral Steward session (use spawn_orchestrator). */
-const stewardWithheldTools = new Set(["sessions_spawn"]);
-
-/**
- * The tool ceiling a Steward turn runs with: the objective's live grant minus `sessions_spawn`, and minus general
- * outbound send tools unless outreach is agentic. Shared by dispatch and control checks so they never drift.
- */
-export function stewardTurnCeiling(grant: ControlAuthority, outreachPolicy: OodaConfig["objectives"]["steward"]["outreachPolicy"]): ControlAuthority {
-  const keep = (name: string) => !stewardWithheldTools.has(name) && (outreachPolicy === "agentic" || !isOutboundSendTool(name));
-  return { ...grant, allowed: new Set([...grant.allowed].filter(keep)), guarded: new Set([...grant.guarded].filter(keep)) };
-}
-
-/** Read access plus tool authority that dominates the objective's ceiling. */
 export function canControlObjective(
-  caller: ObjectiveCaller, objective: ObjectiveRecord, liveAuthority?: LiveObjectiveAuthority | null,
+  caller: ObjectiveCaller, objective: ObjectiveRecord,
 ): boolean {
   if (!canReadObjective(caller, objective)) return false;
   if (isLocalOperator(caller)) return true;
-  // A Steward turn runs with the live intersected ceiling (minus withheld outbound send tools when locked down).
-  if (caller.stewardObjectiveIds?.has(objective.objectiveId)) {
-    const resolved = liveAuthority !== undefined ? liveAuthority : caller.policyResolver
-      ? resolveLiveObjectiveAuthority(caller.cfg, caller.policyResolver, caller.identities, objective) : null;
-    if (!resolved) return false;
-    return dominatesToolAuthority(caller.authority, stewardTurnCeiling(resolved.grant, caller.cfg.objectives.steward.outreachPolicy));
-  }
-  return dominatesToolAuthority(caller.authority, objectiveCeilingAuthority(objective, liveAuthority));
+  return dominatesToolAuthority(caller.authority, objectiveCeilingAuthority(objective));
 }
 
 /**

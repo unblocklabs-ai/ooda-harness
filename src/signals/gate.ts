@@ -136,7 +136,7 @@ export class AttentionGate {
       const same = canAudienceRead(viewerForObjective(cfg, live(this.options.identities), target), signal.audience);
       try {
         this.options.db.updateObjective({
-          objectiveId: target.objectiveId, now, author: HARNESS_AUTHOR, noteKind: "signal_wake", nextCheckAt: now, minRecheckSec: 0,
+          objectiveId: target.objectiveId, now, author: HARNESS_AUTHOR, noteKind: "signal_wake", nextCheckAt: now,
           note: same ? `Attention gate: ${signal.kind}${signal.key ? ` (${signal.key})` : ""}${reason ? `: ${reason}` : ""}` : REDACTED_WATCH_NOTE,
           noteDetail: same ? { signalSeq: signal.seq, kind: signal.kind, key: signal.key, confidence } : { signalSeq: signal.seq, redacted: true },
         });

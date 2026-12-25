@@ -267,21 +267,6 @@ export class WatchRuntime {
     if (cancelled.length) this.options.onWatchesChanged?.();
     return cancelled;
   }
-
-  /** Arm the outcome judge's proposed watches: model-derived, so match-only (never code sensors); invalid ones skipped. */
-  armProposed(objective: ObjectiveRecord, proposals: unknown): number {
-    if (!Array.isArray(proposals)) return 0;
-    let armed = 0;
-    for (const match of proposals) {
-      try {
-        this.arm({ objective, match, createdBy: "judge", allowCodeSensors: false });
-        armed++;
-      } catch (err) {
-        this.log.warn("[watches] skipped proposed watch", { objectiveId: objective.objectiveId, error: errorMessage(err) });
-      }
-    }
-    return armed;
-  }
 }
 
 /** Model/operator view of a watch. */

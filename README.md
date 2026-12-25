@@ -38,7 +38,7 @@ Set `OODA_API_TOKEN` for authenticated HTTP control.
 - **Configure:** `ooda config path|validate|get|set|unset`. Reads show authored
   values by default. `config get <path> --effective` shows resolved, redacted values.
   Writes back up the original and request a live reload when possible.
-- **Work:** `ooda chat` (also `ask` or `agent`), `ooda cron`, `ooda ledger`,
+- **Work:** `ooda chat` (also `ask` or `agent`), `ooda cron`,
   and `ooda sessions list|show|tail|abort`. Session reads can use `--offline`;
   abort needs a live daemon.
 - **Recover:** `ooda backup [dest]` snapshots live SQLite. Stop OODA before
@@ -122,8 +122,12 @@ that database before starting `0.0.3` and migrating it.
   `sessions_spawn`, `report_progress`, and `report_outcome` names still work from codemode, but Pi no longer
   declares them where the new tool is granted. Orchestrators start fresh by default; pass `fork: true` to continue
   from the current Pi conversation.
-  `objectives.director.enabled` (default `false`, boot-only) makes the main session direct its goals from a durable
-  inbox, in place of the Steward, the outcome judge, and ledger reminders.
+  With `objectives.enabled`, the main session directs its goals through a durable inbox.
+  On restart, Director recovers unresolved orchestrator results and open goals without running work or a wait.
+  Legacy `objectives.director.enabled`, `objectives.steward`, `objectives.judge`, and `subagents.ledger` settings
+  are ignored with a deprecation warning.
+  With objectives disabled, `subagents.notifyOnRestartInterrupt` (default `true`) controls direct notices for
+  orchestrators interrupted at boot.
   CLI turns skip that hop and work directly (with `subagents`) unless
   `subagents.cliOrchestration` is `true`; then `ooda chat` (in-process or against a running daemon)
   waits for the orchestrator and prints its completion replies.
@@ -146,10 +150,11 @@ that database before starting `0.0.3` and migrating it.
   Defaults: `enabled: true`, `lanes: ["cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
   tool-less turns), `minConfidence: 0.65`, `maxBounces: 2` (`0` = unlimited), `timeoutMs: 15000` (`0` = unlimited).
   Plain chat, a delegation acknowledgement, and a bounce that ran no new tool calls are released with no d1 call.
-  Any gate failure releases. A child's verdict replaces its separate completion audit, and an achieved or incomplete
-  verdict replaces its objective-judge call. When `objectives.enabled`, a cron turn released as blocked or
-  incomplete opens an Objective unless its conversation already has one. This also applies to user turns
-  if you explicitly include `"user"` in `completionGate.lanes`.
+  Any gate failure releases. A child's verdict contributes flags to its TrustedReceipt.
+  A failed cron job can notify the creator's conversation through the inbox. Set `objectiveMode` to `off`
+  for jobs that should stay silent on failure. When the creator has no chat conversation, Director uses the
+  job's announcement target. Repeated failures share one notice until a clean run. A pending notice still
+  covers the next failure if it arrives before Mouth handles the notice.
   Hot-reloads.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
@@ -175,13 +180,13 @@ that database before starting `0.0.3` and migrating it.
   files read, files edited) shown above its own prose in `wait`, `list`, completion wakes, and the live status block.
   The block also flags `CONFLICT: <path>` when the parent and a live child (or two children) edit the same file, and
   badges running children with `[STALL: pollStreak=N]` / `[ERROR_LOOP: consecErr=N — …]` at
-  `subagents.monitor.pollStreakThreshold` / `consecErrThreshold` (default 3 each; 0 = off). Optional plugin hooks
-  (`ooda.workerCompletionAuditor.v1`, `ooda.workerHealthMonitor.v1`, e.g. from `ooda-decisions`) add audit flags to
-  the receipt and a soft async rabbit-hole alert; both fail open and never block a child turn.
+  `subagents.monitor.pollStreakThreshold` / `consecErrThreshold` (default 3 each; 0 = off).
+  `subagents.evidence` limits the shell commands recorded per turn (`maxShellCommands`, default 20),
+  characters per command (`shellCommandChars`, default 200), and characters classified per result
+  (`maxClassifiedChars`, default 20000). Set any limit to zero for unlimited evidence.
   `sessions_send` refuses finished subagents, and a prompt still queued when its subagent target finishes is dropped.
   Tools can declare `isAvailable(ctx)`: when it returns false (e.g. `objectives`/`report_outcome` with objectives off,
   `sessions_send` on a leaf worker with no live sibling) the tool is withheld from declarations, codemode, and hints.
-  Set `subagents.notifyOnRestartInterrupt` to `false` to suppress immediate restart notices.
 - `process` `run`/`log` show the model raw output (with one compact `[exit 1]`-style status line when the run failed,
   timed out, or was truncated); codemode scripts still get the structured result. `run`/`wait` always return all
   retained output (so d1 Shield sees it) and ignore a legacy `tailChars`; `log` keeps `tools.processLogTailChars`.
@@ -191,13 +196,6 @@ that database before starting `0.0.3` and migrating it.
   same raw way, and `Error` values serialize as `{ name, message }`.
 - Inline `data:<mime>;base64,` payloads of at least `tools.inlineBase64MaxChars` characters (default 2048; 0 = unlimited)
   in tool or script text are replaced by a pointer to a spill of the full output under `agent.stateDir`; image parts are kept.
-- `subagents.ledger` tracks depth-one orchestrators. Restart notices and sweeps share the reminder cooldown.
-  An empty sweep never starts a model turn.
-  Set `enabled` (env `OODA_LEDGER_ENABLED`) to disable ledger reminders;
-  `sweepIntervalSec` (`OODA_LEDGER_SWEEP_SEC`) or `staleRunningSec` (`OODA_LEDGER_STALE_SEC`) to 0
-  to disable that check; `remindCooldownSec` (`OODA_LEDGER_REMIND_COOLDOWN_SEC`) to 0 for one reminder per run;
-  or `maxRemindersPerRun` (`OODA_LEDGER_MAX_REMINDERS`) to 0 for unlimited reminders.
-  Use `ooda ledger list --unresolved`, `ooda ledger clear <runId>`, or `ooda ledger sweep` (live daemon).
 - `permissions.deny` takes precedence over autonomous turn and tool access.
   Cron creation, command payloads, and managing others' jobs have separate grants.
   `autoApproveRunnerPrompts` controls supported Codex approval RPCs.

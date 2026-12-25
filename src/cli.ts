@@ -24,7 +24,6 @@ const commands = new Map<string, Command>(Object.entries({
   identity: lazy(authority, "identity"),
   tools: lazy(authority, "tools"),
   cron: lazy(() => import("./cli/commands/cron.ts"), "cron"),
-  ledger: lazy(() => import("./cli/commands/ledger.ts"), "ledger"),
   message: lazy(() => import("./cli/commands/message.ts"), "message"),
   migrate: lazy(() => import("./cli/commands/migrate.ts"), "migrate"),
   health: lazy(health, "health"),
@@ -67,8 +66,6 @@ function help(json: boolean): void {
   cron list|runs|add|update|run|test
     cron runs [jobId] [--limit <N>] (0 = unlimited, default 50)
     --timeout-sec <seconds|null>, --trigger <script|null>, --thread-id <id>, --thinking <level|null>
-  ledger list [--unresolved] [--unlinked] | clear <runId> [--resolution <name>] [--note <text>] | sweep
-  ledger adopt <runId> [--title <text>] [--objective <text>]
   objectives list [--all] [--limit <N>] | show <id> | sweep
   objectives close <id> [--status achieved|cancelled|parked] [--note <text>]
   message send --medium <id> --target <channelId> [--thread <id>] [--account <id>] [--operation-id <id>]

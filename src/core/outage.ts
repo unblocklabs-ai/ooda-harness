@@ -56,10 +56,8 @@ export function markEffectBarrierTripped<T>(value: T): T {
 }
 
 /**
- * Whether a failed turn may already have mutated something (see markEffectBarrierTripped). Background work
- * (ledger reminders, Steward checks) must then keep the work spent instead of refunding it and launching a fresh
- * turn: a replay could repeat the mutation, and an opaque CLI's post-submit outcome is unknowable. Checks the
- * value and its `cause` chain.
+ * Whether a failed turn may already have mutated something (see markEffectBarrierTripped).
+ * Checks the value and its cause chain before treating the failure as a retryable outage.
  */
 export function isEffectBarrierTripped(err: unknown): boolean {
   const seen = new Set<unknown>();

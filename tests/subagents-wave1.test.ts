@@ -14,7 +14,7 @@ import { HarnessEventBus } from "../src/core/events.ts";
 import { PiRunner } from "../src/runners/pi-runner.ts";
 import { StateDb } from "../src/store/db.ts";
 import { OodaTranscriptReader } from "../src/store/transcript-reader.ts";
-import { LedgerCoordinator } from "../src/subagents/ledger-coordinator.ts";
+import { ParentWakes } from "../src/subagents/parent-wake.ts";
 import { SubagentManager } from "../src/subagents/manager.ts";
 import { createSubagentAndSessionTools } from "../src/subagents/tools.ts";
 import { ToolRegistry } from "../src/tools/registry.ts";
@@ -132,7 +132,9 @@ test("implicit wait returns full gap and parked completions once, with a terse e
   });
   const wait = async (params: Record<string, unknown> = {}) => payload(await f.call("subagents", { action: "wait", ...params }));
   const past = await spawn(f, "previous work");
-  const previous = (await wait({ runIds: [past] })).completed;
+  const conflict = await f.call("subagents", { action: "wait", runId: past, runIds: [past, "other"] });
+  assert.match(JSON.stringify(conflict.content), /Use runIds: \[\.\.\.\] \(do not pass a conflicting runId\)/);
+  const previous = (await wait({ runId: past, runIds: [past] })).completed;
   assert.ok(Array.isArray(previous));
   assert.equal(previous[0]?.resultText, longResult);
   const gap = await Promise.all([spawn(f, "  Review the pending\n design now"), spawn(f, "second gap child")]);
@@ -364,10 +366,10 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
       deliveries.push(text);
       return text === "failed batch delivery" ? undefined : { messageId: String(deliveries.length) };
     });
+  f.cfg.objectives.enabled = false;
   const busy = gate<RunnerTurnRequest>();
   const unblock = gate();
   const completions: { req: RunnerTurnRequest; ids: string[] }[] = [];
-  const reminders: string[][] = [];
   let failed: string[] = [];
   f.setResponse(async (req) => {
     if (req.prompt === "parent busy") { busy.resolve(req); await unblock.promise; return "Parent done"; }
@@ -375,10 +377,6 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
       const ids = completionIds(req.prompt);
       completions.push({ req, ids });
       return ids.some((id) => failed.includes(id)) ? "failed batch delivery" : "delivered completion";
-    }
-    if ("internalWake" in req && req.internalWake === "orchestrator_reminder") {
-      reminders.push((JSON.parse(req.prompt.split("\n")[1]) as { runId: string }[]).map(({ runId }) => runId));
-      return "retry delivered";
     }
     return longResult;
   });
@@ -400,7 +398,6 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
     const audience = await finish("different audience", { principal: { ...alice, threadId: "10.2" }, originPrincipal: alice });
     const ceiling = await finish("narrower parent cap", { parentRunId: parentReq.runId });
     failed = [await finish("third", { principal: bob }), await finish("fourth", { principal: bob })];
-    assert.deepEqual(await f.manager.sweepLedger(), { notifiedRuns: 0, entries: [] }, "scheduled receipts cannot also be swept");
     const inline = payload(await f.call("subagents", { action: "wait", runIds: [consumed, consumedOnly] }));
     assert.ok(Array.isArray(inline.completed));
     assert.deepEqual(inline.completed.map(({ resultText }) => resultText), [longResult, longResult]);
@@ -427,10 +424,7 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
       assert.equal(f.db.getChildRun(id)?.resolution, null);
     }
     assert.deepEqual(payload(await f.call("subagents", { action: "wait" })).completed, [], "failed delivery does not make the wake prompt unread");
-    assert.equal((await f.manager.sweepLedger()).notifiedRuns, 2);
-    assert.equal(reminders.length, 1);
-    assert.deepEqual(new Set(reminders[0]), new Set(failed));
-    assert.equal(deliveries.at(-1), "retry delivered");
+    assert.equal(deliveries.filter(text => text === "failed batch delivery").length, 1);
   } finally {
     unblock.resolve();
     await parentTurn.catch(() => {});
@@ -439,6 +433,7 @@ test("queued completion wakes coalesce per audience and authority, keep per-chil
 
 test("silent batch resolves only attributable deliveries, while a single silent wake can use its own receipt", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
+  f.cfg.objectives.enabled = false;
   const hold = gate();
   const running = gate();
   const batches: string[][] = [];
@@ -486,8 +481,9 @@ test("silent batch resolves only attributable deliveries, while a single silent 
   }
 });
 
-test("wakes offer NO_REPLY only when the child's own post survives, never for a progress card alone", { timeout: 5000 }, async (t) => {
+test("progress cards are never treated as surviving child answers", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
+  f.cfg.objectives.enabled = false;
   const prompts: string[] = [];
   const post = (sessionId: string, runId: string) => f.db.recordOutboundIntent({ sessionId, runId, operationId: `post:${runId}`,
     status: "committed", medium: alice.medium, target: { channelId: alice.channelId, threadId: alice.threadId, accountId: alice.accountId },
@@ -510,14 +506,10 @@ test("wakes offer NO_REPLY only when the child's own post survives, never for a 
   assert.match(cardOnly, /No final answer has been posted to this thread yet .* do NOT reply NO_REPLY\./);
   assert.doesNotMatch(cardOnly, /already been posted directly to the originating thread, reply NO_REPLY/);
   assert.equal(f.db.getChildRun(carded)?.wakeDelivered, false);
-  await finish("Child posts directly");
-  assert.match(prompts[1], /already been posted directly to the originating thread, reply NO_REPLY/);
-  assert.doesNotMatch(prompts[1], /No final answer has been posted/);
-  assert.equal((await f.manager.sweepLedger()).notifiedRuns, 1);
-  const reminder = prompts[2];
-  assert.match(reminder, new RegExp(`"runId":"${carded}".*"deliveredToUser":false`));
-  assert.match(reminder, /no final answer posted to this thread yet .* do NOT reply NO_REPLY/);
-  assert.doesNotMatch(reminder, /do not repeat it/);
+  const posted = await finish("Child posts directly");
+  assert.deepEqual(completionIds(prompts[1]), [posted]);
+  assert.match(prompts[1], /"threadWrites":\[\{"action":"post"/);
+  assert.equal(f.db.getChildRun(posted)?.wakeDelivered, true);
 });
 
 test("completion prompt freezes batch membership on first read, not at enqueue", { timeout: 5000 }, async (t) => {
@@ -527,8 +519,7 @@ test("completion prompt freezes batch membership on first read, not at enqueue",
     assert.ok(child);
     return child;
   }));
-  const coordinator = new LedgerCoordinator({ cfg: f.cfg, db: f.db, engine: f.engine, liveRuns: () => [],
-    heldReceiptIds: () => [], parentTurnOptions: () => undefined, preview: (text) => text });
+  const coordinator = new ParentWakes({ cfg: f.cfg, db: f.db, engine: f.engine, parentTurnOptions: () => undefined });
   const queued = gate();
   const read = gate();
   const prompts: string[] = [];
@@ -553,8 +544,9 @@ test("completion prompt freezes batch membership on first read, not at enqueue",
   assert.equal(prompts[0], prompts[1]);
 });
 
-test("only a plain worker posting text can skip a parent turn when no objective is live", { timeout: 5000 }, async (t) => {
+test("both worker and orchestrator posts reach Mouth with their thread writes", { timeout: 5000 }, async (t) => {
   const f = await fixture(t, (cfg) => { cfg.objectives.enabled = false; });
+  f.cfg.objectives.enabled = false;
   const parentTurns: string[] = [];
   f.setResponse(async (req) => {
     if (req.lane === "user") {
@@ -589,12 +581,18 @@ test("only a plain worker posting text can skip a parent turn when no objective 
   const workerUpload = await finish("Upload artifact", false);
   assert.deepEqual(completionIds(parentTurns[2]), [workerUpload], "a worker upload also needs a final answer");
   const runId = await finish("Post directly", false);
-  assert.equal(parentTurns.length, 3, "the worker's direct answer needs no parent turn");
-  const recorded = f.transcripts.readActiveBranch(f.parent.sessionId, { forContext: true })!.events
-    .map(({ payload }) => payload).filter(({ source }) => source === "child_completion_direct");
-  assert.equal(recorded.length, 1);
-  assert.deepEqual(recorded[0].runIds, [runId]);
-  assert.match(String(recorded[0].text), /poster \([^)]+\) finished and posted the answer directly/);
+  assert.deepEqual(completionIds(parentTurns[3]), [runId]);
+  const hint = "If the complete answer is already posted to this thread, reply NO_REPLY.";
+  assert.ok(parentTurns[3].includes(hint));
+  assert.ok(parentTurns.slice(0, 3).every(prompt => !prompt.includes(hint)));
+  f.cfg.subagents.completionDebounceMs = 60_000;
+  const pair = ["Post directly", "Upload artifact"].map(task => f.manager.spawn({
+    parentSessionId: f.parent.sessionId, principal: alice, task, wakeOnComplete: true,
+  }));
+  await Promise.all(pair.map(child => waitForChild(f.manager, child.runId)));
+  await f.manager.settleSession(f.parent.sessionId);
+  assert.deepEqual(new Set(completionIds(parentTurns[4])), new Set(pair.map(child => child.runId)));
+  assert.ok(!parentTurns[4].includes(hint), "one posted answer cannot cover a sibling upload");
 });
 
 test("sibling completions inside completionDebounceMs batch into one parent wake; flush releases it early", { timeout: 5000 }, async (t) => {
@@ -604,8 +602,7 @@ test("sibling completions inside completionDebounceMs batch into one parent wake
     assert.ok(child);
     return child;
   }));
-  const coordinator = new LedgerCoordinator({ cfg: f.cfg, db: f.db, engine: f.engine, liveRuns: () => [],
-    heldReceiptIds: () => [], parentTurnOptions: () => undefined, preview: (text) => text });
+  const coordinator = new ParentWakes({ cfg: f.cfg, db: f.db, engine: f.engine, parentTurnOptions: () => undefined });
   const prompts: string[] = [];
   t.mock.method(f.engine, "runTurn", async (input: Parameters<typeof f.engine.runTurn>[0]) => {
     prompts.push(input.prompt);

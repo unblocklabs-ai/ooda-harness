@@ -108,7 +108,7 @@ export function hasPendingInboxForObjective(db: DatabaseSync, objectiveId: strin
 /** A new decision supersedes what the goal was waiting on: its timers and stalls, or (when it closes) everything. */
 export function settleObjectiveInbox(db: DatabaseSync, objectiveId: string, now: number, closed: boolean): void {
   db.prepare(`UPDATE inbox SET done_at = ? WHERE objective_id = ? AND done_at IS NULL
-    ${closed ? "" : `AND kind IN ('timer', 'stall') AND ${pendingDecisionSql}`}`).run(now, objectiveId);
+    ${closed ? "" : `AND claimed_at IS NULL AND kind IN ('timer', 'stall') AND ${pendingDecisionSql}`}`).run(now, objectiveId);
 }
 
 /**

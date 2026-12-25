@@ -919,20 +919,14 @@ test("SQLite additive indexes tolerate corrupt JSON, keep EXPLAIN QUERY PLAN ind
   reopened.recordCronRun({ id: "hb-1", jobId: HEARTBEAT_CRON_ID, startedAt: 20, endedAt: 21, status: "ok", summary: "ok", error: null, sessionId: null }, HEARTBEAT_CRON_ID);
   assert.equal(reopened.listCronRuns(HEARTBEAT_CRON_ID, 1)[0]?.id, "hb-1");
 
-  // Deduplicated conversationId UNION in listObjectives must return an objective linked to its own origin only once,
-  // and narrow note existence helpers must preserve strict `>` vs inclusive `>=`.
-  const obj = reopened.createObjective({
+  // Deduplicated conversationId UNION in listObjectives must return an objective linked to its own origin only once.
+  reopened.createObjective({
     source: "manual", title: "T", objective: "Do thing", status: "blocked",
     originConversationId: dm.conversationId, originMedium: "slack", originAccountId: "work",
     originChannelId: "D1", originThreadId: null, originChatType: "direct",
     originPrincipal: { ...principal, chatType: "direct" }, authorityCeiling: {}, now: 1000,
   });
   assert.equal(reopened.listObjectives({ conversationId: dm.conversationId }).length, 1);
-  reopened.addObjectiveNote({ objectiveId: obj.objectiveId, kind: "update", author: "user:U1", conversationId: dm.conversationId, summary: "reply", now: 2000 });
-  assert.equal(reopened.hasObjectiveExternalNoteAfter(obj.objectiveId, 1999), true);
-  assert.equal(reopened.hasObjectiveExternalNoteAfter(obj.objectiveId, 2000), false);
-  assert.equal(reopened.hasObjectiveConversationNoteSince(obj.objectiveId, dm.conversationId, 2000), true);
-  assert.equal(reopened.hasObjectiveConversationNoteSince(obj.objectiveId, dm.conversationId, 2001), false);
 });
 
 test("WatchRuntime.drain batches cursor acks per page, skips no-op expireWatches writes, and preserves processed prefix on error", (t) => {

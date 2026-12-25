@@ -427,7 +427,7 @@ function ignoreMissing(error: NodeJS.ErrnoException): undefined {
   if (error.code !== "ENOENT") throw error;
 }
 
-async function cleanSessionDirectory(dir: string, expiresBefore: number, isActive: () => boolean = () => false): Promise<void> {
+async function cleanSessionDirectory(dir: string, expiresBefore: number, isActive: () => boolean): Promise<void> {
   if (isActive()) return;
   if (!(await lstat(dir).catch(ignoreMissing))?.isDirectory()) return;
   const entries = await readdir(dir, { withFileTypes: true }).catch(ignoreMissing);
@@ -440,13 +440,9 @@ async function cleanSessionDirectory(dir: string, expiresBefore: number, isActiv
     await unlink(path).catch(ignoreMissing);
     removed = true;
   }
-  if ((removed || expiresBefore === Infinity) && !isActive()) await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
+  if (removed && !isActive()) await rmdir(dir).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOTEMPTY" && error.code !== "EEXIST") ignoreMissing(error);
   });
-}
-
-export function removeSessionSpills(stateDir: string, sessionId: string, override?: string): Promise<void> {
-  return cleanSessionDirectory(join(spillRoot(stateDir, override), sessionKey(sessionId)), Infinity);
 }
 
 export async function pruneExpiredSpills(stateDir: string, retentionSec: number, override?: string): Promise<void> {

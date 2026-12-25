@@ -15,7 +15,6 @@ async function tempDir(t: TestContext) {
 
 test("v0.0.36 defaults: the objective judge outlives two d1 calls; skipUnchanged still re-runs periodically", () => {
   const cfg = defaultConfig();
-  assert.equal(cfg.objectives.judge.timeoutMs, 15_000);
   assert.equal(cfg.cron.heartbeat.skipUnchangedMaxSec, 21_600);
 });
 

@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { MediumDeliveryTarget, RunnerTurnResult, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { Cron } from "croner";
-import { canRunCommandCron, normalizePiModelRef, validateFallbackTargets } from "../config.ts";
+import { canRunCommandCron, normalizePiModelRef, validatePiModel, validateFallbackTargets } from "../config.ts";
 import type { OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import type { HarnessEventBus } from "../core/events.ts";
@@ -173,8 +173,6 @@ export class CronScheduler {
   private lastHeartbeat?: { fingerprint: string; at: number };
   private readonly bus?: HarnessEventBus;
   private readonly isQuiescing: () => boolean;
-  /** Notified for each objective closed because its cron job was deleted, disabled, opted out, or recovered. */
-  onCronObjectiveClosed?: (objectiveId: string, reason: string) => void;
   /** After a terminal run is durably settled (e.g. the `cron.run` signal). */
   onRunSettled?: (job: CronJobInstance, run: Readonly<CronRunRecord>) => void;
 
@@ -427,7 +425,9 @@ export class CronScheduler {
     // Only a supplied route field (including a `null` clear) normalizes a Pi model ref; unrelated patches leave it as stored.
     if (job.model && [input.model, input.provider, input.runner].some((value) => value !== undefined)
       && (job.runner ?? this.cfg.runtime.backend) === "pi") {
-      Object.assign(job, normalizePiModelRef(this.cfg, job.provider ?? undefined, job.model));
+      const ref = normalizePiModelRef(this.cfg, job.provider ?? undefined, job.model);
+      if (input.model) validatePiModel(this.cfg, ref);
+      Object.assign(job, ref);
     }
     if (!cronDeliveryModes.includes(job.deliveryMode)) throw new Error("Invalid cron deliveryMode");
     if (objectiveMode !== undefined && !(cronObjectiveModes as readonly string[]).includes(objectiveMode)) {
@@ -453,21 +453,7 @@ export class CronScheduler {
     if (job.enabled) {
       job.nextRunAt = previous?.enabled && sameSchedule(job, previous) ? previous.nextRunAt : next;
     }
-    const saved = this.db.upsertCronJob(job);
-    if (!saved.enabled) this.closeCronObjectives(saved.id, "Cron job disabled");
-    else if (saved.objectiveMode === "off") this.closeCronObjectives(saved.id, "Cron job objective tracking turned off");
-    return saved;
-  }
-
-  private closeCronObjectives(jobId: string, reason: string): void {
-    for (const objective of this.db.closeCronObjectivesForJob(jobId, reason, Date.now())) {
-      this.notifyCronObjectiveClosed(objective.objectiveId, reason);
-    }
-  }
-
-  private notifyCronObjectiveClosed(objectiveId: string, reason: string): void {
-    try { this.onCronObjectiveClosed?.(objectiveId, reason); }
-    catch (err) { console.error(`[cron objective] close notify ${objectiveId}:`, errorMessage(err)); }
+    return this.db.upsertCronJob(job);
   }
 
   saveCliJob(patch: CronJobPatch): CronJob {
@@ -484,7 +470,6 @@ export class CronScheduler {
 
   removeJob(id: string): boolean {
     const removed = this.db.deleteCronJob(id);
-    this.closeCronObjectives(id, "Cron job deleted");
     return removed;
   }
 
@@ -632,57 +617,30 @@ export class CronScheduler {
     return trackPending(this.operations, this.execute(job, slot, caller));
   }
 
-  /**
-   * What the terminal settle should do with this run's objective: resolve on a clean green run, capture a failure,
-   * or nothing. The settle itself re-checks the live job row (incarnation, operator `enabled`, mode) atomically.
-   */
-  private objectiveSettlement(job: CronJobInstance, run: RunResult, now: number,
-    policy: ReturnType<CronScheduler["jobPolicy"]>, policyResolved: boolean): NonNullable<Parameters<StateDb["settleCronRun"]>[2]>["objective"] {
-    const config = this.cfg.objectives;
-    if (!config.enabled) return undefined;
-    const currentJob = job.id === HEARTBEAT_CRON_ID ? job : this.getJob(job.id);
-    if (!currentJob || currentJob.instanceId !== job.instanceId) return undefined;
-    // Only a clean green run recovers; an "ok" run with a fail-open trigger error still counts as failing.
-    if (run.status === "ok" && run.error === null) return { kind: "success" };
-    const failing = run.status === "error" || (run.status === "ok" && run.error !== null);
-    // Operator intent: a disabled job captures nothing. A fired one-shot stays enabled (its slot is merely spent).
-    if (!failing || !currentJob.enabled || (currentJob.objectiveMode ?? config.cron.mode) === "off") return undefined;
-
-    const originPolicy = cronPolicyInput(job);
-    const authority = policy?.authority ?? originPolicy.authority;
-    const constraints = policy?.constraints ?? originPolicy.constraints;
-    // If dispatch could not resolve a scoped policy, don't grant the Steward a second, broader path.
+  /** A failed job belongs to its creator, even when it announces to a different audience. */
+  private failureNotice(job: CronJobInstance, run: RunResult, now: number,
+    policy: ReturnType<CronScheduler["jobPolicy"]>, policyResolved: boolean) {
+    if (!this.cfg.objectives.enabled || !(run.status === "error" || (run.status === "ok" && run.error !== null))) return;
+    const origin = job.creatorPrincipal?.principal;
+    const creator = origin?.channelId && !internalIdentityMedia.has(origin.medium)
+      ? this.db.findConversationByRoute(origin.medium, origin.accountId, origin.channelId, origin.threadId) : null;
+    const own = creator && origin && creator.chatType === origin.chatType &&
+      (origin.chatType !== "direct" || creator.nativePeerId === origin.userId);
+    const target = cronDelivery(job);
+    const conversation = own ? creator : target && !internalIdentityMedia.has(target.medium)
+      ? this.db.findConversationByRoute(target.medium, target.accountId, target.channelId, target.threadId) : null;
+    if (!conversation) return;
+    const { authority, constraints } = policy ?? cronPolicyInput(job);
     const grant = policy?.grant ?? (policyResolved
       ? capCronPolicy(job, this.engine.resolveToolAuthority(authority, constraints, job.id), false) : undefined);
-    const originPrincipal = rawPrincipal(job.creatorPrincipal?.principal ?? authority.principal);
-    const { deliveryMode, deliveryMedium, deliveryChannel, deliveryThreadTs } = job;
-    const sameDestination = deliveryMedium === originPrincipal.medium && deliveryChannel === originPrincipal.channelId
-      && deliveryThreadTs === (originPrincipal.threadId ?? null);
-    const route: Principal = deliveryMode === "announce" && deliveryMedium && deliveryChannel ? {
-      medium: deliveryMedium, channelId: deliveryChannel, threadId: deliveryThreadTs ?? undefined,
-      accountId: cronDelivery(job)?.accountId ?? undefined,
-      userId: sameDestination ? originPrincipal.userId : undefined,
-      chatType: sameDestination ? originPrincipal.chatType : "channel",
-    } : originPrincipal;
-    const origin = this.db.ensureSession({
-      sessionKey: `cron:${job.id}:${job.instanceId}:objective-origin`, principal: route,
-      lane: route.medium === "cli" ? "cli" : route.channelId ? "user" : "cron",
-    });
-    // "ok" with an error is a fail-open trigger error: the payload already delivered, so scope the goal to the trigger.
-    const triggerOnly = run.status === "ok";
-    return { kind: "failure", defaultMode: config.cron.mode, input: {
-      cronJobId: job.id, cronJobInstanceId: job.instanceId, cronRunId: run.id, title: job.name,
-      objective: triggerOnly
-        ? `Repair the trigger script of cron job ${job.name} (${job.id}). It errored and failed open, so the payload still ran and succeeded (run ${run.id}); do not re-run the payload. Fix only the trigger; the next clean scheduled run closes this objective.`
-        : `Restore cron job ${job.name} (${job.id}) and verify a successful run.`,
-      failure: triggerOnly ? "trigger" : "payload", error: run.error, now,
-      originConversationId: origin.conversationId, originMedium: route.medium, originAccountId: route.accountId ?? null,
-      originChannelId: route.channelId ?? null, originThreadId: route.threadId ?? null, originChatType: route.chatType,
-      originPrincipal, authorityCeiling: {
-        spawnerPrincipal: { ...rawAuthority(authority).principal, isOwner: grant?.isOwner ?? false }, spawnerLane: authority.lane,
-        assignedPolicyName: authority.policyName, policyName: grant?.policyName,
-        toolCap: [...grant?.allowed ?? []], guardTools: [...grant?.guarded ?? []], toolConstraints: uniqueAuthorities(constraints),
-      },
+    return { defaultMode: this.cfg.objectives.cron.mode, item: {
+      conversationId: conversation.conversationId, kind: "cron_result" as const, eventKey: `cron_result:${run.id}`, dueAt: now, now,
+      payload: { jobId: job.id, jobInstanceId: job.instanceId, name: job.name, cronRunId: run.id, error: run.error, triggerOnly: run.status === "ok",
+        ...(own && { originPrincipal: rawPrincipal(origin) }), authorityCeiling: {
+          spawnerPrincipal: { ...rawAuthority(authority).principal, isOwner: grant?.isOwner ?? false }, spawnerLane: authority.lane,
+          assignedPolicyName: authority.policyName, policyName: grant?.policyName,
+          toolCap: [...grant?.allowed ?? []], guardTools: [...grant?.guarded ?? []], toolConstraints: uniqueAuthorities(constraints),
+        } },
     } };
   }
 
@@ -848,17 +806,12 @@ export class CronScheduler {
       const next = slot?.nextRunAt;
       const skip = next != null && next <= run.endedAt
         ? { from: next, to: nextRun({ ...job, nextRunAt: next }, run.endedAt) } : undefined;
-      let objective: ReturnType<CronScheduler["objectiveSettlement"]>;
-      try { objective = this.objectiveSettlement(job, run, run.endedAt, objectivePolicy, policyResolved); }
-      catch (err) { console.error(`[cron objective] ${job.id}:`, errorMessage(err)); }
       try {
-        // One transaction: the terminal run, the job's last_* fields, and its failure/recovery objective.
-        const settled = this.db.settleCronRun(run, job, { skip, objective, rearm });
-        if (settled.closed) this.notifyCronObjectiveClosed(settled.closed.objectiveId, "Cron job recovered");
+        const failure = this.failureNotice(job, run, run.endedAt, objectivePolicy, policyResolved);
+        this.db.settleCronRun(run, job, { skip, failure, rearm });
       } catch (err) {
-        if (objective === undefined) throw err;
-        // Never lose the terminal run because the objective write failed: settle the run alone, then report.
-        console.error(`[cron objective] ${job.id}:`, errorMessage(err));
+        // Preserve the terminal run even if building or persisting the notice failed.
+        console.error(`[cron settle] ${job.id}:`, errorMessage(err));
         this.db.settleCronRun(run, job, { skip, rearm });
       }
       this.onRunSettled?.(job, run);

@@ -676,12 +676,12 @@ test("a scheduled cron slot is held through a provider outage and re-run, within
   assert.equal(primary.requests.length, 2, "the same slot ran again after the outage");
   assert.deepEqual(daemon.db.listObjectives({ cronJobId: "held" }), [], "an outage is not a cron failure");
 
-  // A persistent outage still fails once maxRetries is spent: one retry, then a real error and its objective.
+  // A persistent outage still fails once maxRetries is spent: one retry, then a real error.
   down = Number.POSITIVE_INFINITY;
   const failed = await dueCronJob(daemon, "exhausted");
   assert.equal(failed.status, "error");
   assert.equal(primary.requests.length, 4);
-  assert.equal(daemon.db.listObjectives({ cronJobId: "exhausted" }).length, 1);
+  assert.equal(daemon.db.listObjectives({ cronJobId: "exhausted" }).length, 0);
 });
 
 test("held cron retries replay one prompt: N outages then success leave a single copy in the session", { timeout: 30_000 }, async (t) => {
@@ -938,18 +938,19 @@ test("R2 P0 #3: a raw ENOENT thrown by an opaque CLI after submission keeps the 
 test("R2 Astra P1 #5: an automatic replay never records human ingress a second time", { timeout: 30_000 }, async (t) => {
   let down = true;
   const primary = await provider(t, () => down ? poolDown : "recovered");
-  const { engine, start } = await fixture(t, (cfg) => {
+  const { engine, start, transcripts, db } = await fixture(t, (cfg) => {
     cfg.runtime.providers.primary = { baseUrl: primary.baseUrl, api: "openai-responses", models: [{ id: "m" }] };
   });
   await start();
-  const recorded = t.mock.method(engine as unknown as { recordHumanIngress(): void }, "recordHumanIngress", () => {});
+  const ingress = () => transcripts.readActiveBranch(db.getSessionByKey("ingress:once")!.sessionId, { forContext: true })!.events
+    .filter(({ kind }) => kind === "user");
   const failed = await engine.runTurn({ sessionKey: "ingress:once", principal: human, lane: "user", prompt: "Hi", durableRetry: true })
     .then(() => undefined, (err: unknown) => err);
-  assert.equal(recorded.mock.callCount(), 1, "the live attempt records the human message");
+  assert.equal(ingress().length, 1, "the live attempt records the human message");
   down = false;
   const outcomes = await engine.processDueTurnRecoveries(turnRecoveryFromError(failed)!.nextAt! + 1);
   assert.deepEqual(outcomes.map(({ status }) => status), ["settled"]);
-  assert.equal(recorded.mock.callCount(), 1, "the replay does not advance progress or clear a check-in again");
+  assert.equal(ingress().length, 1, "the replay reuses the original ingress");
 });
 
 test("claude-cli pre-assistant auth_invalid fails over on turn 1 while post-output/tool errors preserve the opaque barrier", { timeout: 30_000 }, async (t) => {

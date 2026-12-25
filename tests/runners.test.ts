@@ -5060,7 +5060,6 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
     cfg.runtime.codemode.mode = "only";
     cfg.runtime.codemode.maxWorkers = 1;
     cfg.runtime.codemode.directTools?.push("lookup");
-    cfg.subagents.wakePrompt = "Continue from the earlier acknowledgment without repeating it.";
     // CLI keeps the default leaf worker; the user lane opts workers into spawning (and so into nested waits).
     const leaf = lane === "cli";
     cfg.subagents.allowWorkerSpawns = !leaf;
@@ -5128,12 +5127,17 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
         assert.ok(systemPrompt.includes([replyStyle, gptStyle].join("\n\n")));
-        if (user.includes("Internal child completion:")) {
-          wakeRequests++;
+        if (user.includes("[Director]")) {
+          if (!output) {
+            wakeRequests++;
+            const objectiveId = user.match(/## Goal ([a-f0-9-]+)/)?.[1];
+            assert.ok(objectiveId);
+            return { name: "objectives", args: { action: "finish", objectiveId, outcome: "achieved", summary: "Verified." } };
+          }
           assert.deepEqual(system, originalSystem);
-          assert.match(user, /Verify its result against the objective.*Do not delegate the completed work again/);
+          assert.match(user, /Check them against the original request/);
           assert.match(user, /orchestrator receipt verified/);
-          assert.ok(user.includes(cfg.subagents.wakePrompt!));
+          assert.match(output, /achieved/);
           return "Verified and complete.";
         }
         assert.match(systemPrompt, /call objectives\(\{ action: "start" \}\) directly right away, not subagents/);
@@ -5158,7 +5162,8 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       if (model === orchestratorModel) {
         assert.match(user, /Verify the fixture/);
         assert.match(user, /Use a worker/);
-        assert.doesNotMatch(raw, /Please delegate the work/);
+        assert.match(raw, /Please delegate the work/);
+        assert.doesNotMatch(raw, /Can you still respond/);
         assert.match(systemPrompt, /OODA Loop Orchestrator/);
         // Subagent lanes get the headless execution style, not the chat reply style.
         assert.ok(systemPrompt.includes("\n\n" + executionStyle));
@@ -5416,7 +5421,7 @@ test("Pi completion gate continues an unfinished turn in the same session with o
     assert.equal(seen.length, 2);
   });
 
-test("Pi completion gate releases when a bounce runs no new tools, and the root turn opens an Objective", { timeout: 10_000 }, async (t) => {
+test("Pi completion gate releases when a bounce runs no new tools, without opening a root Objective", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start } = await fixture(t, "pi");
   cfg.completionGate.lanes = ["user"];
   cfg.runtime.codemode.mode = "off";
@@ -5433,15 +5438,11 @@ test("Pi completion gate releases when a bounce runs no new tools, and the root 
   assert.equal(seen.length, 1, "no second d1 call once the bounce made no progress");
   assert.deepEqual([result.completionGateVerdict?.verdict, result.completionGateVerdict?.outcome, result.completionGateVerdict?.reason,
     result.completionGateVerdict?.bounces], ["release", "incomplete", "no_progress_after_bounce", 1]);
-  const [objective, ...rest] = db.listObjectives({ statuses: ["open", "blocked"], includeParked: true });
-  assert.equal(rest.length, 0);
-  assert.deepEqual([objective?.objective, objective?.status, objective?.source], ["Reconcile the ledger", "open", "manual"]);
-
-  // The conversation already has an open objective: a second unfinished turn does not duplicate it.
+  assert.deepEqual(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }), []);
   scriptGate(engine, [gateResult({ outcome: "blocked", externalBlockerProb: 0.9, notAchievedProb: 0.9 })]);
   bodies.length = 0;
   await engine.runTurn({ sessionKey: "pi:completion-gate-stuck", principal, lane: "user", prompt: "Try again" });
-  assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 1);
+  assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 0);
 });
 
 test("Pi completion gate skips an internal wake's tool-using turn: no gate call, no Objective from its wake prompt",
@@ -5461,7 +5462,7 @@ test("Pi completion gate skips an internal wake's tool-using turn: no gate call,
     assert.equal(db.listObjectives({ statuses: ["open", "blocked"], includeParked: true }).length, 0);
   });
 
-test("Pi completion gate: isolated runs of one cron job open at most one Objective, and none under objective mode off",
+test("Pi completion gate: incomplete cron turns do not open objectives",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
     cfg.runtime.codemode.mode = "off";
@@ -5475,7 +5476,7 @@ test("Pi completion gate: isolated runs of one cron job open at most one Objecti
     await cronRun("job-a", "run-1");
     await cronRun("job-a", "run-2");
     const opened = db.listObjectives({ statuses: ["open", "blocked"], includeParked: true });
-    assert.deepEqual(opened.map(({ cronJobId, objective }) => [cronJobId, objective]), [["job-a", "Reconcile the ledger"]]);
+    assert.deepEqual(opened, []);
 
     cfg.objectives.cron.mode = "off";
     await cronRun("job-b", "run-1");

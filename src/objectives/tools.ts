@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Check, Clean } from "typebox/value";
 import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
-import { directorEnabled, thinkingLevelSchema } from "../config.ts";
+import { thinkingLevelSchema } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import { ObjectiveConflictError, SignalInputError } from "../store/db.ts";
@@ -161,9 +161,13 @@ function parseTime(value: string | number | null | undefined, field = "nextCheck
   return parsed;
 }
 
+function nextCheckAt(value: ObjectivesInput["nextCheckAt"], now: number) {
+  const requested = parseTime(value);
+  return requested == null ? requested : Math.max(now + MIN_WAIT_MS, requested);
+}
+
 function authorLabel(caller: ObjectiveCaller, childRunId: string | undefined): string {
   if (childRunId) return `child:${childRunId}`;
-  if (caller.stewardObjectiveIds) return "steward";
   const { principal } = caller;
   const who = verifiedHandle(principal) ?? `${principal.medium}:${principal.userId ?? "unknown"}`;
   return `${caller.lane}:${who}`;
@@ -184,8 +188,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
 
   function readable(caller: ObjectiveCaller, objective: ObjectiveRecord | null): objective is ObjectiveRecord {
     if (!objective || !canReadObjective(caller, objective)) return false;
-    // A Steward turn runs in a fresh session with the origin's audience, dispatched for exactly these objectives.
-    if (caller.stewardObjectiveIds?.has(objective.objectiveId)) return true;
     const here = caller.conversationId ? new Set([caller.conversationId]) : undefined;
     const linked = here && db.listObjectiveConversations(objective.objectiveId).some(({ conversationId }) => here.has(conversationId));
     return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked ? here : undefined);
@@ -202,7 +204,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const linkedObjectiveIds = caller.conversationId ? db.listLinkedObjectiveIdsForConversation(caller.conversationId) : undefined;
     const visible = all.filter((objective) => {
       if (!canRead(objective)) return false;
-      if (caller.stewardObjectiveIds?.has(objective.objectiveId)) return true;
       const linked = linkedObjectiveIds?.has(objective.objectiveId) ? here : undefined;
       return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked);
     });
@@ -211,23 +212,18 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return result({ objectives: page.map(objectiveView), total: visible.length });
   }
 
-  function create({ input, ctx, cfg, caller, childRunId, now }: ActionCall) {
-    if (caller.stewardObjectiveIds) return toolFailure("A steward turn cannot create objectives; update the objectives it was given");
+  function create({ input, ctx, caller, childRunId, now }: ActionCall) {
     if (!input.title || !input.objective) return toolFailure("create requires title and objective");
     const conversation = db.getConversation(ctx.conversationId);
     if (!conversation) return toolFailure("This conversation is not tracked");
     const status = input.status ?? "open";
     if (status !== "open" && status !== "blocked") return toolFailure("A new objective must be open or blocked");
-    const { minRecheckSec, initialCheckDelaySec } = cfg.objectives.steward;
-    const requested = parseTime(input.nextCheckAt);
-    const nextCheckAt = requested === null ? null
-      : Math.max(requested ?? now + initialCheckDelaySec * 1000, now + minRecheckSec * 1000);
     const created = db.createObjective({
       source: "manual", title: input.title, objective: input.objective, status,
       blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
       ...originFromConversation(conversation), originPrincipal: ctx.principal,
       authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
-      nextCheckAt, author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller), now,
+      nextCheckAt: nextCheckAt(input.nextCheckAt, now), author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller), now,
     });
     return result({ objective: objectiveView(created) });
   }
@@ -239,7 +235,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
 
   /** A deadline is one durable alarm in Mouth's inbox. */
   function armDeadline(cfg: OodaConfig, objective: ObjectiveRecord, now: number) {
-    if (directorEnabled(cfg)) db.armDeadline(objective, now);
+    if (cfg.objectives.enabled) db.armDeadline(objective, now);
   }
 
   /**
@@ -259,10 +255,8 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
 
   /** `start` a goal or `continue` one: the same pass of one or more parallel assignments. */
   function assign({ input, ctx, cfg, now }: ActionCall, current?: ObjectiveRecord) {
-    const director = directorEnabled(cfg);
     // On an existing goal `objective` names this pass; the goal itself changes only through amend.
     const passes: (Static<typeof assignment> | undefined)[] = input.assignments ?? [current && input.objective ? { task: input.objective } : undefined];
-    if (passes.length > 1 && !director) return toolFailure("Parallel assignments require objectives.director.enabled");
     const goal = current ? undefined : input.objective ?? (passes.length > 1 ? undefined : passes[0]?.task);
     if (!current && !goal && passes.length > 1) return toolFailure("start with several assignments requires objective: the goal they share");
     const committed = commitment(input);
@@ -327,9 +321,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const requested = parseTime(input.until ?? input.nextCheckAt, "until") ?? latest;
     const until = requested === null ? null : Math.max(now + MIN_WAIT_MS, Math.min(requested, latest ?? requested));
     const { objective } = db.updateObjective({ ...decide(call, current), status: "blocked", blockerKind: input.blockerKind, blockerSummary: reason,
-      waitingOn: input.waitingOn, unblockHint: input.unblockHint, note: reason, noteKind: "waiting",
-      // Mouth's own inbox wakes it in director mode; otherwise the Steward rechecks on schedule.
-      ...(directorEnabled(cfg) ? { nextCheckAt: null, wakeAt: until } : { nextCheckAt: until ?? undefined }) });
+      waitingOn: input.waitingOn, unblockHint: input.unblockHint, note: reason, noteKind: "waiting", nextCheckAt: null, wakeAt: until });
     return result({ objective: objectiveView(objective), waitingUntil: iso(until) });
   }
 
@@ -354,7 +346,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   }
 
   function get({ input, cfg, caller }: ActionCall, current: ObjectiveRecord) {
-    const limit = input.noteLimit ?? cfg.objectives.steward.maxNotesPerObjective;
+    const limit = input.noteLimit ?? cfg.objectives.director.maxNotesPerObjective;
     const notes = visibleNotes(caller, current, db.listObjectiveNotes(current.objectiveId, limit));
     const { trusted, untrusted } = filterTrustedNotes(notes, objectiveCeilingAuthority(current));
     const links = db.listObjectiveConversations(current.objectiveId);
@@ -391,15 +383,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
 
   async function update({ input, ctx, cfg, caller, childRunId, now }: ActionCall, current: ObjectiveRecord) {
     if (input.park && input.unpark) return toolFailure("Use only one of park and unpark");
-    if (caller.stewardObjectiveIds !== undefined) {
-      if (input.unpark) return toolFailure("A steward turn cannot unpark a parked objective");
-      if (current.parkedAt !== null || current.status === "achieved" || current.status === "cancelled") {
-        return toolFailure(`Objective ${current.objectiveId} is no longer active for this steward turn`);
-      }
-      if (input.expectedVersion === undefined) {
-        return toolFailure("Steward updates must pass expectedVersion");
-      }
-    }
     const link = input.linkConversationId;
     if (link !== undefined && (!db.getConversation(link) || !canReadConversation(caller, link))) {
       return toolFailure(`Conversation not found: ${link}`);
@@ -411,10 +394,13 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       status: input.status, park: input.park ? true : input.unpark ? false : undefined,
       title: input.title, objective: input.objective,
       blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
-      nextCheckAt: parseTime(input.nextCheckAt), minRecheckSec: cfg.objectives.steward.minRecheckSec,
-      initialCheckDelaySec: cfg.objectives.steward.initialCheckDelaySec,
+      nextCheckAt: nextCheckAt(input.nextCheckAt, now),
       linkConversationId: link, note: input.note,
     });
+    const { parkedAt, deadlineAt } = updated.objective;
+    if (current.parkedAt !== null && parkedAt === null && deadlineAt !== null && deadlineAt > now) {
+      armDeadline(cfg, updated.objective, now);
+    }
     if (input.status === "cancelled" && current.status !== "cancelled") {
       await deps.onCancelObjective?.(current.objectiveId, input.note ?? "Cancelled", ctx);
     }
@@ -460,8 +446,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
         if (input.action === "get" || input.action === "inspect") return get(call, current);
         if (!canControlObjective(caller, current)) return toolFailure("Insufficient authority to control this objective");
         if (input.action === "watch" || input.action === "unwatch") return watch(call, current);
-        // A Steward turn moves goals only through versioned updates and its own attempts.
-        if (caller.stewardObjectiveIds && !["update", "continue", "resume"].includes(input.action)) return toolFailure(`A steward turn cannot ${input.action} an objective; use update`);
         switch (input.action) {
           case "continue": case "resume": return await denied("spawn", input, ctx) ?? assign(call, current);
           case "steer": return await denied("message", input, ctx) ?? await steer(call, current);
@@ -501,8 +485,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       if (child.status !== "running") return toolFailure("This child run has already finished");
       const objective = child.objectiveId ? db.getObjective(child.objectiveId) : db.getObjectiveForRun(child.runId);
       if (!objective) return toolFailure("This child run is not bound to an objective");
-      // In director mode parallel assignments share a goal, and every one of them reports.
-      if (!directorEnabled(live(deps.cfg)) && objective.latestRunId !== child.runId) return toolFailure("A newer attempt owns this objective");
       if (objective.status === "cancelled") return toolFailure("This objective was cancelled");
       if (!deps.onRecordChildOutcome) return toolFailure("Outcome reporting is unavailable");
       const declaration: ObjectiveOutcomeDeclaration = {

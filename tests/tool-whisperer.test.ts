@@ -62,8 +62,6 @@ async function createDaemonFixture(
   cfg.config.hotReload = false;
   Object.assign(cfg.agent, { workspace: root, stateDir: join(root, "state"), skillsDirs: [] });
   cfg.cron.heartbeat.enabled = false;
-  cfg.subagents.ledger.enabled = false;
-  cfg.objectives.steward.intervalSec = 0;
   cfg.plugins = [{ id: PLUGIN_ID, package: PLUGIN_ID }];
   configure(cfg);
   const pkg = join(root, "node_modules", PLUGIN_ID);
@@ -733,7 +731,6 @@ test("retired lifecycle aliases cost nothing: a CLI run never declares, lists, s
     Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
     cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
     cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 1 };
-    cfg.objectives.director.enabled = true;
   }, (api) => api.registerToolScorer?.({
     id: "recording-scorer",
     async score({ candidates }) {
