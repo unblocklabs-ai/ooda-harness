@@ -14,7 +14,7 @@ export type ResponsesReply = string | { call: Call } | { calls: Call[] } |
 export async function responsesServer<Body = { input: unknown[] }>(
   t: TestContext,
   reply: (body: Body, headers: IncomingHttpHeaders) => ResponsesReply | Promise<ResponsesReply>,
-  options?: { handleRequest?: (req: IncomingMessage, res: ServerResponse) => boolean | Promise<boolean>; hostedVideo?: boolean },
+  options?: { handleRequest?: (req: IncomingMessage, res: ServerResponse) => boolean | Promise<boolean>; hostedVideo?: boolean; inputTokens?: () => number },
 ): Promise<{ baseUrl: string; requests: Body[] }> {
   const requests: Body[] = [];
   let index = 0;
@@ -54,7 +54,7 @@ export async function responsesServer<Body = { input: unknown[] }>(
     if (typeof response === "string") emit("response.output_text.delta", { output_index: hosted.length, delta: response });
     for (const [index, item] of output.entries()) emit("response.output_item.done", { output_index: hosted.length + index, item });
     emit("response.completed", { response: { id: `response_${id}`, status: "completed", output: [...hosted, ...output],
-      usage: { input_tokens: 10, output_tokens: 5 } } });
+      usage: { input_tokens: options?.inputTokens?.() ?? 10, output_tokens: 5 } } });
     res.end();
   });
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });

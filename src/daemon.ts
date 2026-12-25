@@ -14,7 +14,7 @@ import type {
 } from "@unblocklabs/ooda-sdk";
 import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/server.ts";
 import type { ReloadResult } from "./api/reload.ts";
-import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
+import { defaultCodemodeSpillRetentionSec, directorEnabled, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
@@ -32,6 +32,7 @@ import {
   type ObjectiveDeliveryReceipt, type ObjectiveDeliveryRequest, type ObjectiveDeliveryStatus, type ObjectiveRuntimeDeps,
   type ObjectivesWakeContributor,
 } from "./objectives/index.ts";
+import { ObjectiveDirector, openGoalsPin } from "./objectives/director.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
@@ -40,8 +41,9 @@ import { StateDb } from "./store/db.ts";
 import { HARNESS_AUTHOR, isActiveObjective, originFromConversation } from "./store/objectives.ts";
 import type { EnqueuePendingDeliveryInput, HealthIncidentRecord, PendingDeliveryRecord, TurnRecoveryRecord } from "./store/resilience.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
+import { wakeOperationId } from "./subagents/ledger-coordinator.ts";
 import { OBJECTIVE_CONTROL_DENIED, SubagentManager, type StewardOrigin } from "./subagents/manager.ts";
-import { createSubagentAndSessionTools } from "./subagents/tools.ts";
+import { createSubagentAndSessionTools, orchestratorStarter } from "./subagents/tools.ts";
 import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
 import { ToolPolicyResolver } from "./tool-policy.ts";
@@ -121,6 +123,8 @@ export class OodaDaemon {
   readonly engine: OodaEngine;
   readonly subagents: SubagentManager;
   readonly steward: ObjectiveSteward;
+  /** Set only in director mode, where it replaces the Steward, the outcome judge, and the ledger sweeper. */
+  readonly director?: ObjectiveDirector;
   private readonly objectivesWake: ObjectivesWakeContributor;
   private readonly toolWhisperer: ToolWhispererWakeContributor;
   private warnedOwnerDeliveryMedium?: string;
@@ -220,8 +224,8 @@ export class OodaDaemon {
     this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus, async (medium, target, text, { sessionId, runId }) => {
       const adapter = this.mediums.get(medium);
       if (!adapter) return;
-      const intent = { operationId: `wake:${runId}`, sessionId, runId, medium, target };
-      return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId }));
+      const intent = { operationId: wakeOperationId(runId), sessionId, runId, medium, target };
+      return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId, operationId: intent.operationId }));
     }, cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
@@ -246,6 +250,17 @@ export class OodaDaemon {
       },
       armProposedWatches: (objective, proposals) => this.observe.watches.armProposed(objective, proposals),
     });
+    // Boot-only: a reload never switches a running daemon between the two goal lifecycles.
+    this.director = directorEnabled(cfg) ? new ObjectiveDirector({ cfg, db: this.db, engine: this.engine, subagents: this.subagents,
+      canDispatch: () => !this.isQuiesced() && cfg.objectives.enabled,
+      isStopping: () => this.admission.kind === "stopping",
+      queueReply: (reply) => {
+        this.db.enqueuePendingDelivery(reply);
+        this.scheduleDeliveries();
+      } }) : undefined;
+    this.subagents.onDirectedRunEnded = (child) => this.director?.runEnded(child);
+    piRunner.decisionGuard = (runId) => this.director?.guard(runId);
+    piRunner.compactionPin = (sessionId, conversationId) => openGoalsPin(cfg, this.db, sessionId, conversationId);
     const objectiveDeps: ObjectiveRuntimeDeps = {
       cfg: () => this.cfg,
       db: this.db,
@@ -256,7 +271,7 @@ export class OodaDaemon {
     };
     this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
     // A root work turn the completion gate released unfinished becomes an Objective, so the Steward follows up.
-    this.engine.onUnfinishedTurn = (ctx, goal, verdict, jobId) => {
+    if (!this.director) this.engine.onUnfinishedTurn = (ctx, goal, verdict, jobId) => {
       const { objectives, subagents: { labelMaxWords, labelMaxChars } } = this.cfg;
       const conversation = this.db.getConversation(ctx.conversationId);
       if (!objectives.enabled || !conversation || !goal.trim()) return;
@@ -284,7 +299,7 @@ export class OodaDaemon {
     this.engine.registerWakeContributor(this.objectivesWake);
     this.observe = new ObserveRuntime({
       db: this.db, bus: this.bus, cfg: () => this.cfg, identities: () => this.identities, objectiveDeps,
-      wakeObjectives: () => this.steward.poke(),
+      wakeObjectives: () => this.director ? this.director.drain() : this.steward.poke(),
       getGate: () => this.capabilities.get(ATTENTION_GATE_CAPABILITY)?.impl as AttentionGateCapability | undefined,
       escalate: (operationId, text) => this.enqueueOwnerAlert(operationId, text, Date.now()),
     });
@@ -303,6 +318,7 @@ export class OodaDaemon {
       this.objectivesWake.confirm(sessionId, runId);
       this.observe.situation.confirm(sessionId, runId);
       this.toolWhisperer.confirm(sessionId, runId);
+      this.director?.committed(runId);
     };
     this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
       this.objectivesWake.forget(sessionId);
@@ -315,6 +331,8 @@ export class OodaDaemon {
       canControlObjective(objectiveCallerFromContext(objectiveDeps, ctx), objective);
     this.tools.registerMany(createObjectiveTools({
       ...objectiveDeps,
+      orchestrators: { start: orchestratorStarter(this.subagents, this.engine, cfg), runs: this.subagents,
+        denial: (name, params, ctx) => this.engine.actionDenial(name, params, ctx) },
       watches: this.observe.watches,
       onCancelObjective: async (objectiveId, reason, ctx) => {
         this.subagents.cancelActiveRunsForObjective(objectiveId, reason, ctx ?? undefined);
@@ -324,7 +342,7 @@ export class OodaDaemon {
       },
     }));
     this.subagents.hasJudgeCapability = () => Boolean(this.capabilities.get(OBJECTIVE_JUDGE_CAPABILITY)?.impl);
-    this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome, gate) => {
+    if (!this.director) this.subagents.onChildTerminalForJudge = (child, objective, declaredOutcome, gate) => {
       void this.steward.judgeTerminalRun({
         runId: child.runId,
         objectiveId: objective.objectiveId,
@@ -577,6 +595,7 @@ export class OodaDaemon {
     // Work held during maintenance resumes now, not on the next tick.
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
+    if (this.started) this.director?.resume();
   }
 
   private assertAdmission(): void {
@@ -738,9 +757,9 @@ export class OodaDaemon {
   private objectivesOperatorApi() {
     const api = createObjectivesOperatorApi({
       db: this.db,
-      sweep: () => {
+      sweep: async () => {
         this.assertAdmission();
-        return this.steward.sweep();
+        return this.director ? this.director.drain() : this.steward.sweep();
       },
       onCancelObjective: async (objectiveId, reason) => {
         this.subagents.cancelActiveRunsForObjective(objectiveId, reason);
@@ -1031,6 +1050,7 @@ export class OodaDaemon {
       controlBundle: next.controlBundle, identities: next.identities, ownerDelivery: next.ownerDelivery, toolPolicies: next.toolPolicies,
       toolAccess: next.toolAccess, surfaceCeilings: next.surfaceCeilings,
     };
+    applied.objectives = { ...applied.objectives, director: { ...applied.objectives.director, enabled: this.director !== undefined } };
     const candidatePolicy = this.policyResolver(applied, identities);
     candidatePolicy.validateCatalog(this.degradedMcpNamespaces());
     const reloaded: string[] = [];
@@ -1081,7 +1101,7 @@ export class OodaDaemon {
     this.engine.updateToolPolicy(this.policyResolver());
     for (const warning of candidatePolicy.diagnostics(true)) console.warn(`[policy] ${warning}`);
     if (retentionChanged && this.piSpillCleanup) await this.configurePiSpillCleanup();
-    if (stewardChanged && this.started && !this.options.localOnly) this.steward.restart();
+    if (stewardChanged && this.started && !this.options.localOnly && !this.director) this.steward.restart();
     // Apply observe edits now (both no-ops until started): sensors re-read definitions, watches/gate drain any backlog.
     this.observe.sensors.wake();
     this.observe.watches.pump();
@@ -1177,7 +1197,7 @@ export class OodaDaemon {
     validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
     const { interruptedChildren } = this.db.sweepInterruptedOnBoot();
     this.recoverResilienceOnBoot();
-    this.db.reconcileObjectivesOnStartup(Date.now(), this.cfg.objectives.steward.initialCheckDelaySec);
+    this.db.reconcileObjectivesOnStartup(Date.now(), this.director ? 0 : this.cfg.objectives.steward.initialCheckDelaySec);
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
@@ -1210,16 +1230,20 @@ export class OodaDaemon {
     checkStopping();
     const bound = await this.api.start();
     checkStopping();
-    this.subagents.startLedgerSweeper();
+    if (!this.director) this.subagents.startLedgerSweeper();
     // Best-effort boot replay so mediums can settle open progress cards left running before a crash/restart.
     for (const child of interruptedChildren) {
       if (child.cardMessageId) this.bus.emit("child.lifecycle", { type: "ended", child });
     }
-    void this.subagents.recoverInterrupted()
+    if (!this.director) void this.subagents.recoverInterrupted()
       .catch((err: unknown) => console.error("[child restart recovery]", err));
     this.cron.start();
-    this.steward.start();
+    if (!this.director) {
+      this.db.releaseDirectedObjectives();
+      this.steward.start();
+    }
     this.observe.start();
+    this.director?.recover();
     this.startResilienceWorkers();
     this.started = true;
     this.watchConfig();
@@ -1321,13 +1345,14 @@ export class OodaDaemon {
     this.deliveryTimer = undefined;
   }
 
-  /** MCP health observation and re-arming the durable workers. */
+  /** MCP health observation, due goal events, and re-arming the durable workers. */
   tick(now = Date.now()): void {
     this.observeMcpHealth(now);
     this.observe.prune(now);
     this.pruneStorage(now);
     this.scheduleTurnRecovery();
     this.scheduleDeliveries();
+    this.director?.drain(now);
   }
 
   private pruningStorage = false;

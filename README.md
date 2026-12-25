@@ -117,9 +117,14 @@ that database before starting `0.0.3` and migrating it.
   An explicit `PI_CODEMODE_MAX_WORKERS` takes precedence for the process-wide pool.
 - User and CLI turns can work inline with the full tool loadout and workspace prompts.
   When subagents are enabled, orchestrator tools are always direct, even in codemode-only mode.
-  Use `spawn_orchestrator` for background user work. It forks the current Pi conversation by default;
-  pass `focus` to narrow the handoff or `fork: false` with an objective for a fresh session.
-  CLI turns skip that hop and work directly (with `sessions_spawn`/`subagents`) unless
+  The lifecycle has three tools: `objectives` (start, continue, inspect, steer, wait, finish, cancel), `subagents`
+  (spawn, list, status, wait, steer, kill), and `report` (a child's progress and result). The older `*_orchestrator`,
+  `sessions_spawn`, `report_progress`, and `report_outcome` names still work from codemode, but Pi no longer
+  declares them where the new tool is granted. Orchestrators start fresh by default; pass `fork: true` to continue
+  from the current Pi conversation.
+  `objectives.director.enabled` (default `false`, boot-only) makes the main session direct its goals from a durable
+  inbox, in place of the Steward, the outcome judge, and ledger reminders.
+  CLI turns skip that hop and work directly (with `subagents`) unless
   `subagents.cliOrchestration` is `true`; then `ooda chat` (in-process or against a running daemon)
   waits for the orchestrator and prints its completion replies.
 - Reply style is lane-aware. Chat mediums get the conversational reply style and the built-in GPT-5/6 and Codex
@@ -149,10 +154,10 @@ that database before starting `0.0.3` and migrating it.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
   `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 900 (0 disables the timer).
-  Workers are leaves: a non-orchestrator child never gets `sessions_spawn` or `subagents` (and cannot spawn
+  Workers are leaves: a non-orchestrator child never gets `subagents` (and cannot spawn
   through the manager) unless `subagents.allowWorkerSpawns` is `true` (default `false`) or its profile lists
-  `sessions_spawn` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
-  `sessions_spawn({ fork: true })` continues a Pi worker from the parent conversation: it replays the parent's exact
+  `subagents` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
+  `subagents({ action: "spawn", fork: true })` continues a Pi worker from the parent conversation: it replays the parent's exact
   system prompt, `tools[]` (including codemode's menu), history, route, and `prompt_cache_key`, so the shared prefix
   stays cached. Tools the worker is not granted stay declared for parity but are refused at execution. Explicit
   `fork: true` fails loudly when the parent cannot be forked. `subagents.workerForkDefault` (default `false`) sets the

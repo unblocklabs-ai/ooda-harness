@@ -6,14 +6,14 @@ import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
 import { jsonResult as result, omitBlankOptionalStrings, toolFailure as fail, toolParameters } from "../tools/params.ts";
 import {
-  objectiveStatuses, orchestratorResolutions, type HarnessTool, type OodaConfig, type SessionRecord, type ToolAvailabilityContext,
+  objectiveStatuses, orchestratorResolutions, reportOutcomes, type HarnessTool, type OodaConfig, type SessionRecord, type ToolAvailabilityContext,
   type ToolCallContext, type ToolExecutionResult,
 } from "../types.ts";
-import type { SubagentManager } from "./manager.ts";
+import type { SpawnInput, SubagentManager } from "./manager.ts";
 import { orchestratorTools } from "./tool-names.ts";
 
 const names = {
-  ...orchestratorTools, progress: "report_progress",
+  ...orchestratorTools, progress: "report_progress", report: "report",
   worker: "sessions_spawn", subagents: "subagents", sessions: "sessions_list", history: "sessions_history",
   send: "sessions_send", search: "sessions_search", sessionStatus: "session_status",
 } as const;
@@ -78,6 +78,8 @@ const summaryFields = {
   unconsumedParentMessageCount: count, ...planFields,
   /** Active health alerts of a running worker (STALL / ERROR_LOOP badges, rabbit-hole monitor). */
   alerts: Type.Optional(Type.Array(Type.String())),
+  /** The child's structured `report` result. */
+  report: Type.Optional(Type.Object({ outcome: literals(reportOutcomes), summary: Type.String() }, { additionalProperties: true })),
   /** A preview was clipped to `subagents.statusPreviewChars`; `status` returns the full text. */
   truncated: Type.Optional(Type.Literal(true)),
 };
@@ -206,6 +208,41 @@ export function compactHistoryEntry(event: CanonicalEvent): CompactHistoryEntry 
   };
 }
 
+const taskDescription = "The worker's slice: the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it. Without fork: true it must be self-contained (the worker sees nothing else from this conversation).";
+const workerTask = Type.String({ description: taskDescription });
+/** Plain text or a list of it: models send either. */
+export const textList = Type.Union([Type.String(), Type.Array(Type.String())]);
+export const toTextList = (value: string | string[] | undefined): string[] | undefined => {
+  const items = (typeof value === "string" ? [value] : value)?.map((item) => item.trim()).filter(Boolean);
+  return items?.length ? items : undefined;
+};
+
+export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" | "objectiveId" | "context" | "label" | "constraints"
+  | "profile" | "model" | "thinkingLevel" | "assignment" | "commitment">;
+export type StartOrchestrator = (params: OrchestratorStart, ctx: ToolCallContext) => ReturnType<SubagentManager["spawn"]>;
+
+/** The one way a turn starts an orchestrator, whichever tool asked. */
+export function orchestratorStarter(subagents: SubagentManager, engine: OodaEngine, cfg: OodaConfig): StartOrchestrator {
+  return ({ model, thinkingLevel, profile = "orchestrator", ...params }, ctx) => {
+    const stewardOrigin = subagents.resolveStewardOrigin?.(ctx, params.objectiveId);
+    // Locked-down outreach never wakes the origin; a CLI origin without a completion sink cannot be woken.
+    const wakeOnComplete = stewardOrigin?.suppressOriginWake ? false
+      : stewardOrigin && stewardOrigin.principal.medium === "cli"
+        && !engine.hasCompletionSink({ ...stewardOrigin.principal, medium: "cli" }) ? false : true;
+    const child = subagents.spawn({
+      ...params, ...(!stewardOrigin && { model, thinkingLevel }),
+      // A Steward attempt always runs under steward.profile (its briefing, ACLs, and outreach ceiling still apply).
+      profile: stewardOrigin ? cfg.objectives.steward.profile
+        : profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
+      parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx, stewardOrigin,
+      parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
+      originPrincipal: ctx.originPrincipal, isOrchestrator: true, wakeOnComplete,
+    });
+    stewardOrigin?.onSpawned?.();
+    return child;
+  };
+}
+
 export function createSubagentAndSessionTools(
   subagents: SubagentManager, engine: OodaEngine, db: OodaTranscriptReader, cfg: OodaConfig,
 ): HarnessTool[] {
@@ -221,11 +258,37 @@ export function createSubagentAndSessionTools(
   const orchestrationAvailable = ({ lane, principal }: ToolAvailabilityContext) => subagentsEnabled() &&
     (principal.medium !== "cli" || lane === "subagent" ||
       ((lane === "user" || lane === "cli") && cfg.subagents.cliOrchestration === true && engine.hasCompletionSink(principal)));
+  const startOrchestrator = orchestratorStarter(subagents, engine, cfg);
+  const workerFields = {
+    objective: Type.Optional(Type.String({ minLength: 1, description: "Optional done criteria the worker's final turn is checked against. Defaults to task." })),
+    fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
+    label: Type.Optional(text), model: Type.Optional(text),
+    backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
+    thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
+  };
+  const spawnWorker = (params: Static<TObject<typeof workerFields>> & { task?: string }, ctx: ToolCallContext) => {
+    if (params.profile === "orchestrator") return fail("A worker cannot use the orchestrator profile: start one with objectives start (or spawn_orchestrator)");
+    // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
+    const { task, objective, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
+    const { runId, childSessionId, status, telemetry } = subagents.spawn({
+      task, objective, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
+      isOrchestrator: false, parentSessionId: ctx.sessionId, parentRunId: ctx.runId,
+      parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
+    });
+    return result({ runId, childSessionId, status, forked: telemetry?.forked === true });
+  };
+  const reportProgress = ({ phase, summary, steps }: { phase: string; summary: string; steps?: Static<typeof progressStep>[] },
+    ctx: ToolCallContext, raw: Record<string, unknown>) => {
+    // Inspect raw input because omitBlankOptionalStrings strips "" from optional strings; "" explicitly clears planTitle.
+    const rawTitle = typeof raw.planTitle === "string" ? raw.planTitle : undefined;
+    subagents.reportProgress(ctx.sessionId, phase, summary, steps && { steps, ...(rawTitle !== undefined && { planTitle: rawTitle }) });
+    return result({ reported: true });
+  };
   const orchestratorControl = (control: HarnessTool): HarnessTool => ({ ...control, isAvailable: orchestrationAvailable });
 
   return [
-    tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to narrow a Pi conversation fork. Supply an objective when starting fresh from an internal wake or without a user request; the orchestrator's finished turn is checked against it.", Type.Object({
-      fork: Type.Optional(Type.Boolean({ default: true })),
+    tool(names.spawn, "Start a background orchestrator and return immediately. Pass objectiveId to resume an existing goal. Use focus to name this pass's assignment. fork: true continues from this conversation instead of starting fresh. Supply an objective when starting from an internal wake or without a user request; the orchestrator's finished turn is checked against it.", Type.Object({
+      fork: Type.Optional(Type.Boolean({ default: false })),
       focus: Type.Optional(text),
       objective: Type.Optional(Type.String({ minLength: 1, description: "The goal and acceptance criteria the orchestrator owns; its final turn is checked against it." })), objectiveId: objectiveIdField, context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
@@ -233,28 +296,10 @@ export function createSubagentAndSessionTools(
       profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(Type.Union(thinkingLevelSchema.anyOf, {
         description: "Optional override. Omit to inherit the profile default; pass only when intentionally overriding.",
       })),
-    }), (params, ctx) => {
-      const profile = params.profile ?? "orchestrator";
-      const stewardOrigin = subagents.resolveStewardOrigin?.(ctx, params.objectiveId);
-      // Locked-down outreach never wakes the origin; a CLI origin without a completion sink cannot be woken.
-      const wakeOnComplete = stewardOrigin?.suppressOriginWake ? false
-        : stewardOrigin && stewardOrigin.principal.medium === "cli"
-          && !engine.hasCompletionSink({ ...stewardOrigin.principal, medium: "cli" }) ? false : true;
+    }), ({ fork, focus, objective, objectiveId, context, label, constraints, profile, model, thinkingLevel }, ctx) => {
       // Explicit allowlist: no model-supplied field outside the schema can reach the spawn input.
-      const { fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints, model, thinkingLevel } = params;
-      const { runId, childSessionId, status, objectiveId } = subagents.spawn({
-        fork, focus, objective, objectiveId: requestedObjectiveId, context, label, constraints,
-        ...(!stewardOrigin && { model, thinkingLevel }),
-        // A Steward attempt always runs under steward.profile (its briefing, ACLs, and outreach ceiling still apply).
-        profile: stewardOrigin ? cfg.objectives.steward.profile
-          : profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
-        parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx, stewardOrigin,
-        parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
-        originPrincipal: ctx.originPrincipal,
-        isOrchestrator: true, wakeOnComplete,
-      });
-      stewardOrigin?.onSpawned?.();
-      return result({ runId, childSessionId, status, ...(objectiveId && { objectiveId }) });
+      const run = startOrchestrator({ fork, focus, objective, objectiveId, context, label, constraints, profile, model, thinkingLevel }, ctx);
+      return result({ runId: run.runId, childSessionId: run.childSessionId, status: run.status, ...(run.objectiveId && { objectiveId: run.objectiveId }) });
     }, Type.Object({ ...childRef, objectiveId: objectiveIdField })),
     orchestratorControl(tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({
       runId: Type.Optional(text),
@@ -280,37 +325,42 @@ export function createSubagentAndSessionTools(
       phase: text, summary: text, ...planFields,
     }), ({ phase, summary, steps }, ctx, raw) => {
       if (ctx.lane !== "subagent") return fail("report_progress is only available in a subagent turn");
-      // Inspect raw input because omitBlankOptionalStrings strips "" from optional strings; "" explicitly clears planTitle.
-      const rawTitle = typeof raw.planTitle === "string" ? raw.planTitle : undefined;
-      subagents.reportProgress(ctx.sessionId, phase, summary, steps && { steps, ...(rawTitle !== undefined && { planTitle: rawTitle }) });
+      return reportProgress({ phase, summary, steps }, ctx, raw);
+    }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
+    { ...tool(names.report, "Report to your parent without waking it. kind: \"progress\" updates the live card (phase and summary; for multi-step work pass the full current plan as `steps` on every call and settle all steps before closing; `planTitle` is preserved unless cleared with \"\"). kind: \"result\" declares this assignment's outcome once, just before finishing: satisfied, partial, blocked (say exactly what blocks it and what you tried), or failed.", Type.Object({
+      kind: literals(["progress", "result"]), summary: text,
+      phase: Type.Optional(Type.String({ minLength: 1, description: "Progress only: short name of the current phase." })), ...planFields,
+      outcome: Type.Optional(literals(reportOutcomes, { description: "Result only." })),
+      evidence: Type.Optional(textList), artifacts: Type.Optional(textList), remaining: Type.Optional(textList),
+      recommendedNextStep: Type.Optional(text), blocker: Type.Optional(text),
+    }), ({ kind, summary, phase, steps, outcome, evidence, artifacts, remaining, recommendedNextStep, blocker }, ctx, raw) => {
+      if (ctx.lane !== "subagent") return fail("report is only available in a subagent turn");
+      if (kind === "progress") {
+        return phase ? reportProgress({ phase, summary, steps }, ctx, raw) : fail("A progress report requires phase");
+      }
+      if (!outcome) return fail("A result report requires outcome");
+      subagents.reportResult(ctx.sessionId, ctx.runId, { outcome, summary, evidence: toTextList(evidence), artifacts: toTextList(artifacts),
+        remaining: toTextList(remaining), recommendedNextStep, blocker });
       return result({ reported: true });
     }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
     { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
-      task: Type.String({ description: "The worker's slice: the goal, hard constraints and do-not-touch files, the paths it owns, and what done looks like, including how to verify it. Without fork: true it must be self-contained (the worker sees nothing else from this conversation)." }),
-      objective: Type.Optional(Type.String({ minLength: 1, description: "Optional done criteria the worker's final turn is checked against. Defaults to task." })),
-      fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
-      label: Type.Optional(text), model: Type.Optional(text),
-      backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
-      thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
-    }), (params, ctx) => {
-      if (params.profile === "orchestrator") return fail("Use spawn_orchestrator to start an orchestrator");
-      // Explicit allowlist: a worker can never inject stewardOrigin, caller, objectiveId, isAutoAttempt, or isOrchestrator.
-      const { task, objective, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
-      const { runId, childSessionId, status, telemetry } = subagents.spawn({
-        task, objective, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
-        isOrchestrator: false, parentSessionId: ctx.sessionId, parentRunId: ctx.runId,
-        parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
-      });
-      return result({ runId, childSessionId, status, forked: telemetry?.forked === true });
-    }, Type.Object({ ...childRef, forked: Type.Boolean() })), isAvailable: subagentsEnabled },
-    { ...tool(names.subagents, "List, inspect, wait for, steer, or kill your child agents. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
-      action: literals(["list", "status", "wait", "steer", "kill"]),
+      task: workerTask, ...workerFields,
+    }), spawnWorker, Type.Object({ ...childRef, forked: Type.Boolean() })), isAvailable: subagentsEnabled },
+    { ...tool(names.subagents, "Start, list, inspect, wait for, steer, or kill your worker agents. spawn starts a background worker for one independently verifiable slice (task): fork: true continues from this conversation, so the worker inherits everything read and found so far through the shared cached prefix and task only needs the slice, owned paths, do-not-touch files, and done criteria; a fresh worker cannot see this conversation, so task must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready. Do independent work first, then call wait once, directly (not in codemode). Omit runIds to wait for active children and collect unread results. Steer delivers a correction after the child's current step finishes (interrupt: true cuts off its in-flight response instead), or returns the outcome if the child already finished.", Type.Object({
+      action: literals(["spawn", "list", "status", "wait", "steer", "kill"]),
+      task: Type.Optional(Type.String({ minLength: 1, description: `Spawn only. ${taskDescription}` })), ...workerFields,
       runId: Type.Optional(text), text: Type.Optional(text),
       interrupt: Type.Optional(Type.Boolean({ description: "Steer only: urgent correction. Abort the child's in-flight model response and resume it with this text right away, skipping any not-yet-started mutating tool call. Default false: let the current step and its tools finish first." })),
       runIds: Type.Optional(Type.Array(text)), wakeOn: Type.Optional(wakeOn),
       limit: Type.Optional(Type.Integer({ minimum: 0, description: "List only: maximum terminal history rows (uses configured limit; 0 = unlimited)." })),
       checkInSec: Type.Optional(Type.Number({ minimum: 0, description: "Optional check-in in seconds. Omit to use the configured default; 0 parks without a timer. Never poll in 1–2s loops." })),
-    }), async ({ action, runId, runIds, wakeOn, checkInSec, text, limit, interrupt }, ctx, raw) => {
+    }), async (params, ctx, raw) => {
+      const { action, runId, runIds, wakeOn, checkInSec, text, limit, interrupt } = params;
+      if (action === "spawn") {
+        if (!params.task) return fail("spawn requires task");
+        const denial = await engine.actionDenial(names.worker, params, ctx);
+        return denial ? fail(denial) : spawnWorker(params, ctx);
+      }
       if (action === "list") {
         if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) return fail("limit must be a non-negative integer");
         return result(subagents.listStatus(ctx.sessionId, limit));
@@ -344,6 +394,7 @@ export function createSubagentAndSessionTools(
         case "kill": return subagents.kill(runId, ctx) ? result({ killed: true }) : fail("Child is not running");
       }
     }, Type.Object({
+      childSessionId: Type.Optional(text), forked: Type.Optional(Type.Boolean()),
       child: Type.Optional(Type.Union([childRecord, childSummary])), children: Type.Optional(Type.Array(childSummary)), totalCount: Type.Optional(count),
       conflicts: Type.Optional(Type.Array(Type.String())), steered: Type.Optional(Type.Boolean()), killed: Type.Optional(Type.Literal(true)),
       accepted: Type.Optional(delivery.accepted), delivery: Type.Optional(delivery.delivery),
@@ -404,7 +455,7 @@ export function createSubagentAndSessionTools(
       for (let id = db.getSession(ctx.sessionId)?.parentSessionId; id && !seen.has(id); id = db.getSession(id)?.parentSessionId) {
         if (id === session.sessionId) {
           return fail(`Do not use sessions_send to message a parent or ancestor session — return your result or blocker normally${
-            cfg.objectives.enabled ? " (or call report_outcome)" : ""} so the harness wakes your parent and delivers to the user.`);
+            cfg.objectives.enabled ? " (or call report)" : ""} so the harness wakes your parent and delivers to the user.`);
         }
         seen.add(id);
       }

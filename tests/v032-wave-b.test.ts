@@ -532,7 +532,7 @@ test("sessions_spawn tells parents the worker is fresh and run-to-completion; wo
   const child = f.spawnWorker("job");
   await waitForChild(f.daemon.subagents, child.runId);
   assert.match(prompts[0] ?? "", /Inspect the workspace and evidence before concluding a task cannot be done or is blocked\./);
-  assert.match(prompts[0] ?? "", /call report_progress with a concise 1-line summary/);
+  assert.match(prompts[0] ?? "", /call report\(\{ kind: "progress", phase, summary \}\) with a concise 1-line summary/);
   // Top-level (main / CLI) turns get the same observe-first line, exactly once.
   await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "go" });
   assert.equal(prompts[1]?.split("Inspect the workspace and evidence before concluding").length, 2);

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from "node:sqlite";
-import type { ChildRunRecord, ChildRunTelemetry, LedgerEntry, OrchestratorResolution } from "../types.ts";
-import { numberOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
+import type { AssignmentJoinMode, ChildRunRecord, ChildRunTelemetry, LedgerEntry, OrchestratorResolution, StructuredReport } from "../types.ts";
+import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
 
 export const CHILD_RESTART_ERROR = "Interrupted by daemon restart";
@@ -51,8 +51,8 @@ export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunR
   const row = db.prepare(`INSERT INTO child_runs (
     run_id, child_session_id, parent_session_id, label, task, runner, model,
     status, medium, channel_id, thread_ts, card_message_id, started_at, ended_at,
-    result_text, error, telemetry_json, resolution, resolved_at
-  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    result_text, error, telemetry_json, resolution, resolved_at, assignment_group_id, assignment_join_mode, structured_report_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(run_id) DO UPDATE SET
     status = excluded.status,
     card_message_id = COALESCE(excluded.card_message_id, child_runs.card_message_id),
@@ -63,11 +63,13 @@ export function upsertChildRun(db: DatabaseSync, run: ChildRunRecord): ChildRunR
       THEN ${pendingTelemetry("COALESCE(excluded.telemetry_json, child_runs.telemetry_json)")}
       ELSE COALESCE(excluded.telemetry_json, child_runs.telemetry_json) END,
     resolved_at = CASE WHEN child_runs.resolution IS NULL THEN excluded.resolved_at ELSE child_runs.resolved_at END,
-    resolution = COALESCE(child_runs.resolution, excluded.resolution)
+    resolution = COALESCE(child_runs.resolution, excluded.resolution),
+    structured_report_json = COALESCE(excluded.structured_report_json, child_runs.structured_report_json)
   RETURNING *`)
     .get(run.runId, run.childSessionId, run.parentSessionId, run.label, run.task, run.runner, run.model,
       run.status, run.medium, run.channelId, run.threadId, run.cardMessageId, run.startedAt, run.endedAt,
-      run.resultText, run.error, run.telemetry ? JSON.stringify(run.telemetry) : null, run.resolution ?? null, run.resolvedAt ?? null);
+      run.resultText, run.error, run.telemetry ? JSON.stringify(run.telemetry) : null, run.resolution ?? null, run.resolvedAt ?? null,
+      run.assignmentGroupId ?? null, run.assignmentJoinMode ?? null, run.structuredReport ? JSON.stringify(run.structuredReport) : null);
   return mapChildRun(row!);
 }
 
@@ -91,6 +93,12 @@ export function acknowledgeChildWaitReceipts(
 export function getChildRun(db: DatabaseSync, runId: string): ChildRunRecord | null {
   const row = db.prepare("SELECT * FROM child_runs WHERE run_id = ?").get(runId);
   return row ? mapChildRun(row) : null;
+}
+
+/** Every attempt on an objective, oldest first; `groupId` narrows to one set of parallel assignments. */
+export function listObjectiveRuns(db: DatabaseSync, objectiveId: string, groupId?: string): ChildRunRecord[] {
+  return db.prepare(`SELECT * FROM child_runs WHERE objective_id = ? ${groupId === undefined ? "" : "AND assignment_group_id = ?"}
+    ORDER BY started_at, rowid`).all(objectiveId, ...(groupId === undefined ? [] : [groupId])).map(mapChildRun);
 }
 
 export function markChildWakeDelivered(db: DatabaseSync, runId: string): void {
@@ -253,6 +261,9 @@ function mapChildRunBase(row: Row): ChildRunRecord {
     resultText: row.result_text ? String(row.result_text) : null, error: row.error ? String(row.error) : null,
     ...(telemetry && { telemetry }),
     ...(row.objective_id != null && { objectiveId: String(row.objective_id) }),
+    ...(row.assignment_group_id != null && { assignmentGroupId: String(row.assignment_group_id),
+      assignmentJoinMode: String(row.assignment_join_mode) as AssignmentJoinMode }),
+    ...(row.structured_report_json != null && { structuredReport: parseJsonOrNull(row.structured_report_json) as StructuredReport }),
   };
 }
 

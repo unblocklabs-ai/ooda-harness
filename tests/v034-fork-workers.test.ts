@@ -58,7 +58,7 @@ async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply,
 
 test("scout once, then batch-forked workers replay the parent's exact prefix, route, and cache key", { timeout: 20_000 }, async (t) => {
   const scoutPrompt = "Scout the repo, then split it";
-  const forbidden = "return await tools.sessions_spawn({ task: 'nested', wakeOnComplete: false });";
+  const forbidden = "return await tools.subagents({ action: 'spawn', task: 'nested', wakeOnComplete: false });";
   const { wire, engine, subagents } = await forkDaemon(t, (body) => {
     const step = outputsSinceUser(body.input).length;
     if (isWorkerFork(body)) {
@@ -72,7 +72,7 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
     const parentStep = outputsSincePrompt(body.input, scoutPrompt).length;
     if (parentStep === 0) return { call: { name: "codemode", args: { code: "return await tools.lookup({ key: 'layout' });" } } };
     if (parentStep === 1) {
-      return { calls: ["Slice A", "Slice B"].map((task) => ({ name: "sessions_spawn", args: { task, fork: true, wakeOnComplete: false } })) };
+      return { calls: ["Slice A", "Slice B"].map((task) => ({ name: "subagents", args: { action: "spawn", task, fork: true, wakeOnComplete: false } })) };
     }
     return "Parent done";
   }, (cfg) => { cfg.runtime.codemode.mode = "only"; });
@@ -84,11 +84,12 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
   assert.equal(children.length, 2);
 
   const parentWire = wire.filter(({ body }) => !isWorkerFork(body));
-  const spawnRequest = parentWire[1].body; // The request the model answered with both sessions_spawn calls.
+  const spawnRequest = parentWire[1].body; // The request the model answered with both spawn calls.
   const spawned = outputsSincePrompt(parentWire[2].body.input, scoutPrompt).slice(1).map((item) => JSON.parse(text(item)) as { forked: boolean });
   assert.deepEqual(spawned.map(({ forked }) => forked), [true, true]);
-  // codemode's menu (and the direct-tool note in "only" mode) still lists the spawn tools: tools[] is the parent's, verbatim.
-  assert.match(spawnRequest.tools.find(({ name }) => name === "codemode")?.description ?? "", /sessions_spawn/);
+  // tools[] is the parent's, verbatim: spawning is still declared, and the retired aliases never reach the model.
+  assert.ok(spawnRequest.tools.some(({ name }) => name === "subagents"));
+  assert.doesNotMatch(JSON.stringify(spawnRequest.tools), /sessions_spawn|spawn_orchestrator|report_progress/);
 
   for (const slice of ["A", "B"]) {
     const first = wire.find(({ body }) => isWorkerFork(body) && text(body.input[lastUser(body.input)]).includes(`Slice ${slice}`));
@@ -104,8 +105,8 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
     const handoff = text(body.input[prefix]);
     assert.match(handoff, /^You are a focused worker forked from the parent conversation — not the orchestrator/);
     assert.ok(handoff.includes(observeFirst));
-    // The child may call report_progress (registered deferred, callable from codemode), though the parent never declared it.
-    assert.ok(handoff.includes("report_progress"), "a forked worker's handoff follows its own grant, not its parent's declarations");
+    // The child may call report (registered deferred, callable from codemode), though the parent never declared it.
+    assert.ok(handoff.includes("tools.report("), "a forked worker's handoff follows its own grant, not its parent's declarations");
     assert.match(handoff, new RegExp(`Your slice:\\nSlice ${slice}`));
     assert.equal(sessionHeader, parent.sessionId);
     assert.equal(body.prompt_cache_key, parent.sessionId);
@@ -124,13 +125,13 @@ test("scout once, then batch-forked workers replay the parent's exact prefix, ro
   const refusals = outputsSinceUser(probe.body.input).map(text);
   assert.equal(refusals.length, 2);
   assert.match(refusals[0], /Tool subagents is not available in this run/);
-  assert.match(refusals[1], /tools\.sessions_spawn does not exist/);
+  assert.match(refusals[1], /tools\.subagents does not exist/);
   assert.deepEqual(subagents.list(workerA.childSessionId), []);
 });
 
 test("explicit fork: true fails loudly with an actionable error when the worker cannot fork", { timeout: 20_000 }, async (t) => {
   const { wire, engine, subagents } = await forkDaemon(t, (body) => outputsSinceUser(body.input).length ? "ok"
-    : { call: { name: "sessions_spawn", args: { task: "Slice", fork: true, runner: "claude-cli", wakeOnComplete: false } } });
+    : { call: { name: "subagents", args: { action: "spawn", task: "Slice", fork: true, runner: "claude-cli", wakeOnComplete: false } } });
   const { sessionId } = await engine.runTurn({ sessionKey: "v034-loud", principal, prompt: "Spawn on another backend" });
   assert.match(text(outputsSinceUser(wire.at(-1)!.body.input)[0]),
     /Cannot fork: the worker runs on the "claude-cli" backend[^]*Retry with fork: false and a self-contained task/);
@@ -143,8 +144,8 @@ test("subagents.workerForkDefault forks by default, fork: false still starts fre
   const { wire, engine, subagents } = await forkDaemon(t, (body) => {
     if (isWorkerFork(body) || !body.input.some((item) => item.role === "user" && text(item) === "Split the work")) return "worker done";
     return outputsSincePrompt(body.input, "Split the work").length ? "Parent done" : { calls: [
-      { name: "sessions_spawn", args: { task: "Slice A", wakeOnComplete: false } },
-      { name: "sessions_spawn", args: { task: "Slice B", fork: false, wakeOnComplete: false } },
+      { name: "subagents", args: { action: "spawn", task: "Slice A", wakeOnComplete: false } },
+      { name: "subagents", args: { action: "spawn", task: "Slice B", fork: false, wakeOnComplete: false } },
     ] };
   }, (cfg) => { cfg.subagents.workerForkDefault = true; });
 
@@ -166,7 +167,7 @@ test("subagents.workerForkDefault forks by default, fork: false still starts fre
 
 test("a forked worker can call exactly its own grant: child-only tools deferred, parent-only tools hidden, tools[] byte-identical", { timeout: 20_000 }, async (t) => {
   const prompt = "Fork one worker";
-  const probe = `const progress = await tools.report_progress({ phase: "verify", summary: "slice checked" });
+  const probe = `const progress = await tools.report({ kind: "progress", phase: "verify", summary: "slice checked" });
     return JSON.stringify({ all: ALL_TOOLS.map((tool) => tool.name).sort(), reported: progress.reported });`;
   let probed: { all: string[]; reported: boolean } | undefined;
   const { wire, engine, subagents, daemon } = await forkDaemon(t, (body) => {
@@ -177,7 +178,7 @@ test("a forked worker can call exactly its own grant: child-only tools deferred,
       return "A done";
     }
     return outputsSincePrompt(body.input, prompt).length ? "Parent done"
-      : { call: { name: "sessions_spawn", args: { task: "Slice A", fork: true, wakeOnComplete: false } } };
+      : { call: { name: "subagents", args: { action: "spawn", task: "Slice A", fork: true, wakeOnComplete: false } } };
   }, (cfg) => { Object.assign(cfg.runtime.codemode, { mode: "only", inlineBudget: 1 }); }); // Leaves tools unlisted to whisper.
   const whispered: { lane: string; names: string[] }[] = [];
   Reflect.get(daemon, "toolScorers").set("probe", { id: "probe", async score(input: { lane: string; candidates: { name: string }[] }) {
@@ -191,11 +192,11 @@ test("a forked worker can call exactly its own grant: child-only tools deferred,
   const spawnRequest = wire.find(({ body }) => !isWorkerFork(body))!.body;
   const worker = wire.find(({ body }) => isWorkerFork(body))!.body;
   assert.equal(JSON.stringify(worker.tools), JSON.stringify(spawnRequest.tools), "the fork's tools[] bytes are the parent's");
-  assert.ok(!JSON.stringify(spawnRequest.tools).includes("report_progress"), "the parent never declared report_progress");
+  assert.ok(!JSON.stringify(spawnRequest.tools).includes('"name":"report"'), "the parent never declared report");
 
   assert(probed);
   assert.equal(probed.reported, true, "a child-only tool is callable from codemode on a fork");
-  assert.ok(probed.all.includes("report_progress") && probed.all.includes("lookup"));
+  assert.ok(probed.all.includes("report") && probed.all.includes("lookup"));
   for (const parentOnly of ["sessions_spawn", "subagents", "objectives"]) assert.ok(!probed.all.includes(parentOnly), parentOnly);
   assert.ok(!probed.all.includes("report_outcome"), "a worker has no objective to report on");
   const childWhisper = whispered.find(({ lane }) => lane === "subagent");

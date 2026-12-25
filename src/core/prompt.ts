@@ -5,11 +5,14 @@ import { isPathInside } from "./paths.ts";
 import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
+import { observeFirst } from "./roles.ts";
 import { startTimer } from "./timer.ts";
+
+export { observeFirst };
 
 export const replyStyle = "Reply style: Lead with the answer or result. Caveats are rare. Do not add disclaimers, hedges, or notes about what you did not do, check, or queue unless knowing it would change what the reader does next; then say that one fact once, beside the claim it affects. Unfinished work you can still finish or verify yourself is not a reportable state: complete and verify it before replying, and report only concrete external blockers you cannot resolve yourself, plainly and once. Do not end with a recap of limits or of what you could not confirm. Skip process notes, tool play-by-play, and unchanged status. Include verification evidence or receipts when the recipient needs them to check, deliver, or use the result.";
 
-export const gptStyle = `Model calibration: You over-qualify and over-structure by default; correct for it. An unverified side detail nobody asked about is not worth a sentence. Write like a person in chat, not edited copy: fit length to the moment, and skip bolded thesis lines, headings or bullets on short replies, staged openers ("Great question", "Here's the thing"), "it's not X, it's Y" contrasts, closing aphorisms or summary lines, and "Want me to...?" sign-offs. Casual talk gets a casual reply, not a spec. When spawn_orchestrator is available and the main-session delegation instructions apply, give a 2–6 word casual acknowledgment after a successful spawn without repeating the request, plan, or constraints. Have a take. When the user flags an obvious flaw in a reversible draft, design, render, or local edit, own it in one line and fix or re-render it now (or delegate if spawn_orchestrator is available and the main-session instructions apply) instead of stopping at “I’d…”; save confirmation for external or irreversible actions like printing, sending, deploying, or deleting. Act instead of announcing: never end a turn on "next I'll..." for work you can do now, do not re-ask for approval you already have, and treat a failing build or missing dependency as yours to fix.`;
+export const gptStyle = `Model calibration: You over-qualify and over-structure by default; correct for it. An unverified side detail nobody asked about is not worth a sentence. Write like a person in chat, not edited copy: fit length to the moment, and skip bolded thesis lines, headings or bullets on short replies, staged openers ("Great question", "Here's the thing"), "it's not X, it's Y" contrasts, closing aphorisms or summary lines, and "Want me to...?" sign-offs. Casual talk gets a casual reply, not a spec. Have a take. When the user flags an obvious flaw in a reversible draft, design, render, or local edit, own it in one line and fix or re-render it now (or delegate when the main-session delegation instructions apply) instead of stopping at “I’d…”; save confirmation for external or irreversible actions like printing, sending, deploying, or deleting. Act instead of announcing: never end a turn on "next I'll..." for work you can do now, do not re-ask for approval you already have, and treat a failing build or missing dependency as yours to fix.`;
 
 /** Headless work (CLI, workers, cron) instead of the chat-tone reply style: finish, verify, then report. */
 export const executionStyle = `Execution style: You are running headless; nobody is chatting with you mid-task. Work until the task is done and verified: unfinished work you can still finish or verify yourself is not a reportable state. Run concrete verification (tests, builds, or the command that proves it) and check its output before your final reply. Verify reported bugs through their normal default entry points rather than hiding fixes behind opt-in parameters; if a conclusion conflicts with a stated requirement, re-check unused inputs and assumptions before reporting it. Act instead of announcing: never end on "next I'll..." for work you can do now, and treat a failing build or missing dependency as yours to fix. Report only concrete external blockers you cannot resolve yourself (user input or approval, missing credentials or access, a third-party service). Final reply: lead with the result and its verification evidence; skip play-by-play and hedges.`;
@@ -47,25 +50,10 @@ const fleetCache = new WeakMap<OodaConfig, {
   pending?: { controller: AbortController; waiters: number; result: Promise<string> };
 }>();
 
-export const observeFirst = "Inspect the workspace and evidence before concluding a task cannot be done or is blocked.";
-
-/** Contract and tool discipline for every lane. */
+/** Contract and tool discipline for every turn that edits files itself (every one but Mouth's). */
 export const workDiscipline = "Use edit_file for targeted changes in place (or write_file for whole-file rewrites only when you have read the complete current file) and keep existing interfaces and tests; editing an existing test to fit your change is a warning sign. Read files with read_file (startLine/endLine), not cat or sed.";
 /** Appended to workDiscipline only while an output shield is active: otherwise it would be a false promise. */
 export const shieldDiscipline = "Do not cut shell output with head/tail just to save context: the harness extracts large tool outputs and spills the raw text to disk.";
-
-/** Default system prompt addition for sessions_spawn workers (run-to-completion children). */
-export const workerRunDiscipline = `${observeFirst}
-If you uncover a key root cause or breakthrough mid-run, call report_progress with a concise 1-line summary.`;
-
-/** When to delegate to sessions_spawn workers, and how: shared by orchestrators and direct-mode main turns. */
-export const delegationDiscipline = `Coupled work is one track: if slices share files, a build, a test suite, or a latency/performance budget that must pass together, execute it yourself in one tight loop with direct tools (or codemode to chain hidden tools), so context and cache stay hot. Spawn sessions_spawn workers only for 2+ genuinely independent slices that can each be finished and verified on their own (or clearly separate subsystems) — never for a single command or a quick edit. Before spawning on the same repo or problem, scout once (map the layout, read key files and tests once), then batch-spawn workers with fork: true so every worker inherits what you already read instead of cold-reading from scratch. Use a fresh worker (fork: false) only when this thread is already long/noisy, the subtask is unrelated, or you want an independent clean-room verification. After workers return, run the full integrated checks yourself.`;
-
-/** Direct-first worker discipline for turns that can sessions_spawn but have no spawn_orchestrator (e.g. CLI direct mode). */
-export const workerFanOutDiscipline = `Worker fan-out: ${delegationDiscipline} Do independent work first, then call subagents({ action: "wait" }) once, directly; never poll.`;
-
-export const mainDelegation = `On main-session turns prompted by a new user request, when spawn_orchestrator is available, handle quick checks, lookups, skill or file inspection, status queries, and edits that take one or two tool calls inline. For multi-step work, builds, coding beyond a quick edit, CAD/slicing, web research, or anything likely to take over 20 seconds, call spawn_orchestrator directly right away, not sessions_spawn. After a successful spawn, acknowledge in 2–6 casual words ("on it", "yup, give me a few") and end the turn without waiting. Don’t echo the spec, list dimensions or plans, or repeat what the user told you not to do. Ask only to resolve genuine ambiguity. Use orchestrator_status for progress, message_orchestrator for corrections, terminate_orchestrator to cancel, and resolve_orchestrator to clear the ledger.
-When this thread has an open or blocked objective and new information or a quick check opens an already-authorized path to finish it, answer concisely AND immediately act or call spawn_orchestrator (passing objectiveId) in the same turn — don't stop at answering a side question while the goal remains unfinished. Omit profile and thinkingLevel on spawn_orchestrator unless intentionally overriding the profile default.`;
 
 async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();
@@ -119,7 +107,7 @@ async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<strin
 
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
-  extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false,
+  extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, mouth = false,
 ): Promise<{ text: string; bootstrapPaths: string[] }> {
   const { workspace, systemPrompt } = cfg.agent;
   signal?.throwIfAborted();
@@ -129,7 +117,7 @@ export async function buildSystemPrompt(
   ]), signal, () => signal?.reason);
   // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
   const observe = lane === "subagent" ? undefined : observeFirst;
-  const discipline = outputShield ? `${workDiscipline} ${shieldDiscipline}` : workDiscipline;
+  const discipline = [mouth ? undefined : workDiscipline, outputShield ? shieldDiscipline : undefined].filter(Boolean).join(" ");
   return { text: [override ?? systemPrompt, observe, discipline, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
     bootstrapPaths: bootstrap.bootstrapPaths };
 }
@@ -177,13 +165,13 @@ export class SessionPromptSnapshots {
   }
 
   async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
-    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false): Promise<BuiltPrompt> {
+    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, mouth = false): Promise<BuiltPrompt> {
     const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
     const key = createHash("sha256").update(JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null,
-      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield])).digest("hex");
+      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield, mouth])).digest("hex");
     const hit = this.sessions.get(sessionId)?.get(key);
     if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths] };
-    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield);
+    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield, mouth);
     if (fleetPromptSettled(cfg)) {
       let snapshots = this.sessions.get(sessionId);
       if (!snapshots) this.sessions.set(sessionId, snapshots = new Map());

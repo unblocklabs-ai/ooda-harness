@@ -38,18 +38,24 @@ export function childCeiling(
   };
 }
 
+/** `subagents` absorbed `sessions_spawn`: an allow-list that names it may spawn workers (a deny still wins). */
+export function withWorkerSpawn(allow: Iterable<string>): string[] {
+  const names = [...allow];
+  return names.includes("subagents") && !names.includes("sessions_spawn") ? [...names, "sessions_spawn"] : names;
+}
+
 /** Tools that let a child fan out its own children; a leaf worker never gets them. */
 export const workerSpawnTools: readonly string[] = ["sessions_spawn", "subagents"];
 
 /**
  * A non-orchestrator child is a leaf worker unless `subagents.allowWorkerSpawns` is set or its profile
- * explicitly lists `sessions_spawn` in `toolsAllow`. Orchestrators (and non-child sessions) are never leaves.
+ * explicitly lists `subagents` (or `sessions_spawn`) in `toolsAllow`. Orchestrators (and non-child sessions) are never leaves.
  */
 export function isLeafWorker(cfg: Pick<OodaConfig, "subagents">,
   child: Pick<ChildRunTelemetry, "isOrchestrator" | "profile"> | undefined): boolean {
   if (!child || child.isOrchestrator || cfg.subagents.allowWorkerSpawns === true) return false;
   const profile = child.profile ? findSubagentProfile(cfg, child.profile) : undefined;
-  return !profile?.toolsAllow?.includes("sessions_spawn");
+  return !profile?.toolsAllow?.some((name) => workerSpawnTools.includes(name));
 }
 
 // The spawn cap never grows. Current profile selectors can narrow it further.
@@ -62,7 +68,7 @@ export function childProfileCeiling(cfg: OodaConfig, telemetry: ChildRunTelemetr
   if (!profile && name !== "worker") return { allow: new Set<string>() };
   const deny = profile?.toolsDeny && expand(profile.toolsDeny);
   return {
-    allow: profile?.toolsAllow && expand(profile.toolsAllow),
+    allow: profile?.toolsAllow && expand(withWorkerSpawn(profile.toolsAllow)),
     deny: leaf ? new Set(unionTools(deny, leaf)) : deny,
     guard: profile?.toolsGuard && expand(profile.toolsGuard),
   };

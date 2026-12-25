@@ -5,8 +5,8 @@ import { defaultConfig } from "../src/config.ts";
 import { completionGateRun, type CompletionGateLogEntry } from "../src/runners/completion-gate.ts";
 import type { CompletionGateConfig } from "../src/types.ts";
 
-const call = (toolName: string, isError = false): RunnerRecordedToolCall =>
-  ({ toolCallId: `${toolName}-${Math.random()}`, toolName, args: {}, resultText: "", isError, durationMs: 1 });
+const call = (toolName: string, isError = false, action?: string): RunnerRecordedToolCall =>
+  ({ toolCallId: `${toolName}-${Math.random()}`, toolName, args: { action }, resultText: "", isError, durationMs: 1 });
 const facts = { turns: 1, toolsOk: 1, toolsErr: 0, lastExitCode: 0, filesReadCount: 0, filesEdited: [], shellOk: 1 };
 const result = (over: Partial<TurnCompletionGateResult>): TurnCompletionGateResult =>
   ({ verdict: "release", outcome: "achieved", notAchievedProb: 0.1, externalBlockerProb: 0.05, flags: [], ...over });
@@ -15,7 +15,7 @@ const bounce = result({ verdict: "bounce", outcome: "incomplete", notAchievedPro
 /** A gate run over a scripted gate; `calls` is the live tool-call list the runner appends to. */
 function run(answers: Array<TurnCompletionGateResult | null | Error | "hang">, config: Partial<CompletionGateConfig> = {},
   calls: RunnerRecordedToolCall[] = [call("process")],
-  extra: { childrenRunning?: () => boolean; onCheck?: (entry: CompletionGateLogEntry) => void } = {}) {
+  extra: { childrenRunning?: () => boolean; mustSettleChildren?: boolean; onCheck?: (entry: CompletionGateLogEntry) => void } = {}) {
   const cfg = { ...defaultConfig().completionGate, ...config };
   const seen: Parameters<TurnCompletionGate>[0][] = [];
   const gate: TurnCompletionGate = async (input) => {
@@ -68,6 +68,25 @@ test("completion gate treats a spawn whose children are still running as delegat
   assert.ok(!await delegated([call("process"), call("read_file")], true), "running children alone are not a handoff");
   // The children finished within the turn (it waited): real work, so the gate checks it.
   assert.ok(!await delegated([call("sessions_spawn"), call("process")]));
+});
+
+test("completion gate reads the action: only spawning, starting, or continuing hands work off", async () => {
+  const [spawn, wait, start, resume, inspect] = [["subagents", "spawn"], ["subagents", "wait"], ["objectives", "start"], ["objectives", "continue"],
+    ["objectives", "inspect"]].map(([name, action]) => call(name, false, action));
+  for (const calls of [[spawn], [start, inspect], [resume], [call("objectives", false, "resume")]]) assert.ok(await delegated(calls));
+  assert.ok(await delegated([spawn, call("process")], true));
+  for (const last of [wait, inspect]) assert.ok(!await delegated([call("process"), last]), "a final wait or lookup is not a handoff");
+  assert.ok(!await delegated([spawn, wait]), "spawn then wait is real work");
+});
+
+test("an orchestrator cannot finish while its children run, even with the judge gate off", async () => {
+  let running = true;
+  const { gated, seen, calls } = run([], { enabled: false }, [call("subagents", false, "spawn")], { mustSettleChildren: true, childrenRunning: () => running });
+  assert.match(await gated.check("Reviewers are on it.") ?? "", /child agents are still running/);
+  calls.push(call("subagents", false, "wait"));
+  running = false;
+  assert.equal(await gated.check("Reviewed and verified."), undefined);
+  assert.equal(seen.length, 0);
 });
 
 test("completion gate releases on achieved and on an external blocker, and passes objective, facts, and threshold", async () => {

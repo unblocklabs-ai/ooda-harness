@@ -93,6 +93,8 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
 export interface ForkToolSurface {
   toolNames: string[];
   codemodeOverride?: Partial<CodemodeConfig>;
+  /** The parent is Mouth (it delegates coding), so its codemode prompt omits the parallel file-edit guidance. */
+  mouth?: true;
 }
 
 export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
@@ -187,7 +189,11 @@ interface ChildRunLedgerFields {
   remindCount: number;
 }
 
-export type ChildRunRecord = ChildRunInfo & { telemetry?: ChildRunTelemetry; objectiveId?: string | null } & Partial<ChildRunLedgerFields>;
+export type ChildRunRecord = ChildRunInfo & {
+  telemetry?: ChildRunTelemetry; objectiveId?: string | null;
+  /** Parallel assignments started by one `objectives` call share a group. */
+  assignmentGroupId?: string; assignmentJoinMode?: AssignmentJoinMode; structuredReport?: StructuredReport;
+} & Partial<ChildRunLedgerFields>;
 export type LedgerEntry = ChildRunRecord & ChildRunLedgerFields;
 
 // --- Objectives (goal lifecycle, separate from child_runs process lifecycle) ---
@@ -205,6 +211,40 @@ export type ObjectiveOutreachPolicy = typeof objectiveOutreachPolicies[number];
 /** Objective modes (config default and per-job). The legacy "always" value never had distinct behavior and is not accepted. */
 export const cronObjectiveModes = ["on_failure", "off"] as const;
 export type CronObjectiveMode = typeof cronObjectiveModes[number];
+
+/** How a goal ended; `concluded` is an honest wrap-up short of the target (stored with status `achieved`). */
+export const objectiveTerminalOutcomes = ["achieved", "concluded", "cancelled"] as const;
+export type ObjectiveTerminalOutcome = typeof objectiveTerminalOutcomes[number];
+export const assignmentJoinModes = ["all", "any"] as const;
+export type AssignmentJoinMode = typeof assignmentJoinModes[number];
+export const reportOutcomes = ["satisfied", "partial", "blocked", "failed"] as const;
+/** A child's `report({ kind: "result" })`: evidence for Mouth, never a goal transition. */
+export interface StructuredReport {
+  outcome: typeof reportOutcomes[number];
+  summary: string;
+  evidence?: string[];
+  artifacts?: string[];
+  remaining?: string[];
+  recommendedNextStep?: string;
+  blocker?: string;
+}
+
+export type InboxKind = "run_ended" | "timer" | "watch_fired" | "cron_result" | "alert" | "stall";
+/** One durable event Mouth owes a decision on. */
+export interface InboxItem {
+  id: number;
+  conversationId: string;
+  kind: InboxKind;
+  /** Idempotency key: the same event is queued once. */
+  eventKey: string;
+  objectiveId: string | null;
+  runId: string | null;
+  payload: Record<string, unknown>;
+  dueAt: number;
+  claimedAt: number | null;
+  doneAt: number | null;
+  createdAt: number;
+}
 
 /** Frozen spawn-time authority. Always intersected with live policy before use; never a grant on its own. */
 export type ObjectiveAuthorityCeiling = Pick<ChildRunTelemetry,
@@ -253,6 +293,15 @@ export interface ObjectiveRecord {
   createdAt: number;
   updatedAt: number;
   closedAt: number | null;
+  /** The user's verbatim request, captured at creation and never rewritten. */
+  originalRequest: string | null;
+  deliverables: string[];
+  /** Minimum effort: finishing earlier is questioned once per pass. */
+  continueUntil: number | null;
+  deadlineAt: number | null;
+  /** Passes after the first, however they were started; parallel assignments of one call are one pass. */
+  iterationCount: number;
+  terminalOutcome: ObjectiveTerminalOutcome | null;
 }
 
 export interface ObjectiveNoteRecord {
@@ -306,6 +355,15 @@ export interface ObjectivesConfig {
     watchPokeDebounceMs?: number; // 0 = immediate
     judgeMaxTextChars?: number; // 0 = unlimited
     maxFieldChars?: number; // 0 = unlimited
+  };
+  /** Mouth directs every goal from a durable inbox. Boot-only; replaces the Steward, judge, and ledger reminders. */
+  director: {
+    enabled: boolean;
+    thinkingLevel: ThinkingLevel; // blocked-challenge wakes
+    maxIterations: number; // passes per goal; 0 = unlimited
+    maxDecisionReminders: number; // in-turn reminders; 0 = until one changes nothing
+    maxWaitSec: number; // longest wait timer; 0 = unlimited
+    stallBackoffSec: number; // first re-ask about an undecided goal, doubling up to maxWaitSec; 0 = never re-ask
   };
 }
 
@@ -642,7 +700,7 @@ export interface StorageConfig {
   ephemeralSessionRetentionDays: number;
   /** Days to retain `pi_entries` and `events` for interactive (`user`, `cli`, `api`) sessions before archiving (next message opens a fresh session); `0` = keep forever. */
   sessionRetentionDays: number;
-  /** Days to retain terminal `cron_runs` rows; `0` = keep forever. */
+  /** Days to retain terminal `cron_runs` rows and handled director `inbox` rows; `0` = keep forever. */
   cronRunsRetentionDays: number;
   /** Minimum seconds between automatic retention sweeps; `0` = disable automatic sweeping. */
   pruneIntervalSec: number;

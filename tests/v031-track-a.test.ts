@@ -131,7 +131,7 @@ test("objectives and report_outcome are withheld unless objectives are enabled (
   const childReq = f.requests.find(({ lane, prompt }) => lane === "subagent" && prompt.includes("enabled child"))!;
   assert.ok(mainOn.includes("objectives") && !mainOn.includes("report_outcome"));
   assert.ok(childReq.allowedToolNames?.includes("report_outcome") && !childReq.allowedToolNames.includes("objectives"));
-  assert.match(childReq.systemPrompt, /call report_outcome once before finishing/);
+  assert.match(childReq.systemPrompt, /call report\(\{ kind: "result", outcome, summary \}\) once before finishing/i);
 });
 
 test("report_progress is withheld on non-subagent lanes and exposed on subagent turns", async (t) => {
@@ -163,14 +163,14 @@ test("a leaf worker gets sessions_send only with a live sibling, and its ancesto
   while (f.requests.filter(({ prompt }) => prompt.startsWith("sibling")).length < 2) await new Promise((resolve) => setImmediate(resolve));
   for (const prompt of ["sibling a", "sibling b"]) assert.ok(toolsOf(f.requests, (req) => req.prompt === prompt).includes("sessions_send"), prompt);
 
-  // Messaging an ancestor is refused; the hint mentions report_outcome only while objectives are enabled.
+  // Messaging an ancestor is refused; the hint names a reporting tool only while objectives are enabled.
   const send = () => f.daemon.tools.execute("sessions_send", { sessionId: f.parent.sessionId, text: "ghost" }, f.ctx(a.childSessionId, "subagent"));
   f.cfg.objectives.enabled = false;
   const off = JSON.stringify((await send()).content);
   assert.match(off, /Do not use sessions_send to message a parent or ancestor session/);
   assert.doesNotMatch(off, /report_outcome/);
   f.cfg.objectives.enabled = true;
-  assert.match(JSON.stringify((await send()).content), /\(or call report_outcome\)/);
+  assert.match(JSON.stringify((await send()).content), /\(or call report\)/);
   pair.release();
   await Promise.all([a, b].map(({ runId }) => waitForChild(f.daemon.subagents, runId)));
 });
