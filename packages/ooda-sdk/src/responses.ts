@@ -21,7 +21,12 @@ export interface ResponsesTurnResult {
 
 export interface ResponsesStreamErrorInfo {
   kind: "http" | "empty_stream" | "stream_error";
+  /** Complete default human-readable error message. */
   message: string;
+  /** Truncated raw HTTP error body (populated for `kind: "http"`). */
+  body?: string;
+  /** Raw provider error message when present in an SSE error payload (populated for `kind: "stream_error"`). */
+  detail?: string;
   code: string;
   status?: number;
   retrySafe?: boolean;
@@ -158,12 +163,14 @@ export async function streamResponsesTurn(options: StreamResponsesTurnOptions): 
   });
   if (!resp.ok) {
     const errBody = await resp.text().catch(() => "");
+    const snippet = errBody.slice(0, 300);
     throw makeError({
       kind: "http",
       status: resp.status,
       code: `LIVE_HTTP_${resp.status}`,
       retrySafe: resp.status >= 500 || resp.status === 429,
-      message: errBody.slice(0, 300),
+      body: snippet,
+      message: snippet ? `Live Responses API HTTP ${resp.status}: ${snippet}` : `Live Responses API HTTP ${resp.status}`,
     });
   }
   if (!resp.body) {
@@ -235,8 +242,13 @@ export async function streamResponsesTurn(options: StreamResponsesTurnOptions): 
         : isRecord(ev.response) && isRecord(ev.response.error)
           ? ev.response.error
           : undefined;
-      const msg = nonEmptyTrimmed(errObj?.message) ?? "";
-      throw makeError({ kind: "stream_error", code: "LIVE_STREAM_ERROR", message: msg });
+      const detail = nonEmptyTrimmed(errObj?.message) ?? nonEmptyTrimmed(ev.message);
+      throw makeError({
+        kind: "stream_error",
+        code: "LIVE_STREAM_ERROR",
+        ...(detail ? { detail } : {}),
+        message: detail ?? "Live Responses stream failed",
+      });
     }
   };
 

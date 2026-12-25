@@ -210,7 +210,7 @@ async function streamResponsesTurn(
     includeMessages: true,
     makeError: (info) => {
       if (info.kind === "http") {
-        return new BrowserExecError(`Browser live Responses API HTTP ${info.status}: ${info.message}`, {
+        return new BrowserExecError(`Browser live Responses API HTTP ${info.status}: ${info.body ?? ""}`, {
           code: info.code,
           retrySafe: info.retrySafe,
         });
@@ -218,7 +218,7 @@ async function streamResponsesTurn(
       if (info.kind === "empty_stream") {
         return new BrowserExecError("Browser live Responses API returned an empty stream", { code: info.code });
       }
-      return new BrowserExecError(info.message || "Browser live Responses stream failed", { code: info.code });
+      return new BrowserExecError(info.detail ?? "Browser live Responses stream failed", { code: info.code });
     },
   });
 }

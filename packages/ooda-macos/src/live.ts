@@ -1473,7 +1473,7 @@ async function streamOpenAiResponsesTurn(
     serializeOutput: (output) => JSON.stringify(output),
     makeError: (info) => {
       if (info.kind === "http") {
-        return new PeekabooError(`Live Responses API HTTP ${info.status}: ${info.message}`, {
+        return new PeekabooError(`Live Responses API HTTP ${info.status}: ${info.body ?? ""}`, {
           code: info.code,
           retrySafe: info.retrySafe,
         });
@@ -1481,7 +1481,7 @@ async function streamOpenAiResponsesTurn(
       if (info.kind === "empty_stream") {
         return new PeekabooError("Live Responses API returned an empty stream", { code: info.code });
       }
-      return new PeekabooError(info.message || "Live Responses stream failed", { code: info.code });
+      return new PeekabooError(info.detail ?? "Live Responses stream failed", { code: info.code });
     },
   });
 }

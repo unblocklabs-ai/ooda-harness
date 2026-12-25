@@ -83,10 +83,10 @@ export function createInspectFormatter(config: ExecInspectConfig): (value: unkno
  * because callers serialize it via `.toString()` and compile it inside a fresh VM realm.
  */
 export function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
-  send: (msg: ExecWorkerMessage<E>) => boolean,
-  format: (value: unknown) => string,
-  now: () => number,
-  timer: (ms: number, onExpire: () => void) => () => void,
+  rawSend: (msg: ExecWorkerMessage<E>) => boolean,
+  rawFormat: (value: unknown) => string,
+  rawNow: () => number,
+  rawTimer: (ms: number, onExpire: () => void) => () => void,
   seed: string,
   operations: string[],
   config: ExecWaitConfig,
@@ -98,6 +98,29 @@ export function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
   const jsonSanitizeLogs = Boolean(policy.jsonSanitizeLogs);
   const fnSourceOps = new Set(policy.functionSourceOps ?? []);
   const then = Function.prototype.call.bind(Promise.prototype.then);
+  const wrapHost = <A extends unknown[], R>(fn: (...args: A) => R, fallback: string) =>
+    (...args: A): R => {
+      try {
+        return fn(...args);
+      } catch (err) {
+        // Never leak a host-realm error object into the VM sandbox (prevents prototype-chain escape).
+        let msg = fallback;
+        try {
+          if (typeof err === "string") msg = err;
+          else if (err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
+            msg = (err as { message: string }).message;
+          }
+        } catch { /* ignore unstringifiable host error or tight stack */ }
+        throw new Error(msg);
+      }
+    };
+  const send = wrapHost(rawSend, "Worker host send failed");
+  const format = wrapHost(rawFormat, "Worker host format failed");
+  const now = wrapHost(rawNow, "Worker host clock failed");
+  const timer = (ms: number, onExpire: () => void): (() => void) => {
+    const cancel = wrapHost(rawTimer, "Worker host timer failed")(ms, onExpire);
+    return wrapHost(cancel, "Worker host timer cancellation failed");
+  };
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (err: Error) => void }>();
   const driverErrors = new WeakMap<Error, E>();
   const state = Object.assign(Object.create(null), parse(seed));
@@ -214,7 +237,8 @@ export function installExecRuntime<E extends ExecScriptError = ExecScriptError>(
 
 function defaultStartDeadline(ms: number, onExpire: () => void): () => void {
   if (!(ms > 0) || !Number.isFinite(ms)) return () => {};
-  return startTimer(Math.ceil(ms), onExpire);
+  const clamped = Math.min(Math.ceil(ms), Number.MAX_SAFE_INTEGER);
+  return startTimer(clamped, onExpire);
 }
 
 /**
