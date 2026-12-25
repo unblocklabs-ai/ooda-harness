@@ -136,6 +136,7 @@ export interface HealthAlertsConfig {
 
 export interface ChildRunTelemetry {
   depth: number;
+  surface?: ChildRunInfo["surface"];
   profile: string | null;
   provider?: string;
   thinkingLevel?: ThinkingLevel;

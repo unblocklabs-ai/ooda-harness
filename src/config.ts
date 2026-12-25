@@ -287,7 +287,7 @@ export function defaultConfig(): OodaConfig {
     sensors: { enabled: true, defaultIntervalSec: 60, defaultMaxBackoffSec: 3600, defaultTimeoutMs: 10_000, builtin: [] },
     gate: { enabled: true, allowOpen: false, minConfidence: 0.7, timeoutMs: 10_000, maxCandidates: 12, cooldownSec: 60 },
     situation: { enabled: true, maxItems: 0, maxChars: 4000, surpriseWindowSec: 86_400 },
-    completionGate: { enabled: true, lanes: ["user", "cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65,
+    completionGate: { enabled: true, lanes: ["cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65,
       maxBounces: 2, timeoutMs: 15_000 },
     storage: {
       ephemeralSessionRetentionDays: 14,

@@ -670,7 +670,7 @@ export class OodaDaemon {
     if (turnRunId !== undefined && sessionId && this.transcripts.listOutboundIntents({ runId: turnRunId, sessionId })
       .some((intent) => intent.medium === medium && intent.status === "committed")) {
       const resolved = await adapter.previewDelivery?.(target, { signal }).catch(() => undefined);
-      if ([target, resolved].some((dest) => dest && this.db.hasSurvivingOutboundDelivery(sessionId, turnRunId, medium, dest))) return;
+      if ([target, resolved].some((dest) => dest && this.db.hasSurvivingAnswerDelivery(sessionId, turnRunId, medium, dest))) return;
     }
     const source = turnRunId === undefined ? {} : { runId: turnRunId };
     const intent = {
@@ -691,7 +691,7 @@ export class OodaDaemon {
       this.db.recordOutboundIntent({ ...intent, status: "unknown" });
       throw err;
     }
-    this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: receipt });
+    this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: { action: "send", hasText: true, ...receipt } });
     return receipt;
   }
 

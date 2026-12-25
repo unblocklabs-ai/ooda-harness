@@ -22,7 +22,7 @@ import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
 import * as signals from "./signals.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
@@ -255,6 +255,22 @@ export function omitImageBlocks(value: unknown): unknown {
 }
 
 type OutboundIntent = Parameters<OodaHostContext["recordOutboundIntent"]>[0];
+type ReceiptSource = { source: string; operationId: string };
+
+function outboundDelivery(json: unknown) {
+  const receipt: Record<string, unknown> = typeof json === "string" ? JSON.parse(json) ?? {} : {};
+  const { action, fileName, fileIds, hasText } = receipt;
+  const messageId = receipt.externalId ?? receipt.messageId;
+  // Legacy text posts may omit the entire receipt. Only uploads require explicit evidence of text.
+  return {
+    action: typeof action === "string" ? action : null,
+    hasText: hasText === true || (hasText == null && action !== "upload"),
+    ...(typeof messageId === "string" && { messageId }),
+    ...(typeof fileName === "string" && { fileName }),
+    ...(Array.isArray(fileIds) && { fileIds: fileIds.filter((id): id is string => typeof id === "string") }),
+  };
+}
+
 export type TurnCommitRequest = RunnerTurnRequest & {
   /** Structured media owned by this ingress, never paths supplied by prompt text or another turn. */
   inboundAttachments?: CanonicalEvent["visibility"]["attachments"];
@@ -486,6 +502,7 @@ export class StateDb {
       CREATE INDEX IF NOT EXISTS idx_ingress_dispatches_session ON ingress_dispatches(session_id);
       CREATE INDEX IF NOT EXISTS idx_sessions_active_leaf ON sessions(active_leaf_event_id) WHERE active_leaf_event_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_sessions_conversation ON sessions(conversation_id, updated_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_conversations_route ON conversations(medium, account_id, native_channel_id, thread_id);
       CREATE INDEX IF NOT EXISTS idx_events_verified_user ON events(session_id, kind, observed_at DESC, seq DESC)
         WHERE kind = 'user' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.principal.senderVerified') = 1 ELSE 0 END;
       CREATE INDEX IF NOT EXISTS idx_outbound_intents_deletes ON outbound_intents(
@@ -645,6 +662,44 @@ export class StateDb {
     return any ? mapSession(any) : null;
   }
   getConversation(conversationId: string) { return getConversation(this.db, conversationId); }
+  findConversationByRoute(medium: string, accountId: string | null | undefined, channelId: string, threadId?: string | null) {
+    // An announce cron may reuse the creator's route with a different chat type.
+    const row = this.db.prepare(`SELECT c.* FROM conversations c WHERE medium = ? AND account_id IS ?
+      AND native_channel_id = ? AND thread_id IS ?
+      ORDER BY EXISTS (SELECT 1 FROM sessions WHERE conversation_id = c.conversation_id
+        AND parent_session_id IS NULL AND status != 'archived' AND ${HUMAN_ROOT_SQL}) DESC,
+        c.updated_at DESC, c.rowid DESC LIMIT 1`)
+      .get(medium, accountId ?? null, channelId, threadId ?? null);
+    return row ? mapConversation(row) : null;
+  }
+
+  appendConversationReceipt(conversationId: string, eventKey: string, text: string, source: string | ReceiptSource) {
+    let root = this.getLatestActiveRootSessionForConversation(conversationId);
+    if (!root) {
+      const existing = this.findConversationReceipt(conversationId, eventKey);
+      if (existing) return existing;
+      root = this.mintRootSessionForConversation(conversationId);
+    }
+    return this.write((committed) => this.insertConversationReceipt(root, eventKey, text, source, committed));
+  }
+
+  private findConversationReceipt(conversationId: string, eventKey: string) {
+    const row = this.db.prepare(`SELECT e.* FROM sessions s JOIN events e USING (session_id)
+      WHERE s.conversation_id = ? AND e.idempotency_key = ? LIMIT 1`).get(conversationId, eventKey);
+    return row ? mapEvent(row) : null;
+  }
+
+  private insertConversationReceipt(root: SessionRecord, eventKey: string, text: string, source: string | ReceiptSource,
+    committed: TranscriptCommitEvent[]) {
+    // Replays after a root rotation must not turn one delivery into a second conversation event.
+    const existing = this.findConversationReceipt(root.conversationId, eventKey);
+    if (existing) return existing;
+    return this.insertEvent(root.sessionId, {
+      kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text },
+      payload: { text, ...(typeof source === "string" ? { source } : source) }, idempotencyKey: eventKey,
+    }, committed);
+  }
+
   /** Retire a session (idempotent); its key becomes reusable and pending ingress is retired by trigger. */
   archiveSession(sessionId: string): boolean {
     return this.write(() => this.db.prepare(`UPDATE sessions SET status = 'archived', updated_at = ?
@@ -1478,6 +1533,28 @@ export class StateDb {
   }
 
   recordOutboundIntent(intent: OutboundIntent): void {
+    // Persist the platform effect first. A failed mirror can be retried without resending.
+    const row = this.upsertOutboundIntent(intent);
+    if (intent.status !== "committed" || intent.operationId.startsWith("obj_steward:")) return;
+    try {
+      const write = outboundDelivery(row.platform_receipt_json);
+      if (write.action !== "post" && write.action !== "send" && write.action !== "upload") return;
+      const { operationId, sessionId, medium, target } = intent;
+      const conversation = this.findConversationByRoute(medium, target.accountId, target.channelId, target.threadId);
+      if (!conversation) return;
+      const root = this.getLatestActiveRootSessionForConversation(conversation.conversationId);
+      if (!root || root.sessionId === sessionId) return;
+      const actor = this.getSessionById(sessionId)?.lane ?? "background";
+      const file = write.fileName ? ` ${JSON.stringify(write.fileName)}` : "";
+      const text = `[${actor} session ${sessionId}, run ${row.run_id ?? "unknown"}: ${write.action}${file} ${write.hasText ? "with" : "without"} text.]`;
+      this.write((committed) => this.insertConversationReceipt(root, `outbound:${operationId}`, text,
+        { source: "outbound", operationId }, committed));
+    } catch (err) {
+      console.warn("[outbound] could not mirror committed delivery", { operationId: intent.operationId, error: errorMessage(err) });
+    }
+  }
+
+  private upsertOutboundIntent(intent: OutboundIntent) {
     const at = Date.now();
     // A logical commit clock also orders two pre-existing intents committed in the same millisecond.
     // After commitment, patch metadata without allowing it to replace effect identity.
@@ -1511,10 +1588,12 @@ export class StateDb {
         AND json_extract(outbound_intents.target_json, '$.channelId') IS json_extract(excluded.target_json, '$.channelId')
         AND json_extract(outbound_intents.target_json, '$.threadId') IS json_extract(excluded.target_json, '$.threadId')
         AND json_extract(outbound_intents.target_json, '$.accountId') IS json_extract(excluded.target_json, '$.accountId')
-        AND (outbound_intents.run_id IS NULL OR excluded.run_id IS NULL OR outbound_intents.run_id = excluded.run_id)`)
-      .run({ status: intent.status, at, receipt: intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt) },
+        AND (outbound_intents.run_id IS NULL OR excluded.run_id IS NULL OR outbound_intents.run_id = excluded.run_id)
+      RETURNING run_id, platform_receipt_json`)
+      .get({ status: intent.status, at, receipt: intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt) },
         intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target));
-    if (!updated.changes) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
+    if (!updated) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
+    return updated;
   }
 
   getOutboundIntent(operationId: string): {
@@ -1544,8 +1623,16 @@ export class StateDb {
   }
 
   hasSurvivingOutboundDelivery(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
+    return this.listSurvivingOutboundDeliveries(sessionId, runId, medium, target).length > 0;
+  }
+
+  hasSurvivingAnswerDelivery(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget): boolean {
+    return this.listSurvivingOutboundDeliveries(sessionId, runId, medium, target).some(({ hasText }) => hasText);
+  }
+
+  listSurvivingOutboundDeliveries(sessionId: string, runId: string, medium: string, target: MediumDeliveryTarget) {
     // A matching delete wins unless both commit clocks prove that the post came later.
-    return !!this.db.prepare(`SELECT 1 FROM outbound_intents AS post
+    return this.db.prepare(`SELECT post.platform_receipt_json FROM outbound_intents AS post
       WHERE post.session_id = ? AND post.run_id = ? AND post.medium = ? AND post.status = 'committed'
         AND (post.platform_receipt_json IS NULL OR (json_valid(post.platform_receipt_json)
           AND (json_extract(post.platform_receipt_json, '$.action') IS NULL
@@ -1563,8 +1650,9 @@ export class StateDb {
             AND json_extract(deleted.target_json, '$.accountId') IS json_extract(post.target_json, '$.accountId')
             AND (json_extract(deleted.target_json, '$.threadId') IS NULL
               OR json_extract(deleted.target_json, '$.threadId') IS json_extract(post.target_json, '$.threadId'))
-        ) LIMIT 1`)
-      .get(sessionId, runId, medium, target.channelId, target.threadId ?? null, target.accountId ?? null);
+        ) ORDER BY post.committed_at, post.rowid`)
+      .all(sessionId, runId, medium, target.channelId, target.threadId ?? null, target.accountId ?? null)
+      .map((row) => outboundDelivery(row.platform_receipt_json));
   }
 
   // --- Cron Jobs ---

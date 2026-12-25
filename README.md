@@ -138,12 +138,13 @@ that database before starting `0.0.3` and migrating it.
   capability (registered by `ooda-decisions`). One d1 call weighs the outcome, an external blocker, giving up early,
   and unverified claims. If the work is unfinished and nothing external blocks it, the same Pi session continues with
   one short tail message (the cached prefix is untouched). Otherwise the turn is released.
-  Defaults: `enabled: true`, `lanes: ["user", "cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
+  Defaults: `enabled: true`, `lanes: ["cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
   tool-less turns), `minConfidence: 0.65`, `maxBounces: 2` (`0` = unlimited), `timeoutMs: 15000` (`0` = unlimited).
   Plain chat, a delegation acknowledgement, and a bounce that ran no new tool calls are released with no d1 call.
   Any gate failure releases. A child's verdict replaces its separate completion audit, and an achieved or incomplete
-  verdict replaces its objective-judge call. When `objectives.enabled`, a user or cron turn released as blocked or
-  incomplete opens an Objective (unless its conversation already has one), so the Steward follows up.
+  verdict replaces its objective-judge call. When `objectives.enabled`, a cron turn released as blocked or
+  incomplete opens an Objective unless its conversation already has one. This also applies to user turns
+  if you explicitly include `"user"` in `completionGate.lanes`.
   Hot-reloads.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.

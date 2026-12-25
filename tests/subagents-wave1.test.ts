@@ -3,7 +3,6 @@ import { execFileSync } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -71,7 +70,7 @@ async function fixture(t: TestContext, configure?: (cfg: OodaConfig) => void,
     db.close();
     await rm(workspace, { recursive: true, force: true });
   });
-  return { cfg, db, registry, engine, bus, manager, parent, call, setResponse: (next: typeof respond) => { respond = next; } };
+  return { cfg, db, registry, engine, bus, manager, parent, transcripts, call, setResponse: (next: typeof respond) => { respond = next; } };
 }
 
 function payload(result: ToolExecutionResult) {
@@ -85,6 +84,40 @@ async function spawn(f: Awaited<ReturnType<typeof fixture>>, task: string, param
   assert.equal(typeof runId, "string");
   return runId as string;
 }
+
+test("only interactive top-level orchestrators surface a card throughout the lifecycle and after reload", async (t) => {
+  const f = await fixture(t);
+  const events = new Map<string, Map<string, string | undefined>>();
+  f.bus.on("child.lifecycle", (event) => {
+    const { runId, surface } = event.type === "progress" ? event : event.child;
+    const seen = events.get(runId) ?? new Map<string, string | undefined>();
+    seen.set(event.type, surface);
+    events.set(runId, seen);
+  });
+  f.setResponse((req) => {
+    req.onEvent?.({ type: "status", text: "working" });
+    return "done";
+  });
+  const root = (lane: "cli" | "cron" | "heartbeat") => f.db.ensureSession({ sessionKey: lane, lane, principal: alice });
+  const spawnFrom = (parentSessionId: string, isOrchestrator: boolean) =>
+    f.manager.spawn({ parentSessionId, principal: alice, task: "Review", isOrchestrator });
+  const cron = root("cron");
+  const background = spawnFrom(cron.sessionId, true);
+  const cases = [
+    [spawnFrom(f.parent.sessionId, true), "card"], [spawnFrom(root("cli").sessionId, true), "card"],
+    [spawnFrom(f.parent.sessionId, false), "none"], [background, "none"], [spawnFrom(cron.sessionId, false), "none"],
+    [spawnFrom(background.childSessionId, true), "none"], [spawnFrom(root("heartbeat").sessionId, true), "none"],
+  ] as const;
+  await Promise.all(cases.map(([child]) => waitForChild(f.manager, child.runId)));
+  const reopened = new StateDb(f.db.dbPath);
+  t.after(() => reopened.close());
+  for (const [{ runId }, expected] of cases) {
+    const stored = reopened.getChildRun(runId);
+    assert.deepEqual(["spawned", "progress", "ended"].map((type) => events.get(runId)?.get(type)), [expected, expected, expected]);
+    assert.equal(stored?.surface, expected);
+    assert.equal(stored?.telemetry?.surface, expected);
+  }
+});
 
 test("implicit wait returns full gap and parked completions once, with a terse empty check-in", { timeout: 5000 }, async (t) => {
   const f = await fixture(t, (cfg) => {
@@ -520,7 +553,7 @@ test("completion prompt freezes batch membership on first read, not at enqueue",
   assert.equal(prompts[0], prompts[1]);
 });
 
-test("a completion already posted by the child with no live objective settles without a parent turn", { timeout: 5000 }, async (t) => {
+test("only a plain worker posting text can skip a parent turn when no objective is live", { timeout: 5000 }, async (t) => {
   const f = await fixture(t, (cfg) => { cfg.objectives.enabled = false; });
   const parentTurns: string[] = [];
   f.setResponse(async (req) => {
@@ -530,20 +563,35 @@ test("a completion already posted by the child with no live objective settles wi
     }
     f.db.recordOutboundIntent({ sessionId: req.sessionId, runId: req.runId, operationId: `post:${req.runId}`,
       status: "committed", medium: alice.medium, target: { channelId: alice.channelId, threadId: alice.threadId, accountId: alice.accountId },
-      platformReceipt: { action: "post", messageId: `message:${req.runId}` } });
+      platformReceipt: req.prompt === "Upload artifact"
+        ? { action: "upload", fileName: "study.zip", fileIds: ["F1"] }
+        : { action: "post", messageId: `message:${req.runId}` } });
     return longResult;
   });
-  const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task: "Post directly", label: "poster",
-    isOrchestrator: true, wakeOnComplete: true });
-  await waitForChild(f.manager, runId);
-  await f.manager.settleSession(f.parent.sessionId);
-  assert.deepEqual(parentTurns, [], "a parent turn could only answer NO_REPLY");
-  assert.equal(f.db.getChildRun(runId)?.wakeDelivered, true);
-  const raw = new DatabaseSync(f.db.dbPath, { readOnly: true });
-  t.after(() => raw.close());
-  const recorded = raw.prepare("SELECT payload_json FROM events WHERE session_id = ?").all(f.parent.sessionId)
-    .map(({ payload_json }) => JSON.parse(String(payload_json)) as { source?: string; runIds?: string[]; text?: string })
-    .filter(({ source }) => source === "child_completion_direct");
+  const finish = async (task: string, isOrchestrator: boolean) => {
+    const { runId } = f.manager.spawn({ parentSessionId: f.parent.sessionId, principal: alice, task, label: "poster",
+      isOrchestrator, wakeOnComplete: true });
+    await waitForChild(f.manager, runId);
+    await f.manager.settleSession(f.parent.sessionId);
+    return runId;
+  };
+  const uploaded = await finish("Upload artifact", true);
+  assert.equal(parentTurns.length, 1, "a bare upload still requires Mouth review");
+  assert.doesNotMatch(parentTurns[0], /NO_REPLY/);
+  const completion = JSON.parse(parentTurns[0].split("Internal child completion:\n")[1]);
+  assert.equal(completion.resultText, longResult);
+  assert.deepEqual(completion.threadWrites, [{ action: "upload", fileName: "study.zip", fileIds: ["F1"], hasText: false }]);
+  assert.equal(f.db.getChildRun(uploaded)?.resolution, null, "silence cannot resolve a bare upload");
+
+  const posted = await finish("Post progress", true);
+  assert.deepEqual(completionIds(parentTurns[1]), [posted], "even a text post must reach Mouth for review");
+  assert.equal(f.db.getChildRun(posted)?.wakeDelivered, true);
+  const workerUpload = await finish("Upload artifact", false);
+  assert.deepEqual(completionIds(parentTurns[2]), [workerUpload], "a worker upload also needs a final answer");
+  const runId = await finish("Post directly", false);
+  assert.equal(parentTurns.length, 3, "the worker's direct answer needs no parent turn");
+  const recorded = f.transcripts.readActiveBranch(f.parent.sessionId, { forContext: true })!.events
+    .map(({ payload }) => payload).filter(({ source }) => source === "child_completion_direct");
   assert.equal(recorded.length, 1);
   assert.deepEqual(recorded[0].runIds, [runId]);
   assert.match(String(recorded[0].text), /poster \([^)]+\) finished and posted the answer directly/);

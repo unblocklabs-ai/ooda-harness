@@ -247,6 +247,7 @@ function mapChildRunBase(row: Row): ChildRunRecord {
     label: String(row.label), task: String(row.task), runner: String(row.runner), model: row.model ? String(row.model) : null,
     status: String(row.status) as ChildRunRecord["status"], medium: textOrNull(row.medium),
     ...(telemetry?.parentAccountId !== undefined && { accountId: telemetry.parentAccountId }),
+    ...(telemetry?.surface && { surface: telemetry.surface }),
     channelId: textOrNull(row.channel_id), threadId: textOrNull(row.thread_ts), cardMessageId: textOrNull(row.card_message_id),
     startedAt: Number(row.started_at), endedAt: numberOrNull(row.ended_at),
     resultText: row.result_text ? String(row.result_text) : null, error: row.error ? String(row.error) : null,
