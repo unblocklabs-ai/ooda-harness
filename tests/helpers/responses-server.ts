@@ -4,7 +4,7 @@ import type { TestContext } from "node:test";
 
 type Call = { name: string; args: Record<string, unknown> };
 /** One scripted answer: assistant text, one tool call, a parallel batch of calls, or an HTTP error response. */
-export type ResponsesReply = string | { call: Call; text?: string } | { calls: Call[]; text?: string } |
+export type ResponsesReply = string | { call: Call; text?: string; phase?: "commentary" } | { calls: Call[]; text?: string } |
   { error: { status: number; body: unknown; headers?: Record<string, string> } };
 
 /**
@@ -34,6 +34,7 @@ export async function responsesServer<Body = { input: unknown[] }>(
     }
     const preText = typeof response === "string" ? response : response.text;
     const messageItem = preText !== undefined ? [{ type: "message", id: `msg_${id}`, role: "assistant", status: "completed",
+      ...(typeof response === "object" && "phase" in response && { phase: response.phase }),
       content: [{ type: "output_text", text: preText, annotations: [] }] }] : [];
     const callItems = typeof response === "string" ? []
       : ("calls" in response ? response.calls : [response.call]).map(({ name, args }, i) => ({ type: "function_call",

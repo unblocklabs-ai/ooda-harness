@@ -86,7 +86,7 @@ const objectivesParameters = Type.Object({
   noteLimit: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
   title: Type.Optional(text),
   objective: Type.Optional(text),
-  status: Type.Optional(literals(objectiveStatuses)),
+  status: Type.Optional(literals([...objectiveStatuses, "parked"] as const)),
   ...blockerFields,
   park: Type.Optional(Type.Boolean()),
   unpark: Type.Optional(Type.Boolean()),
@@ -113,7 +113,7 @@ const reportOutcomeParameters = Type.Object({
 });
 
 
-const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, deliverables, continueUntil (minimum effort), or deadline. wait records that nothing can move until reason is resolved (until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target. cancel stops it and its running work. create tracks a goal without starting work; update changes status, blocker, parking, schedule, links, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
+const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, deliverables, continueUntil (minimum effort), or deadline. wait records that nothing can move until reason is resolved (until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target. cancel stops it and its running work. create tracks a goal without starting work; update edits metadata, schedule, links, unparks a goal, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
 
 const trackingParameters = Type.Object({
   ...Object.fromEntries(Object.entries(objectivesParameters.properties).filter(([name]) => !(name in assignmentFields))),
@@ -257,14 +257,14 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
    * Finished runs of a goal Mouth has now decided on need no further ledger attention. While the goal goes on, a run whose
    * report still waits for a Mouth turn (its own, or its joined group's) is not decided on yet: resolving it would drop it.
    */
-  function settleRuns(objectiveId: string, resolution: "resolved" | "dismissed" | "retried", note: string) {
+  function settleRetriedRuns(objectiveId: string) {
     const runs = db.listObjectiveRuns(objectiveId);
-    const unseen = resolution === "retried" ? db.listUnseenRunIds(objectiveId) : new Set<string>();
-    const awaited = new Set(resolution === "retried" ? runs.flatMap(({ status, assignmentJoinMode, assignmentGroupId }) =>
-      status === "running" && assignmentJoinMode === "all" ? [assignmentGroupId] : []) : []);
+    const unseen = db.listUnseenRunIds(objectiveId);
+    const awaited = new Set(runs.flatMap(({ status, assignmentJoinMode, assignmentGroupId }) =>
+      status === "running" && assignmentJoinMode === "all" ? [assignmentGroupId] : []));
     for (const run of runs) {
       if (run.status === "running" || run.resolution || !isLedgerOrchestrator(run)) continue;
-      if (!unseen.has(run.runId) && !(run.assignmentGroupId && awaited.has(run.assignmentGroupId))) db.resolveLedgerEntry(run.runId, resolution, note);
+      if (!unseen.has(run.runId) && !(run.assignmentGroupId && awaited.has(run.assignmentGroupId))) db.resolveLedgerEntry(run.runId, "retried", "Continued with a new pass");
     }
   }
 
@@ -298,7 +298,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     }
     const objective = objectiveId ? db.getObjective(objectiveId) : null;
     if (!started.length) return toolFailure(errors.join("\n"));
-    if (current) settleRuns(current.objectiveId, "retried", "Continued with a new pass");
+    if (current) settleRetriedRuns(current.objectiveId);
     if (objective) armDeadline(cfg, objective, now);
     return result({ ...(objective && { objective: objectiveView(objective) }), runs: started, ...(errors.length && { errors }) });
   }
@@ -357,7 +357,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const { objective } = db.updateObjective({ ...decide(call, current), status: cancel ? "cancelled" : "achieved",
       terminalOutcome: cancel ? "cancelled" : input.outcome ?? "achieved", note: summary, noteKind: cancel ? "status_changed" : "finished" });
     await deps.onCancelObjective?.(objectiveId, summary ?? "Cancelled", ctx);
-    settleRuns(objectiveId, cancel ? "dismissed" : "resolved", summary ?? "Cancelled");
     return result({ objective: objectiveView(objective) });
   }
 
@@ -397,8 +396,10 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return result({ watch: watchView(armed.watch), firedImmediately: armed.firedImmediately });
   }
 
-  async function update({ input, ctx, cfg, caller, childRunId, now }: ActionCall, current: ObjectiveRecord) {
-    if (input.park && input.unpark) return toolFailure("Use only one of park and unpark");
+  function update({ input, ctx, cfg, caller, childRunId, now }: ActionCall, current: ObjectiveRecord) {
+    if (input.park || (input.status !== undefined && input.status !== current.status)) {
+      return toolFailure("update cannot change a goal's lifecycle. Use finish, cancel, wait, or continue.");
+    }
     const link = input.linkConversationId;
     if (link !== undefined && (!db.getConversation(link) || !canReadConversation(caller, link))) {
       return toolFailure(`Conversation not found: ${link}`);
@@ -407,7 +408,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       objectiveId: current.objectiveId, expectedVersion: input.expectedVersion, now,
       author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller),
       conversationId: ctx.conversationId, runId: childRunId ?? null,
-      status: input.status, park: input.park ? true : input.unpark ? false : undefined,
+      park: input.unpark ? false : undefined,
       title: input.title, objective: input.objective,
       blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
       nextCheckAt: nextCheckAt(input.nextCheckAt, now),
@@ -416,9 +417,6 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const { parkedAt, deadlineAt } = updated.objective;
     if (current.parkedAt !== null && parkedAt === null && deadlineAt !== null && deadlineAt > now) {
       armDeadline(cfg, updated.objective, now);
-    }
-    if (input.status === "cancelled" && current.status !== "cancelled") {
-      await deps.onCancelObjective?.(current.objectiveId, input.note ?? "Cancelled", ctx);
     }
     return result({ objective: objectiveView(updated.objective), changed: updated.changed });
   }
@@ -469,7 +467,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
           case "wait": return wait(call, current);
           case "finish": case "cancel": return await close(call, current);
         }
-        return await update(call, current);
+        return update(call, current);
       } catch (err) {
         if (err instanceof ObjectiveConflictError) return toolFailure(`${err.code}: ${err.message}`);
         if (err instanceof SignalInputError) return toolFailure(err.message);
@@ -573,8 +571,8 @@ export function createObjectivesOperatorApi(deps: {
         ...(status === "parked" ? { park: true } : { status }),
         note: note ?? (status === "parked" ? "Parked by operator" : `Closed by operator (${status})`),
       });
-      if (status === "cancelled" && current.status !== "cancelled") {
-        await deps.onCancelObjective?.(objectiveId, note ?? "Cancelled by operator", null);
+      if (status !== "parked" && current.status !== status) {
+        await deps.onCancelObjective?.(objectiveId, note ?? `Closed by operator (${status})`, null);
       }
       return { objective: updated.objective, changed: updated.changed };
     },

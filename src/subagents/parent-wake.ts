@@ -13,15 +13,17 @@ const notPosted = "No final answer has been posted to this thread yet (only the 
 const needsAnswer = "Review threadWrites for each child. A file or a progress update alone does not answer the user. Post the verified answer now, without repeating any answers already delivered.";
 const noPendingCompletions = Symbol("all child receipts were returned inline");
 
+export type ReplyRoute = { medium: string; target: MediumDeliveryTarget };
 /** A wake Mouth's director composes: `take` runs when the turn dequeues and throws `nothingToDecide` to drop it. */
 export type DirectorWake = {
+  replyTo?: ReplyRoute;
   source: ChildRunRecord; principal: Principal;
   take(): ChildRunRecord[];
   compose(payloads: readonly Record<string, unknown>[]): string;
-  onRunStart(runId: string): void;
+  onRunStart(runId: string, workerPosted: boolean): void;
   thinkingLevel(): ThinkingLevel | undefined;
-  /** The turn committed but its reply did not reach the user. Runs before the wake settles, so shutdown waits for it. */
-  queueReply(reply: EnqueuePendingDeliveryInput): void;
+  commit(reply?: EnqueuePendingDeliveryInput): void;
+  scheduleDeliveries(): void;
 };
 /** How a committed wake's reply fared; `error` is why a reply that should have been posted was not. */
 export type WakeDelivery = { delivered: boolean; silent: boolean; error?: unknown };
@@ -211,6 +213,9 @@ export class ParentWakes {
     const parent = db.getSessionById(child.parentSessionId);
     if (this.abort.signal.aborted || !parent || parent.status === "archived") return;
     const { channelId, threadId } = child;
+    const medium = director?.replyTo?.medium ?? principal.medium;
+    const target = director ? director.replyTo?.target
+      : channelId ? { channelId, accountId: principal.accountId, threadId: threadId ?? undefined } : undefined;
     const options = parentTurnOptions(parent.sessionId);
     const wake = childCeiling(child.telemetry, true);
     // A worker can narrow the parent's saved authority but cannot replace it with
@@ -275,41 +280,44 @@ export class ParentWakes {
       },
       // The engine reads the prompt first, so the level sees what this turn took.
       get thinkingLevel() { return director?.thinkingLevel() ?? options?.thinkingLevel; },
-      ...(director && { onRunStart: director.onRunStart }),
+      ...(director && { onRunStart: (runId: string) => director.onRunStart(runId, completions.some(entry => this.hasCommittedChildDelivery(entry))) }),
       internalWake: "child_completion",
       originPrincipal: options?.originPrincipal ?? child.telemetry?.originPrincipal,
     });
     if (result.aborted) return;
+    const silent = result.noReply === true;
+    const reply = director && target && medium !== "cli" && !silent && result.text.trim()
+      ? { operationId: wakeOperationId(result.runId), sessionId: result.sessionId, runId: result.runId,
+        medium, target, payload: { kind: "director_reply", text: result.text }, now: Date.now() } : undefined;
+    director?.commit(reply);
     // The parent saw these results, even if no user-facing reply is delivered.
     db.acknowledgeChildWaitReceipts(parent.sessionId, completions.map(({ runId }) => runId), "wake");
     // A director's reply outlives shutdown in the outbox.
-    if ((!director && this.abort.signal.aborted) || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId) return;
-    const target = channelId ? { channelId, accountId: principal.accountId, threadId: threadId ?? undefined } : undefined;
-    const silent = result.noReply === true;
+    if (!director && (this.abort.signal.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId)) return;
     let delivered = false;
     let error: unknown;
     if (silent) {
       // A wake-level receipt can identify a completion only in a single-child prompt.
       delivered = completions.length === 1 && !!target
-        && db.hasSurvivingAnswerDelivery(result.sessionId, result.runId, principal.medium, target);
-    } else if (result.text.trim()) {
+        && db.hasSurvivingAnswerDelivery(result.sessionId, result.runId, medium, target);
+    } else if (result.text.trim() && (!director || target || medium === "cli")) {
       try {
         if (director) this.abort.signal.throwIfAborted();
         if (principal.medium === "cli" && onCliWake) {
           await onCliWake(result);
           delivered = true;
         } else if (target) {
-          const receipt = await deliver?.(principal.medium, target, result.text, { sessionId: result.sessionId, runId: result.runId });
+          const receipt = await deliver?.(medium, target, result.text, { sessionId: result.sessionId, runId: result.runId });
           delivered = receipt !== undefined;
         }
-        if (!delivered) error = new Error(target ? `Medium ${principal.medium} is unavailable` : "The goal has no channel to answer in");
+        if (!delivered) error = new Error(target ? `Medium ${medium} is unavailable` : "The goal has no channel to answer in");
       } catch (err) {
         if (!director) throw err;
         error = err;
       }
-      if (!delivered && director && target && principal.medium !== "cli") {
-        director.queueReply({ operationId: wakeOperationId(result.runId), sessionId: result.sessionId, runId: result.runId,
-          medium: principal.medium, target, payload: { kind: "director_reply", text: result.text }, now: Date.now() });
+      if (reply && director) {
+        db.settlePendingDelivery(reply.operationId, delivered ? "delivered" : "pending");
+        if (!delivered) director.scheduleDeliveries();
       }
     }
     return { delivered, silent, completions, ...(error !== undefined && { error }) };

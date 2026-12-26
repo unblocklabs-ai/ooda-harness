@@ -10,6 +10,7 @@ import {
 } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
+import { createObjectivesOperatorApi } from "../src/objectives/tools.ts";
 import { StateDb } from "../src/store/db.ts";
 import { schema } from "../src/store/schema.ts";
 import type { ObjectiveRecord, OodaConfig } from "../src/types.ts";
@@ -242,7 +243,8 @@ test("gate 2: concurrent resumes create parallel attempts; cancelling kills both
   assert.equal(attempts(), 2);
 
   // Cancelling through the objectives tool kills the running attempt tree.
-  detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "cancelled" }));
+  assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "cancelled" })), /cancel/);
+  detailsOf(await toolAs(owner, "objectives", { action: "cancel", objectiveId: id }));
   for (const result of ok) {
     const killed = await waitForChild(daemon.subagents, (result.details as SpawnDetails).runId);
     assert.equal(killed?.status, "killed");
@@ -477,7 +479,12 @@ test("gate 4: the wake contributor skips warm chat and never leaks a private DM 
   assert.deepEqual(payload.otherThreads.map(({ id: otherId }: { id: string }) => otherId), [id]);
   assert.equal(payload.thread, undefined);
 
-  detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "achieved" }));
+  for (const fields of [{ status: "achieved" }, { status: "blocked" }, { status: "parked" }, { park: true }]) {
+    assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, ...fields })), /finish.*cancel|wait/);
+  }
+  detailsOf(await toolAs(owner, "objectives", { action: "finish", objectiveId: id, summary: "Done" }));
+  assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after close"), ["<open_objectives>none</open_objectives>"]);
+  assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after tombstone"), []);
   assert.deepEqual(await objectiveBlocks(owner, "turn 3"), []);
   assert.deepEqual(await objectiveBlocks(owner, "turn 4"), [], "warm chat stays quiet");
 });
@@ -679,4 +686,95 @@ test("review: sessions_search and sessions_list never reveal steward briefings o
   // Positive control: the owner finds both.
   assert.ok(keys(await toolAs(owner, "sessions_search", { query: "OWNERSECRET" })).includes(sessionKeyOf(owner)));
   assert.ok(keys(await toolAs(owner, "sessions_search", { query: "objective steward" })).some((key) => key.startsWith("objective-steward:")));
+});
+
+test("a shared timer carries no private note and shared warm turns still see their goal", async t => {
+  const { daemon, harness, userTurn, createObjective, due, raw } = await fixture(t);
+  const objectiveId = await createObjective(ownerInShared, "Team review");
+  await userTurn(owner, "Private DM");
+  await userTurn(ownerInShared, "Status?");
+  assert.match(harness.turns.at(-1)!.wakeContextBlocks.join(""), /Team review/);
+  const dm = daemon.db.getSessionByKey(sessionKeyOf(owner))!;
+  const shared = daemon.db.getSessionByKey(sessionKeyOf(ownerInShared))!;
+  daemon.db.addObjectiveNote({ objectiveId, author: "owner", kind: "note", summary: SENTINEL, conversationId: dm.conversationId, now: Date.now() });
+  due(objectiveId);
+  daemon.director.drain();
+  await daemon.subagents.settleSession(shared.sessionId);
+  const wake = harness.turns.find(turn => turn.prompt.includes("A scheduled check is due"))!;
+  assert.equal(wake.sessionId, shared.sessionId);
+  assert.ok(!wake.prompt.includes(SENTINEL));
+  assert.ok(!String(raw.prepare("SELECT payload_json FROM inbox WHERE kind = 'timer'").get()!.payload_json).includes(SENTINEL));
+});
+
+test("cron Director announcements use the job destination without borrowing its principal", async t => {
+  const { daemon, harness } = await fixture(t);
+  const principal: Principal = { medium: "cron", chatType: "internal", userId: "scheduler" };
+  for (const announce of [true, false]) {
+    const job = daemon.cron.upsertJob({ name: `Job ${announce}`, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command",
+      payloadText: "true", deliveryMode: announce ? "announce" : "none", deliveryMedium: MEDIUM, deliveryChannel: "C-team", deliveryThreadTs: "1.0" });
+    const session = daemon.db.ensureSession({ sessionKey: `cron:${job.id}`, lane: "cron", principal });
+    const goal = daemon.db.createObjective({ source: "cron", cronJobId: job.id, cronJobInstanceId: daemon.db.getCronJob(job.id)!.instanceId,
+      title: job.name, objective: "Inspect the digest", originConversationId: session.conversationId, originMedium: "cron",
+      originChatType: "internal", originPrincipal: principal, originChannelId: null, originThreadId: null, originAccountId: null,
+      authorityCeiling: { toolCap: ["fx_lookup"], spawnerLane: "cron", spawnerPrincipal: { ...principal, isOwner: false } }, nextCheckAt: 1, now: Date.now() });
+    daemon.director.drain();
+    const root = daemon.db.getLatestActiveRootSessionForConversation(session.conversationId)!;
+    await daemon.subagents.settleSession(root.sessionId);
+    const wake = harness.turns.find(turn => turn.prompt.includes(goal.objectiveId))!;
+    assert.ok(wake);
+    assert.equal(wake.principal.medium, "cron");
+    assert.equal(wake.principal.channelId, undefined);
+    assert.equal(wake.prompt.includes("No external reply channel"), !announce);
+  }
+  assert.deepEqual(harness.deliveries.map(d => d.target), [{ channelId: "C-team", threadId: "1.0" }]);
+  assert.deepEqual(daemon.db.listPendingDeliveries().map(row => [row.medium, row.state]), [[MEDIUM, "delivered"]]);
+});
+
+test("operator achievement overrides minimum effort and stops the active assignment", async t => {
+  const { daemon, harness, toolAs, objective } = await fixture(t);
+  const running = deferred();
+  harness.handlers.push(holdUntilAborted(() => running.resolve()));
+  const { objective: { objectiveId } } = detailsOf<{ objective: ObjectiveRecord }>(await toolAs(owner, "objectives",
+    { action: "start", objective: "HOLD until release", continueUntil: "2h" }));
+  await running.promise;
+  assert.ok(objective(objectiveId).continueUntil! > Date.now());
+  const operator = createObjectivesOperatorApi({ db: daemon.db, sweep: async () => {},
+    onCancelObjective: async (id, reason) => { daemon.subagents.cancelActiveRunsForObjective(id, reason); } });
+  await operator.close(objectiveId);
+  const [child] = daemon.db.listObjectiveRuns(objectiveId);
+  assert.equal((await waitForChild(daemon.subagents, child.runId))?.status, "killed");
+  assert.equal(objective(objectiveId).status, "achieved");
+  assert.equal(daemon.db.getChildRun(child.runId)?.resolution, "dismissed");
+});
+
+test("a failed Director turn resolves only reports presented before its wait decision", async t => {
+  const { daemon, harness, createObjective, raw } = await fixture(t);
+  const id = await createObjective(owner, "Review");
+  const runs: string[] = [];
+  harness.handlers.push(async (req, call) => {
+    if (!req.prompt.includes("Assignment report:")) return;
+    detailsOf(await call("objectives", { action: "wait", objectiveId: id, reason: "approval" }));
+    daemon.db.resolveLedgerEntry(runs[1], "retried", "earlier decision");
+    daemon.db.resolveLedgerEntry(runs[2], "dismissed", "earlier decision");
+    const unseen = daemon.db.getChildRun(runs[3])!;
+    daemon.db.finishChildRun({ ...unseen, status: "completed", endedAt: Date.now() + 60_000, resultText: "unseen" });
+    throw new Error("failure after wait");
+  });
+  const parent = daemon.db.getSessionByKey(sessionKeyOf(owner))!;
+  for (let index = 0; index < 4; index++) {
+    const runId = `review-${index}`;
+    runs.push(runId);
+    const { child } = daemon.db.createChildRun(
+      { sessionKey: `subagent:${runId}`, principal: { medium: "subagent", chatType: "internal" }, lane: "subagent" },
+      { runId, parentSessionId: parent.sessionId, label: "Review", task: "Review", runner: "fixture-model", model: null,
+        status: "running", medium: MEDIUM, channelId: owner.channelId!, threadId: null, cardMessageId: null, startedAt: Date.now(), endedAt: null,
+        resultText: null, error: null, telemetry: { depth: 1, profile: "orchestrator", isOrchestrator: true, phase: null,
+          lastActivityAt: Date.now(), progressNote: null, lastTool: null } }, true, undefined,
+      { ...daemon.db.getObjective(id)!, mode: "resume", objectiveId: id });
+    if (index < 3) daemon.db.finishChildRun({ ...child, status: "completed", endedAt: Date.now(), resultText: "seen" });
+  }
+  daemon.director.drain();
+  await daemon.subagents.settleSession(parent.sessionId);
+  assert.deepEqual(runs.map(runId => daemon.db.getChildRun(runId)?.resolution), ["resolved", "retried", "dismissed", null]);
+  assert.deepEqual(raw.prepare("SELECT run_id FROM inbox WHERE kind = 'run_ended' AND done_at IS NULL").all().map(row => row.run_id), [runs[3]]);
 });

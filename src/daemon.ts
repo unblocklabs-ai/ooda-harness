@@ -66,6 +66,10 @@ type RpcHandler = Parameters<OodaHostContext["registerRpc"]>[1];
 type OutboundDelivery = Pick<Parameters<OodaHostContext["recordOutboundIntent"]>[0],
   "operationId" | "sessionId" | "runId" | "medium" | "target">;
 type Send = () => ReturnType<OodaMedium["deliver"]>;
+const definitelyRejected = (err: unknown) => typeof err === "object" && err !== null
+  && "definiteNotDelivered" in err && err.definiteNotDelivered === true;
+const outcomeUnknown = (err: unknown) => typeof err === "object" && err !== null
+  && "outcomeUnknown" in err && err.outcomeUnknown === true;
 type RpcRegistrations = {
   base: Map<string, RpcHandler>;
   reloaded?: Map<string, RpcHandler>;
@@ -203,7 +207,7 @@ export class OodaDaemon {
     const piRunner = new PiRunner(cfg, this.db, this.tools);
     // Compaction or a principal/grant change stripped persisted wake blocks: re-emit them on the next turn.
     piRunner.onWakeContextReset = (sessionId) => {
-      this.objectivesWake.forget(sessionId);
+      this.objectivesWake.reset(sessionId);
       this.observe.situation.forget(sessionId);
       this.toolWhisperer.forget(sessionId);
     };
@@ -227,18 +231,19 @@ export class OodaDaemon {
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
     piRunner.completionGate = () => this.capabilities.get(TURN_COMPLETION_GATE_CAPABILITY)?.impl as TurnCompletionGate | undefined;
-    this.tools.observeToolResults((name, params, ctx, result) => this.subagents.observeToolResult(name, params, ctx, result));
+    this.tools.observeToolResults((name, params, ctx, result) => {
+      if (name === "objectives" && !result.isError) this.director.noteDecision(ctx.runId, params);
+      this.subagents.observeToolResult(name, params, ctx, result);
+    });
     this.director = new ObjectiveDirector({ cfg, db: this.db, engine: this.engine, subagents: this.subagents,
       localOnly: options.localOnly,
       canDispatch: () => !this.isQuiesced() && cfg.objectives.enabled,
       isStopping: () => this.admission.kind === "stopping",
-      queueReply: (reply) => {
-        this.db.enqueuePendingDelivery(reply);
-        this.scheduleDeliveries();
-      } });
+      scheduleDeliveries: () => this.scheduleDeliveries() });
     this.subagents.drainInbox = (sessionId) => this.director.settleSession(sessionId);
     this.subagents.onDirectedRunEnded = (child) => this.director.runEnded(child);
     piRunner.decisionGuard = (runId) => this.director.guard(runId);
+    piRunner.recoverDirectorReply = (runId) => this.director.canRecoverReply(runId);
     piRunner.compactionPin = (sessionId, conversationId) => openGoalsPin(cfg, this.db, sessionId, conversationId);
     const objectiveDeps: ObjectiveRuntimeDeps = {
       cfg: () => this.cfg,
@@ -270,7 +275,6 @@ export class OodaDaemon {
       this.objectivesWake.confirm(sessionId, runId);
       this.observe.situation.confirm(sessionId, runId);
       this.toolWhisperer.confirm(sessionId, runId);
-      this.director.committed(runId);
     };
     this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
       this.objectivesWake.forget(sessionId);
@@ -600,7 +604,7 @@ export class OodaDaemon {
     try {
       receipt = await send();
     } catch (err) {
-      this.db.recordOutboundIntent({ ...intent, status: "unknown" });
+      this.db.recordOutboundIntent({ ...intent, status: definitelyRejected(err) ? "failed" : "unknown" });
       throw err;
     }
     this.db.recordOutboundIntent({ ...intent, status: "committed", platformReceipt: { action: "send", hasText: true, ...receipt } });
@@ -626,9 +630,9 @@ export class OodaDaemon {
     };
     const intent = this.db.getOutboundIntent(operationId);
     const queued = this.db.getPendingDelivery(operationId);
-    // Only a medium that dedupes by operation ID may retry an ambiguous send, and only to the same destination.
-    const retryable = intent?.status === "unknown" && adapter.supportsIdempotentDelivery === true
-      && intent.medium === medium && isDeepStrictEqual(intent.target, target);
+    // A definite failure is safe to retry for the same destination; an ambiguous send needs an idempotent medium.
+    const retryable = intent !== null && intent.medium === medium && isDeepStrictEqual(intent.target, target)
+      && (intent.status === "failed" || (intent.status === "unknown" && adapter.supportsIdempotentDelivery === true));
     if ((intent && !retryable) || queued) {
       const priorStatus = intent?.status ?? queued!.state;
       throw new HttpError(409, `Operation ${operationId} is already ${priorStatus}; not resent`,
@@ -1432,8 +1436,8 @@ export class OodaDaemon {
   }
 
   /**
-   * Send one outbox row through `deliverWithIntent`. A transport failure is retried (bounded by `turnRetry`) only
-   * on a medium that dedupes by operation ID; on any other medium an ambiguous send is left `unknown`, never resent.
+   * Send one outbox row through `deliverWithIntent`. Definite rejections are safe to retry.
+   * An ambiguous send is retried only on a medium that dedupes by operation ID.
    */
   private async sendPendingDelivery(delivery: PendingDeliveryRecord): Promise<void> {
     const { operationId } = delivery;
@@ -1465,13 +1469,13 @@ export class OodaDaemon {
       const previous = this.db.getOutboundIntent(operationId);
       if (previous?.status === "committed") { settle("delivered"); return; }
       // An earlier send may have landed: only a medium that dedupes by operation ID may try again.
-      if (previous && !idempotent) { settle("unknown", `outbound_${previous.status}`); return; }
+      if (previous && previous.status !== "failed" && !idempotent) { settle("unknown", "outbound_unknown"); return; }
       const intent = { operationId, sessionId: delivery.sessionId, ...(delivery.runId && { runId: delivery.runId }), medium, target };
       try {
         await this.deliverWithIntent(intent, () => adapter.deliver(target, text, { operationId, ...(delivery.runId && { runId: delivery.runId }) }));
       } catch (err) {
         const error = errorMessage(err).slice(0, 200);
-        if (idempotent) { retry(error); return; }
+        if (!outcomeUnknown(err) && (idempotent || definitelyRejected(err))) { retry(error); return; }
         settle("unknown", error);
         console.warn("[delivery] outcome unknown; not retried", { operationId, medium });
         return;

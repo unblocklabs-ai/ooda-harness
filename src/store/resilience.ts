@@ -378,13 +378,13 @@ export type EnqueuePendingDeliveryInput = {
 };
 
 /** Insert-if-absent: a replayed enqueue returns the existing plan unchanged. */
-export function enqueuePendingDelivery(db: DatabaseSync, input: EnqueuePendingDeliveryInput): { delivery: PendingDeliveryRecord; created: boolean } {
+export function enqueuePendingDelivery(db: DatabaseSync, input: EnqueuePendingDeliveryInput, state: "pending" | "delivering" = "pending"): { delivery: PendingDeliveryRecord; created: boolean } {
   const inserted = db.prepare(`INSERT INTO pending_deliveries
       (operation_id, session_id, run_id, event_id, medium, target_json, payload_json, state, next_at, mirror_conversation_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(operation_id) DO NOTHING RETURNING *`)
     .get(input.operationId, input.sessionId, input.runId ?? null, input.eventId ?? null, input.medium, JSON.stringify(input.target),
-      JSON.stringify(input.payload ?? null), input.nextAt ?? input.now, input.mirrorConversationId ?? null, input.now, input.now);
+      JSON.stringify(input.payload ?? null), state, input.nextAt ?? input.now, input.mirrorConversationId ?? null, input.now, input.now);
   if (inserted) return { delivery: mapPendingDelivery(inserted), created: true };
   return { delivery: getPendingDelivery(db, input.operationId)!, created: false };
 }

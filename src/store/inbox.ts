@@ -126,7 +126,10 @@ export function enqueueRunEnded(db: DatabaseSync, run: ChildRunRecord, siblings:
     conversationId, kind: "run_ended", eventKey: joined && complete ? `run_ended:group:${groupId}` : `run_ended:${runId}`,
     objectiveId: run.objectiveId, runId, dueAt: now, now,
     payload: {
-      blockerClaimed: structuredReport?.outcome === "blocked", ...(groupId && { assignmentGroupId: groupId }),
+      blockerClaimed: joined && complete
+        ? siblings.some(sibling => !sibling.resolution && sibling.structuredReport?.outcome === "blocked")
+        : structuredReport?.outcome === "blocked",
+      ...(groupId && { assignmentGroupId: groupId }),
       assignments: siblings.map(({ runId, label, status, structuredReport }) => ({ runId, label, status, outcome: structuredReport?.outcome ?? null })),
     },
   });

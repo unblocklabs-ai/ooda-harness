@@ -26,7 +26,7 @@ import { createFacts, harnessFacts, observeTool } from "../subagents/harness-fac
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseReplacedCodemodeCatalog, collapseToolErrors, contentText, foreignToolContext, messageText,
-  cacheWarmUsage, lastCacheWarmAt, mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  cacheWarmUsage, lastCacheWarmAt, mapPiEntryToCanonicalEvents, recoveredDirectorEvent, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   shieldDetails, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
 import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
 import { createHostedVideoRead } from "./openai-video.ts";
@@ -357,6 +357,8 @@ export class PiRunner implements OodaRunner {
   completionGate?: () => TurnCompletionGate | undefined;
   /** Director mode: what a cleanly finished turn still owes (an open goal with no decision), or undefined to let it end. */
   decisionGuard?: (runId: string) => string | undefined;
+  /** Only a Director decision without an answer receipt may promote the last pre-tool update. */
+  recoverDirectorReply?: (runId: string) => boolean;
   /** Extra text pinned after compaction (director mode: the conversation's open goals). */
   compactionPin?: (sessionId: string, conversationId: string) => string[];
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
@@ -1282,7 +1284,7 @@ export class PiRunner implements OodaRunner {
               terminalText = terminalAssistantText(message);
               if (message.stopReason === "toolUse") {
                 const pre = messageText(message.content).trim();
-                if (pre && !isSilentReply(pre, req.lane)) lastPreToolText = pre;
+                lastPreToolText = isSilentReply(pre, req.lane) ? "" : pre;
               } else if (terminalText.trim() && !isSilentReply(terminalText, req.lane)) {
                 lastPreToolText = "";
               }
@@ -1468,11 +1470,10 @@ export class PiRunner implements OodaRunner {
       const cacheWarm = cacheWarmUsage(entries.slice(beforePrompt));
       if (cacheWarm) for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += cacheWarm[key];
       let deferredCommit: (() => void) | undefined;
+      const recovered = !keptText && lastPreToolText && isSilentReply(terminalText, req.lane)
+        && !providerError && !providerAborted && !signal.aborted && this.recoverDirectorReply?.(req.runId);
       if (keptText) terminalText = joinReply(keptText, terminalText, req.lane);
-      else if (isInternalWake(req.internalWake) && lastPreToolText && isSilentReply(terminalText, req.lane)
-        && !toolCalls.some((call) => call.toolName === "message" && !call.isError)) {
-        terminalText = lastPreToolText;
-      }
+      else if (recovered) terminalText = lastPreToolText;
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage: { ...usage, ...(cacheWarm && { cacheWarm }) }, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         ...(gate.verdict && { completionGateVerdict: gate.verdict }),
@@ -1491,6 +1492,7 @@ export class PiRunner implements OodaRunner {
           events: [
             ...turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage)),
             ...nestedJournalEvents,
+            ...(recovered ? [recoveredDirectorEvent(req.runId, terminalText)] : []),
           ],
         };
         const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);

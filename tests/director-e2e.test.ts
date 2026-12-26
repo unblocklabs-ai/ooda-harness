@@ -7,6 +7,8 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { MediumDeliveryTarget, OodaPluginApi, Principal, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { ParentWakes } from "../src/subagents/parent-wake.ts";
+import { createObjectivesOperatorApi } from "../src/objectives/tools.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import type { OodaConfig } from "../src/types.ts";
@@ -382,6 +384,7 @@ test("a wake whose post fails is redelivered from the outbox without another mod
     const turns = f.mouthSteps.length;
     // The SDK contract: an ambiguous send is repeated only by a medium that dedupes on the operation ID.
     await until("the outbox to settle", () => queued().state === (idempotent ? "delivered" : "unknown"));
+    if (!idempotent) assert.equal(queued().lastError, "outbound_unknown");
     assert.deepEqual(f.posts, idempotent ? ["Here is the result."] : []);
     assert.deepEqual(operations, Array(idempotent ? 2 : 1).fill(queued().operationId));
     assert.equal(f.mouthSteps.length, turns);
@@ -526,7 +529,7 @@ test("a moved deadline replaces its alarm, and a goal closed before its deadline
   await settled();
   const { objectiveId } = f.objectives()[0];
   assert.deepEqual(alarms(), [late]);
-  await f.say(JSON.stringify({ action: "update", objectiveId, park: true }));
+  await createObjectivesOperatorApi({ db: f.daemon.db, sweep: async () => {} }).close(objectiveId, { status: "parked" });
   assert.deepEqual(alarms(), []);
   await f.say(JSON.stringify({ action: "update", objectiveId, unpark: true }));
   assert.deepEqual(alarms(), [late], "unparking restores the future alarm");
@@ -646,4 +649,87 @@ test("pre-tool Mouth update survives a post-tool NO_REPLY, relative durations pa
     "First pass: geared inrunner won, kicking off red team.",
     "Red team done; waiting 30m for review.",
   ]);
+});
+
+test("a definite first rejection retries the durable Director reply on a non-idempotent medium", async t => {
+  const attempts: string[] = [];
+  const f = await fixture(t, {
+    deliver: (_target, _text, id) => {
+      const delivery = f.daemon.db.getPendingDelivery(id!)!;
+      attempts.push(`${delivery.state}:${delivery.operationId}`);
+      if (attempts.length === 1) throw Object.assign(new Error("429"), { definiteNotDelivered: true });
+    },
+    mouth: step => command(step) ?? (step.outputs.length ? "Built." : goals("finish", { objectiveId: goalId(step), summary: "Built" })),
+    orchestrator: ({ outputs }) => outputs.length ? "done" : report("satisfied", "Built"),
+  });
+  const statuses: string[] = [];
+  const record = f.daemon.db.recordOutboundIntent.bind(f.daemon.db);
+  t.mock.method(f.daemon.db, "recordOutboundIntent", (intent: Parameters<typeof record>[0]) => {
+    if (intent.operationId.startsWith("wake:")) statuses.push(intent.status);
+    record(intent);
+  });
+  await f.say(JSON.stringify({ action: "start", objective: "Build it" }));
+  await until("successful retry", () => f.daemon.db.listPendingDeliveries()[0]?.state === "delivered");
+  const [row] = f.daemon.db.listPendingDeliveries();
+  assert.deepEqual(attempts, Array(2).fill(`delivering:${row.operationId}`));
+  assert.deepEqual(statuses, ["in_flight", "failed", "in_flight", "committed"]);
+  assert.deepEqual(f.posts, ["Built."]);
+  assert.deepEqual(f.daemon.transcripts.listOutboundIntents({ operationId: row.operationId }).map(i => i.intentId), [row.operationId]);
+});
+
+test("Director recovers only the latest decision update and respects nested message receipts", { timeout: 20_000 }, async t => {
+  const update = "The prototype works. I’m checking durability.";
+  const actions: unknown[] = [];
+  let pass = 0;
+  const f = await fixture(t, {
+    configure: cfg => { cfg.runtime.codemode.mode = "on"; },
+    mouth: step => {
+      if (step.user.includes("Internal alert about a running background worker")) {
+        return step.outputs.length ? "NO_REPLY" : { text: "Private alert", call: { name: "objectives", args: { action: "list" } } };
+      }
+      if (!isWake(step)) return command(step) ?? "ok";
+      if (!step.outputs.length) pass++;
+      if (step.outputs.length) {
+        if (pass === 3 && step.outputs.length === 1) return goals("continue", { objectiveId: goalId(step), objective: "Final check" });
+        return "NO_REPLY";
+      }
+      const decision = pass === 4 ? { action: "wait", reason: "Approval" } : { action: "continue", objective: "Check durability" };
+      const message = pass === 2 ? 'await tools.message({ action: "send" });' : pass === 4 ? 'await tools.message({ action: "read" });' : "";
+      const code = pass === 3 ? "return await tools.objectives({ action: 'list' });"
+        : `${message} return await tools.objectives(${JSON.stringify({ ...decision, objectiveId: goalId(step) })});`;
+      return { text: [update, "Already sent", "Checking reports", "Waiting for approval."][pass - 1],
+        phase: "commentary", call: { name: "codemode", args: { code } } };
+    },
+    orchestrator: ({ outputs }) => outputs.length ? "done" : report("partial", "Checked"),
+  });
+  const { daemon } = f;
+  daemon.tools.register({ name: "message", label: "Message", description: "Read or send",
+    parameters: { type: "object", properties: { action: { type: "string" } } },
+    async execute({ action }, { sessionId, runId }) {
+      actions.push(action);
+      if (action === "send") daemon.db.recordOutboundIntent({ operationId: "nested", sessionId, runId, medium: MEDIUM,
+        target: { channelId: "D-owner" }, status: "committed", platformReceipt: { action: "send", hasText: true, messageId: "sent" } });
+      return { content: [{ type: "text", text: "ok" }] };
+    } });
+  const { sessionId } = await f.say(JSON.stringify({ action: "start", objective: "Build it", deadline: "2h", continueUntil: "1h" }));
+  await until("four decisions", () => f.objectives()[0]?.status === "blocked" && !daemon.subagents.pendingWakeCount);
+  assert.deepEqual(actions, ["send", "read"]);
+  assert.deepEqual(f.posts, [update, "Waiting for approval."]);
+  const facts = JSON.parse(f.mouthSteps.find(isWake)!.user.split(/## Goal [^\n]+\n/)[1].split("\n")[0]);
+  assert.ok(Number.isFinite(Date.parse(facts.now)));
+  assert.deepEqual([facts.continueUntilRemainingMin, facts.deadlineRemainingMin], [60, 120]);
+  const rows = daemon.db.listPendingDeliveries();
+  assert.deepEqual(rows.map(row => row.state), ["delivered", "delivered"]);
+  const events = daemon.transcripts.readActiveBranch(sessionId)!.events.filter(event => event.kind === "assistant" && event.runId === rows[0].runId);
+  assert.deepEqual(events.filter(e => !e.visibility.isHidden).map(e => e.visibility.display), [update]);
+  const hidden = events.filter(e => e.visibility.isHidden);
+  assert.ok(hidden.some(e => JSON.stringify(e.payload).includes("commentary")));
+  assert.ok(hidden.some(e => e.payload.text === "NO_REPLY"));
+
+  const wakes = new ParentWakes({ cfg: f.cfg, db: daemon.db, engine: daemon.engine, parentTurnOptions: () => undefined,
+    deliver: async (_medium, _target, text) => { f.posts.push(text); return {}; } });
+  wakes.scheduleAlert(daemon.db.listObjectiveRuns(f.objectives()[0].objectiveId)[0], "Review the worker", principal);
+  await Promise.all(wakes.pendingWakes());
+  assert.ok(f.mouthSteps.some(step => step.user.includes("Internal alert") && step.outputs.length));
+  assert.deepEqual(f.posts, [update, "Waiting for approval."]);
 });

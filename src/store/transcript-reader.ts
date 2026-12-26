@@ -269,9 +269,10 @@ export class OodaTranscriptReader implements TranscriptContract {
       .map(mapEvent);
   }
 
-  listOutboundIntents({ runId, sessionId, sinceMs, limit, order }: NonNullable<Parameters<TranscriptContract["listOutboundIntents"]>[0]> = {}): OutboundIntentRecord[] {
+  listOutboundIntents({ operationId, runId, sessionId, sinceMs, limit, order }: NonNullable<Parameters<TranscriptContract["listOutboundIntents"]>[0]> = {}): OutboundIntentRecord[] {
     const where: string[] = [];
     const values: Array<string | number> = [];
+    if (operationId != null) { where.push("operation_id = ?"); values.push(operationId); }
     if (runId != null) { where.push("run_id = ?"); values.push(runId); }
     if (sessionId != null) { where.push("session_id = ?"); values.push(sessionId); }
     if (sinceMs != null) { where.push("updated_at >= ?"); values.push(sinceMs); }

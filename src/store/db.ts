@@ -1602,7 +1602,7 @@ export class StateDb {
     runId: string | null;
     medium: string;
     target: MediumDeliveryTarget;
-    status: "in_flight" | "committed" | "unknown";
+    status: OutboundIntent["status"];
     createdAt: number;
     updatedAt: number;
     committedAt: number | null;
@@ -1615,7 +1615,7 @@ export class StateDb {
       runId: textOrNull(row.run_id),
       medium: String(row.medium),
       target: JSON.parse(String(row.target_json)) as MediumDeliveryTarget,
-      status: String(row.status) as "in_flight" | "committed" | "unknown",
+      status: String(row.status) as OutboundIntent["status"],
       createdAt: Number(row.created_at),
       updatedAt: Number(row.updated_at),
       committedAt: numberOrNull(row.committed_at),
@@ -1932,6 +1932,10 @@ export class StateDb {
       for (const run of ledger.listOrchestratorLedger(this.db, { unresolvedOnly: true })) {
         if (run.status === "running") continue;
         const goal = run.objectiveId ? this.getObjective(run.objectiveId) : null;
+        if (goal?.status === "achieved" || goal?.status === "cancelled") {
+          ledger.resolveLedgerEntry(this.db, run.runId, goal.status === "cancelled" ? "dismissed" : "resolved", "Objective closed");
+          continue;
+        }
         if (run.wakeDelivered && (goal?.status !== "open" || goal.parkedAt !== null)) {
           ledger.resolveLedgerEntry(this.db, run.runId, "resolved", "Previously delivered");
           continue;
@@ -1952,8 +1956,10 @@ export class StateDb {
   }
 
   // --- Mouth's inbox (see ./inbox.ts) ---
-  commitDirectorTurn(ids: number[], runIds: string[]) {
+  commitDirectorTurn(ids: number[], runIds: string[], reply?: resilience.EnqueuePendingDeliveryInput) {
     this.write(() => {
+      // The immediate sender owns the row until it settles. Boot reclaims it if the daemon dies.
+      if (reply) resilience.enqueuePendingDelivery(this.db, reply, "delivering");
       const now = Date.now();
       inbox.markInboxDone(this.db, ids, now);
       // The turn may already have retried or dismissed some of these assignments.

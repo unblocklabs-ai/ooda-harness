@@ -8,7 +8,7 @@ import {
   type ObjectiveRecord, type ObjectiveSource, type ObjectiveStatus, type ObjectiveTerminalOutcome,
 } from "../types.ts";
 import { enqueueInboxItem, enqueueRunEnded, pendingDecisionSql, settleObjectiveInbox } from "./inbox.ts";
-import { isLedgerOrchestrator, listObjectiveRuns } from "./ledger.ts";
+import { isLedgerOrchestrator, LEDGER_SCOPE_SQL, listObjectiveRuns } from "./ledger.ts";
 import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
 
@@ -416,6 +416,13 @@ export function bindChildRunObjective(
   return objective;
 }
 
+/** Settle finished assignments, including any that finish after the close. */
+function settleClosedRuns(db: DatabaseSync, goal: ObjectiveRecord, now: number, note?: string) {
+  db.prepare(`UPDATE child_runs SET resolution = ?, resolution_note = ?, resolved_at = ?
+    WHERE objective_id = ? AND status <> 'running' AND resolution IS NULL AND ${LEDGER_SCOPE_SQL}`)
+    .run(goal.status === "cancelled" ? "dismissed" : "resolved", note ?? "Objective closed", now, goal.objectiveId);
+}
+
 /** The goal stays exactly as Mouth left it, and Mouth is owed a decision (queued atomically). */
 export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, now: number): ObjectiveRecord | null {
   const current = getObjectiveForRun(db, child.runId);
@@ -425,8 +432,11 @@ export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, 
     objectiveId: current.objectiveId, kind: "attempt_ended", author: HARNESS_AUTHOR, runId: child.runId,
     summary: terminalSummary(child.status), detail: { runStatus: child.status, report: report ?? null }, now,
   });
-  if (current.status === "achieved" || current.status === "cancelled") return current;
-  const next = mustPatch(db, current, { last_progress_at: now, next_check_at: null }, now);
+  if (current.status === "achieved" || current.status === "cancelled") {
+    settleClosedRuns(db, current, now);
+    return current;
+  }
+  const next = mustPatch(db, current, { last_progress_at: now, ...(current.status !== "blocked" && { next_check_at: null }) }, now);
   const parent = db.prepare("SELECT conversation_id FROM sessions WHERE session_id = ?").get(child.parentSessionId);
   if (parent && isLedgerOrchestrator(child)) {
     const siblings = child.assignmentGroupId ? listObjectiveRuns(db, current.objectiveId, child.assignmentGroupId) : [child];
@@ -444,6 +454,7 @@ export function listUndecidedObjectives(db: DatabaseSync, opts: { objectiveIds?:
   return db.prepare(`SELECT o.* FROM objectives o WHERE o.status = 'open' AND o.parked_at IS NULL AND o.next_check_at IS NULL
       AND EXISTS (SELECT 1 FROM conversations c WHERE c.conversation_id = o.origin_conversation_id
         AND c.medium NOT IN ('subagent', 'cron', 'heartbeat', 'internal', 'api'))
+      AND (o.source <> 'manual' OR EXISTS (SELECT 1 FROM child_runs WHERE objective_id = o.objective_id))
       AND NOT ${runningChild} ${opts.objectiveIds ? "AND o.objective_id IN (SELECT value FROM json_each(:ids))" : ""}
       AND NOT EXISTS (SELECT 1 FROM inbox WHERE objective_id = o.objective_id AND ${pendingDecisionSql}
         AND id NOT IN (SELECT value FROM json_each(:ignore)))
@@ -456,10 +467,10 @@ export function enqueueScheduledChecks(db: DatabaseSync, now: number): void {
   const due = db.prepare(`UPDATE objectives SET next_check_at = NULL, version = version + 1, updated_at = :now
     WHERE status IN ${objectiveActiveStatusSql} AND parked_at IS NULL AND next_check_at <= :now RETURNING *`).all({ now }).map(mapObjective);
   for (const { objectiveId, originConversationId: conversationId, source, version } of due) {
+    // Notes can belong to a private conversation. Only the event kind crosses into the origin's prompt.
     const [note] = listObjectiveNotes(db, objectiveId, 1);
     const kind = note?.kind === "watch_fired" ? "watch_fired" : source === "cron" ? "cron_result" : "timer";
-    enqueueInboxItem(db, { conversationId, kind, eventKey: `${kind}:${objectiveId}:${version}`, objectiveId, dueAt: now, now,
-      payload: { reason: note?.summary ?? null } });
+    enqueueInboxItem(db, { conversationId, kind, eventKey: `${kind}:${objectiveId}:${version}`, objectiveId, dueAt: now, now });
   }
 }
 
@@ -517,10 +528,12 @@ export function updateObjective(
   }
   const changed = Object.values(patch).some((value) => value !== undefined);
   const objective = changed ? mustPatch(db, current, patch, now) : current;
+  if (closed) settleClosedRuns(db, objective, now, input.note);
   if (closed || parked || input.wakeAt !== undefined || statusChanged) settleObjectiveInbox(db, current.objectiveId, now, closed || parked);
   if (typeof input.wakeAt === "number") enqueueInboxItem(db, {
     conversationId: current.originConversationId, kind: "timer", eventKey: `timer:${current.objectiveId}:${objective.version}`,
-    objectiveId: current.objectiveId, dueAt: input.wakeAt, now, payload: { reason: objective.blockerSummary },
+    objectiveId: current.objectiveId, dueAt: input.wakeAt, now,
+    payload: input.conversationId === current.originConversationId ? { waitReason: objective.blockerSummary } : {},
   });
   if (input.linkConversationId !== undefined) {
     linkObjectiveConversation(db, current.objectiveId, input.linkConversationId, now);

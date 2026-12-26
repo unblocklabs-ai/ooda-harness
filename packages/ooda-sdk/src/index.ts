@@ -754,7 +754,7 @@ export interface OodaTranscriptReader {
     skipOversized?: boolean;
   }): VisibleDeltaPage;
   eventsSince(opts: { sinceObservedAt?: number; limit?: number; sessionId?: string }): TranscriptEventRecord[];
-  listOutboundIntents(opts?: { runId?: string; sessionId?: string; sinceMs?: number; limit?: number; order?: "asc" | "desc" }): OutboundIntentRecord[];
+  listOutboundIntents(opts?: { operationId?: string; runId?: string; sessionId?: string; sinceMs?: number; limit?: number; order?: "asc" | "desc" }): OutboundIntentRecord[];
   /** Subscribe to a lossy post-commit wake hint. The cursor remains the source of truth. */
   onCommitted(listener: (ev: TranscriptCommitEvent) => void | Promise<void>): () => void;
 }
@@ -1072,7 +1072,10 @@ export interface OodaMedium {
   readonly id: string; // e.g. "slack", "imessage"
   start(): Promise<void>;
   stop(): Promise<void>;
-  /** runId, when present, identifies the turn that produced this reply. */
+  /**
+   * runId, when present, identifies the turn that produced this reply. A thrown error may carry
+   * `definiteNotDelivered: true` only if the entire delivery was rejected before any message was posted.
+   */
   deliver(target: MediumDeliveryTarget, text: string, opts?: MediumDeliveryOptions): Promise<{ messageId?: string }>;
   /** Resolve delivery aliases without posting or creating outbound intents. */
   previewDelivery?(target: MediumDeliveryTarget, opts?: { signal?: AbortSignal }): Promise<MediumDeliveryTarget>;

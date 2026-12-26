@@ -1658,6 +1658,12 @@ export function piToolResultEvent(
       message: { role, toolCallId, toolName, isError, timestamp, ...(details && Object.keys(details).length && { details }) } } };
 }
 
+/** Keep the provider's pre-tool and silent messages hidden and record exactly what the Director returned. */
+export function recoveredDirectorEvent(runId: string, text: string): CanonicalEventInput {
+  return { runId, idempotencyKey: `pi:${runId}:director-reply`, occurredAt: Date.now(),
+    kind: "assistant", role: "assistant", trustTier: "internal", visibility: { display: text, isHidden: false }, payload: { text } };
+}
+
 export function mapPiEntryToCanonicalEvents(
   entry: SessionEntry, req: RunnerTurnRequest, promptEntryId?: string, resultKeys?: ReadonlyMap<string, string>,
   limits?: ToolResultEventLimits,

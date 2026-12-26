@@ -380,3 +380,78 @@ test("wake: internal sessions dedupe like private ones, and objective text is un
   assert.doesNotMatch(clipped, /END_OF_GOAL/);
   assert.match(clipped, /Rebuild the report pipeline carefully c…/);
 });
+
+test("closed goals settle finished, late, and legacy assignments without overwriting prior resolutions", t => {
+  const { db, spawn, finish } = fixture(t);
+  const now = Date.now();
+  for (const status of ["achieved", "cancelled"] as const) {
+    const first = spawn({});
+    const objectiveId = first.objective!.objectiveId;
+    const again = () => spawn({ mode: "resume", objectiveId }).child;
+    const prior = again(), late = again();
+    db.updateObjective({ objectiveId, author: "user", status: "blocked", nextCheckAt: now + MIN, now });
+    finish(first.child, "completed");
+    assert.equal(db.getObjective(objectiveId)?.nextCheckAt, now + MIN);
+    finish(prior, "failed");
+    db.resolveLedgerEntry(prior.runId, "retried", "Earlier pass");
+    db.updateObjective({ objectiveId, author: "user", status, now });
+    const expected = status === "cancelled" ? "dismissed" : "resolved";
+    assert.equal(db.getChildRun(first.child.runId)?.resolution, expected);
+    assert.equal(db.getChildRun(late.runId)?.resolution, null);
+    finish(late, "completed");
+    assert.equal(db.getChildRun(late.runId)?.resolution, expected);
+    const raw = new DatabaseSync(db.dbPath);
+    try { raw.prepare("UPDATE child_runs SET resolution = NULL WHERE run_id = ?").run(first.child.runId); }
+    finally { raw.close(); }
+    db.reconcileOnStartup();
+    assert.equal(db.getChildRun(first.child.runId)?.resolution, expected);
+    assert.equal(db.getChildRun(prior.runId)?.resolution, "retried");
+  }
+  assert.deepEqual(db.listDueInboxItems(), []);
+});
+
+test("unassigned manual goals stay quiet until explicitly scheduled", t => {
+  const { db, origin } = fixture(t);
+  const now = Date.now();
+  const { objectiveId } = db.createObjective({ ...origin, title: "Manual", objective: "Track", source: "manual", now });
+  db.reconcileOnStartup(now);
+  assert.deepEqual(db.listUndecidedObjectives(), []);
+  assert.deepEqual(db.listDueInboxItems(now), []);
+  db.updateObjective({ objectiveId, author: "user", nextCheckAt: now, now });
+  db.enqueueScheduledChecks(now);
+  assert.deepEqual(db.listDueInboxItems(now).map(item => [item.objectiveId, item.kind]), [[objectiveId, "timer"]]);
+});
+
+test("joined startup snapshots challenge an unresolved blocked sibling even when the latest run succeeded", t => {
+  const { db, spawn } = fixture(t);
+  const now = Date.now();
+  const first = spawn({}, now);
+  const last = spawn({ mode: "resume", objectiveId: first.objective!.objectiveId }, now + 1);
+  const raw = new DatabaseSync(db.dbPath);
+  try {
+    raw.exec("UPDATE child_runs SET status = 'completed', assignment_group_id = 'joined', assignment_join_mode = 'all'");
+    raw.prepare("UPDATE child_runs SET structured_report_json = ? WHERE run_id = ?")
+      .run(JSON.stringify({ outcome: "blocked", summary: "Approval" }), first.child.runId);
+  } finally { raw.close(); }
+  db.reconcileOnStartup(now + 2);
+  assert.deepEqual(db.listDueInboxItems(now + 2).map(i => [i.runId, i.payload.blockerClaimed]), [[last.child.runId, true]]);
+});
+
+test("a committed Director turn owns its reply until delivery or boot recovery", t => {
+  const { db, spawn, finish, sessionId } = fixture(t);
+  const { child } = spawn({});
+  finish(child, "completed");
+  const [item] = db.listDueInboxItems();
+  const operationId = "wake:recover";
+  db.commitDirectorTurn([item.id], [child.runId], { operationId, sessionId, runId: "recover", medium: "slack",
+    target: { channelId: "D1" }, payload: { kind: "director_reply", text: "Ready" }, now: Date.now() });
+  assert.equal(db.countPendingInbox(), 0);
+  assert.equal(db.getChildRun(child.runId)?.resolution, "resolved");
+  assert.equal(db.getPendingDelivery(operationId)?.state, "delivering");
+  assert.deepEqual(db.claimDuePendingDeliveries(Date.now()), [], "no race with the immediate send");
+  const restarted = new StateDb(db.dbPath);
+  try {
+    assert.equal(restarted.recoverPendingDeliveriesOnBoot(), 1);
+    assert.deepEqual(restarted.claimDuePendingDeliveries(Date.now()).map(row => row.operationId), [operationId]);
+  } finally { restarted.close(); }
+});

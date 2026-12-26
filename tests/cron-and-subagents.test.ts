@@ -90,8 +90,7 @@ async function fixture(t: TestContext, deliver?: ConstructorParameters<typeof Su
     await rm(workspace, { recursive: true, force: true });
   });
   const director = new ObjectiveDirector({ cfg, db, engine, subagents, canDispatch: () => cfg.objectives.enabled,
-    isStopping: () => false, queueReply: reply => db.enqueuePendingDelivery(reply) });
-  engine.onTurnCommitted = (_, runId) => director.committed(runId);
+    isStopping: () => false, scheduleDeliveries: () => {} });
   return { cfg, db, bus, engine, director, subagents, scheduler, requests, deliveries, steering, call, parent, registry, ctx,
     setSteering: (accepted: boolean) => { acceptsSteering = accepted; },
     setResponse: (next: typeof respond) => { respond = next; } };

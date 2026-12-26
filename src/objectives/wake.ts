@@ -32,6 +32,11 @@ export function createWakeBlockDedupe(tombstone: string) {
   const committed = new Map<string, string>();
   const pending = new Map<string, { runId: string; hash: string }>();
   return {
+    isEmpty(sessionId: string): boolean { return committed.get(sessionId) === TOMBSTONE_HASH; },
+    reset(sessionId: string): void {
+      pending.delete(sessionId);
+      committed.set(sessionId, TOMBSTONE_HASH);
+    },
     confirm(sessionId: string, runId?: string): void {
       const entry = pending.get(sessionId);
       if (!entry || (runId !== undefined && entry.runId !== runId)) return;
@@ -49,11 +54,12 @@ export function createWakeBlockDedupe(tombstone: string) {
     next(ctx: { sessionId: string; runId: string }, block: string | null, coldMayBeStale?: () => boolean): string | null {
       const previous = committed.get(ctx.sessionId);
       const hash = block === null ? TOMBSTONE_HASH : createHash("sha256").update(block).digest("hex");
-      if (hash === previous || (block === null && previous === undefined && !coldMayBeStale?.())) {
+      if (hash === previous) {
         pending.delete(ctx.sessionId);
         return null;
       }
       pending.set(ctx.sessionId, { runId: ctx.runId, hash });
+      if (block === null && previous === undefined && !coldMayBeStale?.()) return null;
       return block ?? tombstone;
     },
   };
@@ -62,6 +68,8 @@ export function createWakeBlockDedupe(tombstone: string) {
 export interface ObjectivesWakeContributor extends WakeContributor {
   /** Promote the block contributed for a session's turn once that turn committed (its wake context persisted). */
   confirm(sessionId: string, runId?: string): void;
+  /** The runner stripped the persisted block. No tombstone is needed. */
+  reset(sessionId: string): void;
   /** Drop a session's dedupe state (e.g. on archive). */
   forget(sessionId: string): void;
 }
@@ -120,7 +128,7 @@ function wrapBlock(payload: Record<string, unknown>): string {
  * a one-line tombstone when a previously non-empty block becomes empty; every other turn gets the current block.
  */
 export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): ObjectivesWakeContributor {
-  function render(ctx: WakeContext, caller: ObjectiveCaller): string | null {
+  function render(ctx: WakeContext, caller: ObjectiveCaller, omitOrigin: boolean): string | null {
     const cfg = live(deps.cfg);
     const { db } = deps;
     const { chatType, conversationId } = caller;
@@ -131,8 +139,10 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
       .filter((objective) => canReadObjective(caller, objective)
         && canDiscloseObjectiveToConversation(cfg, objective, chatType, conversationId, here))
       .sort(byCreation);
-    const thread = limited(local.filter(({ parkedAt }) => parkedAt === null), maxThreadItems);
-    const parked = limited(local.filter(({ parkedAt }) => parkedAt !== null), maxThreadItems);
+    // A warm private transcript already covers goals it directs. Once a list was injected, keep it current.
+    const shown = omitOrigin ? local.filter(goal => goal.originConversationId !== conversationId) : local;
+    const thread = limited(shown.filter(({ parkedAt }) => parkedAt === null), maxThreadItems);
+    const parked = limited(shown.filter(({ parkedAt }) => parkedAt !== null), maxThreadItems);
     const crossAllowed = crossThreadScope === "same_principal_all"
       || (crossThreadScope === "private_same_principal" && isPrivateChat(chatType));
     const localIds = new Set(local.map(({ objectiveId }) => objectiveId));
@@ -208,19 +218,20 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     // Not optional retrieval: a child-completion wake is exactly when an objective just changed, so it must run there too.
     lanes: ["user", "cli", "heartbeat", "cron"],
     confirm: dedupe.confirm,
+    reset: dedupe.reset,
     forget: dedupe.forget,
     async contribute(ctx) {
       const cfg = live(deps.cfg);
       if (!cfg.objectives.enabled || ctx.signal?.aborted) return null;
       const background = ctx.lane === "heartbeat" || ctx.lane === "cron";
-      // Mouth's own transcript already holds every goal it directs; only a session that has none yet needs the list.
-      if (!background && ctx.recentEvents.length > 0) return null;
       const caller = objectiveCallerFromContext(deps, ctx, { allowedToolNames: ctx.allowedToolNames });
-      const block = background ? renderBackground(ctx, caller) : render(ctx, caller);
+      const persistent = ctx.contextStrategy === "append" && !isSharedAudience(caller.chatType) && cfg.runtime.persistWakeContext;
+      const omitOrigin = !background && persistent && ctx.recentEvents.length > 0 && dedupe.isEmpty(ctx.sessionId);
+      const block = background ? renderBackground(ctx, caller) : render(ctx, caller, omitOrigin);
       // Only a non-shared append session with persistWakeContext enabled replays its persisted wake context;
       // shared audiences, situated turns, and non-persisting configs rebuild context every turn.
       // Internal (heartbeat/cron/CLI/worker) sessions are private too: dedupe instead of re-appending every turn.
-      if (ctx.contextStrategy !== "append" || isSharedAudience(caller.chatType) || !cfg.runtime.persistWakeContext) {
+      if (!persistent) {
         dedupe.forget(ctx.sessionId);
         return block === null ? null : { contextBlocks: [block] };
       }
