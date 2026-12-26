@@ -151,18 +151,33 @@ const MIN_WAIT_MS = 10_000;
 /** The largest magnitude a JS Date accepts; anything beyond it throws RangeError when rendered. */
 const MAX_DATE_MS = 8_640_000_000_000_000;
 
-function parseTime(value: string | number | null | undefined, field = "nextCheckAt"): number | null | undefined {
+const DURATION_UNITS_MS: Record<string, number> = {
+  ms: 1, s: 1_000, sec: 1_000, secs: 1_000, second: 1_000, seconds: 1_000,
+  m: 60_000, min: 60_000, mins: 60_000, minute: 60_000, minutes: 60_000,
+  h: 3_600_000, hr: 3_600_000, hrs: 3_600_000, hour: 3_600_000, hours: 3_600_000,
+  d: 86_400_000, day: 86_400_000, days: 86_400_000,
+};
+const RELATIVE_DURATION_RE = /^\+?(\d+(?:\.\d+)?)\s*(ms|secs?|seconds?|s|mins?|minutes?|m|hrs?|hours?|h|days?|d)$/i;
+
+function parseTime(value: string | number | null | undefined, now: number, field = "nextCheckAt"): number | null | undefined {
   if (value === undefined || value === null) return value;
-  const parsed = typeof value === "number" ? value
-    : /^\d+$/.test(value.trim()) ? Number(value.trim()) : Date.parse(value.trim());
+  let parsed: number;
+  if (typeof value === "number") {
+    parsed = value;
+  } else {
+    const trimmed = value.trim();
+    const rel = RELATIVE_DURATION_RE.exec(trimmed);
+    parsed = rel ? Math.round(now + Number(rel[1]) * DURATION_UNITS_MS[rel[2].toLowerCase()])
+      : /^\d+$/.test(trimmed) ? Number(trimmed) : Date.parse(trimmed);
+  }
   if (!Number.isFinite(parsed) || Math.abs(parsed) > MAX_DATE_MS) {
-    throw new ObjectiveConflictError("invalid_input", null, `Invalid ${field}: ${value} (expected an ISO time or epoch milliseconds)`);
+    throw new ObjectiveConflictError("invalid_input", null, `Invalid ${field}: ${value} (expected an ISO time, epoch milliseconds, or duration like "30m" / "3h")`);
   }
   return parsed;
 }
 
 function nextCheckAt(value: ObjectivesInput["nextCheckAt"], now: number) {
-  const requested = parseTime(value);
+  const requested = parseTime(value, now);
   return requested == null ? requested : Math.max(now + MIN_WAIT_MS, requested);
 }
 
@@ -229,8 +244,8 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   }
 
   /** The user's commitment, as given: absent fields stay untouched. */
-  function commitment({ deliverables, continueUntil, deadline }: ObjectivesInput) {
-    return { deliverables: toTextList(deliverables), continueUntil: parseTime(continueUntil, "continueUntil"), deadlineAt: parseTime(deadline, "deadline") };
+  function commitment({ deliverables, continueUntil, deadline }: ObjectivesInput, now: number) {
+    return { deliverables: toTextList(deliverables), continueUntil: parseTime(continueUntil, now, "continueUntil"), deadlineAt: parseTime(deadline, now, "deadline") };
   }
 
   /** A deadline is one durable alarm in Mouth's inbox. */
@@ -259,7 +274,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const passes: (Static<typeof assignment> | undefined)[] = input.assignments ?? [current && input.objective ? { task: input.objective } : undefined];
     const goal = current ? undefined : input.objective ?? (passes.length > 1 ? undefined : passes[0]?.task);
     if (!current && !goal && passes.length > 1) return toolFailure("start with several assignments requires objective: the goal they share");
-    const committed = commitment(input);
+    const committed = commitment(input, now);
     const group = passes.length > 1 ? { groupId: randomUUID(), joinMode: input.joinMode ?? "all" as const } : undefined;
     let objectiveId = current?.objectiveId;
     const started: Record<string, unknown>[] = [];
@@ -268,7 +283,8 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       const first = started.length === 0;
       try {
         const run = deps.orchestrators!.start({
-          objectiveId, ...(!objectiveId && { objective: goal }), focus: pass && pass.task !== goal ? pass.task : undefined,
+          objectiveId, ...(!objectiveId && { objective: goal }), ...(!current && first && input.title && { objectiveTitle: input.title }),
+          focus: pass && pass.task !== goal ? pass.task : undefined,
           label: pass?.label ?? (passes.length === 1 ? input.title : undefined), context: pass?.context, constraints: pass?.constraints,
           fork: pass?.fork, profile: pass?.profile, model: pass?.model, thinkingLevel: pass?.thinkingLevel,
           ...(first && { commitment: committed }), ...(group && { assignment: { ...group, index } }),
@@ -305,7 +321,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   function amend(call: ActionCall, current: ObjectiveRecord) {
     const { input, cfg, now } = call;
     const { objective, changed } = db.updateObjective({ ...decide(call, current), title: input.title, objective: input.objective,
-      ...commitment(input), note: input.note, noteKind: "amended" });
+      ...commitment(input, now), note: input.note, noteKind: "amended" });
     armDeadline(cfg, objective, now);
     return result({ objective: objectiveView(objective), changed });
   }
@@ -318,7 +334,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const { maxWaitSec } = cfg.objectives.director;
     // Untimed only when waits are unlimited; the floor keeps a past time from waking Mouth in a loop.
     const latest = maxWaitSec > 0 ? now + maxWaitSec * 1000 : null;
-    const requested = parseTime(input.until ?? input.nextCheckAt, "until") ?? latest;
+    const requested = parseTime(input.until ?? input.nextCheckAt, now, "until") ?? latest;
     const until = requested === null ? null : Math.max(now + MIN_WAIT_MS, Math.min(requested, latest ?? requested));
     const { objective } = db.updateObjective({ ...decide(call, current), status: "blocked", blockerKind: input.blockerKind, blockerSummary: reason,
       waitingOn: input.waitingOn, unblockHint: input.unblockHint, note: reason, noteKind: "waiting", nextCheckAt: null, wakeAt: until });

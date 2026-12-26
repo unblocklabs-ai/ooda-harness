@@ -603,3 +603,47 @@ test("a goal's wake answers in its own conversation, and maintenance strands no 
   assert.match(inspected, /"runs"/);
   assert.doesNotMatch(inspected, /private pass/, "an attempt started in a DM stays out of a shared channel");
 });
+
+test("pre-tool Mouth update survives a post-tool NO_REPLY, relative durations parse, and start preserves title", { timeout: 20_000 }, async (t) => {
+  let wakeCount = 0;
+  const f = await fixture(t, {
+    mouth: (step) => {
+      const cmd = command(step);
+      if (cmd) return cmd;
+      if (isWake(step)) {
+        if (!step.outputs.length) {
+          wakeCount++;
+          return wakeCount === 1
+            ? { text: "First pass: geared inrunner won, kicking off red team.", call: { name: "objectives", args: { action: "continue", objectiveId: goalId(step), assignments: [{ label: "Red team", task: "Verify geared inrunner" }] } } }
+            : { text: "Red team done; waiting 30m for review.", call: { name: "objectives", args: { action: "wait", objectiveId: goalId(step), reason: "awaiting review", until: "30m" } } };
+        }
+        return "NO_REPLY";
+      }
+      return "ok";
+    },
+    orchestrator: ({ outputs }) => outputs.length ? "done" : report("satisfied", "pass verified"),
+  });
+  const before = Date.now();
+  await f.say(JSON.stringify({
+    action: "start",
+    title: "Three-hour first-principles servo sprint",
+    objective: "Beat commercial servos 2x under $30",
+    continueUntil: "3h",
+    deadline: "3h",
+    assignments: [
+      { label: "A: cable drive", task: "Model cable drive" },
+      { label: "B: cycloid", task: "Model cycloid" },
+    ],
+  }));
+  await until("both pre-tool updates delivered despite NO_REPLY", () => f.posts.length >= 2);
+  await until("idle", () => f.daemon.subagents.pendingWakeCount === 0);
+  const [goal] = f.objectives();
+  assert.equal(goal.title, "Three-hour first-principles servo sprint", "explicit title survives multi-assignment start");
+  assert.ok(goal.continueUntil !== null && goal.continueUntil >= before + 3 * HOUR - 5_000 && goal.continueUntil <= Date.now() + 3 * HOUR + 5_000, "relative continueUntil 3h parses");
+  assert.ok(goal.deadlineAt !== null && goal.deadlineAt >= before + 3 * HOUR - 5_000, "relative deadline 3h parses");
+  assert.equal(goal.status, "blocked", "relative wait 30m succeeded");
+  assert.deepEqual(f.posts, [
+    "First pass: geared inrunner won, kicking off red team.",
+    "Red team done; waiting 30m for review.",
+  ]);
+});

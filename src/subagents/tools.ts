@@ -217,7 +217,7 @@ export const toTextList = (value: string | string[] | undefined): string[] | und
   return items?.length ? items : undefined;
 };
 
-export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" | "objectiveId" | "context" | "label" | "constraints"
+export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" | "objectiveTitle" | "objectiveId" | "context" | "label" | "constraints"
   | "profile" | "model" | "thinkingLevel" | "assignment" | "commitment">;
 export type StartOrchestrator = (params: OrchestratorStart, ctx: ToolCallContext) => ReturnType<SubagentManager["spawn"]>;
 

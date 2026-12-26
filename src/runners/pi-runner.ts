@@ -1012,6 +1012,8 @@ export class PiRunner implements OodaRunner {
       let terminalText = "";
       // Reply text a decision reminder interrupted: unlike a completion bounce, the reminder does not replace it.
       let keptText = "";
+      // Pre-tool user update text on an internal wake, preserved if the model later ends on NO_REPLY after running tools.
+      let lastPreToolText = "";
       let providerError: string | undefined;
       let providerAborted = false;
       let journaledThrough = persistedCount;
@@ -1278,6 +1280,12 @@ export class PiRunner implements OodaRunner {
               providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
               providerAborted = message.stopReason === "aborted";
               terminalText = terminalAssistantText(message);
+              if (message.stopReason === "toolUse") {
+                const pre = messageText(message.content).trim();
+                if (pre && !isSilentReply(pre, req.lane)) lastPreToolText = pre;
+              } else if (terminalText.trim() && !isSilentReply(terminalText, req.lane)) {
+                lastPreToolText = "";
+              }
               facts.turns++;
               usage.inputTokens += message.usage.input;
               usage.outputTokens += message.usage.output;
@@ -1461,6 +1469,10 @@ export class PiRunner implements OodaRunner {
       if (cacheWarm) for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += cacheWarm[key];
       let deferredCommit: (() => void) | undefined;
       if (keptText) terminalText = joinReply(keptText, terminalText, req.lane);
+      else if (isInternalWake(req.internalWake) && lastPreToolText && isSilentReply(terminalText, req.lane)
+        && !toolCalls.some((call) => call.toolName === "message" && !call.isError)) {
+        terminalText = lastPreToolText;
+      }
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage: { ...usage, ...(cacheWarm && { cacheWarm }) }, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         ...(gate.verdict && { completionGateVerdict: gate.verdict }),

@@ -73,6 +73,7 @@ export interface SpawnInput {
   parentToolCallId?: string;
   focus?: string;
   objective?: string;
+  objectiveTitle?: string;
   objectiveId?: string;
   caller?: ToolCallContext;
   context?: string;
@@ -498,7 +499,7 @@ export class SubagentManager {
     const objectiveInput: ChildRunObjectiveInput | undefined = trackObjective && parentConversation ? {
       mode: resumed ? "resume" : "create", objectiveId: resumed?.objectiveId, expectedVersion: resumed?.version,
       ...input.commitment, originalRequest, maxIterations: this.cfg.objectives.director.maxIterations,
-      title: label, objective: objectiveText || input.focus?.trim() || resumed?.objective || latestPrompt || input.task?.trim() || label,
+      title: input.objectiveTitle?.trim() || label, objective: objectiveText || input.focus?.trim() || resumed?.objective || latestPrompt || input.task?.trim() || label,
       originConversationId: parentConversation.conversationId, originMedium: medium, originAccountId: parentPrincipal.accountId ?? null,
       originChannelId: channelId ?? null, originThreadId: threadId ?? null, originChatType: chatType,
       originPrincipal, authorityCeiling: {
