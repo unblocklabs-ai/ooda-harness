@@ -204,8 +204,8 @@ test("anything but a pure, large code-search listing still escalates", async t =
   }
   assert.equal((await run({ text: hits, hint: "rg -n x src", focus: "Which callers ignore the result?" })).strategy, "escalated");
   const small = listing(4, 60);
-  assert.ok(small.length > 12_000 && small.length < 24_000);
-  assert.deepEqual([(await run({ text: small, hint: "rg -n x src" })).strategy, (await run({ text: small, hint: "rg -n x src" })).text], ["passthrough", small]);
+  assert.ok(small.length > 12_000 && small.length < 16_000);
+  assert.deepEqual(await run({ text: small, hint: "rg -n x src" }, { searchListingMinChars: 16_000 }).then(out => [out.strategy, out.text]), ["passthrough", small]);
 });
 
 test("every escalation attempt records how it ended", async t => {
@@ -287,4 +287,95 @@ test("codemode is also judged by the process calls it really made, however its h
   const text = Array.from({ length: 400 }, (_, i) => `row ${i}: ${"r".repeat(50)}`).join("\n");
   assert.equal((await run({ text, ...ran({ command: "cat a.ts" }) })).reason, "read-intent");
   assert.equal((await run({ text, ...ran({ command: "cat a.ts" }, { command: "npm test" }) })).strategy, "d1", "a runner vetoes the read");
+});
+
+test("the calls a codemode script made decide whether it only read, never one read among them", async t => {
+  const { run } = await harness(t, { async adequacy() { return 0.9; } });
+  const text = Array.from({ length: 400 }, (_, i) => `row ${i}: ${"r".repeat(50)}`).join("\n");
+  const reason = async (hint: string, nestedCalls: ShieldInput["nestedCalls"], config: Partial<OutputShieldConfig> = {}) => {
+    const out = await run({ text, toolName: "codemode", hint, nestedCalls }, config);
+    return out.reason ?? out.strategy;
+  };
+  const evaluated = "eval(load('ssh')); text(await ssh('box'))";
+  const read = { name: "read_file" };
+  const cat = { name: "process", action: "run", command: "cd app; cat a.ts" };
+  const job = { name: "process", action: "run", command: "ssh box ./report" };
+  for (const calls of [undefined, [], [job], [read, job], [cat, job], [read, { name: "lookup" }]]) {
+    assert.equal(await reason(evaluated, calls), "d1", JSON.stringify(calls));
+  }
+  for (const calls of [[read], [cat], [read, cat, { name: "process", command: "mkdir -p out" }]]) {
+    assert.equal(await reason(evaluated, calls), "read-intent", JSON.stringify(calls));
+  }
+  // The source shows only the read; the job ran through a helper.
+  assert.equal(await reason("text(await tools.read_file({ path })); text(await job())", [read, job]), "d1");
+  assert.equal(await reason("text(load('ids')); await tools.read_file({ path }); await job()", [read, job], { readIntentPattern: "^cat" }), "d1");
+});
+
+test("a rejected listing over thresholdChars gets the local preview, with leading date and pwd lines kept", async t => {
+  const { run, calls } = await harness(t);
+  const hits = listing(6, 50);
+  assert.ok(hits.length > 12_000 && hits.length < 24_000);
+  for (const [hint, head] of [
+    ["date -u; rg -n error src", "Sat Dec 26 09:30:00 UTC 2026\n"], ["date; rg -n error src", "Sat 26 Dec 2026 09:30:00 GMT\n"],
+    ["date -Iseconds && pwd && rg -n error src", "2026-12-26T09:30:00+00:00\n/srv/app\n"], ["date +%s; rg -n error src", "1798277400\n"],
+  ] as const) {
+    const out = await run({ text: head + hits, hint });
+    assert.deepEqual([out.reason, out.text.startsWith(`${head}[code search: 300 matches in 6 files`)], ["search-listing", true], hint);
+    assert.equal(await readFile(out.spillPath!, "utf8"), head + hits);
+  }
+  assert.equal(calls.escalate, 0);
+  assert.equal((await run({ text: listing(1, 60), hint: "rg -n error src" }, { thresholdChars: 1_000, searchListingMinChars: 0 })).reason, "search-listing");
+});
+
+test("a request d1 cannot fit skips it for escalation, counting the text, the excerpt, and the call", async t => {
+  let extracted = 0, checked = 0;
+  const { run, calls } = await harness(t, {
+    async extract(text) { extracted++; return [[0, Math.floor(text.length * 0.6)]]; },
+    async adequacy() { checked++; return 0.9; },
+  });
+  const rows = (count: number) => Array.from({ length: count }, (_, i) => `row ${i}: ${"r".repeat(50)}`).join("\n");
+  const outcome = async (text: string, config: Partial<OutputShieldConfig> = {}, hint = "./job") => {
+    extracted = checked = calls.escalate = 0;
+    const out = await run({ text, hint }, config);
+    return [out.strategy, out.reason, extracted, checked, calls.escalate];
+  };
+  assert.ok(rows(1_600).length > 90_000 && rows(1_200).length < 90_000);
+  assert.deepEqual(await outcome(rows(1_600)), ["escalated", "d1-input-limit", 0, 0, 1]);
+  // The text fits alone, but not next to its excerpt.
+  assert.deepEqual(await outcome(rows(1_200)), ["escalated", "d1-input-limit", 1, 0, 1]);
+  assert.deepEqual(await outcome(rows(1_600), { d1MaxInputChars: 0 }), ["d1", undefined, 1, 1, 0]);
+  assert.deepEqual(await outcome(rows(400), { d1MaxInputChars: 25_000, maxQueryChars: 0 }, `./job ${"a".repeat(5_000)}`), ["escalated", "d1-input-limit", 0, 0, 1]);
+  assert.deepEqual(await outcome(rows(1_600), { escalateOn: ["low-adequacy"] }), ["spill", "d1-input-limit", 0, 0, 0]);
+});
+
+test("a timed-out escalation of a large output falls back to head + tail even after d1 itself failed", async t => {
+  const failWith = (name: string) => async (): Promise<never> => { throw new DOMException("late", name); };
+  const text = Array.from({ length: 900 }, (_, i) => `row ${i}: ${"r".repeat(50)}`).join("\n");
+  for (const [escalation, bound, strategy] of [
+    ["TimeoutError", text.length, "spill"], ["TimeoutError", text.length + 1, "passthrough"], ["TimeoutError", 0, "passthrough"], ["NetworkError", text.length, "passthrough"],
+  ] as const) {
+    const { run } = await harness(t, { extract: failWith("NetworkError"), escalate: failWith(escalation) });
+    const out = await run({ text, hint: "./job" }, { fallbackSpillChars: bound });
+    assert.deepEqual([out.strategy, out.reason], [strategy, "error"], `${escalation} ${bound}`);
+    if (strategy === "spill") assert.equal(await readFile(out.spillPath!, "utf8"), text);
+  }
+});
+
+test("the escalation request bounds its answer and never asks for whole files or listings back", async t => {
+  const sent: any[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    if (req.url!.endsWith("/responses")) sent.push(JSON.parse(body));
+    res.writeHead(503).end("{}");
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { stateDir } = await harness(t);
+  const text = Array.from({ length: 700 }, (_, i) => `row ${i}: ${"r".repeat(50)}`).join("\n");
+  await createOutputShield({ endpoint: `http://127.0.0.1:${(server.address() as { port: number }).port}/v1/decisions`, apiKey: "k",
+    escalation: { maxOutputTokens: 1_234 } })({ stateDir, sessionId: "s", toolName: "process", hint: "./job", text });
+  assert.equal(sent[0].max_output_tokens, 1_234);
+  assert.match(JSON.stringify(sent[0]), /never copy whole files, diffs, or search listings/u);
 });

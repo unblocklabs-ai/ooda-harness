@@ -344,7 +344,7 @@ test("an oversized output fails open to a bounded, spilled head + tail excerpt; 
   let sent = 0;
   const failing: ShieldRunner = { async extract(text) { sent = text.length; throw new Error("context window exceeded"); }, async adequacy() { return 1; } };
   const input = { stateDir, sessionId: "huge", toolName: "process", text: raw };
-  const result = await shieldToolOutput(input, {}, failing);
+  const result = await shieldToolOutput(input, { d1MaxInputChars: 0 }, failing);
   assert.ok(sent > 0 && sent < 180_100, `sent ${sent} chars`);
   assert.equal(result.strategy, "spill");
   assert.equal(result.reason, "error");
@@ -353,7 +353,7 @@ test("an oversized output fails open to a bounded, spilled head + tail excerpt; 
   assert.ok(result.text.endsWith(`[Full raw output saved to ${result.spillPath} (${raw.length} chars)]`), result.text.slice(-300));
   assert.equal(await readFile(result.spillPath!, "utf8"), raw);
 
-  assert.deepEqual(untimed(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0, maxInlineChars: 0 }, failing)),
+  assert.deepEqual(untimed(await shieldToolOutput({ ...input, sessionId: "unlimited" }, { maxRemoteChars: 0, maxInlineChars: 0, d1MaxInputChars: 0 }, failing)),
     { text: raw, strategy: "passthrough", reason: "error" });
   assert.equal(sent, raw.length);
 });
@@ -480,7 +480,7 @@ async function registerShield(t: TestContext, stateDir: string, config: OodaDeci
   } };
 }
 
-test("escalateMinChars defaults to 24k: shorter rejected outputs stay raw without escalating, longer ones or a 0 floor escalate", async t => {
+test("escalateMinChars defaults to 16k: shorter rejected outputs stay raw without escalating, longer ones or a 0 floor escalate", async t => {
   const stateDir = await testDir(t);
   let escalations = 0;
   const run = (text: string, reason: string, overrides: Partial<OutputShieldConfig> = {}, escalate?: ShieldRunner["escalate"]) =>
@@ -489,8 +489,8 @@ test("escalateMinChars defaults to 24k: shorter rejected outputs stay raw withou
       async adequacy() { return 0.1; },
       escalate: escalate ?? (async () => { escalations++; return { text: "Distilled.", model: "terra" }; }),
     });
-  const atFloor = filler(400).slice(0, 24_000);
-  const pastFloor = filler(400).slice(0, 24_001);
+  const atFloor = filler(400).slice(0, 16_000);
+  const pastFloor = filler(400).slice(0, 16_001);
   for (const reason of ["low-adequacy", "max-ratio"]) {
     escalations = 0;
     const { adequacy: _, ...raw } = untimed(await run(atFloor, reason));
@@ -507,7 +507,7 @@ test("escalateMinChars defaults to 24k: shorter rejected outputs stay raw withou
     assert.equal(escalations, 2);
   }
   // The local fallback still applies under the floor, and a failed escalation still reports what it cost.
-  assert.equal((await run(atFloor, "low-adequacy", { fallbackSpillChars: 20_000 })).strategy, "spill");
+  assert.equal((await run(atFloor, "low-adequacy", { fallbackSpillChars: 14_000 })).strategy, "spill");
   const failed = await run(pastFloor, "low-adequacy", {}, async () => { await delay(20); throw new Error("terra down"); });
   assert.equal(failed.strategy, "passthrough");
   assert.ok(failed.escalatedDurationMs! >= 15 && failed.durationMs! >= failed.escalatedDurationMs!);
@@ -1036,12 +1036,13 @@ test("v0.0.28 shield defaults are calibrated and every pattern is configurable",
   const config = resolveOutputShieldConfig({});
   assert.equal(config.thresholdChars, 12_000);
   assert.equal(config.logIntentThresholdChars, 4_000);
-  assert.equal(config.escalateMinChars, 24_000);
+  assert.equal(config.escalateMinChars, 16_000);
+  assert.equal(config.d1MaxInputChars, 90_000);
   assert.equal(config.minAdequacy, 0.5);
   assert.equal(config.anchorTailLines, 30);
   assert.equal(config.maxRemoteChars, 180_000);
   assert.equal(config.maxGoalChars, 400);
-  assert.equal(config.maxQueryChars, 0);
+  assert.equal(config.maxQueryChars, 4_000);
   assert.equal(config.skipReadIntents, true);
   assert.equal(resolveOutputShieldConfig({ maxChars: 9 }).maxRemoteChars, 9, "legacy maxChars maps to maxRemoteChars");
   assert.equal(resolveOutputShieldConfig({ maxChars: 9, maxRemoteChars: 3 }).maxRemoteChars, 3);
@@ -1147,7 +1148,7 @@ test("codemode is judged by its read tools and literal process arguments", async
   const reason = await readIntentReason(t);
   const read = "const a = await tools.read_file({ path: 'a.ts' }); ";
   for (const code of [
-    read, `${read}await tools.process({ command: "git grep foo" })`, "text(load('art1'))", "text(load('a')); await tools.web_fetch({ url })",
+    read, `${read}await tools.process({ command: "git grep foo" })`, "text(load('a')); await tools.web_fetch({ url })",
     "text(`${await tools.read_file({ path: `${dir}/a.ts` })}`)", `${read}// tools.process({ command: "pytest" })`,
     `${read}text("run tools.process({ command: 'pytest' }) next")`, `a.replace(/"/g, ""); ${read}`, `${read}await tools.process({ command: "echo pytest" })`,
     `await tools.process({ command: "sed -n '1,80p' a.ts" })`,
@@ -1157,7 +1158,8 @@ test("codemode is judged by its read tools and literal process arguments", async
     `${read}await tools.process({ action: "run", command: \`cd \${dir}\nnpm test\` })`, `${read}await tools.process({ "command": "tail -n 50 x.txt" })`,
     `await tools.web_fetch({ url }); await tools.process({ action: "poll" })`, `${read}await tools.process({ action: 'log', id })`,
     `${read}await tools.process({ id: f(")"), action: "wait" })`,
-    "text(load('a')); await tools.process({ command: 'ls' })", `text("tools.read_file({})")`, "cat(a.ts)",
+    "text(load('a')); await tools.process({ command: 'ls' })", "text(load('art1'))", "eval(load('ssh'))",
+    `eval(load('ssh')); ${read}`, `new Function(load('ssh'))(); ${read}`, `text("tools.read_file({})")`, "cat(a.ts)",
   ]) assert.equal(await reason(code, "codemode"), "d1", code);
 });
 

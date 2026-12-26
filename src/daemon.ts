@@ -32,7 +32,7 @@ import {
   type ObjectiveRuntimeDeps,
   type ObjectivesWakeContributor,
 } from "./objectives/index.ts";
-import { ObjectiveDirector, openGoalsPin } from "./objectives/director.ts";
+import { liveNotebookObjective, ObjectiveDirector, openGoalsPin } from "./objectives/director.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
@@ -207,9 +207,8 @@ export class OodaDaemon {
     const piRunner = new PiRunner(cfg, this.db, this.tools);
     // Compaction or a principal/grant change stripped persisted wake blocks: re-emit them on the next turn.
     piRunner.onWakeContextReset = (sessionId) => {
+      this.engine.resetWakeContributors(sessionId);
       this.objectivesWake.reset(sessionId);
-      this.observe.situation.forget(sessionId);
-      this.toolWhisperer.forget(sessionId);
     };
     // A compacted prefix is rebuilt anyway: let the next turn re-read the static prompt too.
     piRunner.onCompaction = (sessionId) => this.engine.forgetPromptSnapshot(sessionId);
@@ -241,10 +240,11 @@ export class OodaDaemon {
       isStopping: () => this.admission.kind === "stopping",
       scheduleDeliveries: () => this.scheduleDeliveries() });
     this.subagents.drainInbox = (sessionId) => this.director.settleSession(sessionId);
-    this.subagents.onDirectedRunEnded = (child) => this.director.runEnded(child);
+    this.subagents.onAssignmentNews = (child) => this.director.assignmentNews(child);
     piRunner.decisionGuard = (runId) => this.director.guard(runId);
     piRunner.recoverDirectorReply = (runId) => this.director.canRecoverReply(runId);
     piRunner.compactionPin = (sessionId, conversationId) => openGoalsPin(cfg, this.db, sessionId, conversationId);
+    piRunner.notebookObjective = (sessionId, conversationId) => liveNotebookObjective(cfg, this.db, sessionId, conversationId);
     const objectiveDeps: ObjectiveRuntimeDeps = {
       cfg: () => this.cfg,
       db: this.db,
@@ -268,6 +268,7 @@ export class OodaDaemon {
       getRunCodemode: (runId) => this.engine.getRunCodemode(runId),
       getRunRunner: (runId) => this.engine.getRunRunner(runId),
       getRunDeclaredTools: (runId) => this.engine.getRunDeclaredTools(runId),
+      persistedBlocks: (sessionId) => this.db.persistedWakeContext(sessionId),
     });
     this.engine.registerWakeContributor(this.toolWhisperer);
     // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.
@@ -450,7 +451,12 @@ export class OodaDaemon {
   }
 
   private degradedComponents(): Array<{ component: string; scopeKey: string; reason: string | null; since: number | null }> {
-    const routes = this.db.listRouteHealth({ unhealthyOnly: true }).map(({ scopeKey, reason, firstFailureAt }) =>
+    const now = Date.now();
+    const open = new Set(this.db.listHealthIncidents({ openOnly: true }).map(({ scopeKey }) => scopeKey));
+    // An elapsed cooldown with no open incident is history, not degradation. A rejected credential stays broken until it answers.
+    const routes = this.db.listRouteHealth({ unhealthyOnly: true }).filter(({ scopeKey, reason, notBefore, lastFailureAt }) =>
+      open.has(scopeKey) || reason === "auth_invalid" || reason === "billing"
+      || (notBefore === null ? (lastFailureAt ?? 0) >= this.observingCutoff(now) : notBefore > now)).map(({ scopeKey, reason, firstFailureAt }) =>
       ({ component: scopeKey, scopeKey, reason, since: firstFailureAt }));
     const mcp = this.mcpHealth()?.degradedNamespaces() ?? [];
     const incidents = new Map(this.db.listHealthIncidents({ activeOnly: true })
@@ -460,6 +466,12 @@ export class OodaDaemon {
       component: `mcp:${namespace}`, scopeKey: `mcp:${namespace}`, reason: "mcp_unreachable",
       since: incidents.get(`mcp:${namespace}`)?.firstFailureAt ?? null,
     }))];
+  }
+
+  /** Sub-threshold failures older than this are forgotten (`healthAlerts.observingExpirySec`, default 6 h; 0 = never). */
+  private observingCutoff(now: number): number {
+    const { observingExpirySec = 21_600 } = this.cfg.runtime.healthAlerts ?? {};
+    return observingExpirySec > 0 ? now - observingExpirySec * 1000 : 0;
   }
 
   private backgroundWork() {
@@ -1291,6 +1303,7 @@ export class OodaDaemon {
     { quiet = false }: { quiet?: boolean } = {}): void {
     const alerts = this.cfg.runtime.healthAlerts;
     try {
+      this.db.pruneObservingIncidents(this.observingCutoff(now));
       const { opened, closed } = this.db.recordHealthObservation({
         ...observation, reason: observation.reason ?? null, failureThreshold: alerts?.enabled ? alerts.failureThreshold : 0, now,
       });

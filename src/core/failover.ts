@@ -223,7 +223,8 @@ export function classifyRunnerFailure(err: unknown, context: { stage?: RunnerFai
   // Harness stream watchdogs (Pi stall / degenerate whitespace / runaway output) after their own bounded retries.
   if (codes.includes("STREAM_IDLE_TIMEOUT")) return failure("timeout", "endpoint", true, stage, extra);
   if (codes.includes("STREAM_DEGENERATE_WHITESPACE") || codes.includes("STREAM_RUNAWAY_OUTPUT")) {
-    return failure("server_error", "endpoint", true, stage, extra);
+    // Sampling degeneracies of this one turn: another route may still answer it, but the endpoint is healthy.
+    return failure("server_error", "turn", true, stage, extra);
   }
   if (codes.includes(POOL_UNAVAILABLE)) return failure("pool_unavailable", "endpoint", true, stage, { ...extra, code: POOL_UNAVAILABLE });
   if (has(contextCodes)) return failure("context_overflow", "turn", false, stage, extra);
@@ -285,5 +286,6 @@ export function isModelUnavailable(failure: TypedRunnerFailure): boolean {
 
 /** Whether this failure should trip the route breaker (provider/endpoint/credential health, not the request). */
 export function countsAgainstRouteHealth(failure: TypedRunnerFailure): boolean {
+  if (failure.scope === "turn") return false;
   return transientFailureKinds.has(failure.kind) || failure.kind === "auth_invalid" || failure.kind === "billing";
 }

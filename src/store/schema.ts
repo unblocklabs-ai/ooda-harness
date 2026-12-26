@@ -109,6 +109,18 @@ export const objectiveAdditiveColumns = {
 export const objectiveDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_objective
   ON child_runs(objective_id, started_at DESC) WHERE objective_id IS NOT NULL`;
 
+// One goal per tracked thing: an optional caller-chosen key, unique per active cron job incarnation (even across
+// isolated runs with distinct conversations) or per conversation for non-cron goals.
+export const objectiveDedupeColumns = { objectives: [["dedupe_key", "TEXT"]] } as const satisfies Record<string, readonly (readonly [string, string])[]>;
+export const objectiveDedupeIndexes = `CREATE UNIQUE INDEX IF NOT EXISTS idx_objectives_active_dedupe
+  ON objectives(dedupe_key, CASE WHEN cron_job_id IS NOT NULL THEN '' ELSE origin_conversation_id END, COALESCE(cron_job_id, ''), COALESCE(cron_job_instance_id, '')) WHERE dedupe_key IS NOT NULL AND status IN ${objectiveActiveStatusSql}`;
+/**
+ * Only the harness's own failure objective is one per job; a cron run may track several distinct incidents. Replaces the
+ * wider index of the same name that `objectivesAdditiveSchema` creates, whose IF NOT EXISTS then leaves this one alone.
+ */
+export const objectiveCronIndex = `CREATE UNIQUE INDEX idx_objectives_active_cron ON objectives(cron_job_id, cron_job_instance_id)
+  WHERE source = 'cron' AND cron_job_id IS NOT NULL AND status IN ${objectiveActiveStatusSql}`;
+
 // Director: Mouth's durable inbox and the goal/assignment fields it decides on. Additive only; older binaries ignore it.
 export const directorAdditiveSchema = `
   CREATE TABLE IF NOT EXISTS inbox (
@@ -131,6 +143,10 @@ export const directorAdditiveColumns = {
   objectives: [["original_request", "TEXT"], ["deliverables", "TEXT"], ["continue_until", "INTEGER"], ["deadline_at", "INTEGER"],
     ["iteration_count", "INTEGER NOT NULL DEFAULT 0"], ["terminal_outcome", "TEXT"]],
   child_runs: [["assignment_group_id", "TEXT"], ["assignment_join_mode", "TEXT"], ["structured_report_json", "TEXT"]],
+} as const satisfies Record<string, readonly (readonly [string, string])[]>;
+// The goal's charter and its supervision cadence. A group of its own, so snapshots from before it stay valid.
+export const objectiveCharterColumns = {
+  objectives: [["must_keep", "TEXT"], ["non_goals", "TEXT"], ["check_in_every_ms", "INTEGER"]],
 } as const satisfies Record<string, readonly (readonly [string, string])[]>;
 export const directorDependentIndexes = `CREATE INDEX IF NOT EXISTS idx_child_runs_assignment
   ON child_runs(assignment_group_id) WHERE assignment_group_id IS NOT NULL`;

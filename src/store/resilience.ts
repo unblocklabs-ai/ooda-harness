@@ -314,6 +314,11 @@ export function listHealthIncidents(
     ORDER BY updated_at DESC, scope_key, episode DESC LIMIT ?`).all(...args, sqlLimit(opts.limit)).map(mapIncident);
 }
 
+/** Drop `observing` episodes with no failure since `before`: old blips must not linger, nor count toward a new streak. */
+export function pruneObservingIncidents(db: DatabaseSync, before: number): number {
+  return Number(db.prepare("DELETE FROM health_incidents WHERE state = 'observing' AND COALESCE(last_failure_at, updated_at) < ?").run(before).changes);
+}
+
 /**
  * Operator close: end the active (observing/open) episode for `scopeKey`, or null when none is active. Closing one
  * also forgets the scope's route health, so it stops reading as degraded; with nothing active, nothing changes.

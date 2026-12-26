@@ -844,3 +844,96 @@ test("a tool whisperer timeout is logged apart from an empty result", async (t) 
   assert.equal(fallback.outcome, "contributed");
   assert.match(fallback.warnings, /\[tool-whisperer\] scorer timed out; using bm25/);
 });
+
+test("persisted wake context survives a restart, and a dropped one makes every contributor start over", async (t) => {
+  const { baseUrl, requests } = await responsesServer<WireRequest>(t, () => "done");
+  const inputs: ToolRelevanceInput[] = [];
+  const persisted: unknown[] = [];
+  const resets: string[] = [];
+  const { daemon, cfg } = await createDaemonFixture(t, (c) => {
+    Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+    c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+    c.runtime.codemode = { ...c.runtime.codemode, mode: "only", inlineBudget: 1 };
+    c.runtime.toolWhisperer = { ...c.runtime.toolWhisperer, enabled: true, recentTurns: 1, recentTurnMaxChars: 20 };
+  }, (api) => {
+    api.registerTool(makeTool("stripe_invoices", "Look up Stripe invoices."));
+    api.registerTool(makeTool("slack_search", "Search Slack messages."));
+    api.registerToolScorer?.({ id: "s", async score(input) { inputs.push(input); return [{ name: "stripe_invoices", score: 0.9 }, { name: "slack_search", score: 0.6 }]; } });
+    api.registerWakeContributor({ id: "broken", async contribute() { return null; }, onWakeContextReset() { throw new Error("ignored"); } });
+    api.registerWakeContributor({ id: "probe", async contribute(ctx) { persisted.push(ctx.wakeContextPersisted); return null; }, onWakeContextReset(id) { resets.push(id); } });
+  });
+  t.mock.method(console, "warn", () => {});
+  const both = ["stripe_invoices", "slack_search"];
+  const run = (host: OodaDaemon, prompt: string, principal: Principal = owner, allowedToolNames = both) =>
+    host.engine.runTurn({ sessionKey: `api:persisted-${principal.chatType}`, lane: "api", prompt, principal, allowedToolNames });
+  const blocks = () => wireTexts(requests.at(-1)!).filter((text) => text.includes("<relevant_tools>")).length;
+
+  const { sessionId } = await run(daemon, "First question about the unpaid ones");
+  assert.equal(blocks(), 1);
+  assert.doesNotMatch(wireTexts(requests.at(-1)!).join(""), /slack_search\(/, "0.6 is under the default minScore");
+  await run(daemon, "yes");
+  assert.equal(blocks(), 1);
+  assert.equal(inputs[1]!.medium, "api");
+  assert.deepEqual(inputs[1]!.recentTurns, [{ role: "user", text: "First ques … npaid ones" }, { role: "assistant", text: "done" }]);
+  await run(daemon, "shared", { ...owner, chatType: "channel" });
+  assert.deepEqual(persisted, [true, true, false]);
+  assert.deepEqual(resets, []);
+
+  await daemon.stop();
+  const next = new OodaDaemon(cfg, { configPath: join(cfg.agent.workspace, "ooda.json"), localOnly: true });
+  t.after(() => next.stop());
+  await next.start();
+  await run(next, "After the restart");
+  assert.equal(blocks(), 1, "the transcript still declares the tool");
+  assert.equal(next.db.persistedWakeContext(sessionId).length, 1);
+
+  // A changed grant strips the replayed blocks.
+  await run(next, "With fewer tools", owner, ["stripe_invoices"]);
+  assert.deepEqual(resets, [sessionId]);
+  await run(next, "And again", owner, ["stripe_invoices"]);
+  assert.equal(blocks(), 1, "whispered afresh");
+});
+
+test("a failed turn, or one with no session to resume, makes delta-only contributors send in full again", async (t) => {
+  let fail = false;
+  const { baseUrl, requests } = await responsesServer<WireRequest>(t, () =>
+    fail ? { error: { status: 400, body: { error: { message: "bad request" } } } } : "done");
+  const sent = new Map<string, string>();
+  const flags: unknown[] = [];
+  let skill = "skill-v1";
+  const { daemon } = await createDaemonFixture(t, (c) => {
+    Object.assign(c.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off", timeoutSec: 10 });
+    c.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+  }, (api) => api.registerWakeContributor({
+    id: "skills",
+    async contribute({ sessionId, wakeContextPersisted }) {
+      flags.push(wakeContextPersisted);
+      if (sent.get(sessionId) === skill) return null;
+      sent.set(sessionId, skill);
+      return { contextBlocks: [`<skill>${skill}</skill>`] };
+    },
+    onWakeContextReset(sessionId) { sent.delete(sessionId); },
+  }));
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", () => {});
+  const run = (prompt: string) => daemon.engine.runTurn({ sessionKey: "api:failed", lane: "api", prompt, principal: owner });
+  const shown = (name: string) => wireTexts(requests.at(-1)!).filter((text) => text.includes(`<skill>${name}</skill>`)).length;
+
+  const { sessionId } = await run("one");
+  await run("two");
+  assert.equal(shown("skill-v1"), 1, "resumed: replayed, not sent twice");
+  skill = "skill-v2";
+  fail = true;
+  await assert.rejects(run("three"));
+  assert.equal(shown("skill-v2"), 1);
+  assert.equal(sent.has(sessionId), false, "the failed turn never committed what it was shown");
+  fail = false;
+  await run("four");
+  assert.equal(shown("skill-v2"), 1, "sent again after the failure");
+
+  await run("five");
+  daemon.db.clearBackendHandle(sessionId, "pi");
+  await run("six");
+  assert.equal(shown("skill-v2"), 1, "nothing to resume: this very turn has it in full");
+  assert.ok(flags.every((flag) => flag === true));
+});

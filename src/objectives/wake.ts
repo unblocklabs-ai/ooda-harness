@@ -1,26 +1,19 @@
 import { createHash } from "node:crypto";
 import type { WakeContext, WakeContributor } from "@unblocklabs/ooda-sdk";
 import { isSharedAudience } from "../config.ts";
-import type { CronJobInstance } from "../cron/read.ts";
 import { cronDelivery } from "../cron/schema.ts";
 import type { ObjectiveRecord } from "../types.ts";
 import {
   canDiscloseObjectiveToBackgroundWake, canDiscloseObjectiveToConversation, canonicalChatType, canReadObjective, isPrivateChat,
   isSamePrincipal, live, objectiveCallerFromContext, type BackgroundWakeAudience, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
+import { claimedCronJob } from "./cron-claims.ts";
 
 const OBJECTIVES_WAKE_ID = "ooda-objectives";
 /** Replaces a previously injected block so a persisted wake context never replays stale blocked text. */
 export const OBJECTIVES_WAKE_TOMBSTONE = "<open_objectives>none</open_objectives>";
 
 const RECENT_CLOSE_MS = 7 * 86_400_000;
-
-/** Only scheduler-dispatched work carries this host-side claim; a jobId alone attests nothing. */
-const cronWakeClaims = new Map<string, { job: CronJobInstance; sessionKey: string }>();
-export function bindCronWakeClaim(runId: string, job: CronJobInstance, sessionKey: string): () => void {
-  cronWakeClaims.set(runId, { job, sessionKey });
-  return () => { cronWakeClaims.delete(runId); };
-}
 
 /**
  * Prompt-cache dedupe for a wake block whose context a session replays. `committed` holds what a committed turn
@@ -169,9 +162,8 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
    */
   function backgroundAudience(ctx: WakeContext): BackgroundWakeAudience | null {
     const lane = ctx.lane === "heartbeat" ? "heartbeat" : "cron";
-    const claim = cronWakeClaims.get(ctx.runId);
-    if (!claim || claim.job.id !== ctx.jobId || claim.sessionKey !== ctx.sessionKey) return null;
-    const { job } = claim;
+    const job = claimedCronJob(ctx.runId, ctx.sessionKey);
+    if (!job || job.id !== ctx.jobId) return null;
     const conversation = deps.db.getConversation(ctx.conversationId);
     if (!conversation) return null;
     return {
@@ -220,6 +212,7 @@ export function createObjectivesWakeContributor(deps: ObjectiveRuntimeDeps): Obj
     confirm: dedupe.confirm,
     reset: dedupe.reset,
     forget: dedupe.forget,
+    onWakeContextReset: dedupe.forget,
     async contribute(ctx) {
       const cfg = live(deps.cfg);
       if (!cfg.objectives.enabled || ctx.signal?.aborted) return null;

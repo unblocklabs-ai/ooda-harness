@@ -778,3 +778,111 @@ test("a failed Director turn resolves only reports presented before its wait dec
   assert.deepEqual(runs.map(runId => daemon.db.getChildRun(runId)?.resolution), ["resolved", "retried", "dismissed", null]);
   assert.deepEqual(raw.prepare("SELECT run_id FROM inbox WHERE kind = 'run_ended' AND done_at IS NULL").all().map(row => row.run_id), [runs[3]]);
 });
+
+test("finished tool calls are observed while the turn still runs, each parent before its children and none twice", async t => {
+  const { harness, daemon, userTurn } = await fixture(t);
+  const seen: string[] = [];
+  daemon.engine.registerObservationSink({ id: "incremental", offer(signal) { if (signal.kind === "action") seen.push(signal.toolCallId ?? "-"); } });
+  const during: string[][] = [];
+  await userTurn(owner, "Work", async (req) => {
+    if (req.prompt !== "Work") return;
+    const start = (toolCallId: string, parentToolCallId?: string) => req.onEvent?.({ type: "tool_start", toolName: "fx_lookup", toolCallId, args: {},
+      ...(parentToolCallId && { parentToolCallId, nested: true }) });
+    const end = async (toolCallId: string, parentToolCallId?: string) => {
+      req.onEvent?.({ type: "tool_end", toolName: "fx_lookup", toolCallId, isError: false, durationMs: 1, ...(parentToolCallId && { parentToolCallId, nested: true }) } as never);
+      await new Promise((resolve) => setImmediate(() => setImmediate(resolve)));
+      during.push([...seen]);
+    };
+    start("script"); start("a", "script"); start("late", "script");
+    await end("a", "script"); await end("script"); await end("late", "script");
+    start("open");
+    return { text: "done", toolCalls: [{ toolCallId: "a", toolName: "fx_lookup", isError: false, durationMs: 1 }] as never };
+  });
+  assert.deepEqual(during, [[], ["script", "a"], ["script", "a", "late"]]);
+  assert.deepEqual(seen, ["script", "a", "late"]);
+  assert.ok(harness.turns.length);
+});
+
+test("a scheduled run's goals carry its job, dedupe by key, and stay visible to its next run without exposing the creator's DM", async t => {
+  const { daemon, harness, toolAs, createObjective } = await fixture(t);
+  await createObjective(owner, "Owner DM goal");
+  const add = async (name: string) => detailsOf<{ job: { id: string } }>(await toolAs(owner, "cron", { action: "add", name, scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "agentTurn", payloadText: name, sessionTarget: "isolated", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "C-shared" })).job.id;
+  const [watch, other] = [await add("Watch"), await add("Other")];
+  const outs: ToolResult[] = [];
+  harness.handlers.unshift(async (req, call) => {
+    if (req.lane !== "cron") return;
+    outs.push(await call("objectives", req.prompt.includes("Watch")
+      ? { action: "create", title: "INC-7", objective: `Sighting ${outs.length + 1}`, dedupeKey: "INC-7" } : { action: "list", scope: "all" }));
+    outs.push(await call("objectives", { action: "list" }));
+    return "reported";
+  });
+  const titles = (out: ToolResult) => detailsOf<{ objectives: { title: string }[] }>(out).objectives.map(({ title }) => title);
+  for (const id of [watch, watch, other]) assert.equal((await daemon.cron.runNow(id)).status, "ok");
+  const [first, firstList, second, secondList, otherAll, otherList] = outs as [ToolResult, ToolResult, ToolResult, ToolResult, ToolResult, ToolResult];
+  const created = detailsOf<{ objective: { objectiveId: string; cronJobId: string } }>(first).objective;
+  assert.equal(created.cronJobId, watch);
+  const again = detailsOf<{ objective: { objectiveId: string }; reused?: boolean }>(second);
+  assert.deepEqual([again.objective.objectiveId, again.reused], [created.objectiveId, true]);
+  const record = daemon.db.getObjective(created.objectiveId)!;
+  assert.equal(record.cronJobInstanceId, daemon.db.getCronJob(watch)!.instanceId);
+  assert.equal(record.objective, "Sighting 1", "another sighting is a note, not a rewrite");
+  assert.deepEqual(daemon.db.listObjectiveNotes(created.objectiveId).filter(({ kind }) => kind === "reused").length, 1);
+  // An announced run speaks to a shared channel: it sees what cron runs recorded, never the creator's private DM goal.
+  assert.deepEqual([titles(firstList), titles(secondList)], [["INC-7"], ["INC-7"]]);
+  for (const out of [otherAll, otherList]) assert.ok(!titles(out).includes("Owner DM goal"));
+});
+
+test("a dedupe key never joins two jobs or two conversations, and an announced job still sees its own goal", async t => {
+  const { daemon, harness, toolAs } = await fixture(t);
+  const create = { action: "create", title: "Chat goal", objective: "From chat", dedupeKey: "INC-9" };
+  await toolAs(owner, "objectives", create);
+  const second = detailsOf<{ reused?: boolean }>(await toolAs(ownerSecondDm, "objectives", create));
+  assert.equal(second.reused, undefined, "another conversation tracks its own");
+  const add = async (name: string) => detailsOf<{ job: { id: string } }>(await toolAs(owner, "cron", { action: "add", name, scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "agentTurn", payloadText: name, sessionTarget: "isolated", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "C-shared" })).job.id;
+  const jobs = [await add("Job A"), await add("Job B")];
+  const made: { objective: { objectiveId: string; cronJobId: string; originMedium: string }; reused?: boolean }[] = [];
+  harness.handlers.unshift(async (req, call) => {
+    if (req.lane !== "cron") return;
+    const title = req.prompt.includes("Job A") ? "Goal A" : "Goal B";
+    made.push(detailsOf(await call("objectives", { action: "create", title, objective: title, dedupeKey: "INC-9" })));
+    return "reported";
+  });
+  for (const id of [...jobs, ...jobs]) assert.equal((await daemon.cron.runNow(id)).status, "ok");
+  assert.deepEqual(made.map(({ objective, reused }) => [objective.cronJobId, reused ?? false]),
+    [[jobs[0], false], [jobs[1], false], [jobs[0], true], [jobs[1], true]]);
+  assert.equal(made[0].objective.objectiveId, made[2].objective.objectiveId);
+  const [a, b] = made.map(({ objective }) => daemon.db.getObjective(objective.objectiveId)!);
+  assert.equal(a.originConversationId, b.originConversationId, "one creator's jobs share a conversation");
+  assert.equal(a.originMedium, MEDIUM, "stamped with the creator's medium, not cron");
+  const wakes = harness.turns.filter(({ lane }) => lane === "cron").map(({ wakeContextBlocks }) => wakeContextBlocks.join(""));
+  assert.ok(wakes[2].includes("Goal A") && !wakes[2].includes("Goal B") && !wakes[2].includes("Chat goal"), wakes[2]);
+  assert.ok(wakes[3].includes("Goal B") && !wakes[3].includes("Goal A"), wakes[3]);
+});
+
+test("a CLI/creator-less isolated cron job reuses its dedupeKey and sees its own goals across distinct run conversations", async t => {
+  const { daemon, harness } = await fixture(t);
+  const addCli = (name: string) => daemon.cron.saveCliJob({
+    name, scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn", payloadText: name, sessionTarget: "isolated",
+  }).id;
+  const [triageA, triageB] = [addCli("Triage A"), addCli("Triage B")];
+  const seen: { conv: string; created: { objective: { objectiveId: string; cronJobId: string }; reused?: boolean }; listed: string[] }[] = [];
+  harness.handlers.unshift(async (req, call) => {
+    if (req.lane !== "cron") return;
+    const title = req.prompt.includes("Triage A") ? "Theo Alert" : "Other Alert";
+    const created = detailsOf<{ objective: { objectiveId: string; cronJobId: string }; reused?: boolean }>(
+      await call("objectives", { action: "create", title, objective: `${title} sighting`, dedupeKey: "theo-p0" }),
+    );
+    const listed = detailsOf<{ objectives: { title: string }[] }>(await call("objectives", { action: "list" })).objectives.map(({ title }) => title);
+    seen.push({ conv: req.conversationId, created, listed });
+    return "triaged";
+  });
+  for (const id of [triageA, triageB, triageA]) assert.equal((await daemon.cron.runNow(id)).status, "ok");
+  assert.notEqual(seen[0].conv, seen[2].conv, "isolated CLI runs get distinct conversations");
+  assert.equal(seen[0].created.reused, undefined);
+  assert.equal(seen[1].created.reused, undefined, "a different CLI job tracks its own dedupeKey");
+  assert.equal(seen[2].created.reused, true, "second run of the same CLI job reuses its prior objective");
+  assert.equal(seen[2].created.objective.objectiveId, seen[0].created.objective.objectiveId);
+  assert.deepEqual(seen[2].listed, ["Theo Alert"], "default list includes the job's own prior-run objective");
+});

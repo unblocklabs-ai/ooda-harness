@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 11;
+export const OODA_PLUGIN_API_MINOR = 12;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -941,6 +941,11 @@ export interface WakeContext {
   originPrincipal?: Principal;
   /** SDK 1.7: the cron job (or `builtin:heartbeat`) that dispatched a cron/heartbeat-lane turn. */
   jobId?: string;
+  /**
+   * Whether this turn's context blocks stay in the session transcript and are replayed to later turns, so a contributor
+   * may send only what changed. False: every turn starts without them. Absent on older hosts.
+   */
+  wakeContextPersisted?: boolean;
   recentEvents: CanonicalEvent[];
   deadlineMs: number;
   signal?: AbortSignal;
@@ -960,6 +965,11 @@ export interface WakeContributor {
   /** Soft deadline in ms (0 = unlimited). */
   readonly deadlineMs?: number;
   contribute(ctx: WakeContext): Promise<WakeContribution | null>;
+  /**
+   * The session's persisted context blocks are gone (compaction, a change of principal or tool grant, a turn that
+   * failed or was aborted, or no native session left to resume): forget what was already sent and contribute in full next turn. Only meaningful where `wakeContextPersisted` was true.
+   */
+  onWakeContextReset?(sessionId: string): void;
 }
 
 // ---------------------------------------------------------------------------
@@ -1797,6 +1807,10 @@ export interface ToolRelevanceCandidate {
 export interface ToolRelevanceInput {
   prompt: string;
   lane: TurnLane;
+  /** Where the user is talking, e.g. `slack`. */
+  medium?: string;
+  /** Visible conversation just before `prompt`, oldest first, clipped; what a short "yes, send it" refers to. */
+  recentTurns?: readonly { role: "user" | "assistant"; text: string }[];
   candidates: readonly ToolRelevanceCandidate[];
 }
 

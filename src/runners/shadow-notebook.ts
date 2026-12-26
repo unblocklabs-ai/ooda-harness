@@ -25,7 +25,7 @@ Rules:
 - Record RNG seeds verbatim. Only write RULES OUT once the test itself has been validated.
 - Output ONLY Turn k's entry (do not repeat earlier turns).`;
 
-const ROLLUP_PROMPT = `You are compressing older entries of an OODA Shadow Lab Notebook into a compact, zero-hallucination Milestone Digest.
+const rollupPrompt = (targetTokens: number) => `You are compressing older entries of an OODA Shadow Lab Notebook into a compact, zero-hallucination Milestone Digest.
 The most recent turns will remain verbatim right below your digest, and Turn 0 (the verbatim objective) stays pinned at the top.
 
 Rewrite ONLY the provided older turns into these exact sections (omit any section only if genuinely empty):
@@ -44,12 +44,14 @@ Strict rules:
 - Later turns in the older batch supersede earlier ones on current state; do NOT present fixed/superseded states as current.
 - Preserve file/script -> result links and general formulas alongside per-profile values.
 - Stamp every open/unknown line "as of Turn N" using the last folded turn number. Drop open items already resolved by newer turns.
-- Be dense and telegraphic—aim for ~3-5x compression while keeping 100% of decisive facts.`;
+- Be dense and telegraphic. ${targetTokens ? `The whole digest must fit in ${targetTokens} tokens (about ${targetTokens * 4} characters)` : "Keep the whole digest as short as its decisive facts allow"}: this is a REWRITE of the prior digest, never an append.
+- Aggressively compact and prune: merge related facts, and drop superseded, resolved, and routine items from the prior digest before anything still decisive. The digest must not grow with every fold.`;
 
 export interface NotebookSession {
   sessionId: string;
   lane: TurnLane;
   codemodeEnabled: boolean;
+  /** The authoritative current objective. Absent: keep the recorded one (else the branch's first user message). */
   turnObjective?: string;
   compaction?: CompactionConfig;
   complete: (context: Context, options: ModelsSimpleStreamOptions) => Promise<AssistantMessage>;
@@ -160,6 +162,9 @@ function render(meta: NotebookMeta, fullEntries: NotebookEntry[], cutoffCount = 
 export class ShadowNotebookManager {
   private readonly db: StateDb;
   private readonly workers = new Map<string, Worker>();
+  /** Digest compression runs beside the scribe, one per session: it never holds up turn entries or compaction. */
+  private readonly rollups = new Map<string, AbortController>();
+  private readonly rollupBackoff = new Map<string, { failures: number; until: number }>();
   private stopped = false;
 
   constructor(db: StateDb) { this.db = db; }
@@ -167,11 +172,14 @@ export class ShadowNotebookManager {
   abortSession(id: string) {
     this.workers.get(id)?.controller.abort();
     this.workers.delete(id);
+    this.rollups.get(id)?.abort();
+    this.rollups.delete(id);
+    this.rollupBackoff.delete(id);
   }
 
   stop() {
     this.stopped = true;
-    for (const id of this.workers.keys()) this.abortSession(id);
+    for (const id of [...this.workers.keys(), ...this.rollups.keys()]) this.abortSession(id);
   }
 
   schedule(session: NotebookSession, entries: SessionEntry[], tokens: number) {
@@ -200,7 +208,7 @@ export class ShadowNotebookManager {
           await this.write(next, worker);
         }
       } catch (error) {
-        if (!worker.controller.signal.aborted) console.warn("[shadow-notebook] scribe failed", id, maskSecretText(String(error)).slice(0, 160));
+        if (!worker.controller.signal.aborted) console.warn("[shadow-notebook] scribe failed", id, "phase=turn", maskSecretText(String(error)).slice(0, 300));
       } finally {
         if (this.workers.get(id) === worker) this.workers.delete(id);
         worker.progress.emit("change");
@@ -209,7 +217,38 @@ export class ShadowNotebookManager {
     return worker;
   }
 
-  private async write({ session, cfg, turns, objective }: Job, worker: Worker) {
+  /** An amended or replaced objective takes effect at once; the cache key and turn entries stay. */
+  private refreshObjective(id: string, meta: NotebookMeta, session: NotebookSession) {
+    const objective = maskSecretText(session.turnObjective?.trim() ?? "");
+    if (!objective || objective === meta.objective) return;
+    meta.objective = objective;
+    this.db.saveNotebookMeta(id, meta);
+  }
+
+  private async ask({ session, cfg }: Job, meta: NotebookMeta, signal: AbortSignal, systemPrompt: string, text: string, limit: number, timeoutMs: number) {
+    signal.throwIfAborted();
+    const id = session.sessionId;
+    const reasoning = cfg.reasoningEffort ?? "low";
+    const reqSignal = timeoutMs > 0 ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : signal;
+    const reply = await session.complete({ systemPrompt, messages: [
+      { role: "user", content: maskSecretText(`# Turn 0 — Objective\n${meta.objective}\n\n${text}`), timestamp: 0 },
+    ] }, { sessionId: meta.cache_key, signal: reqSignal, ...(limit && { maxTokens: limit }),
+      ...(reasoning !== "none" && { reasoning }) });
+    signal.throwIfAborted();
+    const output = maskSecretText(body(reply.content)).trim();
+    if (reply.stopReason === "length" && output) {
+      console.warn("[shadow-notebook] response hit maxTokens; keeping partial output", id);
+      return output;
+    }
+    if (reply.stopReason !== "stop" || !output) {
+      const timedOut = reqSignal.aborted ? ` after ${timeoutMs}ms` : "";
+      throw new Error(`incomplete response (${reply.stopReason}${timedOut})${reply.errorMessage ? `: ${reply.errorMessage}` : ""}`);
+    }
+    return output;
+  }
+
+  private async write(job: Job, worker: Worker) {
+    const { session, cfg, turns, objective } = job;
     const id = session.sessionId;
     const signal = worker.controller.signal;
     const saved = this.db.notebookMeta(id);
@@ -226,44 +265,59 @@ export class ShadowNotebookManager {
     }
     if (!meta.objective.trim()) throw new Error("missing objective");
     if (!saved) this.db.saveNotebookMeta(id, meta);
-    const ask = async (systemPrompt: string, text: string, limit: number) => {
-      signal.throwIfAborted();
-      const reasoning = cfg.reasoningEffort ?? "low";
-      const reqTimeout = cfg.requestTimeoutMs ?? 60_000;
-      const reqSignal = reqTimeout > 0 ? AbortSignal.any([signal, AbortSignal.timeout(reqTimeout)]) : signal;
-      const reply = await session.complete({ systemPrompt, messages: [
-        { role: "user", content: maskSecretText(`# Turn 0 — Objective\n${meta.objective}\n\n${text}`), timestamp: 0 },
-      ] }, { sessionId: meta.cache_key, signal: reqSignal, ...(limit && { maxTokens: limit }),
-        ...(reasoning !== "none" && { reasoning }) });
-      signal.throwIfAborted();
-      const output = maskSecretText(body(reply.content)).trim();
-      if (reply.stopReason === "length" && output) {
-        console.warn("[shadow-notebook] response hit maxTokens; keeping partial output", id);
-        return output;
-      }
-      if (reply.stopReason !== "stop" || !output) throw new Error(`incomplete response (${reply.stopReason})`);
-      return output;
-    };
+    else this.refreshObjective(id, meta, session);
     for (let i = entries.length; i < turns.length; i++) {
       const turn = turns[i];
-      const text = await ask(SYSTEM_PROMPT, `# Shadow Lab Notebook\n${render(meta, entries)}\n\n${observation(turn, i + 1, cfg)}`,
-        cfg.maxOutputTokens ?? 1600);
+      const text = await this.ask(job, meta, signal, SYSTEM_PROMPT, `# Shadow Lab Notebook\n${render(meta, entries)}\n\n${observation(turn, i + 1, cfg)}`,
+        cfg.maxOutputTokens ?? 1600, cfg.requestTimeoutMs ?? 120_000);
       signal.throwIfAborted();
       const entry = { entry_id: turn.id, entry_seq: turn.seq, turn_no: i + 1, entry_text: text, tokens: Math.ceil(text.length / 4) };
       this.db.saveNotebookEntry(id, entry);
       entries.push(entry);
       worker.progress.emit("change", entry.entry_id);
     }
+    void this.rollup(job).catch((error) => console.warn("[shadow-notebook] rollup failed", id, maskSecretText(String(error)).slice(0, 300)));
+  }
+
+  /** Folds aged turns into the digest once enough new turn text has accumulated since the last fold. */
+  private async rollup(job: Job) {
+    const { session: { sessionId: id }, cfg, turns } = job;
     const threshold = cfg.rollupThresholdTokens ?? 12000;
     const fold = turns.length - (cfg.keepRecentTurns ?? 20);
-    if (!threshold || fold <= meta.digest_through_turn) return;
-    const total = entries.slice(meta.digest_through_turn, turns.length).reduce((sum, e) => sum + e.tokens, meta.digest_tokens);
-    if (total <= threshold) return;
-    const digest = await ask(ROLLUP_PROMPT, `# Older Notebook Entries To Fold (through Turn ${fold})\n\n${render(meta, entries.slice(0, fold))}`,
-      cfg.maxRollupOutputTokens ?? 3500);
-    signal.throwIfAborted();
-    this.db.saveNotebookMeta(id, { ...meta, digest_text: digest, digest_tokens: Math.ceil(digest.length / 4),
-      digest_through_seq: entries[fold - 1].entry_seq, digest_through_turn: fold });
+    const meta = this.db.notebookMeta(id);
+    if (!threshold || !meta || fold <= meta.digest_through_turn || this.rollups.has(id)) return;
+    if ((this.rollupBackoff.get(id)?.until ?? 0) > Date.now()) return;
+    const entries = this.db.notebookEntries(id).slice(0, turns.length);
+    // Only what a fold would take counts: neither a full digest nor the kept recent turns may re-trigger on every turn.
+    const unfolded = entries.slice(meta.digest_through_turn, fold).reduce((sum, e) => sum + e.tokens, 0);
+    if (unfolded <= threshold) return;
+    const controller = new AbortController();
+    this.rollups.set(id, controller);
+    try {
+      const limit = cfg.maxRollupOutputTokens ?? 3500;
+      const digest = await this.ask(job, meta, controller.signal, rollupPrompt(limit),
+        `# Older Notebook Entries To Fold (through Turn ${fold})\n\n${render(meta, entries.slice(0, fold))}`, limit, cfg.rollupTimeoutMs ?? 180_000);
+      const last = entries[fold - 1];
+      const current = this.db.notebookMeta(id);
+      const stored = this.db.notebookEntries(id)[fold - 1];
+      // The branch may have been replaced meanwhile: never attach a digest to turns it did not read.
+      if (current && stored?.entry_id === last.entry_id && current.digest_through_turn === meta.digest_through_turn) {
+        this.db.saveNotebookMeta(id, { ...current, digest_text: digest, digest_tokens: Math.ceil(digest.length / 4),
+          digest_through_seq: last.entry_seq, digest_through_turn: fold });
+      }
+      this.rollupBackoff.delete(id);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const failures = (this.rollupBackoff.get(id)?.failures ?? 0) + 1;
+      const cap = cfg.rollupRetryMaxMs ?? 1_800_000;
+      const delay = (cfg.rollupRetryBaseMs ?? 60_000) * 2 ** Math.min(failures - 1, 30);
+      const retryInMs = cap > 0 ? Math.min(delay, cap) : delay;
+      this.rollupBackoff.set(id, { failures, until: Date.now() + retryInMs });
+      console.warn("[shadow-notebook] scribe failed", id, "phase=rollup", `failures=${failures} retryInMs=${retryInMs}`,
+        maskSecretText(String(error)).slice(0, 300));
+    } finally {
+      if (this.rollups.get(id) === controller) this.rollups.delete(id);
+    }
   }
 
   async prepareCompactionSummary(session: NotebookSession, { preparation, branchEntries, signal }:
@@ -281,8 +335,7 @@ export class ShadowNotebookManager {
       if (!kept || (kept.type === "message" && kept.message.role === "toolResult")) throw new Error("invalid or split cut");
       const job = { session, cfg, ...extract(branchEntries, session.turnObjective) };
       const turns = job.turns.filter(t => t.seq <= cut);
-      const last = turns.at(-1);
-      if (!last) throw new Error("empty prefix");
+      if (!turns.length) throw new Error("empty prefix");
       const covered = () => {
         const entries = this.db.notebookEntries(id);
         if (turns.every((t, i) => matches(entries[i], t, i))) return entries;
@@ -290,21 +343,21 @@ export class ShadowNotebookManager {
       let entries = covered();
       if (!entries) {
         const worker = this.enqueue(job);
-        const timeout = cfg.catchupTimeoutMs ?? 15000;
+        const timeout = cfg.catchupTimeoutMs ?? 45_000;
         const wait = AbortSignal.any([signal, worker.controller.signal, ...(timeout ? [AbortSignal.timeout(timeout)] : [])]);
-        while (this.workers.get(id) === worker) {
-          const [entryId] = await once(worker.progress, "change", { signal: wait });
-          if (entryId === last.id) break;
+        // Coverage alone unblocks the cutover: a digest rollup still in flight is never waited for.
+        while (!entries && this.workers.get(id) === worker) {
+          await once(worker.progress, "change", { signal: wait });
+          entries = covered();
         }
-        wait.throwIfAborted();
-        entries = covered();
       }
       signal.throwIfAborted();
       const meta = this.db.notebookMeta(id);
       if (!entries || !meta) throw new Error("missing coverage");
+      this.refreshObjective(id, meta, session);
       const notebook = render(meta, entries, turns.length);
       if (!notebook.trim()) throw new Error("empty notebook");
-      const summary = `Original request (verbatim):\n${meta.objective}\n\n# Shadow Lab Notebook (${turns.length} turns logged prior to compaction)\n\n${notebook}`;
+      const summary = `Objective (verbatim):\n${meta.objective}\n\n# Shadow Lab Notebook (${turns.length} turns logged prior to compaction)\n\n${notebook}`;
       return { compaction: { summary, firstKeptEntryId, tokensBefore } };
     } catch (error) {
       console.warn("[shadow-notebook] using Pi compaction", id, maskSecretText(String(error)).slice(0, 120));

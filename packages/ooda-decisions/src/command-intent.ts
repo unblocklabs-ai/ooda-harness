@@ -245,7 +245,8 @@ const GIT_METADATA = words("show-ref show-branch diff-tree diff-index diff-files
 const FILTERS = words("head tail sed nl jq json.tool grep egrep fgrep rg awk gawk cut sort uniq tr cat column fold tac rev less more tee");
 
 const SEARCHES = words("grep egrep fgrep rg ag ack");
-const SETUP = words("cd export set unset shopt true false : test [ [[ mkdir for done fi");
+/** Commands that print nothing, or (`date`, `pwd`) one line that `previewSearchListing` keeps as a heading. */
+const SETUP = words("cd export set unset shopt true false : test [ [[ mkdir for done fi date pwd");
 
 const LOG_FILE = /\.log(?:\.\d+)?$|^\/(?:private\/)?var\/log\//iu;
 const DIFF_SUMMARY = /^(?:-s|--(?:no-patch|stat|numstat|shortstat|dirstat|name-only|name-status|raw|summary|compact-summary|check)(?:=.*)?)$/u;
@@ -295,7 +296,7 @@ function resolveCommand(argv: readonly string[]): { name: string; args: readonly
   }
 }
 
-const intent = (kind?: keyof CallIntent): CallIntent => ({ runner: kind === "runner", log: kind === "log", poll: kind === "poll",
+export const intent = (kind?: keyof CallIntent): CallIntent => ({ runner: kind === "runner", log: kind === "log", poll: kind === "poll",
   read: kind === "read", search: kind === "search", quiet: kind === "quiet" });
 export const merge = (intents: readonly CallIntent[]): CallIntent => ({
   runner: intents.some(i => i.runner), log: intents.some(i => i.log), poll: intents.some(i => i.poll), read: intents.some(i => i.read),
@@ -441,7 +442,7 @@ const JS_ESCAPES: Readonly<Record<string, string>> = { n: "\n", t: "\t", "\n": "
 /** `tools.name(`, or `process(` destructured from `tools`. */
 const TOOL_CALL = /(?<![.\w$])(?:tools\s*\??\.\s*(?=\w)|(?=process\b))(\w+)\s*(?:\?\.\s*)?\(/gu;
 const LOAD_CALL = /(?<![.\w$])load\s*\(/u;
-const READ_TOOLS = words("read_file web_fetch sessions_history");
+export const READ_TOOLS = words("read_file web_fetch sessions_history");
 
 /** End of the argument list that opens just before `start`. */
 function argumentsEnd(code: string, start: number): number {
@@ -511,10 +512,14 @@ function* processArguments(scan: JsScan, start: number) {
   }
 }
 
-/** A Codemode script that calls the store's `load(...)` and no tool other than the read tools. */
+/** `eval(load("helper"))` and `new Function(...)` run code the script does not show, so its visible calls prove nothing. */
+const DYNAMIC_CODE = /\beval\b|\b(?:Async)?Function\b/u;
+
+/** A Codemode script that calls the store's `load(...)` and at least one read tool, and no other tool. */
 export function isStandaloneLoad(source: string): boolean {
   const { code } = scanJs(source);
-  return LOAD_CALL.test(code) && [...code.matchAll(TOOL_CALL)].every(call => READ_TOOLS.has(call[1]!));
+  const calls = [...code.matchAll(TOOL_CALL)];
+  return LOAD_CALL.test(code) && !DYNAMIC_CODE.test(code) && calls.length > 0 && calls.every(call => READ_TOOLS.has(call[1]!));
 }
 
 /** A Codemode script whose only tool calls are `read_file`: a file the agent asked to see, byte for byte. */
@@ -527,9 +532,8 @@ export function isRawFileRead(source: string): boolean {
 export function codemodeIntent(source: string, isLogAction: (action: string) => boolean): CallIntent {
   const scan = scanJs(source);
   const calls = [...scan.code.matchAll(TOOL_CALL)];
-  const loads = LOAD_CALL.test(scan.code);
   // Hosts may pass a bare command line as the script; only its runners matter.
-  if (!calls.length && !loads) return { ...intent("quiet"), runner: shellIntent(source).runner };
+  if (!calls.length) return { ...intent("quiet"), runner: shellIntent(source).runner };
   const intents = calls.map(call => {
     if (READ_TOOLS.has(call[1]!)) return intent("read");
     if (call[1] !== "process") return intent();
@@ -538,6 +542,6 @@ export function codemodeIntent(source: string, isLogAction: (action: string) => 
         ? merge([shellIntent(value), ...variants.map(variant => intent(shellIntent(variant).runner ? "runner" : "quiet"))])
         : intent(isLogAction(value) ? "poll" : "quiet")));
   });
-  if (loads && calls.every(call => READ_TOOLS.has(call[1]!))) intents.push(intent("read"));
-  return merge(intents);
+  const merged = merge(intents);
+  return { ...merged, read: merged.read && !DYNAMIC_CODE.test(scan.code) };
 }

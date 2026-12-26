@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import type { AddressInfo } from "node:net";
 import { writeFileSync } from "node:fs";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
@@ -1573,7 +1574,7 @@ test("OTLP evicts orphaned turn and child spans and reports losses left at shutd
   let sink!: ObservationSink;
   await registerFixturePlugin(otelPlugin, {
     agentId: "test-agent",
-    pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100, metrics: false, logs: false },
+    pluginConfig: { endpoint: `http://127.0.0.1:${address.port}`, activeSpanTtlMs: 100, flushBatchSize: 0, metrics: false, logs: false },
     logger: { ...console, warn(message, meta) { warnings.push({ message, meta }); notifyFirstWarning(); } },
   }, {
     registerObservationSink(value: ObservationSink) { sink = value; },
@@ -1602,6 +1603,62 @@ test("OTLP evicts orphaned turn and child spans and reports losses left at shutd
     { droppedSpans: 2052, queueDrops: 2, orphanedSpans: 2, failedExports: 1, error: "HTTP 503" },
     { droppedSpans: 2, failedExports: 1, error: "HTTP 503" },
   ]);
+});
+
+async function otelSink(t: TestContext, pluginConfig: Record<string, unknown>) {
+  const spans: string[] = [];
+  const batches: number[] = [];
+  const warnings: unknown[] = [];
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const batch = JSON.parse(body).resourceSpans[0].scopeSpans[0].spans as Array<{ name: string }>;
+    batches.push(batch.length);
+    spans.push(...batch.map(({ name }) => name));
+    res.writeHead(200).end("{}");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  let sink!: ObservationSink;
+  await registerFixturePlugin(otelPlugin, {
+    agentId: "test-agent",
+    pluginConfig: { endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, metrics: false, logs: false, ...pluginConfig },
+    logger: { ...console, warn(_message, meta) { warnings.push(meta); } },
+  }, { registerObservationSink(value: ObservationSink) { sink = value; } });
+  t.after(() => sink.dispose?.());
+  return { sink, spans, batches, warnings };
+}
+
+test("OTLP drains a burst larger than its queue in batches, without waiting for the timer or losing spans", { timeout: 8_000 }, async (t) => {
+  const { sink, spans, batches, warnings } = await otelSink(t, { flushBatchSize: 100, flushIntervalMs: 60_000 });
+  const action = { kind: "action", agentId: "agent", runId: "r", sessionId: "s", toolName: "lookup", durationMs: 1, isError: false, disposition: "executed" } as const;
+  for (let burst = 0; burst < 30; burst++) {
+    for (let i = 0; i < 100; i++) sink.offer({ ...action, timestampMs: Date.now() });
+    const sent = (burst + 1) * 100;
+    while (spans.length < sent) await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  await sink.dispose?.();
+  assert.equal(spans.length, 3_000);
+  assert.ok(batches.every((size) => size <= 100), String(batches));
+  assert.deepEqual(warnings, []);
+});
+
+test("OTLP keeps a long run open while it, or a child beneath it, is active", { timeout: 8_000 }, async (t) => {
+  const { sink, spans, warnings } = await otelSink(t, { activeSpanTtlMs: 150, flushIntervalMs: 25 });
+  const turn = { kind: "turn", agentId: "agent", runId: "root", sessionId: "parent", lane: "api" } as const;
+  sink.offer({ ...turn, phase: "start", timestampMs: Date.now() });
+  sink.offer({ kind: "child_run", phase: "spawned", agentId: "agent", runId: "child-run", childSessionId: "child", parentSessionId: "parent", label: "", timestampMs: Date.now() });
+  sink.offer({ ...turn, runId: "child-turn", sessionId: "child", lane: "subagent", phase: "start", timestampMs: Date.now() });
+  for (const until = Date.now() + 500; Date.now() < until;) {
+    sink.offer({ kind: "action", agentId: "agent", runId: "child-turn", sessionId: "child", toolName: "lookup", durationMs: 1, isError: false,
+      disposition: "executed", timestampMs: Date.now() });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  sink.offer({ ...turn, runId: "child-turn", sessionId: "child", lane: "subagent", phase: "end", timestampMs: Date.now() });
+  sink.offer({ ...turn, phase: "end", timestampMs: Date.now() });
+  await sink.dispose?.();
+  assert.equal(spans.filter((name) => name === "ooda.turn").length, 2, "neither turn was evicted by age");
+  assert.deepEqual(warnings.filter((meta) => (meta as { orphanedSpans?: number }).orphanedSpans && spans.filter((name) => name === "ooda.turn").length < 2), []);
 });
 
 test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh situated frame", { timeout: 15_000 }, async (t) => {
@@ -4054,10 +4111,11 @@ test("Pi aborts degenerate whitespace tool arguments and resumes after the last 
   assert.deepEqual(statusTexts(events), ["Model provider emitted degenerate whitespace — reconnecting (retry 1/2)..."]);
   assert.match(JSON.stringify(db.loadPiSession(result.sessionId)),
     /The model provider stream emitted degenerate whitespace; its incomplete response was discarded/);
-  // The retry sends exactly the request that degenerated, without the aborted partial.
-  assert.deepEqual(bodies[2].input, bodies[1].input);
-  assert.equal(bodies[2].input.at(-1)?.type, "function_call_output");
-  assert.doesNotMatch(JSON.stringify(bodies[2].input), /call_ws_|degenerate/);
+  // The retry keeps the cached prefix, drops the aborted partial, and appends one corrective hint instead of re-sampling blind.
+  assert.deepEqual(bodies[2].input.slice(0, -1), bodies[1].input);
+  assert.equal(bodies[2].input.at(-2)?.type, "function_call_output");
+  assert.match(JSON.stringify(bodies[2].input.at(-1)), /compact output and tool arguments: no padding/);
+  assert.doesNotMatch(JSON.stringify(bodies[2].input), /call_ws_/);
   assert.deepEqual(sessions(), { opened: 2, disposed: 2, leaked: 0 });
   assertStalledRepliesOmitted(db, result.sessionId, 1);
   const branch = transcripts.readActiveBranch(result.sessionId)?.events ?? [];

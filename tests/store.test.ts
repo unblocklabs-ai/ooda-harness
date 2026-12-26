@@ -1350,3 +1350,36 @@ test("copyPiFork, fork-base recovery, and appending new turns after a tail-only 
     header: childSm.getHeader(), entries: [childDelta[0]], events: [],
   }));
 });
+
+test("a fork inherits its parent's notebook up to the fork point, under its own objective and cache key", (t) => {
+  const { db } = fixture(t);
+  const { sessionId, conversationId } = db.commitIngress(ingress);
+  const request: TurnCommitRequest = {
+    ...ingress, sessionId, conversationId, runId: "fork-parent", agentId: "test-agent", lane: "user",
+    contextStrategy: "append", systemPrompt: "", wakeContextBlocks: [],
+  };
+  const native = SessionManager.inMemory("/tmp");
+  const ids = ["one", "two", "three"].map((content) => native.appendMessage({ role: "user", timestamp: 1, content }));
+  db.finishTurn(request, { runId: request.runId, sessionId, text: "", model: "fixture", runner: "pi", durationMs: 0, nativeHandleId: sessionId },
+    { header: native.getHeader(), entries: native.getEntries(), activeLeafId: ids[2]! });
+  const digest = (turn: number) => ({ digest_text: `digest ${turn}`, digest_through_turn: turn, digest_through_seq: turn * 2, digest_tokens: 2 });
+  db.saveNotebookMeta(sessionId, { cache_key: "parent-key", objective: "Parent goal", ...digest(1) });
+  ids.forEach((entry_id, i) => db.saveNotebookEntry(sessionId, { entry_id, entry_seq: (i + 1) * 2, turn_no: i + 1, entry_text: `record ${i + 1}`, tokens: 2 }));
+  const fork = (runId: string, leafId: string | undefined, objective?: string) => db.createChildRun(
+    { sessionKey: `subagent:${runId}`, lane: "subagent", principal: ingress.principal }, childRun(runId, sessionId), true, leafId ? { leafId, objective } : undefined).session.sessionId;
+
+  const child = fork("focused", ids[1], "Only the tests, password=hunter2hunter2");
+  const meta = db.notebookMeta(child)!;
+  assert.match(meta.objective, /^Only the tests/);
+  assert.doesNotMatch(meta.objective, /hunter2/);
+  assert.notEqual(meta.cache_key, "parent-key");
+  assert.equal(meta.digest_text, "digest 1");
+  assert.deepEqual(db.notebookEntries(child).map(({ entry_text }) => entry_text), ["record 1", "record 2"]);
+
+  db.saveNotebookMeta(sessionId, { cache_key: "parent-key", objective: "Parent goal", ...digest(3) });
+  const early = fork("early", ids[1]);
+  assert.deepEqual([db.notebookMeta(early)!.digest_text, db.notebookMeta(early)!.digest_through_turn], ["", 0], "a digest past the fork point is dropped");
+  assert.equal(db.notebookEntries(early).length, 2);
+  assert.equal(db.notebookMeta(fork("fresh", undefined)), undefined, "a worker that did not fork starts clean");
+  assert.equal(db.notebookEntries(sessionId).length, 3, "the parent is untouched");
+});

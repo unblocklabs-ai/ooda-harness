@@ -1,7 +1,7 @@
 /** `path:12:content`, as `grep -n` and `rg -n` print it (`rg --column` puts the column in the content). */
 const MATCH = /^([^\s:]*[./][^\s:]*):(\d+):(.*)$/u;
-/** Lines a harness or the search tool itself adds around matches. */
-const FRAME = /^(?:\s*|--|\[(?:process|exit) [^\n]*\]|--- \w+ ---|\{.*\}|Script completed|Wall time .*|Output:|(?:grep|egrep|fgrep|rg|ag|ack|xargs): .*)$/u;
+/** Lines a harness, the search tool itself, or a leading `date` or `pwd` adds around matches. */
+const FRAME = /^(?:\s*|--|\[(?:process|exit) [^\n]*\]|--- \w+ ---|\{.*\}|Script completed|Wall time .*|Output:|(?:grep|egrep|fgrep|rg|ag|ack|xargs): .*|(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\w*,? [\w :]*\d{4}(?: [\w:]+)*|\d{4}-\d\d-\d\d(?:[T ][\d:.,]+ ?(?:Z|UTC|[+-][\d:]+)?)?|\d{10}|\/[^\s:]*)$/u;
 /**
  * Match content that is itself a finding: a compiler or linter diagnostic (`a.c:3:9: error: ...`, `a.py:1:1: F401 ...`) or
  * a failure line from a searched report.

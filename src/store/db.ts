@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isSilentReply, type SessionRecord } from "@unblocklabs/ooda-sdk";
+import { isSilentReply, maskSecretText, type SessionRecord } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
   MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, SignalDisposition, SignalInput, TranscriptCommitEvent, TurnLane,
@@ -27,7 +27,7 @@ import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionB
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, directorAdditiveColumns, directorAdditiveSchema,
-  directorDependentIndexes, objectiveAdditiveColumns, objectiveDependentIndexes,
+  directorDependentIndexes, objectiveAdditiveColumns, objectiveCharterColumns, objectiveCronIndex, objectiveDedupeColumns, objectiveDedupeIndexes, objectiveDependentIndexes,
   objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, piEntryBlobColumns, piEntryBlobDependents, piEntryBlobsAdditiveSchema,
   piEntryIndexColumns, piEntryIndexDependents, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
 } from "./schema.ts";
@@ -153,7 +153,8 @@ function canonicalSchema() {
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
       group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns),
-      group("", piEntryIndexColumns), group(directorAdditiveSchema, directorAdditiveColumns)];
+      group("", piEntryIndexColumns), group(directorAdditiveSchema, directorAdditiveColumns),
+      group("", objectiveDedupeColumns), group("", objectiveCharterColumns)];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
 }
@@ -210,7 +211,7 @@ export interface PiSessionDelta {
 }
 
 type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
-type PiFork = { leafId: string; prompt?: PiForkPrompt; tools?: ForkToolSurface };
+type PiFork = { /** What the fork itself works on, recorded in its cloned notebook. */ objective?: string; leafId: string; prompt?: PiForkPrompt; tools?: ForkToolSurface };
 
 /** Entries at least this large store their body once in `pi_entry_blobs`; smaller rows cost less inline than a blob row. */
 const PI_BLOB_MIN_BYTES = 1024;
@@ -495,8 +496,15 @@ export class StateDb {
     this.db.exec(objectivesAdditiveSchema);
     for (const [table, columns] of Object.entries(objectiveAdditiveColumns)) this.addMissingColumns(table, columns);
     this.db.exec(objectiveDependentIndexes);
+    this.addMissingColumns("objectives", objectiveDedupeColumns.objectives);
+    const dedupeIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_objectives_active_dedupe'").get();
+    if (dedupeIndex && !String(dedupeIndex.sql).includes("CASE WHEN cron_job_id")) this.db.exec("DROP INDEX idx_objectives_active_dedupe");
+    this.db.exec(objectiveDedupeIndexes);
+    const cronIndex = this.db.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND name = 'idx_objectives_active_cron'").get();
+    if (!String(cronIndex?.sql).includes("source = 'cron'")) this.db.exec(`DROP INDEX IF EXISTS idx_objectives_active_cron; ${objectiveCronIndex}`);
     this.db.exec(directorAdditiveSchema);
     for (const [table, columns] of Object.entries(directorAdditiveColumns)) this.addMissingColumns(table, columns);
+    this.addMissingColumns("objectives", objectiveCharterColumns.objectives);
     this.db.exec(directorDependentIndexes);
     // Resilience (v0.0.22): installed in the same transaction so the group is never partial.
     this.db.exec(resilienceAdditiveSchema);
@@ -1007,6 +1015,29 @@ export class StateDb {
     this.updateBackendHandle(sessionId, backend, null);
   }
 
+  /**
+   * Wake context blocks a resumed session still replays, oldest first: those on its active branch since the last
+   * compaction, stamped for the same principal and grant as the newest one.
+   */
+  persistedWakeContext(sessionId: string): string[] {
+    const rows = this.db.prepare(`WITH RECURSIVE tail(id, parent_id, entry_type, entry_seq) AS (
+        SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM pi_session_meta m
+          JOIN pi_entries e ON e.session_id = m.session_id AND e.entry_id = m.active_leaf_id WHERE m.session_id = :sessionId
+        UNION
+        SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM tail t
+          CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = :sessionId AND e.entry_id = t.parent_id
+          WHERE t.parent_id IS NOT NULL AND COALESCE(t.entry_type, '') <> 'compaction'
+      ), wake AS (
+        SELECT t.entry_seq, ${PI_ENTRY_BODY} AS body FROM tail t
+          JOIN pi_entries e ON e.session_id = :sessionId AND e.entry_seq = t.entry_seq ${PI_BLOB_JOIN}
+          WHERE t.entry_type = 'custom_message' AND json_extract(${PI_ENTRY_BODY}, '$.customType') = 'ooda-context'
+      )
+      SELECT json_extract(body, '$.content') AS content, json_extract(body, '$.details.principalKey') AS key FROM wake ORDER BY entry_seq`)
+      .all({ sessionId });
+    const newest = rows.at(-1)?.key;
+    return rows.flatMap(({ content, key }) => key === newest && typeof content === "string" ? [content] : []);
+  }
+
   loadPiSession(sessionId: string, mode: "audit" | "resume" | "resume-full" | "ids" | "fork-base" = "audit") {
     const meta = this.db.prepare("SELECT header_json, active_leaf_id FROM pi_session_meta WHERE session_id = ?").get(sessionId);
     if (!meta) return null;
@@ -1267,6 +1298,20 @@ export class StateDb {
     return session;
   }
 
+  /** A fork inherits its parent's notebook up to the fork point, so it never re-scribes turns the parent already logged. */
+  private cloneNotebook(parentSessionId: string, childSessionId: string, objective: string): void {
+    const meta = this.notebookMeta(parentSessionId);
+    if (!meta || this.notebookMeta(childSessionId)) return;
+    const onBranch = this.db.prepare("SELECT 1 FROM pi_entries WHERE session_id = ? AND entry_id = ?");
+    const entries = this.notebookEntries(parentSessionId).filter(({ entry_id }) => onBranch.get(childSessionId, entry_id));
+    const digested = entries.some(({ turn_no, entry_seq }) => turn_no === meta.digest_through_turn && entry_seq === meta.digest_through_seq);
+    this.saveNotebookMeta(childSessionId, {
+      ...meta, cache_key: randomUUID(), objective: maskSecretText(objective.trim()) || meta.objective,
+      ...(!digested && { digest_text: "", digest_through_seq: 0, digest_through_turn: 0, digest_tokens: 0 }),
+    });
+    for (const entry of entries) this.saveNotebookEntry(childSessionId, entry);
+  }
+
   /**
    * The session whose exact prompt prefix a Pi fork replays: walk up through forked children (copyPiFork) to the
    * first non-forked ancestor. A non-forked session is its own root.
@@ -1313,6 +1358,7 @@ export class StateDb {
       const bound = objective
         ? objectives.bindChildRunObjective(this.db, inserted, session.conversationId, objective, run.startedAt)
         : null;
+      if (forked) this.cloneNotebook(run.parentSessionId, session.sessionId, fork?.objective ?? bound?.objective ?? run.task);
       const child = { ...inserted, ...(bound && { objectiveId: bound.objectiveId }) };
       return { session, child, forked: !!forked, objective: bound };
     });
@@ -1947,6 +1993,7 @@ export class StateDb {
         inbox.enqueueRunEnded(this.db, run, siblings, parent.conversationId, now);
       }
       objectives.enqueueScheduledChecks(this.db, now);
+      inbox.settleIdleCheckIns(this.db, now);
       for (const goal of this.listUndecidedObjectives()) {
         inbox.enqueueInboxItem(this.db, { conversationId: goal.originConversationId, kind: "stall",
           eventKey: `recovery:${goal.objectiveId}:${now}`, objectiveId: goal.objectiveId, dueAt: now, now,
@@ -1962,6 +2009,7 @@ export class StateDb {
       if (reply) resilience.enqueuePendingDelivery(this.db, reply, "delivering");
       const now = Date.now();
       inbox.markInboxDone(this.db, ids, now);
+      objectives.rearmCheckIns(this.db, ids, now);
       // The turn may already have retried or dismissed some of these assignments.
       if (runIds.length) this.db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolution_note = 'Handled by Mouth', resolved_at = ?
         WHERE resolution IS NULL AND run_id IN (SELECT value FROM json_each(?)) AND ${ledger.LEDGER_SCOPE_SQL}`).run(now, JSON.stringify(runIds));
@@ -1977,6 +2025,10 @@ export class StateDb {
   deferInbox(ids: readonly number[], dueAt: number) { this.write(() => inbox.deferInbox(this.db, ids, dueAt)); }
   releaseClaimedInbox(opts?: Parameters<typeof inbox.releaseClaimedInbox>[1]) { return this.write(() => inbox.releaseClaimedInbox(this.db, opts)); }
   armDeadline(objective: ObjectiveRecord, now = Date.now()) { this.write(() => inbox.armDeadline(this.db, objective, now)); }
+  nextCheckInAt(objectiveId: string) { return inbox.nextCheckInAt(this.db, objectiveId); }
+  recordCheckpoint(child: ChildRunRecord, input: objectives.CheckpointInput, now = Date.now()) {
+    return this.write(() => objectives.recordCheckpoint(this.db, child, input, now));
+  }
   listUnseenRunIds(objectiveId: string) { return inbox.listUnseenRunIds(this.db, objectiveId); }
   countPendingInbox() { return inbox.countPendingInbox(this.db); }
   hasPendingInboxForObjective(objectiveId: string) { return inbox.hasPendingInboxForObjective(this.db, objectiveId); }
@@ -2002,6 +2054,7 @@ export class StateDb {
   }
   recoverTurnRecoveriesOnBoot(now = Date.now()) { return this.write(() => resilience.recoverTurnRecoveriesOnBoot(this.db, now)); }
 
+  pruneObservingIncidents(before: number) { return this.write(() => resilience.pruneObservingIncidents(this.db, before)); }
   recordHealthObservation(input: resilience.HealthObservationInput) { return this.write(() => resilience.recordHealthObservation(this.db, input)); }
   listHealthIncidents(opts?: Parameters<typeof resilience.listHealthIncidents>[1]) { return resilience.listHealthIncidents(this.db, opts); }
   closeHealthIncident(scopeKey: string, opts: Parameters<typeof resilience.closeHealthIncident>[2]) {
@@ -2043,7 +2096,7 @@ export class StateDb {
   listSignalsSince(after: number, opts?: Parameters<typeof signals.listSignalsSince>[2]) { return signals.listSignalsSince(this.db, after, opts); }
   getSignal(seq: number) { return signals.getSignal(this.db, seq); }
   latestSignalSeq() { return signals.latestSignalSeq(this.db); }
-  listSurpriseSignals(since: number) { return signals.listSurpriseSignals(this.db, since); }
+  listSurpriseSignals(since: number, minSurprise?: number) { return signals.listSurpriseSignals(this.db, since, minSurprise); }
   updateSignalDisposition(seq: number, disposition: SignalDisposition, meta?: Record<string, unknown>) {
     return this.write(() => signals.updateSignalDisposition(this.db, seq, disposition, meta));
   }

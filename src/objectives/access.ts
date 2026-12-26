@@ -1,6 +1,7 @@
 import type { ChatType, Principal, ToolCallContext, TurnLane } from "@unblocklabs/ooda-sdk";
 import { classifyPrincipal, isAdminPrincipal, matchesPrincipalList } from "../config.ts";
 import { HEARTBEAT_CRON_ID } from "../cron/read.ts";
+import { cronDelivery } from "../cron/schema.ts";
 import { rawPrincipal, verifiedHandle, type IdentitySnapshot } from "../identities.ts";
 import type { StateDb } from "../store/db.ts";
 import { HARNESS_AUTHOR, isActiveObjective } from "../store/objectives.ts";
@@ -11,6 +12,7 @@ import {
 import type { ToolAuthority, ToolPolicyResolver } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
 import type { ObjectiveAuthorityCeiling, ObjectiveNoteRecord, ObjectiveRecord, OodaConfig } from "../types.ts";
+import { claimedCronJob } from "./cron-claims.ts";
 
 // One host-side gate for every objective surface: wake injection, the objectives tool,
 // and operator RPC. A conversation link records relevance only; it never grants read or control.
@@ -60,6 +62,10 @@ export interface ObjectiveCaller {
   authority: ControlAuthority;
   /** Attested local operator (private Unix socket / CLI). */
   operator?: boolean;
+  /** The scheduled job this turn runs, attested by the scheduler's own claim, and where its output is announced. */
+  cronJob?: { jobId: string; jobInstanceId: string; delivery: BackgroundWakeAudience["delivery"] };
+  /** Names in the live tool catalog: a frozen ceiling's retired tools are ignored. */
+  liveTools?: ReadonlySet<string>;
 }
 
 // --- Identity ---
@@ -177,11 +183,14 @@ export function objectiveCallerFromContext(
 ): ObjectiveCaller & { grant: RunToolGrant; toolAuthority: ToolAuthority; toolConstraints: ToolAuthority[] } {
   const { authority, constraints, grant } = resolveCallerAuthority(deps, ctx, opts.allowedToolNames);
   const conversation = deps.db.getConversation(ctx.conversationId);
+  const job = ctx.lane === "cron" || ctx.lane === "heartbeat" ? claimedCronJob(ctx.runId, ctx.sessionKey) : undefined;
   return {
     cfg: live(deps.cfg), db: deps.db, identities: live(deps.identities),
     principal: ctx.principal, lane: ctx.lane, sessionId: ctx.sessionId, conversationId: ctx.conversationId,
     chatType: canonicalChatType(conversation?.chatType ?? ctx.principal.chatType),
     authority: grant, grant, toolAuthority: authority, toolConstraints: constraints,
+    ...(job && { cronJob: { jobId: job.id, jobInstanceId: job.instanceId, delivery: cronDelivery(job) } }),
+    liveTools: new Set((live(deps.policyResolver).catalog?.() ?? []).map(({ name }) => name)),
   };
 }
 
@@ -209,6 +218,16 @@ function inSessionTree(caller: ObjectiveCaller, conversationId: string): boolean
 export function canReadConversation(caller: ObjectiveCaller, conversationId: string): boolean {
   if (isLocalOperator(caller) || caller.authority.isOwner) return true;
   return conversationId === caller.conversationId || inSessionTree(caller, conversationId);
+}
+
+/** Whatever tool recorded it, an objective stamped by this exact incarnation of a job is that job's own. */
+export function belongsToJob(objective: ObjectiveRecord, job: { jobId: string; jobInstanceId: string } | undefined): boolean {
+  return job !== undefined && objective.cronJobId === job.jobId && objective.cronJobInstanceId === job.jobInstanceId;
+}
+
+function originatedAt(objective: ObjectiveRecord, { medium, accountId, channelId, threadId }: NonNullable<BackgroundWakeAudience["delivery"]>): boolean {
+  return objective.originMedium === medium && objective.originAccountId === accountId
+    && objective.originChannelId === channelId && objective.originThreadId === threadId;
 }
 
 export function canReadObjective(caller: ObjectiveCaller, objective: ObjectiveRecord): boolean {
@@ -254,6 +273,7 @@ export function createObjectiveReader(caller: ObjectiveCaller): (objective: Obje
   const callerPrivate = isPrivateChat(caller.chatType);
 
   return (objective) => {
+    if (belongsToJob(objective, caller.cronJob)) return true;
     if (caller.conversationId && objective.originConversationId === caller.conversationId
       && caller.principal.medium === objective.originMedium
       && (!isPrivateChat(objective.originChatType) || samePrincipal(objective))) {
@@ -271,12 +291,13 @@ export function canControlObjective(
 ): boolean {
   if (!canReadObjective(caller, objective)) return false;
   if (isLocalOperator(caller)) return true;
-  return dominatesToolAuthority(caller.authority, objectiveCeilingAuthority(objective));
+  return dominatesToolAuthority(caller.authority, objectiveCeilingAuthority(objective), caller.liveTools);
 }
 
 /**
  * Whether an objective may appear in a destination conversation. Its own origin always may. By default a
- * `direct`-origin objective never enters a shared channel or group; only `same_principal_all` opts in.
+ * `direct`-origin objective never enters a shared channel or group; only `same_principal_all` opts in. An `internal`
+ * target (an isolated cron run) has no other readers, but a `direct` objective still stays out of it.
  */
 export function canDiscloseObjectiveToConversation(
   cfg: OodaConfig, objective: ObjectiveRecord, targetChatType: string | null | undefined, targetConversationId: string | null | undefined,
@@ -289,7 +310,27 @@ export function canDiscloseObjectiveToConversation(
   if (isPrivateChat(objective.originChatType) && !privateTarget && scope !== "same_principal_all") return false;
   if (targetConversationId && linkedConversationIds?.has(targetConversationId)) return true;
   if (scope === "thread_only") return false;
-  return scope === "same_principal_all" || privateTarget;
+  return scope === "same_principal_all" || privateTarget || targetChatType === "internal";
+}
+
+/**
+ * Whether the objectives tool may show `objective` in the caller's conversation. An announced cron run speaks to its
+ * delivery destination, so beyond its own job's goals it sees only what began there. `explicit` (a lookup by ID, or
+ * `scope: "all"`) also lets the verified owner reach harness-internal goals from a shared channel, never a DM's.
+ */
+export function canDiscloseObjectiveToCaller(
+  caller: ObjectiveCaller, objective: ObjectiveRecord, opts: { linked?: boolean; explicit?: boolean } = {},
+): boolean {
+  const { conversationId, cronJob } = caller;
+  if (belongsToJob(objective, cronJob)) return true;
+  const here = opts.linked && conversationId ? new Set([conversationId]) : undefined;
+  if (canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, conversationId, here)) {
+    return !cronJob?.delivery || opts.linked === true || objective.originConversationId === conversationId
+      || originatedAt(objective, cronJob.delivery);
+  }
+  return opts.explicit === true && caller.authority.isOwner && objective.originChatType === "internal"
+    // A worker's conversation is internal too, yet may carry a private DM's request.
+    && caller.db.getConversation(objective.originConversationId)?.medium !== "subagent";
 }
 
 // --- Background (heartbeat / cron) wakes ---
@@ -327,10 +368,10 @@ function policyAllowsObjectives(caller: ObjectiveCaller): boolean {
 
 /**
  * Whether a heartbeat or cron turn may see an objective in its `<open_objectives>` wake block. All of:
- * - creator: the job's own cron objective, or an objective initiated by the job's creator (the configured owner for
+ * - creator: an objective this job recorded (whatever its source), or an objective initiated by the job's creator (the configured owner for
  *   the builtin heartbeat; the same live-verified principal for a cron job). An unverified creator sees only its own job's.
  * - policy: the job's live tool policy (heartbeat/cron policy, job cap, creator ceiling) grants the objectives tool.
- * - audience: an announced run only discloses objectives that originated in its delivery destination (unless
+ * - audience: an announced run only discloses its own job's objectives and those that originated in its delivery destination (unless
  *   `same_principal_all` opts in); an undelivered internal run is private to its creator; a run inside a shared
  *   conversation follows the normal disclosure rules for that conversation.
  */
@@ -341,8 +382,7 @@ export function canDiscloseObjectiveToBackgroundWake(
   const { cfg, identities } = caller;
   if (resolveLivePrincipalIdentity(cfg, identities, objective.originPrincipal).denied) return false;
   if (audience.creator && resolveLivePrincipalIdentity(cfg, identities, audience.creator).denied) return false;
-  const ownJob = objective.source === "cron" && objective.cronJobId === audience.jobId
-    && objective.cronJobInstanceId === audience.jobInstanceId;
+  const ownJob = belongsToJob(objective, audience);
   let creatorMay = ownJob;
   if (!creatorMay) {
     const ownerCreated = audience.creator === null ? audience.jobId === HEARTBEAT_CRON_ID : audience.creator.medium === "cli";
@@ -351,11 +391,8 @@ export function canDiscloseObjectiveToBackgroundWake(
       : audience.creator !== null && isSamePrincipal({ ...caller, principal: audience.creator, lane: "user", operator: false }, objective);
   }
   if (!creatorMay || !policyAllowsObjectives(caller)) return false;
-  if (audience.delivery) {
-    const { medium, accountId, channelId, threadId } = audience.delivery;
-    if (objective.originMedium !== medium || objective.originAccountId !== accountId ||
-      objective.originChannelId !== channelId || objective.originThreadId !== threadId) return false;
-  }
+  // What the job itself recorded (under its creator's medium, if it has one) need not match the destination, yet is exactly its output.
+  if (audience.delivery && !ownJob && !originatedAt(objective, audience.delivery)) return false;
   if (objective.originConversationId === audience.conversationId) return true;
   // A named execution conversation is a second reader, independent of the announcement.
   const execution = caller.db.getConversation(audience.conversationId);
@@ -404,7 +441,7 @@ export interface TrustedObjectiveNote {
  * Everything else is JSON-encoded and labeled untrusted evidence; it must never reach a tool guard as user text.
  */
 export function filterTrustedNotes(
-  notes: readonly ObjectiveNoteRecord[], objectiveCeiling: ControlAuthority,
+  notes: readonly ObjectiveNoteRecord[], objectiveCeiling: ControlAuthority, liveTools?: ReadonlySet<string>,
 ): { trusted: TrustedObjectiveNote[]; untrusted: string[] } {
   const trusted: TrustedObjectiveNote[] = [];
   const untrusted: string[] = [];
@@ -413,7 +450,7 @@ export function filterTrustedNotes(
     const author = readAuthoritySnapshot(note.authorAuthority);
     if (note.author === HARNESS_AUTHOR && note.authorAuthority == null) trusted.push(view);
     else if (note.author === OPERATOR_CLI_AUTHOR && (note.authorAuthority == null || author?.isOwner === true)) trusted.push(view);
-    else if (author && dominatesToolAuthority(author, objectiveCeiling)) trusted.push(view);
+    else if (author && dominatesToolAuthority(author, objectiveCeiling, liveTools)) trusted.push(view);
     else untrusted.push(JSON.stringify({ untrustedEvidence: view }));
   }
   return { trusted, untrusted };

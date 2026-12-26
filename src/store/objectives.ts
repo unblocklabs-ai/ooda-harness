@@ -7,7 +7,9 @@ import {
   type ChildRunRecord, type ObjectiveAuthorityCeiling, type ObjectiveConversationLink, type ObjectiveNoteRecord,
   type ObjectiveRecord, type ObjectiveSource, type ObjectiveStatus, type ObjectiveTerminalOutcome,
 } from "../types.ts";
-import { enqueueInboxItem, enqueueRunEnded, pendingDecisionSql, settleObjectiveInbox } from "./inbox.ts";
+import {
+  armCheckIn, enqueueInboxItem, enqueueRunEnded, nextCheckInAt, pendingDecisionSql, replacePendingCheckpoint, settleIdleCheckIns, settleObjectiveInbox,
+} from "./inbox.ts";
 import { isLedgerOrchestrator, LEDGER_SCOPE_SQL, listObjectiveRuns } from "./ledger.ts";
 import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
 import { objectiveActiveStatusSql } from "./schema.ts";
@@ -54,7 +56,7 @@ export function originFromConversation(conversation: ConversationRecord) {
 type Blocker = Partial<Pick<ObjectiveRecord, "blockerKind" | "blockerSummary" | "unblockHint" | "waitingOn">>;
 
 /** What the user asked for and the effort they committed to. */
-type Commitment = Partial<Pick<ObjectiveRecord, "deliverables" | "continueUntil" | "deadlineAt">>;
+export type Commitment = Partial<Pick<ObjectiveRecord, "deliverables" | "mustKeep" | "nonGoals" | "continueUntil" | "deadlineAt" | "checkInEveryMs">>;
 
 export type CreateObjectiveInput = Origin & Blocker & Commitment & {
   /** The user's verbatim request. Written once, here. */
@@ -63,6 +65,7 @@ export type CreateObjectiveInput = Origin & Blocker & Commitment & {
   source?: ObjectiveSource;
   cronJobId?: string | null;
   cronJobInstanceId?: string | null;
+  dedupeKey?: string | null;
   title: string;
   objective: string;
   status?: Extract<ObjectiveStatus, "open" | "blocked">;
@@ -74,12 +77,14 @@ export type CreateObjectiveInput = Origin & Blocker & Commitment & {
 };
 
 /** Objective binding accepted by StateDb.createChildRun, applied inside its transaction. */
-export type ChildRunObjectiveInput = Origin & Commitment & Pick<CreateObjectiveInput, "originalRequest"> & {
+export type ChildRunObjectiveInput = Origin & Commitment & Pick<CreateObjectiveInput, "originalRequest" | "cronJobId" | "cronJobInstanceId" | "dedupeKey"> & {
   mode: "create" | "resume";
   objectiveId?: string;
   title: string;
   objective: string;
   expectedVersion?: number;
+  /** The first check-in on this pass; null or absent follows the goal's cadence. */
+  checkInAt?: number | null;
   /** Passes a goal may use; 0 = unlimited. Parallel assignments of one group are one pass. */
   maxIterations?: number;
 };
@@ -103,6 +108,7 @@ export type ObjectiveListFilter = {
   originConversationId?: string;
   includeParked?: boolean;
   cronJobId?: string;
+  dedupeKey?: string;
   limit?: number; // 0 = all
 };
 
@@ -111,6 +117,8 @@ export type ObjectiveUpdateInput = Blocker & Commitment & {
   terminalOutcome?: ObjectiveTerminalOutcome;
   /** Director `wait`: replaces the goal's pending timer. Mouth wakes then; null waits on an event alone. */
   wakeAt?: number | null;
+  /** The next check-in on running work; null drops it and returns to the goal's cadence. */
+  checkInAt?: number | null;
   objectiveId: string;
   expectedVersion?: number;
   now: number;
@@ -152,7 +160,7 @@ function blockerKind(value: unknown): ObjectiveBlockerKind | null {
 function mapObjective(row: Row): ObjectiveRecord {
   return {
     objectiveId: String(row.objective_id), source: String(row.source) as ObjectiveSource,
-    cronJobId: textOrNull(row.cron_job_id), cronJobInstanceId: textOrNull(row.cron_job_instance_id),
+    cronJobId: textOrNull(row.cron_job_id), cronJobInstanceId: textOrNull(row.cron_job_instance_id), dedupeKey: textOrNull(row.dedupe_key),
     version: Number(row.version), episode: Number(row.episode), title: String(row.title), objective: String(row.objective),
     status: String(row.status) as ObjectiveStatus, parkedAt: numberOrNull(row.parked_at),
     blockerKind: blockerKind(row.blocker_kind), blockerSummary: textOrNull(row.blocker_summary),
@@ -168,6 +176,8 @@ function mapObjective(row: Row): ObjectiveRecord {
     outreachCount: Number(row.outreach_count), finalCheckinSentAt: numberOrNull(row.final_checkin_sent_at),
     createdAt: Number(row.created_at), updatedAt: Number(row.updated_at), closedAt: numberOrNull(row.closed_at),
     originalRequest: textOrNull(row.original_request), deliverables: (parseJsonOrNull(row.deliverables) ?? []) as string[],
+    mustKeep: (parseJsonOrNull(row.must_keep) ?? []) as string[], nonGoals: (parseJsonOrNull(row.non_goals) ?? []) as string[],
+    checkInEveryMs: numberOrNull(row.check_in_every_ms),
     continueUntil: numberOrNull(row.continue_until), deadlineAt: numberOrNull(row.deadline_at),
     iterationCount: Number(row.iteration_count), terminalOutcome: textOrNull(row.terminal_outcome) as ObjectiveTerminalOutcome | null,
   };
@@ -207,7 +217,7 @@ export function getObjectiveForRun(db: DatabaseSync, runId: string): ObjectiveRe
 }
 
 export function listObjectives(db: DatabaseSync, filter: ObjectiveListFilter = {}): ObjectiveRecord[] {
-  const { statuses, conversationId, originConversationId, includeParked = true, cronJobId, limit } = filter;
+  const { statuses, conversationId, originConversationId, includeParked = true, cronJobId, dedupeKey, limit } = filter;
   const where: string[] = [];
   const args: SQLInputValue[] = [];
   if (statuses) {
@@ -232,6 +242,10 @@ export function listObjectives(db: DatabaseSync, filter: ObjectiveListFilter = {
   if (cronJobId !== undefined) {
     where.push("o.cron_job_id = ?");
     args.push(cronJobId);
+  }
+  if (dedupeKey !== undefined) {
+    where.push("o.dedupe_key = ?");
+    args.push(dedupeKey.trim());
   }
   return db.prepare(`SELECT o.* FROM objectives o ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
     ORDER BY o.updated_at DESC, o.objective_id LIMIT ?`).all(...args, sqlLimit(limit)).map(mapObjective);
@@ -297,9 +311,9 @@ function linkObjectiveConversation(
 
 type Patch = Partial<Record<
   | "status" | "parked_at" | "blocker_kind" | "blocker_summary" | "unblock_hint" | "waiting_on" | "title" | "objective"
-  | "latest_run_id" | "last_progress_at" | "next_check_at"
+  | "latest_run_id" | "last_progress_at" | "next_check_at" | "dedupe_key"
   | "closed_at"
-  | "deliverables" | "continue_until" | "deadline_at" | "iteration_count" | "terminal_outcome",
+  | "deliverables" | "must_keep" | "non_goals" | "check_in_every_ms" | "continue_until" | "deadline_at" | "iteration_count" | "terminal_outcome",
   SQLInputValue
 >>;
 
@@ -330,8 +344,31 @@ function blockerPatch(blocker: Blocker | null | undefined, fallbackKind: Objecti
   };
 }
 
-function commitmentPatch({ deliverables, continueUntil, deadlineAt }: Commitment): Patch {
-  return { deliverables: deliverables && json(deliverables), continue_until: continueUntil, deadline_at: deadlineAt };
+/** An empty list clears its field. */
+const listPatch = (items: string[] | undefined) => items && (items.length ? json(items) : null);
+
+function commitmentPatch({ deliverables, mustKeep, nonGoals, continueUntil, deadlineAt, checkInEveryMs }: Commitment): Patch {
+  return { deliverables: deliverables && json(deliverables), must_keep: listPatch(mustKeep), non_goals: listPatch(nonGoals),
+    continue_until: continueUntil, deadline_at: deadlineAt, check_in_every_ms: checkInEveryMs };
+}
+
+type DedupeScope = Pick<CreateObjectiveInput, "originConversationId" | "cronJobId" | "cronJobInstanceId">;
+function dedupeKeyTaken(db: DatabaseSync, { originConversationId, cronJobId, cronJobInstanceId }: DedupeScope, dedupeKey: string): boolean {
+  if (cronJobId) {
+    return !!db.prepare(`SELECT 1 FROM objectives WHERE dedupe_key = ?
+      AND cron_job_id = ? AND cron_job_instance_id IS ? AND status IN ${objectiveActiveStatusSql}`)
+      .get(dedupeKey, cronJobId, cronJobInstanceId ?? null);
+  }
+  return !!db.prepare(`SELECT 1 FROM objectives WHERE dedupe_key = ? AND origin_conversation_id = ?
+    AND cron_job_id IS NULL AND cron_job_instance_id IS NULL AND status IN ${objectiveActiveStatusSql}`)
+    .get(dedupeKey, originConversationId);
+}
+
+/** A closed goal gives its key up to the active one that has since taken it, so reopening never fails on the key. */
+function reopenedKey(db: DatabaseSync, objective: ObjectiveRecord): Patch {
+  const { status, dedupeKey } = objective;
+  return dedupeKey !== null && status !== "open" && status !== "blocked" && dedupeKeyTaken(db, objective, dedupeKey)
+    ? { dedupe_key: null } : {};
 }
 
 // --- Creation & attempts ---
@@ -343,20 +380,26 @@ export function createObjective(db: DatabaseSync, input: CreateObjectiveInput): 
   const status = input.status ?? "open";
   const blocker = status === "blocked" ? blockerPatch(input) : clearedBlocker;
   const { now } = input;
+  const dedupeKey = input.dedupeKey?.trim() || null;
+  if (dedupeKey && dedupeKeyTaken(db, input, dedupeKey)) {
+    throw new ObjectiveConflictError("invalid_input", null, `Another active objective in this conversation already uses dedupeKey ${dedupeKey}`);
+  }
   const row = db.prepare(`INSERT INTO objectives (
       objective_id, source, cron_job_id, cron_job_instance_id, version, episode, title, objective, status,
       blocker_kind, blocker_summary, unblock_hint, waiting_on,
       origin_conversation_id, origin_medium, origin_account_id, origin_channel_id, origin_thread_id, origin_chat_type,
       origin_principal_json, authority_ceiling_json, latest_run_id, auto_attempt_count, last_progress_at, next_check_at,
-      outreach_count, created_at, updated_at, original_request, deliverables, continue_until, deadline_at
-    ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?) RETURNING *`)
+      outreach_count, created_at, updated_at, original_request, deliverables, continue_until, deadline_at, dedupe_key,
+      must_keep, non_goals, check_in_every_ms
+    ) VALUES (?, ?, ?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *`)
     .get(objectiveId, input.source ?? "orchestrator", input.cronJobId ?? null, input.cronJobInstanceId ?? null,
       title, objective, status, blocker.blocker_kind ?? null, blocker.blocker_summary ?? null, blocker.unblock_hint ?? null,
       blocker.waiting_on ?? null, input.originConversationId, input.originMedium, input.originAccountId, input.originChannelId,
       input.originThreadId, input.originChatType, JSON.stringify(rawPrincipal(input.originPrincipal)),
       JSON.stringify(input.authorityCeiling), input.latestRunId ?? null, now, input.nextCheckAt ?? null, now, now,
       input.originalRequest?.trim() ? input.originalRequest : null, input.deliverables?.length ? json(input.deliverables) : null,
-      input.continueUntil ?? null, input.deadlineAt ?? null);
+      input.continueUntil ?? null, input.deadlineAt ?? null, dedupeKey,
+      listPatch(input.mustKeep) ?? null, listPatch(input.nonGoals) ?? null, input.checkInEveryMs ?? null);
   linkObjectiveConversation(db, objectiveId, input.originConversationId, now, "origin");
   addObjectiveNote(db, {
     objectiveId, kind: "created", author: input.author ?? HARNESS_AUTHOR, authorAuthority: input.authorAuthority,
@@ -384,6 +427,7 @@ export function bindChildRunObjective(
   }
   const author = HARNESS_AUTHOR;
   let objective: ObjectiveRecord;
+  let joinsPass = false;
   if (input.mode === "create") {
     objective = createObjective(db, { ...input, objectiveId: undefined, source: "orchestrator", latestRunId: child.runId, now });
   } else {
@@ -391,7 +435,7 @@ export function bindChildRunObjective(
     const current = requireObjective(db, input.objectiveId);
     assertNotCancelled(current);
     assertVersion(current, input.expectedVersion);
-    const joinsPass = child.assignmentGroupId !== undefined && listObjectiveRuns(db, current.objectiveId, child.assignmentGroupId).length > 0;
+    joinsPass = child.assignmentGroupId !== undefined && listObjectiveRuns(db, current.objectiveId, child.assignmentGroupId).length > 0;
     const { maxIterations = 0 } = input;
     if (!joinsPass && maxIterations > 0 && current.iterationCount + 1 >= maxIterations) {
       throw new ObjectiveConflictError("invalid_transition", current.objectiveId,
@@ -400,7 +444,7 @@ export function bindChildRunObjective(
     objective = mustPatch(db, current, {
       status: "open", ...clearedBlocker, parked_at: null, closed_at: null,
       latest_run_id: child.runId, next_check_at: null, last_progress_at: now,
-      terminal_outcome: null,
+      terminal_outcome: null, ...reopenedKey(db, current),
       ...(!joinsPass && { iteration_count: current.iterationCount + 1 }), ...commitmentPatch(input),
     }, now);
     settleObjectiveInbox(db, objective.objectiveId, now, false);
@@ -408,6 +452,8 @@ export function bindChildRunObjective(
   }
   linkObjectiveConversation(db, objective.objectiveId, childConversationId, now, "attempt");
   db.prepare("UPDATE child_runs SET objective_id = ? WHERE run_id = ?").run(objective.objectiveId, child.runId);
+  // A parallel sibling joins the check-in its pass already set.
+  if (!joinsPass) armCheckIn(db, objective, now, input.checkInAt);
   addObjectiveNote(db, {
     objectiveId: objective.objectiveId, kind: "attempt_started", author, conversationId: input.originConversationId,
     runId: child.runId, summary: "Attempt started",
@@ -432,6 +478,7 @@ export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, 
     objectiveId: current.objectiveId, kind: "attempt_ended", author: HARNESS_AUTHOR, runId: child.runId,
     summary: terminalSummary(child.status), detail: { runStatus: child.status, report: report ?? null }, now,
   });
+  settleIdleCheckIns(db, now, current.objectiveId);
   if (current.status === "achieved" || current.status === "cancelled") {
     settleClosedRuns(db, current, now);
     return current;
@@ -443,6 +490,31 @@ export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, 
     enqueueRunEnded(db, { ...child, objectiveId: current.objectiveId }, siblings, String(parent.conversation_id), now);
   }
   return next;
+}
+
+export type CheckpointInput = { summary: string; question?: string; options?: string[]; phase?: string | null; wakeParent: boolean };
+
+/** A running assignment asks Mouth to look: kept on the goal and, unless told not to, queued for a Mouth turn
+ * (the newest one, if Mouth has not seen the last). The run goes on. */
+export function recordCheckpoint(db: DatabaseSync, child: ChildRunRecord, { wakeParent, ...input }: CheckpointInput, now: number): boolean {
+  const current = getObjectiveForRun(db, child.runId);
+  const parent = db.prepare("SELECT conversation_id FROM sessions WHERE session_id = ?").get(child.parentSessionId);
+  if (!current || !parent) return false;
+  const conversationId = String(parent.conversation_id);
+  const { noteId } = addObjectiveNote(db, { objectiveId: current.objectiveId, kind: "checkpoint", author: `child:${child.runId}`,
+    conversationId, runId: child.runId, summary: input.summary, detail: input, now });
+  if (!wakeParent || !isActiveObjective(current)) return false;
+  const payload = { label: child.label, ...input };
+  return replacePendingCheckpoint(db, current.objectiveId, child.runId, payload, now) || enqueueInboxItem(db, { conversationId, kind: "checkpoint",
+    eventKey: `checkpoint:${current.objectiveId}:${child.runId}:${noteId}`, objectiveId: current.objectiveId, runId: child.runId, dueAt: now, now, payload });
+}
+
+/** The handled items' recurring check-ins repeat, unless the turn already set the next one or the goal has nothing left to look at. */
+export function rearmCheckIns(db: DatabaseSync, handledIds: readonly number[], now: number): void {
+  const due = db.prepare(`SELECT * FROM objectives o WHERE o.status IN ${objectiveActiveStatusSql} AND o.parked_at IS NULL AND o.check_in_every_ms > 0
+    AND ${runningChild} AND o.objective_id IN (SELECT objective_id FROM inbox WHERE kind = 'check_in' AND id IN (SELECT value FROM json_each(?)))`)
+    .all(JSON.stringify(handledIds)).map(mapObjective);
+  for (const objective of due) if (nextCheckInAt(db, objective.objectiveId) === null) armCheckIn(db, objective, now);
 }
 
 /**
@@ -509,6 +581,7 @@ export function updateObjective(
     patch.terminal_outcome = closed ? input.terminalOutcome ?? status : null;
     if (closed) patch.next_check_at = null;
     if (status !== "blocked") Object.assign(patch, clearedBlocker);
+    if (!closed) Object.assign(patch, reopenedKey(db, current));
   }
   Object.assign(patch, commitmentPatch(input));
   const blockerFields = { blockerKind: "blocker_kind", blockerSummary: "blocker_summary", unblockHint: "unblock_hint", waitingOn: "waiting_on" } as const;
@@ -535,6 +608,18 @@ export function updateObjective(
     objectiveId: current.objectiveId, dueAt: input.wakeAt, now,
     payload: input.conversationId === current.originConversationId ? { waitReason: objective.blockerSummary } : {},
   });
+  if (input.checkInAt !== undefined || input.checkInEveryMs !== undefined) {
+    if ((input.checkInAt || input.checkInEveryMs) && (closed || parked)) {
+      throw new ObjectiveConflictError("invalid_transition", current.objectiveId, `Cannot schedule a check-in for a ${parked ? "parked" : status} objective`);
+    }
+    const running = !!db.prepare("SELECT 1 FROM child_runs WHERE objective_id = ? AND status = 'running' LIMIT 1").get(current.objectiveId);
+    if (input.checkInAt && !running) {
+      throw new ObjectiveConflictError("invalid_transition", current.objectiveId,
+        "Nothing is running on this objective to check in on: pass checkInAt to continue, or use wait");
+    }
+    // Without running work only the cadence is kept, for the next pass.
+    if (running) armCheckIn(db, objective, now, input.checkInAt);
+  }
   if (input.linkConversationId !== undefined) {
     linkObjectiveConversation(db, current.objectiveId, input.linkConversationId, now);
   }

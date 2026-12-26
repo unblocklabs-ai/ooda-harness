@@ -392,3 +392,57 @@ test("watches: re-arming a dormant on_watch sensor clears stale world_state, blo
   assert.equal(toolRes.isError, true);
   assert.match(JSON.stringify(toolRes), /Only the owner can attach sensors/);
 });
+
+test("<situation>: each surprise is sent once, small slips stay out, and a restart or reset never miscounts", async (t) => {
+  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; });
+  const emit = (key: string, payload: Record<string, unknown>) =>
+    f.daemon.db.emitSignal({ source: "fx", kind: "expectation.resolved", key, summary: key, gate: "skip", payload }, 0).record.seq;
+  const situation = () => f.harness.turns.at(-1)!.wakeContextBlocks.filter((block) => block.startsWith("<situation")).join("");
+  emit("minor-slip", { status: "wrong", surprise: 0.2 });
+  emit("big-miss", { status: "wrong", surprise: 0.9 });
+  emit("unscored", { status: "broken" });
+  await f.userTurn(owner, "one");
+  assert.match(situation(), /big-miss/);
+  assert.match(situation(), /unscored/);
+  assert.doesNotMatch(situation(), /minor-slip/, "below minSurprise");
+  emit("new-miss", { status: "wrong", surprise: 0.8 });
+  await f.userTurn(owner, "two");
+  assert.match(situation(), /new-miss/);
+  assert.doesNotMatch(situation(), /big-miss|unscored/);
+  // A change in standing state repeats no surprise either.
+  f.daemon.db.recordWorldState({ key: "vpn", value: 0, status: "degraded", summary: "VPN down" }, null, 0);
+  await f.userTurn(owner, "three");
+  assert.match(situation(), /vpn/);
+  assert.doesNotMatch(situation(), /-miss|unscored/);
+  await f.userTurn(owner, "four");
+  assert.equal(situation(), "");
+  f.daemon.engine.resetWakeContributors(f.daemon.db.getSessionByKey("fx:D-owner")!.sessionId);
+  await f.userTurn(owner, "five");
+  for (const key of ["vpn", "big-miss", "new-miss"]) assert.ok(situation().includes(key), `${key} is sent again once the context was dropped`);
+  assert.equal(f.daemon.db.listSurpriseSignals(0, 0.1).length, 4);
+  assert.equal(f.daemon.db.listSurpriseSignals(0, 0.95).length, 1);
+});
+
+test("<situation>: an item left out by maxItems is sent once there is room, and what an earlier block showed is still cleared", async (t) => {
+  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; cfg.situation.maxItems = 1; });
+  const { db } = f.daemon;
+  const situation = async (prompt: string) => {
+    await f.userTurn(owner, prompt);
+    return f.harness.turns.at(-1)!.wakeContextBlocks.filter((block) => block.startsWith("<situation")).join("");
+  };
+  const miss = (key: string) => db.emitSignal({ source: "fx", kind: "expectation.resolved", key, summary: key, gate: "skip", payload: { status: "wrong", surprise: 0.9 } }, 0);
+  const { conversationId } = await f.userTurn(owner, "zero");
+  const { objectiveId } = f.objective(owner, conversationId);
+  db.createWatch({ objectiveId, spec: { kind: "deploy.finished", key: "api" }, createdBy: "test" }, { maxPerObjective: 0, defaultTtlSec: 0 });
+  miss("first-miss");
+  const crowded = await situation("one");
+  assert.match(crowded, /first-miss.*"omitted":1/s);
+  assert.doesNotMatch(crowded, /deploy\.finished/);
+  assert.match(await situation("two"), /deploy\.finished/, "the omitted watch was never counted as shown");
+  assert.equal(await situation("three"), "");
+  miss("second-miss");
+  assert.match(await situation("four"), /second-miss/);
+  assert.equal(await situation("five"), "", "the watch is still in the transcript");
+  f.daemon.observe.watches.unwatch(objectiveId);
+  assert.equal(await situation("six"), SITUATION_TOMBSTONE);
+});

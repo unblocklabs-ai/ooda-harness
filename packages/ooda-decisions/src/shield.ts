@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { maskSecretText, withTimeoutSignal, type ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { z } from "zod";
-import { codemodeIntent, isRawFileRead, isStandaloneLoad, merge, shellIntent, type CallIntent } from "./command-intent.js";
+import { codemodeIntent, intent, isRawFileRead, isStandaloneLoad, merge, READ_TOOLS, shellIntent, type CallIntent } from "./command-intent.js";
 import { capGiantLines } from "./line-guard.js";
 import { previewSearchListing } from "./search-listing.js";
 import { boundHeadTail, lineStarts, renderLines, spanLines, stripAnsi } from "./text.js";
@@ -63,7 +63,7 @@ export interface ShieldRequest {
   request: string;
 }
 
-export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error";
+export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error" | "d1-input-limit";
 
 /**
  * The remote calls. Any rejection fails open (or escalates / spills per config). Every text a runner receives is
@@ -113,26 +113,33 @@ const shieldOptions = z.object({
    */
   maxLineChars: count.default(4_000),
   /**
-   * Only the head + tail (this many chars) of a larger output is sent off-host, so it fits d1's context window.
-   * The default fits d1's 64K-token window. `0` = unlimited. Formerly `maxChars`.
+   * Only the head + tail (this many chars) of a larger output is sent off-host.
+   * `0` = unlimited. Formerly `maxChars`.
    */
   maxRemoteChars: count.default(180_000),
+  /**
+   * Longest d1 request, where Call 2 sends the text again next to its excerpt (up to ~1.85x the text). Past it d1 would
+   * answer HTTP 422, so the output goes straight to escalation, wherever `escalateOn` allows `error`. `0` = unlimited.
+   */
+  d1MaxInputChars: count.default(90_000),
   /**
    * An output past this many chars that d1 does not shield is spilled to disk and replaced by a bounded head + tail
    * excerpt plus the spill path; if the spill fails, the raw output is kept. `0` = unlimited.
    */
   maxInlineChars: count.default(180_000),
   /**
-   * When d1 rejects a non-read output (`low-adequacy`, `max-ratio`, `no-preview`) and escalation is unavailable or fails,
-   * spill to disk and return a head + tail excerpt if raw length exceeds this bound. Default `48_000` stays above
+   * When d1 rejects or cannot fit a non-read output and escalation is unavailable or fails, or an escalation times out
+   * for any reason, spill to disk and return a head + tail excerpt from this raw length on. Default `48_000` stays above
    * `webFetchMaxChars` (`40_000`). `0` = disabled (pass raw up to `maxInlineChars`).
    */
   fallbackSpillChars: count.default(48_000),
   /**
    * Only outputs longer than this are escalated when d1 rejects or fails; shorter ones skip the slow reader LLM and fail
-   * open. From this size a rejected code-search listing gets a local preview instead of either. `0` = no floor.
+   * open. `0` = no floor.
    */
-  escalateMinChars: count.default(24_000),
+  escalateMinChars: count.default(16_000),
+  /** From this size a rejected code-search listing gets a local preview instead. Defaults to `thresholdChars`; `0` = no floor. */
+  searchListingMinChars: count.optional(),
   /** Which d1 rejection/failure reasons trigger optional LLM escalation when `runner.escalate` is configured. */
   escalateOn: z.array(z.enum(["low-adequacy", "max-ratio", "no-preview", "timeout", "error"])).default([
     "low-adequacy", "max-ratio", "no-preview", "timeout", "error",
@@ -140,7 +147,7 @@ const shieldOptions = z.object({
   /** Bound on the turn-level task goal quoted in auto-intent shield requests (`0` = unlimited). */
   maxGoalChars: count.default(400),
   /** Bound on the call text quoted in both requests (`0` = unlimited). */
-  maxQueryChars: count.default(0),
+  maxQueryChars: count.default(4_000),
   /** Verbatim passages extraction may return (Liquid's range is 1..64; `0` sends no `max`, i.e. Liquid's default of 16). */
   maxSpans: z.number().int().min(0).max(64).default(32),
   minAdequacy: ratio.default(0.5),
@@ -259,9 +266,15 @@ function callIntent(config: OutputShieldConfig, input: IntentInput): CallIntent 
   const { processLogActionSet } = compiledShield(config);
   const isLogAction = (action: string) => action === "wait" || processLogActionSet.has(action);
   const scripted = codemodeIntent(hint, isLogAction);
-  const poll = nestedPoll(input, isLogAction);
-  const quiet = !poll && (input.nestedCalls ?? []).every(({ name }) => name === "process");
-  return merge([scripted, ...nestedCommands(input).map(shellIntent), { ...shellIntent(""), poll, quiet }]);
+  if (!input.nestedCalls) return scripted;
+  const distinct = new Map(input.nestedCalls.map(call => [JSON.stringify([call.name, call.action, call.command]), call]));
+  const executed = [...distinct.values()].map(({ name, action, command }) => {
+    if (name !== "process") return intent(READ_TOOLS.has(name) ? "read" : undefined);
+    return merge([shellIntent(command ?? ""), intent(action !== undefined && isLogAction(action) ? "poll" : "quiet")]);
+  });
+  // The calls that ran decide what was read: one other producer and the output is no longer just a read.
+  const read = executed.some(call => call.read) && executed.every(call => call.read || call.quiet);
+  return { ...merge([scripted, ...executed]), read };
 }
 
 type IntentInput = Pick<ShieldInput, "toolName" | "hint" | "nestedCalls">;
@@ -329,11 +342,12 @@ function isReadIntent(config: OutputShieldConfig, input: ShieldInput): boolean {
   if (!config.skipReadIntents || input.focus?.trim() || runsTests(config, input)) return false;
   if (config.readIntentPattern !== DEFAULT_READ_INTENT_PATTERN) {
     const call = input.hint ?? "";
-    return Boolean(compiledShield(config).readIntentRe?.test(call)) || (isCodemode(input.toolName) && isStandaloneLoad(call));
+    return Boolean(compiledShield(config).readIntentRe?.test(call)) || (isCodemode(input.toolName) && isStandaloneLoad(call)
+      && (!input.nestedCalls || Boolean(callIntent(config, input)?.read)));
   }
   if (isProcessPoll(config, input) || (input.toolName === "process" && input.params?.action === "wait")) return false;
-  const intent = callIntent(config, input);
-  return Boolean(intent?.read && !intent.log && !intent.poll);
+  const call = callIntent(config, input);
+  return Boolean(call?.read && !call.log && !call.poll);
 }
 
 /**
@@ -503,7 +517,7 @@ function stripInlineBase64DataUris(text: string): string {
   return changed ? out + text.slice(cursor) : text;
 }
 
-const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview"]);
+const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview", "d1-input-limit"]);
 
 /** Classifies a failed `runner.escalate` call. Decision errors are matched by shape: a host may bundle its own SDK copy. */
 function escalationFailure(error: unknown, signal: AbortSignal | undefined): Pick<ShieldResult, "escalationOutcome" | "escalationError"> {
@@ -520,7 +534,7 @@ function escalationFailure(error: unknown, signal: AbortSignal | undefined): Pic
  * Cut giant lines; skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
  * only when every step passes. When d1 rejects or fails on a non-read output past `escalateMinChars`, optionally escalates
  * via `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
- * `low-adequacy`/`max-ratio`/`no-preview` (keeping `timeout`/`error` fail-open when escalation is unavailable).
+ * a d1 rejection or a timed-out escalation (keeping d1 `timeout`/`error` fail-open when escalation is unavailable).
  */
 export async function shieldResolvedOutput(input: ShieldInput, config: OutputShieldConfig, runner?: ShieldRunner,
   canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
@@ -576,7 +590,8 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
   }
   const oversized = config.maxInlineChars > 0 && raw.length > config.maxInlineChars;
   const shouldFallbackSpill = (reason: string) =>
-    oversized || (config.fallbackSpillChars > 0 && raw.length > config.fallbackSpillChars && FALLBACK_SPILL_REASONS.has(reason));
+    oversized || (config.fallbackSpillChars > 0 && raw.length >= config.fallbackSpillChars
+      && (FALLBACK_SPILL_REASONS.has(reason) || timing.escalationOutcome === "timeout"));
   const passthrough = async (reason: string, spillLocally = oversized): Promise<ShieldResult> => {
     if (!spillLocally) return keep(raw, reason);
     const headTail = boundHeadTail(raw, threshold, `\n… [${raw.length - threshold} chars omitted] …\n`);
@@ -602,7 +617,7 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
   const masked = maskSecretText(text);
   const request = shieldRequest(input, config);
   const tryEscalate = async (reason: ShieldEscalationReason, adequacy?: number): Promise<ShieldResult | undefined> => {
-    if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason)) return undefined;
+    if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason === "d1-input-limit" ? "error" : reason)) return undefined;
     if (config.escalateMinChars > 0 && raw.length <= config.escalateMinChars) return undefined;
     const startedAt = performance.now();
     try {
@@ -636,16 +651,18 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
   };
   /** A rejected code-search listing needs no reader LLM, unless the agent asked a question about it. */
   const trySearchListing = async (): Promise<ShieldResult | undefined> => {
-    if (raw.length < config.escalateMinChars || input.focus?.trim()) return;
+    if (raw.length < (config.searchListingMinChars ?? config.thresholdChars) || input.focus?.trim()) return;
     if (!callIntent(config, input)?.search || runsTests(config, input)) return;
     const listing = config.unwrapCodemodeJson && toolName === "codemode" ? unwrapCodemode(sanitized, config.unwrapFields) : sanitized;
     const preview = previewSearchListing(listing, threshold);
     if (!preview || (config.maxExtractedRatio > 0 && preview.length >= raw.length * config.maxExtractedRatio) || !await save()) return;
     return { text: `${preview}\n\n[Full raw output saved to ${spillPath} (${total} chars)]`, strategy: "spill", spillPath, reason: "search-listing" };
   };
+  const exceedsD1 = (extracted = "") =>
+    config.d1MaxInputChars > 0 && masked.length + extracted.length + request.length > config.d1MaxInputChars;
   let timedOut = false;
   try {
-    const gated = await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
+    const gated = exceedsD1() ? { reason: "d1-input-limit" as const, adequacy: undefined } : await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
       () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
       async (signal): Promise<{ preview: string; adequacy: number } | { reason: ShieldEscalationReason; adequacy?: number }> => {
         const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
@@ -660,6 +677,7 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
         if (!preview) return { reason: "no-preview" };
         if (config.maxExtractedRatio > 0 && preview.length >= source.length * config.maxExtractedRatio) return { reason: "max-ratio" };
         const extracted = renderLines(masked, starts, ranges, contextLines);
+        if (exceedsD1(extracted)) return { reason: "d1-input-limit" };
         const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
         return adequacy >= config.minAdequacy ? { preview, adequacy } : { reason: "low-adequacy", adequacy };
       });

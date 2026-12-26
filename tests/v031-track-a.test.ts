@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { OodaRunner, Principal, RunnerTurnRequest, RunnerTurnResult, ToolCallContext, WakeContext } from "@unblocklabs/ooda-sdk";
+import { Check } from "typebox/value";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { waitForChild } from "./helpers/subagents.ts";
@@ -313,8 +314,15 @@ test("sessions_history returns compact deduplicated entries by default and raw r
   const bounded = (await history({ maxEntryChars: 600 }) as { entries: Record<string, unknown>[] }).entries[0];
   assert.ok(JSON.stringify(bounded).length <= 600, String(JSON.stringify(bounded).length));
   assert.match(String(bounded.text), /^Please check z+\n…\[truncated \d+ chars; pass maxEntryChars: 0 for full\]…\nz* END$/);
+  // A small cap still shows what the entry says, never just a marker.
+  const small = await history({ maxEntryChars: 120 }) as { entries: Record<string, unknown>[] };
+  assert.match(String(small.entries[0].text), /^Please check z{20,}…\[truncated \d+ chars\]$/);
+  assert.ok(JSON.stringify(small.entries[0]).length <= 130);
   // includeRaw keeps the canonical rows.
   const raw = (await history({ includeRaw: true, maxEntryChars: 0 }) as { entries: Record<string, unknown>[] }).entries;
   assert.equal(raw.length, entries.length);
   assert.ok(raw.every((entry) => "payload" in entry && "eventId" in entry && !("sessionId" in entry)));
+  const { outputSchema } = f.daemon.tools.list().find(({ name }) => name === "sessions_history")!;
+  for (const shown of [small, { sessionId: "s", entries: raw }]) assert.ok(Check(outputSchema as never, shown));
+  assert.equal(Check(outputSchema as never, { sessionId: "s", events: [] }), false);
 });

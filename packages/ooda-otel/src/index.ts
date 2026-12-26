@@ -44,6 +44,9 @@ interface Run {
   ref: SpanRef;
   sessionId: string;
   route: Route;
+  /** Newest signal from this run or anything beneath it; idleness, not age, makes a run an orphan. */
+  lastActivityAt: number;
+  parent?: Run;
   tools?: Map<string, SpanRef>;
 }
 
@@ -60,6 +63,11 @@ class Runs {
     this.bySession.set(run.sessionId, run);
   }
 
+  /** Marks a run, and every run waiting on it, as alive. */
+  static touch(run: Run | undefined, at: number): void {
+    for (let current = run; current; current = current.parent) current.lastActivityAt = Math.max(current.lastActivityAt, at);
+  }
+
   retire(id: string): void {
     const run = this.byRun.get(id);
     if (!run) return;
@@ -69,7 +77,7 @@ class Runs {
 
   evict(cutoff: number): number {
     const before = this.size;
-    for (const [id, run] of this.byRun) if (run.ref.startedAt <= cutoff) this.retire(id);
+    for (const [id, run] of this.byRun) if (run.lastActivityAt <= cutoff) this.retire(id);
     return before - this.size;
   }
 
@@ -95,6 +103,7 @@ interface ExportConfig {
   enabled: Record<Pillar, boolean>;
   flushIntervalMs: number;
   queueMaxSize: number;
+  flushBatchSize: number;
   exportTimeoutMs: number;
   lossWarnCooldownMs: number;
   activeSpanTtlMs: number;
@@ -147,6 +156,8 @@ function exportConfig(host: OodaHostContext): ExportConfig {
     resource: { attributes: attributes({ "service.name": serviceName, ...dimensions(host.agentId), node }) },
     flushIntervalMs: integer("flushIntervalMs", 1000, 1, MAX_TIMER_MS),
     queueMaxSize: integer(config.queueMaxSize === undefined ? "maxQueueSize" : "queueMaxSize", 2048, 0),
+    // Export as soon as this many spans or logs wait, in chunks of this size; 0 = only on the timer, unchunked.
+    flushBatchSize: integer("flushBatchSize", 512, 0),
     exportTimeoutMs: integer("exportTimeoutMs", defaultExportTimeoutMs, 0),
     lossWarnCooldownMs: integer("lossWarnCooldownMs", 60_000, 0),
     activeSpanTtlMs,
@@ -341,7 +352,7 @@ class OtelExporter implements ObservationSink {
         if (phase !== "start" && phase !== "end") return;
         terminal = phase === "end";
         const parent = this.children.getForSession(sessionId);
-        entry = turn ?? { ref: spanRef(at - (terminal ? durationMs ?? 0 : 0), parent?.ref), sessionId, route: {} };
+        entry = turn ?? { ref: spanRef(at - (terminal ? durationMs ?? 0 : 0), parent?.ref), sessionId, route: {}, lastActivityAt: at, parent };
         entry.route = { lane: signal.lane, runner: signal.runner ?? entry.route.runner, model: signal.model ?? entry.route.model };
         name = "ooda.turn";
         status = signal.aborted ? "aborted" : signal.isError ? "error" : "ok";
@@ -366,7 +377,7 @@ class OtelExporter implements ObservationSink {
         const parent = this.turns.getForSession(signal.parentSessionId);
         entry = this.children.get(runId) ?? {
           ref: spanRef(at - (phase === "spawned" ? 0 : durationMs ?? 0), parent?.ref),
-          sessionId, route: parent?.route ?? {},
+          sessionId, route: parent?.route ?? {}, lastActivityAt: at, parent,
         };
         name = "ooda.child";
         toolName = signal.toolName;
@@ -383,7 +394,7 @@ class OtelExporter implements ObservationSink {
         if (turn) Object.assign(turn.route, { runner: signal.runner, model: signal.model });
         entry = {
           ref: spanRef(at - (durationMs ?? 0), turn?.ref), sessionId,
-          route: { lane: turn?.route.lane, runner: signal.runner, model: signal.model },
+          route: { lane: turn?.route.lane, runner: signal.runner, model: signal.model }, lastActivityAt: at, parent: turn,
         };
         name = "ooda.model";
         status = "ok";
@@ -398,7 +409,7 @@ class OtelExporter implements ObservationSink {
         break;
       case "action": {
         const parent = signal.parentToolCallId === undefined ? undefined : turn?.tools?.get(signal.parentToolCallId);
-        entry = { ref: spanRef(at - (durationMs ?? 0), parent ?? turn?.ref), sessionId, route: turn?.route ?? {} };
+        entry = { ref: spanRef(at - (durationMs ?? 0), parent ?? turn?.ref), sessionId, route: turn?.route ?? {}, lastActivityAt: at, parent: turn };
         if (turn && signal.toolCallId !== undefined && (this.cfg.enabled.traces || this.cfg.enabled.logs)) {
           (turn.tools ??= new Map()).set(signal.toolCallId, entry.ref);
         }
@@ -416,6 +427,7 @@ class OtelExporter implements ObservationSink {
       default:
         return;
     }
+    Runs.touch(entry, at);
     if (!this.cfg.enabled.logs && (!terminal || !this.cfg.enabled.traces)) return;
     const { ref, route: { lane, runner, model } } = entry;
     const errorType = status === "aborted" ? "aborted" : status === "error" ? `${kind}_error` : undefined;
@@ -435,15 +447,20 @@ class OtelExporter implements ObservationSink {
     if (this.cfg.enabled.logs) {
       if (queueMaxSize && this.logs.length >= queueMaxSize) {
         this.droppedLogs++;
-        return;
-      }
-      this.logs.push(logRecord(ref, at, attrs, status, {
+      } else this.logs.push(logRecord(ref, at, attrs, status, {
         kind, phase, agentId, runId, sessionId, lane, runner, model, toolName,
         durationMs: durationMs ?? (terminal ? Math.max(0, at - ref.startedAt) : undefined),
         inputTokens: tokens?.input, outputTokens: tokens?.output, cacheReadTokens: tokens?.cache_read,
         cacheWriteTokens: tokens?.cache_write, cacheHitPct: computeCacheHitPct(signal, tokens, runner), result, status,
       }));
     }
+    this.flushBacklog();
+  }
+
+  /** Drains a burst at the high-water mark instead of letting it overflow the queue before the next timer tick. */
+  private flushBacklog(): void {
+    const { flushBatchSize } = this.cfg;
+    if (!this.disposing && flushBatchSize && Math.max(this.spans.length, this.logs.length) >= flushBatchSize) this.flush(this.lifetime.signal);
   }
 
   private evictExpired(): void {
@@ -532,12 +549,13 @@ class OtelExporter implements ObservationSink {
     const { resource } = this.cfg;
     const scope = { name: this.id };
     const posts: Promise<void>[] = [];
-    if (this.spans.length) {
-      const spans = this.spans.splice(0);
+    const batch = this.cfg.flushBatchSize || Infinity;
+    while (this.spans.length) {
+      const spans = this.spans.splice(0, batch);
       posts.push(this.post("traces", { resourceSpans: [{ resource, scopeSpans: [{ scope, spans }] }] }, spans.length, signal));
     }
-    if (this.logs.length) {
-      const logRecords = this.logs.splice(0);
+    while (this.logs.length) {
+      const logRecords = this.logs.splice(0, batch);
       posts.push(this.post("logs", { resourceLogs: [{ resource, scopeLogs: [{ scope, logRecords }] }] }, logRecords.length, signal));
     }
     if (this.cfg.enabled.metrics && (this.metrics.dirty || this.turns.size)) {
@@ -550,7 +568,9 @@ class OtelExporter implements ObservationSink {
     }
     this.inFlight = Promise.all(posts).then(() => {
       this.inFlight = undefined;
-      if (!this.disposing) this.warnLoss();
+      if (this.disposing) return;
+      this.warnLoss();
+      this.flushBacklog(); // What arrived during a slow export may already fill another batch.
     });
     return this.inFlight;
   }

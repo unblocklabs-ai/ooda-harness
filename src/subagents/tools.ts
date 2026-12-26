@@ -50,9 +50,10 @@ const progressStep = Type.Object({
   status: literals(["pending", "in_progress", "complete", "error"]),
 });
 const planFields = { steps: Type.Optional(Type.Array(progressStep)), planTitle: Type.Optional(Type.String()) };
+const milestone = Type.Object({ ts: Type.Number(), phase: Type.String(), summary: Type.String() });
 const childTelemetry = Type.Object({
   depth: count, profile: nullableText, isOrchestrator: Type.Boolean(), phase: nullableText,
-  progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText, ...planFields,
+  progressNote: nullableText, lastActivityAt: Type.Number(), lastTool: nullableText, ...planFields, milestones: Type.Optional(Type.Array(milestone)),
   parentUserId: Type.Optional(Type.String()), wakeOnComplete: Type.Optional(Type.Boolean()),
   parentAccountId: Type.Optional(nullableText),
   provider: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
@@ -68,6 +69,7 @@ const childRecord = Type.Object({
   resolutionNote: Type.Optional(nullableText), resolvedAt: Type.Optional(nullableTime),
   wakeDelivered: Type.Optional(Type.Boolean()), lastRemindedAt: Type.Optional(nullableTime), remindCount: Type.Optional(count),
 });
+const childCounts = Type.Object({ running: count, completed: count, failed: count, killed: count });
 const summaryFields = {
   ...childRef, label: Type.String(), runner: text, model: nullableText,
   /** Harness-counted facts (and completion-audit flags), shown before the worker's own prose. */
@@ -80,10 +82,17 @@ const summaryFields = {
   alerts: Type.Optional(Type.Array(Type.String())),
   /** The child's structured `report` result. */
   report: Type.Optional(Type.Object({ outcome: literals(reportOutcomes), summary: Type.String() }, { additionalProperties: true })),
+  /** Live harness counts of a run that is still going; `trustedReceipt` is their terminal form. */
+  harnessFacts: Type.Optional(Type.Object({ turns: count, toolsOk: count, toolsErr: count, filesEdited: Type.Array(Type.String()),
+    shellOk: Type.Optional(count) }, { additionalProperties: true })),
+  /** A running orchestrator's direct workers. */
+  childCounts: Type.Optional(childCounts), activeWorkers: Type.Optional(Type.Array(Type.String())),
+  /** Progress reports, oldest first: all of them in a full view, the most recent in a list. */
+  milestones: Type.Optional(Type.Array(milestone)),
   /** A preview was clipped to `subagents.statusPreviewChars`; `status` returns the full text. */
   truncated: Type.Optional(Type.Literal(true)),
 };
-const childSummary = Type.Object(summaryFields);
+export const childSummary = Type.Object(summaryFields);
 const delivery = {
   accepted: Type.Literal(true),
   delivery: literals(["immediate", "queued"]),
@@ -115,11 +124,23 @@ function mapStrings(value: unknown, fn: (text: string) => string): unknown {
   return value;
 }
 
-/** Head + tail of `text` within about `allotted` chars, with a marker naming what was cut; never longer than `text`. */
+/** The least of a clipped text that is shown: a marker alone tells the reader nothing. */
+const MIN_CLIPPED_CHARS = 40;
+
+/**
+ * Head + tail of `text` within about `allotted` chars, with a marker naming what was cut; never longer than `text`. When
+ * the marker would take most of the room, the head alone with a short one.
+ */
 function clipHistoryText(text: string, allotted: number): string {
   if (text.length <= allotted) return text;
   const marker = (omitted: number) => `\n…[truncated ${omitted} chars; pass maxEntryChars: 0 for full]…\n`;
   const room = Math.max(0, allotted - marker(text.length).length);
+  if (room < allotted / 2) {
+    const short = (omitted: number) => `…[truncated ${omitted} chars]`;
+    const kept = Math.max(MIN_CLIPPED_CHARS, allotted - short(text.length).length);
+    const clipped = text.slice(0, kept) + short(text.length - kept);
+    return clipped.length < text.length ? clipped : text;
+  }
   const head = Math.ceil(room / 2);
   const tail = room - head;
   const clipped = text.slice(0, head) + marker(text.length - room) + (tail ? text.slice(-tail) : "");
@@ -166,6 +187,14 @@ export type CompactHistoryEntry = {
   seq: number; role: CanonicalEvent["kind"]; ts: number;
   toolName?: string; isError?: true; timedOut?: true; signal?: string; text: string;
 };
+
+/** A compact row, or with `includeRaw` a canonical event row (which has `kind`, `payload`, and the rest instead). */
+const historyEntry = Type.Object({
+  seq: count, role: Type.String(), ts: Type.Optional(Type.Number()), text: Type.Optional(Type.String()), toolName: Type.Optional(Type.String()),
+  isError: Type.Optional(Type.Literal(true)), timedOut: Type.Optional(Type.Literal(true)), signal: Type.Optional(Type.String()),
+  eventId: Type.Optional(Type.String()), kind: Type.Optional(Type.String()), payload: Type.Optional(Type.Object({}, { additionalProperties: true })),
+  occurredAt: Type.Optional(Type.Number()),
+}, { additionalProperties: true });
 
 const stringField = (value: unknown): string | undefined => typeof value === "string" ? value : undefined;
 const recordField = (value: unknown): Record<string, unknown> | undefined =>
@@ -218,7 +247,7 @@ export const toTextList = (value: string | string[] | undefined): string[] | und
 };
 
 export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" | "objectiveTitle" | "objectiveId" | "context" | "label" | "constraints"
-  | "profile" | "model" | "thinkingLevel" | "assignment" | "commitment">;
+  | "profile" | "model" | "thinkingLevel" | "assignment" | "commitment" | "dedupeKey">;
 export type StartOrchestrator = (params: OrchestratorStart, ctx: ToolCallContext) => ReturnType<SubagentManager["spawn"]>;
 
 /** The one way a turn starts an orchestrator, whichever tool asked. */
@@ -296,7 +325,7 @@ export function createSubagentAndSessionTools(
       runId: Type.Optional(text),
     }), ({ runId }, ctx) => result({ orchestrators: subagents.getStatus(ctx.sessionId, runId) }), Type.Object({
       orchestrators: Type.Array(Type.Object({
-        ...summaryFields, childCounts: Type.Object({ running: count, completed: count, failed: count, killed: count }),
+        ...summaryFields, childCounts,
         workers: Type.Array(childSummary),
       })),
     }))),
@@ -318,22 +347,29 @@ export function createSubagentAndSessionTools(
       if (ctx.lane !== "subagent") return fail("report_progress is only available in a subagent turn");
       return reportProgress({ phase, summary, steps }, ctx, raw);
     }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
-    { ...tool(names.report, "Report to your parent without waking it. kind: \"progress\" updates the live card (phase and summary; for multi-step work pass the full current plan as `steps` on every call and settle all steps before closing; `planTitle` is preserved unless cleared with \"\"). kind: \"result\" declares this assignment's outcome once, just before finishing: satisfied, partial, blocked (say exactly what blocks it and what you tried), or failed.", Type.Object({
-      kind: literals(["progress", "result"]), summary: text,
+    { ...tool(names.report, "Report to your parent. kind: \"progress\" updates the live card without waking it (phase and summary; for multi-step work pass the full current plan as `steps` on every call and settle all steps before closing; `planTitle` is preserved unless cleared with \"\"). kind: \"result\" declares this assignment's outcome once, just before finishing: satisfied, partial, blocked (say exactly what blocks it and what you tried), or failed. kind: \"checkpoint\" wakes your parent while you keep running, when a criterion proves infeasible or over-constrained or the direction needs a call: summary (the evidence), question, and options (concrete pivots). It does not end your turn: go on with whatever does not depend on the answer, which arrives as a parent message; if nothing is left, report a result and return.", Type.Object({
+      kind: literals(["progress", "result", "checkpoint"]), summary: text,
       phase: Type.Optional(Type.String({ minLength: 1, description: "Progress only: short name of the current phase." })), ...planFields,
       outcome: Type.Optional(literals(reportOutcomes, { description: "Result only." })),
       evidence: Type.Optional(textList), artifacts: Type.Optional(textList), remaining: Type.Optional(textList),
       recommendedNextStep: Type.Optional(text), blocker: Type.Optional(text),
-    }), ({ kind, summary, phase, steps, outcome, evidence, artifacts, remaining, recommendedNextStep, blocker }, ctx, raw) => {
+      question: Type.Optional(Type.String({ minLength: 1, description: "Checkpoint only: the decision you need." })),
+      options: Type.Optional(textList),
+      wakeParent: Type.Optional(Type.Boolean({ description: "Checkpoint only. false records it without waking your parent. Default true." })),
+    }), ({ kind, summary, phase, steps, outcome, evidence, artifacts, remaining, recommendedNextStep, blocker, question, options, wakeParent = true }, ctx, raw) => {
       if (ctx.lane !== "subagent") return fail("report is only available in a subagent turn");
       if (kind === "progress") {
         return phase ? reportProgress({ phase, summary, steps }, ctx, raw) : fail("A progress report requires phase");
+      }
+      if (kind === "checkpoint") {
+        const { woken } = subagents.reportCheckpoint(ctx.sessionId, ctx.runId, { summary, question, options: toTextList(options), wakeParent });
+        return result({ reported: true, parentWoken: woken });
       }
       if (!outcome) return fail("A result report requires outcome");
       subagents.reportResult(ctx.sessionId, ctx.runId, { outcome, summary, evidence: toTextList(evidence), artifacts: toTextList(artifacts),
         remaining: toTextList(remaining), recommendedNextStep, blocker });
       return result({ reported: true });
-    }, Type.Object({ reported: Type.Literal(true) })), isAvailable: ({ lane }) => lane === "subagent" },
+    }, Type.Object({ reported: Type.Literal(true), parentWoken: Type.Optional(Type.Boolean()) })), isAvailable: ({ lane }) => lane === "subagent" },
     { ...tool(names.worker, `Start a background worker for one independently verifiable slice. fork: true continues from this conversation: the worker inherits everything read and found so far through the shared cached prefix, so \`task\` only needs the slice, owned paths, do-not-touch files, and done criteria. fork: false${cfg.subagents.workerForkDefault ? "" : " (default)"} starts completely fresh and cannot see this conversation, so \`task\` must be self-contained. Workers run to completion: never ask one to wait mid-run for a later signal — let it finish and return, or spawn a verifier once the work is ready.`, Type.Object({
       task: workerTask, ...workerFields,
     }), spawnWorker, Type.Object({ ...childRef, forked: Type.Boolean() })), isAvailable: subagentsEnabled },
@@ -432,7 +468,7 @@ export function createSubagentAndSessionTools(
           boundHistoryEntry(entry, maxEntryChars))
         : events.map((event) => boundTextFields(compactHistoryEntry(event), ["text"], maxEntryChars));
       return result({ sessionId: session.sessionId, entries });
-    }),
+    }, Type.Object({ sessionId: text, entries: Type.Array(historyEntry) })),
     { ...tool(names.send, "Queue a prompt in another session, or steer its active turn with mode=steer.", Type.Object({
       ...targetFields, text: Type.Optional(text), message: Type.Optional(text),
       mode: Type.Optional(literals(["prompt", "steer"])),

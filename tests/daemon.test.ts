@@ -795,7 +795,7 @@ test("stream stall retry config has defaults, env overrides, and rejects invalid
     delete process.env[key];
   }
   const read = (authored = "{}") => loadConfig(undefined, { authored }).config.runtime;
-  assert.deepEqual([read().streamStallMaxRetries, read().streamStallRetryDelayMs], [2, 2000]);
+  assert.deepEqual([read().streamStallMaxRetries, read().streamStallRetryDelayMs], [3, 2000]);
   const authored = JSON.stringify({ runtime: { streamStallMaxRetries: 5, streamStallRetryDelayMs: 0 } });
   assert.deepEqual([read(authored).streamStallMaxRetries, read(authored).streamStallRetryDelayMs], [5, 0]);
   process.env.OODA_STREAM_STALL_MAX_RETRIES = "0";

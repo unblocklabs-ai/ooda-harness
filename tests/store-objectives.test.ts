@@ -10,9 +10,11 @@ import { ObjectiveConflictError, StateDb, type ChildRunObjectiveInput } from "..
 import { parseCronJobPatch } from "../src/cron/schema.ts";
 import type { IdentitySnapshot } from "../src/identities.ts";
 import {
-  canReadObjective, filterNotesForAudience, filterTrustedNotes, objectiveCallerFromContext,
+  canControlObjective, canReadObjective, filterNotesForAudience, filterTrustedNotes, objectiveCallerFromContext,
   type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "../src/objectives/access.ts";
+import { liveNotebookObjective, openGoalsPin } from "../src/objectives/director.ts";
+import { dominatesToolAuthority } from "../src/subagents/tool-authority.ts";
 import { createObjectivesWakeContributor, OBJECTIVES_WAKE_TOMBSTONE } from "../src/objectives/wake.ts";
 import type { ToolPolicyResolver } from "../src/tool-policy.ts";
 import type { RunToolGrant } from "../src/tools/registry.ts";
@@ -454,4 +456,122 @@ test("a committed Director turn owns its reply until delivery or boot recovery",
     assert.equal(restarted.recoverPendingDeliveriesOnBoot(), 1);
     assert.deepEqual(restarted.claimDuePendingDeliveries(Date.now()).map(row => row.operationId), [operationId]);
   } finally { restarted.close(); }
+});
+
+test("the compaction pin and the notebook follow the amended goal, not the bare request that opened it", t => {
+  const { db, origin, sessionId, conversationId, spawn } = fixture(t);
+  const cfg = defaultConfig();
+  cfg.objectives.enabled = true;
+  assert.deepEqual(openGoalsPin(cfg, db, sessionId, conversationId), []);
+  assert.equal(liveNotebookObjective(cfg, db, sessionId, conversationId), undefined);
+  const now = Date.now();
+  const { objectiveId } = db.createObjective({ ...origin, title: "Report", objective: "Post the weekly report", originalRequest: "send it",
+    deliverables: ["report.pdf"], now });
+  const { child, session: worker } = spawn({ objectiveId } as Partial<ChildRunObjectiveInput>, now);
+  const goal = db.getObjectiveForRun(child.runId)!;
+  assert.equal(liveNotebookObjective(cfg, db, worker.sessionId, worker.conversationId), undefined, "until amended, a worker keeps its own pass");
+  db.updateObjective({ objectiveId: goal.objectiveId, objective: "Worker goal, amended", noteKind: "amended", note: "scope", author: "user", now: now + 1 });
+  assert.equal(liveNotebookObjective(cfg, db, worker.sessionId, worker.conversationId), "Worker goal, amended");
+
+  db.updateObjective({ objectiveId, objective: "Post the monthly report", status: "blocked", blockerKind: "external_state", blockerSummary: "No access",
+    waitingOn: "Ada", unblockHint: "Grant drive access", author: "user", now: now + 2 });
+  const pin = openGoalsPin(cfg, db, sessionId, conversationId).join("\n");
+  for (const text of ["Post the monthly report", "report.pdf", '"originalRequest":"send it"', '"waitingOn":"Ada"', '"unblockHint":"Grant drive access"']) {
+    assert.ok(pin.includes(text), `${text} in ${pin}`);
+  }
+  assert.doesNotMatch(pin, /Post the weekly report/);
+  assert.match(liveNotebookObjective(cfg, db, sessionId, conversationId)!, /Post the monthly report/);
+  assert.deepEqual(openGoalsPin(cfg, db, worker.sessionId, worker.conversationId), []);
+});
+
+test("a ceiling that names retired tools can still be dominated, but never by dropping a live one", t => {
+  const { db, origin, conversationId, sessionId } = fixture(t);
+  const live = new Set(["read_file", "process"]);
+  const target = grantOf(["read_file", "sessions_retired"]);
+  assert.equal(dominatesToolAuthority(grantOf(["read_file"]), target), false, "without a catalog nothing is assumed retired");
+  assert.equal(dominatesToolAuthority(grantOf(["read_file"]), target, new Set()), false);
+  assert.equal(dominatesToolAuthority(grantOf(["read_file"]), target, live), true);
+  assert.equal(dominatesToolAuthority(grantOf(["read_file"]), grantOf(["read_file", "process"]), live), false);
+  const goal = db.createObjective({ ...origin, originChatType: "channel", authorityCeiling: { toolCap: ["read_file", "sessions_retired"], spawnerLane: "user",
+    spawnerPrincipal: { ...origin.originPrincipal, isOwner: false } },
+    title: "Old", objective: "Old", now: Date.now() });
+  const caller = makeCaller(db, { conversationId, sessionId, authority: grantOf(["read_file"]) });
+  assert.equal(canControlObjective(caller, goal), false);
+  assert.equal(canControlObjective({ ...caller, liveTools: live }, goal), true);
+});
+
+test("an active goal owns its dedupe key per conversation, and a reopened one never steals it back", t => {
+  const { db, origin, dir } = fixture(t);
+  const create = (now: number) => db.createObjective({ ...origin, title: "Incident", objective: "Fix it", dedupeKey: "INC-1", now });
+  const first = create(1);
+  assert.equal(first.dedupeKey, "INC-1");
+  assert.throws(() => create(2), ObjectiveConflictError);
+  db.updateObjective({ objectiveId: first.objectiveId, status: "achieved", author: "user", now: 3 });
+  const second = create(4);
+  assert.deepEqual(db.listObjectives({ dedupeKey: "INC-1", statuses: ["open", "blocked"] }).map(({ objectiveId }) => objectiveId), [second.objectiveId]);
+  const reopened = db.updateObjective({ objectiveId: first.objectiveId, status: "open", author: "user", now: 5 }).objective;
+  assert.deepEqual([reopened.status, reopened.dedupeKey], ["open", null]);
+  // A database from before the column upgrades in place.
+  const file = path.join(dir, "ooda.db");
+  const raw = new DatabaseSync(file);
+  raw.exec("DROP INDEX idx_objectives_active_dedupe; ALTER TABLE objectives DROP COLUMN dedupe_key");
+  for (const column of ["must_keep", "non_goals", "check_in_every_ms"]) raw.exec(`ALTER TABLE objectives DROP COLUMN ${column}`);
+  raw.close();
+  const upgraded = new StateDb(file);
+  t.after(() => upgraded.close());
+  const old = upgraded.getObjective(second.objectiveId)!;
+  assert.deepEqual([old.dedupeKey, old.mustKeep, old.nonGoals, old.checkInEveryMs], [null, [], [], null]);
+  assert.equal(StateDb.inspectDatabase(file).validOodaSchema, true);
+});
+
+test("a run has at most one checkpoint waiting for Mouth: the newest, also after a failed wake", t => {
+  const { db, spawn, conversationId } = fixture(t);
+  const first = spawn({}).child;
+  const second = spawn({ mode: "resume", objectiveId: first.objectiveId! }).child;
+  const now = Date.now();
+  const send = (child: ChildRunRecord, summary: string, at = now) => db.recordCheckpoint(child, { summary, wakeParent: true }, at);
+  const pending = () => db.listDueInboxItems(now + MIN).map(({ runId, payload }) => [runId, payload.summary]);
+  for (const summary of ["one", "two", "three"]) assert.equal(send(first, summary), true);
+  send(second, "other run");
+  assert.equal(db.recordCheckpoint(first, { summary: "record only", wakeParent: false }, now), false);
+  assert.deepEqual(pending(), [[first.runId, "three"], [second.runId, "other run"]]);
+  assert.equal(db.listObjectiveNotes(first.objectiveId!).filter(({ kind }) => kind === "checkpoint").length, 5, "every one stays on the goal");
+
+  // Mouth holds the first ones; the run reports again, then the wake fails.
+  const held = db.claimDueInboxForConversation(conversationId, now);
+  send(first, "four");
+  assert.deepEqual(pending(), [[first.runId, "four"]], "a claimed item is never rewritten");
+  assert.equal(held[0].payload.summary, "three");
+  db.releaseClaimedInbox({ ids: held.map(({ id }) => id), dueAt: now });
+  assert.deepEqual(pending().toSorted(), [[first.runId, "four"], [second.runId, "other run"]]);
+
+  // A backed-off item stays backed off.
+  db.deferInbox(db.listDueInboxItems(now).map(({ id }) => id), now + 5 * MIN);
+  send(first, "five");
+  assert.deepEqual(pending(), []);
+  assert.equal(db.listDueInboxItems(now + 5 * MIN).find(({ runId }) => runId === first.runId)!.payload.summary, "five");
+});
+
+test("an earlier per-conversation dedupe index is widened to tell cron jobs apart", t => {
+  const { db, origin } = fixture(t);
+  const otherConv = db.commitIngress({
+    eventKey: "msg-other", sessionKey: "cron:run-2", prompt: "triage",
+    principal: { medium: "cron", accountId: "default", channelId: "cron:run-2", chatType: "internal" },
+  }).conversationId;
+  const raw = new DatabaseSync(db.dbPath);
+  raw.exec("DROP INDEX idx_objectives_active_dedupe; CREATE UNIQUE INDEX idx_objectives_active_dedupe ON objectives(dedupe_key, origin_conversation_id) WHERE dedupe_key IS NOT NULL");
+  raw.close();
+  const reopened = new StateDb(db.dbPath);
+  try {
+    const create = (cronJobId?: string, conv = origin.originConversationId) => reopened.createObjective({
+      ...origin, originConversationId: conv, title: "Incident", objective: "Fix it", dedupeKey: "INC-1",
+      cronJobId, cronJobInstanceId: cronJobId && "i1", now: Date.now(),
+    });
+    for (const job of [undefined, "a", "b"]) create(job);
+    for (const job of [undefined, "a"]) assert.throws(() => create(job), /already uses dedupeKey/);
+    // A cron job's dedupeKey stays unique even when a later isolated run gets a fresh conversation.
+    assert.throws(() => create("a", otherConv), /already uses dedupeKey/);
+    // Non-cron goals in a different conversation stay independent.
+    create(undefined, otherConv);
+  } finally { reopened.close(); }
 });

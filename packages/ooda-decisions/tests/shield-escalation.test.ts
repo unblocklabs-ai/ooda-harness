@@ -116,7 +116,7 @@ test("shield falls back to fallbackSpillChars on low-adequacy when escalation is
   assert.equal(errored.text, raw);
 });
 
-test("shield skips standalone codemode load() reads but still shields shell json.load()", async (t) => {
+test("shield skips codemode reads that also load() stored values but still shields shell json.load()", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ooda-shield-load-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const raw = Array.from({ length: 400 }, (_, i) => `article line ${i}: ${"a".repeat(40)}`).join("\n");
@@ -127,7 +127,7 @@ test("shield skips standalone codemode load() reads but still shields shell json
   };
 
   const cmRead = await shieldToolOutput(
-    { text: raw, toolName: "codemode", hint: "for (const a of [275,276]) text(load('art'+a));", stateDir: dir, sessionId: "s1" },
+    { text: raw, toolName: "codemode", hint: "for (const a of load('ids')) text(await tools.web_fetch({ url: a }));", stateDir: dir, sessionId: "s1" },
     { thresholdChars: 1000 },
     runner,
   );

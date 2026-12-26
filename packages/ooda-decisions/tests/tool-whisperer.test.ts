@@ -128,3 +128,17 @@ test("tool whisperer scorer honors timeoutMs=0 (unlimited) fails open on HTTP er
   setTimeout(() => aborting.abort(), 20);
   assert.deepEqual(await createToolWhispererScorer(slow.config, { timeoutMs: 1_000 }).score(input, { signal: aborting.signal }), []);
 });
+
+test("the scorer asks whether a tool is necessary, given the medium and masked recent turns", async (t) => {
+  const server = await mockHttp(t, () => ({ body: { model, answers: { t0: { type: "noul", noul: 0.1 } } } }));
+  const candidates = [{ name: "imessage_send", namespace: "imessage", description: "Send an iMessage" }] as ToolRelevanceCandidate[];
+  const scorer = createToolWhispererScorer(server.config);
+  await scorer.score({ prompt: "yes", lane: "user", medium: "slack", candidates,
+    recentTurns: [{ role: "user", text: "Tell the team, token=abcdefgh12345678" }, { role: "assistant", text: "Post it here?" }] }, ctx());
+  await scorer.score({ prompt: "yes", lane: "user", candidates }, ctx());
+  const [withContext, bare] = server.bodies.map((body) => JSON.stringify(body));
+  assert.match(withContext!, /Conversation medium: slack.*user: Tell the team.*assistant: Post it here\?.*User request/);
+  assert.match(withContext!, /actually necessary/);
+  assert.doesNotMatch(withContext!, /abcdefgh12345678/);
+  assert.doesNotMatch(bare!, /Conversation medium:|Recent conversation, oldest/);
+});

@@ -1,6 +1,6 @@
 import { renderDeclarations } from "@earendil-works/pi-codemode/declarations";
 import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
-import type { OodaTool, ToolRelevanceCandidate, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
+import type { CanonicalEvent, OodaTool, ToolRelevanceCandidate, ToolRelevanceInput, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
 import { directToolNames, isSharedAudience } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import { lifecycleAliases, redundantLifecycleAliases } from "../subagents/tool-names.ts";
@@ -19,6 +19,8 @@ export interface ToolWhispererDeps {
   getRunRunner: (runId: string) => string | undefined;
   /** The parent's tools a forked run lists in codemode instead of its own; absent = the run lists what it may call. */
   getRunDeclaredTools?: (runId: string) => readonly string[] | undefined;
+  /** Wake blocks the session's transcript still replays, so a restarted daemon does not whisper the same tools again. */
+  persistedBlocks?: (sessionId: string) => readonly string[];
 }
 
 export interface ToolWhispererWakeContributor extends WakeContributor {
@@ -32,6 +34,36 @@ const isTimeout = (err: unknown): boolean => err instanceof Error && err.name ==
 
 function truncateDescription(description: string, maxChars: number): string {
   return maxChars > 0 && description.length > maxChars ? description.slice(0, maxChars) : description;
+}
+
+/** The identifier a tool is declared under in codemode; whispered tools are remembered by it. */
+const declaredName = (name: string) => name.replace(/[^A-Za-z0-9_$]/gu, "_");
+
+/** Tools declared by every `<relevant_tools>` block in persisted wake context. */
+function whisperedTools(blocks: readonly string[]): Set<string> {
+  const names = new Set<string>();
+  for (const block of blocks) for (const [, body] of block.matchAll(/<relevant_tools>\n([\s\S]*?)\n<\/relevant_tools>/gu)) {
+    for (const [, name] of body!.matchAll(/^ {2}([A-Za-z_$][\w$]*)\(/gmu)) names.add(name!);
+  }
+  return names;
+}
+
+/** The last `maxTurns` visible user turns before this one, with the replies to them. */
+function recentConversation(events: readonly CanonicalEvent[], currentEventId: string | undefined, maxTurns: number, maxChars: number) {
+  const turns: { role: "user" | "assistant"; text: string }[] = [];
+  let users = 0;
+  for (let i = events.length - 1; i >= 0 && users < maxTurns; i--) {
+    const { eventId, kind, role, visibility, payload } = events[i]!;
+    if (eventId === currentEventId || visibility.isHidden || visibility.isSynthetic || payload.internalWake) continue;
+    if ((kind !== "user" && kind !== "assistant") || (role !== "user" && role !== "assistant")) continue;
+    const text = (visibility.display ?? (typeof payload.text === "string" ? payload.text : "")).trim();
+    if (!text) continue;
+    // A long reply usually ends with the question a short prompt answers: keep both ends.
+    const half = Math.floor(maxChars / 2);
+    turns.push({ role, text: maxChars > 0 && text.length > maxChars ? `${text.slice(0, maxChars - half)} … ${half ? text.slice(-half) : ""}` : text });
+    if (role === "user") users++;
+  }
+  return turns.reverse();
 }
 
 const GENERIC_TOOL_STEMS = new Set([
@@ -155,6 +187,11 @@ function promptHintsOtherHiddenCandidate(
 export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeContributor {
   const committed = new Map<string, Set<string>>();
   const pending = new Map<string, { runId: string; names: string[] }>();
+  const known = (sessionId: string): Set<string> => {
+    let names = committed.get(sessionId);
+    if (!names) committed.set(sessionId, names = whisperedTools(deps.persistedBlocks?.(sessionId) ?? []));
+    return names;
+  };
 
   return {
     id: TOOL_WHISPERER_WAKE_ID,
@@ -163,9 +200,13 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
       const entry = pending.get(sessionId);
       if (!entry || (runId !== undefined && entry.runId !== runId)) return;
       pending.delete(sessionId);
-      const seen = committed.get(sessionId) ?? new Set<string>();
-      for (const name of entry.names) seen.add(name);
-      committed.set(sessionId, seen);
+      const seen = known(sessionId);
+      for (const name of entry.names) seen.add(declaredName(name));
+    },
+    /** The blocks are no longer replayed, whatever the stored transcript still holds: whisper from scratch. */
+    onWakeContextReset(sessionId: string): void {
+      pending.delete(sessionId);
+      committed.set(sessionId, new Set());
     },
     forget(sessionId: string): void {
       pending.delete(sessionId);
@@ -222,8 +263,8 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         if (!candidates.length) return null;
 
         const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext && !isSharedAudience(ctx.principal.chatType);
-        const alreadyEmitted = replayed ? committed.get(ctx.sessionId) : undefined;
-        if (alreadyEmitted?.size && candidates.every((candidate) => alreadyEmitted.has(candidate.name))) return null;
+        const alreadyEmitted = replayed ? known(ctx.sessionId) : undefined;
+        if (alreadyEmitted?.size && candidates.every((candidate) => alreadyEmitted.has(declaredName(candidate.name)))) return null;
 
         const namedHidden = new Set<string>();
         const namedDomainDirect = new Set<string>();
@@ -260,7 +301,10 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
           for (const name of allowedNamedHidden) best.set(name, 1);
 
           if (scorer) {
-            const input = { prompt, lane: ctx.lane, candidates };
+            const recentTurns = recentConversation(ctx.recentEvents ?? [], ctx.ingressEventId,
+              settings.recentTurns ?? 4, settings.recentTurnMaxChars ?? 500);
+            const input: ToolRelevanceInput = { prompt, lane: ctx.lane, medium: ctx.principal.medium, candidates,
+              ...(recentTurns.length && { recentTurns }) };
             const run = (signal: AbortSignal) => raceAbort(scorer.score(input, { signal }), signal, () => signal.reason);
             let scores: Awaited<ReturnType<ToolRelevanceScorer["score"]>> | undefined;
             try {
@@ -322,7 +366,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         if (!rankedNames.length) return null;
 
         const selected = settings.maxTools > 0 ? rankedNames.slice(0, settings.maxTools) : rankedNames;
-        const fresh = alreadyEmitted ? selected.filter((name) => !alreadyEmitted.has(name)) : selected;
+        const fresh = alreadyEmitted ? selected.filter((name) => !alreadyEmitted.has(declaredName(name))) : selected;
         if (!fresh.length) return null;
 
         if (replayed) pending.set(ctx.sessionId, { runId: ctx.runId, names: fresh });

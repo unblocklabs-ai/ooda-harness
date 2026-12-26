@@ -227,3 +227,82 @@ test("shadow-notebook survives resume-full after compaction without wiping entri
   assert.ok(calls.length <= callsAfterFirst + 2, "must not re-scribe earlier turns from turn 1 after compacted resume");
   assert.match(summary2.compaction.summary, /digest/);
 });
+
+test("a rollup triggers on new turn text only, never on the size of the digest itself", async t => {
+  const { manager, session, calls, db } = fixture(t);
+  session.compaction!.shadowNotebook = { rollupThresholdTokens: 80, keepRecentTurns: 1, maxRollupOutputTokens: 700 };
+  const rollups: { prompt?: string; maxTokens?: number }[] = [];
+  session.complete = async ({ messages, systemPrompt }, { maxTokens }) => {
+    if (!JSON.stringify(messages).includes("Older Notebook Entries")) return assistant("r".repeat(120)); // 30 tokens
+    rollups.push({ prompt: systemPrompt, maxTokens });
+    return assistant("d".repeat(4_000)); // Far past the threshold on its own.
+  };
+  const after: number[] = [];
+  for (let n = 1; n <= 7; n++) {
+    manager.schedule(session, branch(n), 12000);
+    await tick();
+    after.push(rollups.length);
+  }
+  // The kept turn never counts: turns 1-3 (90 tokens) fold at turn 4, and turns 4-6 at turn 7.
+  assert.deepEqual(after, [0, 0, 0, 1, 1, 1, 2]);
+  assert.equal(db.notebookMeta(session.sessionId)!.digest_through_turn, 6);
+  assert.equal(rollups[0]!.maxTokens, 700);
+  assert.match(rollups[0]!.prompt!, /700/, "the scribe knows the size it must fit");
+  assert.equal(calls.length, 0);
+});
+
+test("the kept recent turns never trigger a rollup, however large they are", async t => {
+  const { manager, session, db } = fixture(t);
+  session.compaction!.shadowNotebook = { rollupThresholdTokens: 80, keepRecentTurns: 4 };
+  let rollups = 0;
+  session.complete = async ({ messages }) => {
+    if (JSON.stringify(messages).includes("Older Notebook Entries")) rollups++;
+    return assistant("r".repeat(120)); // 30 tokens: the kept tail alone is 120.
+  };
+  const after: number[] = [];
+  for (let n = 1; n <= 10; n++) {
+    manager.schedule(session, branch(n), 12000);
+    await tick();
+    after.push(rollups);
+  }
+  assert.deepEqual(after, [0, 0, 0, 0, 0, 0, 1, 1, 1, 2], "each fold waits for three foldable turns");
+  assert.equal(db.notebookMeta(session.sessionId)!.digest_through_turn, 6);
+});
+
+test("a failing rollup backs off and is logged as its own phase, while turns and compaction go on", async t => {
+  const { manager, session, compact } = fixture(t);
+  const cfg = session.compaction!.shadowNotebook = { rollupThresholdTokens: 1, keepRecentTurns: 1, rollupRetryBaseMs: 60_000 };
+  const warn = t.mock.method(console, "warn", () => {});
+  let rollups = 0;
+  session.complete = async ({ messages }) => {
+    if (!JSON.stringify(messages).includes("Older Notebook Entries")) return assistant("kept finding");
+    rollups++;
+    return { ...assistant(""), stopReason: "error", errorMessage: "upstream overloaded" };
+  };
+  for (let n = 2; n <= 5; n++) { manager.schedule(session, branch(n), 12000); await tick(); }
+  assert.equal(rollups, 1, "no retry before the backoff elapses");
+  assert.match(warn.mock.calls.map(({ arguments: args }) => args.join(" ")).join("\n"), /phase=rollup failures=1 retryInMs=60000 .*upstream overloaded/);
+  assert.match((await compact(branch(5)))!.compaction.summary, /kept finding/);
+  manager.abortSession(session.sessionId);
+  Object.assign(cfg, { rollupRetryBaseMs: 0 });
+  for (let n = 6; n <= 7; n++) { manager.schedule(session, branch(n), 12000); await tick(); }
+  assert.equal(rollups, 3, "0 = retry on the next turn");
+});
+
+test("an amended objective reaches the scribe and the summary without discarding entries or the cache key", async t => {
+  const { manager, session, calls, keys, compact } = fixture(t);
+  session.turnObjective = "Ship v1";
+  await compact(branch(2));
+  session.turnObjective = "Ship v2 with token=abcdefgh12345678";
+  manager.schedule(session, branch(3), 12000);
+  await tick();
+  assert.equal(calls.length, 3);
+  assert.match(calls[2]!, /Ship v2/);
+  const { summary } = (await compact(branch(3)))!.compaction;
+  assert.match(summary, /^Objective \(verbatim\):\nShip v2/);
+  assert.doesNotMatch(summary, /Ship v1|abcdefgh12345678/);
+  assert.match(summary, /record 1.*record 2.*record 3/s);
+  assert.equal(keys.size, 1);
+  session.turnObjective = " ";
+  assert.match((await compact(branch(3)))!.compaction.summary, /Ship v2/, "a blank objective never erases the recorded one");
+});

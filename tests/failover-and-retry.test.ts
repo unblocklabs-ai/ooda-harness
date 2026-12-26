@@ -15,7 +15,7 @@ import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig } from "../src/config.ts";
 import {
-  canFailoverToNextCandidate, classifyRunnerFailure, isRetryableTurnFailure, parseRetryAfterMs, resolveFallbackChain, routeScopeKey,
+  canFailoverToNextCandidate, classifyRunnerFailure, countsAgainstRouteHealth, isRetryableTurnFailure, parseRetryAfterMs, resolveFallbackChain, routeScopeKey,
 } from "../src/core/failover.ts";
 import {
   FALLBACK_STATUS_TEXT, isEffectBarrierTripped, TURN_COMMIT_FAILED, turnRecoveryFromError, turnRetryDelayMs,
@@ -1233,4 +1233,13 @@ test("codex-cli pre-assistant unauthorized fails over on turn 1 while imageGener
   assert.equal(clean2.text, "pi backup 5");
   assert.equal(db5.getBackendHandle(clean1.sessionId, "codex-cli")?.nativeHandleId, "th-clean",
     "genuine pre-submit connect timeout preserves the clean native handle");
+});
+
+test("a degenerate stream may fail over but never marks the endpoint unhealthy", () => {
+  for (const code of ["STREAM_DEGENERATE_WHITESPACE", "STREAM_RUNAWAY_OUTPUT"]) {
+    const failure = classifyRunnerFailure(Object.assign(new Error("stream discarded"), { code }), { stage: "stream" });
+    assert.deepEqual([failure.scope, failure.retryable, canFailoverToNextCandidate(failure, "pi:a", "pi:b"), countsAgainstRouteHealth(failure)], ["turn", true, true, false], code);
+  }
+  const idle = classifyRunnerFailure(Object.assign(new Error("stalled"), { code: "STREAM_IDLE_TIMEOUT" }), { stage: "stream" });
+  assert.deepEqual([idle.scope, countsAgainstRouteHealth(idle)], ["endpoint", true]);
 });

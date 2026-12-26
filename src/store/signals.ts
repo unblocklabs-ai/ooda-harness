@@ -115,13 +115,14 @@ export function latestSignalSeq(db: DatabaseSync): number {
 }
 
 /**
- * Situation Board surprises since `since`, newest first: escalated signals, and `expectation.resolved` signals that
- * broke (`status` broken/wrong) or scored `surprise >= 0.5` (surprise = 1 - p(observed)).
+ * Situation Board surprises since `since`, newest first: escalated signals, and `expectation.resolved` signals that scored
+ * `surprise >= minSurprise` (surprise = 1 - p(observed)). A broken expectation nobody scored counts; a scored slip must qualify.
  */
-export function listSurpriseSignals(db: DatabaseSync, since: number): SignalRecord[] {
+export function listSurpriseSignals(db: DatabaseSync, since: number, minSurprise = 0.5): SignalRecord[] {
   return db.prepare(`SELECT * FROM signals WHERE created_at >= ? AND (disposition = 'escalated' OR (kind = 'expectation.resolved'
-    AND (json_extract(payload_json, '$.status') IN ('broken', 'wrong') OR json_extract(payload_json, '$.surprise') >= 0.5)))
-    ORDER BY seq DESC`).all(since).map(mapSignal);
+    AND COALESCE(json_extract(payload_json, '$.surprise'),
+      CASE WHEN json_extract(payload_json, '$.status') IN ('broken', 'wrong') THEN 1 END) >= ?))
+    ORDER BY seq DESC`).all(since, minSurprise).map(mapSignal);
 }
 
 /** Set a signal's disposition, only while it is still `pending` (first decision wins). */

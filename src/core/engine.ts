@@ -215,6 +215,8 @@ type ActiveRun = {
   systemPrompt?: AssembledPrompt;
   internalWake?: WakeContext["internalWake"];
   cleanUserText: string;
+  /** The message this turn answers. */
+  ingressEventId: string;
   /** Tools this run's policy allows but it may not call: lane-gated (see laneGatedTools) or inapplicable (`isAvailable`). */
   authorityOnly: string[];
   /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
@@ -336,6 +338,9 @@ export class OodaEngine {
     this.hasCompletionSink = hasCompletionSink;
   }
 
+  /** Every tool registered now; a frozen authority ceiling may still name ones since retired. */
+  liveToolNames(): ReadonlySet<string> { return new Set(this.tools.catalog().map(({ name }) => name)); }
+
   registerRunner(runner: OodaRunner): void {
     if (this.runners.has(runner.id)) throw new Error(`Runner already registered: ${runner.id}`);
     this.runners.set(runner.id, runner);
@@ -348,6 +353,14 @@ export class OodaEngine {
       throw new Error(`Invalid wake deadline: ${contributor.id}`);
     }
     this.contributors.set(contributor.id, contributor);
+  }
+
+  /** A session's persisted wake context was dropped, or never committed: contributors that send only changes must start over. */
+  resetWakeContributors(sessionId: string): void {
+    for (const contributor of this.contributors.values()) {
+      try { contributor.onWakeContextReset?.(sessionId); }
+      catch (err) { console.warn("[wake contributor] reset failed", { contributorId: contributor.id, sessionId, error: errorMessage(err) }); }
+    }
   }
 
   registerObservationSink(observer: ObservationSink): void {
@@ -501,14 +514,26 @@ export class OodaEngine {
     const active = runId ? this.activeRun(sessionId, runId) : undefined;
     if (active && !active.context.principal.isBot &&
       (active.context.lane === "user" || active.context.lane === "cli") && active.cleanUserText.trim()) return active.cleanUserText;
-    return this.transcripts.readActiveBranch(sessionId, { forContext: true })?.events.findLast((event) => {
+    return this.authorizedUserMessages(sessionId, principal).at(-1)?.visibility.display ?? undefined;
+  }
+
+  /** The same sender's messages on this branch before the one the live run answers (oldest first), and when that one arrived. */
+  earlierUserMessages(sessionId: string, principal: Principal, runId: string): { triggeredAt: number; earlier: { text: string; at: number }[] } | undefined {
+    const messages = this.authorizedUserMessages(sessionId, principal);
+    const index = messages.findIndex(({ eventId }) => eventId === this.activeRun(sessionId, runId)?.ingressEventId);
+    return index < 0 ? undefined : { triggeredAt: messages[index].observedAt,
+      earlier: messages.slice(0, index).map(({ visibility, observedAt }) => ({ text: visibility.display!, at: observedAt })) };
+  }
+
+  private authorizedUserMessages(sessionId: string, principal: Principal): CanonicalEvent[] {
+    return this.transcripts.readActiveBranch(sessionId, { forContext: true })?.events.filter((event) => {
       const author = event.payload.principal as Principal | undefined;
       return event.kind === "user" && !!event.visibility.display?.trim() && !event.visibility.isSynthetic && !event.payload.internalWake && !author?.isBot &&
         !event.payload.isBot && author?.medium === principal.medium && author.accountId === principal.accountId &&
         author.workspaceId === principal.workspaceId && author.userId === principal.userId &&
         (principal.senderVerified !== true || author.senderVerified === true) &&
         !matchesPrincipalList(this.cfg.permissions.deny, this.resolvePrincipalIdentity(author));
-    })?.visibility.display ?? undefined;
+    }) ?? [];
   }
 
   checkAdmission(): void {
@@ -683,16 +708,37 @@ export class OodaEngine {
     const turn = { agentId, runId, sessionId, lane, runner: capable[0].runner.id };
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
-    // Emit completed actions in start order so a tool's span precedes its children.
+    // Each top-level call is observed as it ends, followed by its finished children in start order, so a tool's span
+    // always precedes theirs. Whatever never ended is observed when the turn does.
     const actions = new Map<string | symbol, ActionObservation | undefined>();
     const correlatedCalls = new Set<string>();
+    const endedCalls = new Set<string>();
+    const observedCalls = new Set<string>();
+    const observeAction = (key: string | symbol, action: ActionObservation) => {
+      actions.delete(key);
+      const { toolCallId, ...uncorrelated } = action;
+      if (toolCallId !== undefined) observedCalls.add(toolCallId);
+      this.observe(toolCallId !== undefined && correlatedCalls.has(toolCallId) ? action : uncorrelated);
+    };
+    const observeEnded = (toolCallId: string) => {
+      const tree = new Set([toolCallId]);
+      for (const [key, action] of [...actions]) {
+        if (!action || (typeof key === "string" && !endedCalls.has(key))) continue;
+        if (key !== toolCallId && (action.parentToolCallId === undefined || !tree.has(action.parentToolCallId))) continue;
+        if (typeof key === "string") tree.add(key);
+        observeAction(key, action);
+      }
+    };
     const recordAction = (action: ActionObservation) => {
       const { toolCallId, parentToolCallId } = action;
+      if (toolCallId !== undefined && observedCalls.has(toolCallId)) return;
       if (parentToolCallId !== undefined) {
         correlatedCalls.add(parentToolCallId);
         if (toolCallId !== undefined) correlatedCalls.add(toolCallId);
       }
-      actions.set(toolCallId ?? Symbol(), action);
+      // A call without an ID (e.g. a host RPC) has no end event to wait for: it is recorded once, when done.
+      if (toolCallId === undefined && (parentToolCallId === undefined || observedCalls.has(parentToolCallId))) this.observe(action);
+      else actions.set(toolCallId ?? Symbol(), action);
     };
     const runnerAction = (run: ActiveRun, toolName: string) => ({
       kind: "action" as const, agentId, runId, sessionId, toolName, disposition: "executed" as const,
@@ -714,7 +760,11 @@ export class OodaEngine {
           terminalText = "";
         }
       }
-      if (event.type === "tool_start" && !actions.has(event.toolCallId)) actions.set(event.toolCallId, undefined);
+      if (event.type === "tool_start" && !actions.has(event.toolCallId) && !observedCalls.has(event.toolCallId)) {
+        actions.set(event.toolCallId, undefined);
+        // Known before it ends, so a parent that finishes first still carries the ID this child links to.
+        if (event.parentToolCallId !== undefined) correlatedCalls.add(event.parentToolCallId).add(event.toolCallId);
+      }
       if (event.type === "delta" && afterTool) terminalText += event.text;
       if (event.type === "tool_end") {
         // Host dispatch has the actual policy/guard outcome; runner events also
@@ -725,6 +775,8 @@ export class OodaEngine {
           ...(event.parentToolCallId !== undefined && { parentToolCallId: event.parentToolCallId }),
           ...(event.nested !== undefined && { nested: event.nested }),
         });
+        endedCalls.add(event.toolCallId);
+        if (event.parentToolCallId === undefined || observedCalls.has(event.parentToolCallId)) observeEnded(event.toolCallId);
       }
       try { input.onEvent?.(event); } catch (err) { console.warn("[turn callback]", err); }
     };
@@ -741,6 +793,8 @@ export class OodaEngine {
     };
     /** This execution owns the ingress claim (and so its settlement and turn telemetry). */
     let claimed = false;
+    /** This turn's wake blocks were meant to stay in the transcript: contributors may have sent only changes. */
+    let wakeContextPersisted = false;
     try {
       const completionSink = mainTurn && this.hasCompletionSink(principal);
       const laneAllowsTool = (name: string): boolean => {
@@ -829,7 +883,7 @@ export class OodaEngine {
       };
       const codemode: CodemodeConfig = { ...cfg.runtime.codemode, ...codemodeOverride };
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
-        allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, rawPrincipal: raw, authority, constraints, jobId,
+        allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, ingressEventId: ingress.eventId, rawPrincipal: raw, authority, constraints, jobId,
         laneAllowsTool: runnerMustHide, grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode,
         declaredToolNames: input.inheritedToolSurface?.toolNames };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
@@ -848,12 +902,18 @@ export class OodaEngine {
       // Setup runs concurrently. If one part fails, the others must not outlive the turn.
       const setupAbort = new AbortController();
       const setupSignal = AbortSignal.any([signal, setupAbort.signal]);
+      wakeContextPersisted = contextStrategy === "append" && cfg.runtime.persistWakeContext && !isSharedAudience(principal.chatType)
+        && remaining.every(({ runner }) => runner.capabilities.supportsNativeResume);
+      // Without a handle to resume, earlier turns' blocks are not replayed: this turn needs them in full.
+      if (wakeContextPersisted && recentWindow.length
+        && !this.resumableHandle(sessionId, remaining[0].runner.id, snapshot.rewriteGeneration, ingressSeq)) this.resetWakeContributors(sessionId);
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt, principal, recentEvents: recentWindow, deadlineMs: 0, signal: setupSignal,
         ingressEventId: ingress.eventId, internalWake, cleanUserText,
         allowedToolNames, originPrincipal: input.originPrincipal,
         ...(jobId !== undefined && { jobId }),
+        wakeContextPersisted,
       };
       const inherited = input.inheritedSystemPrompt;
       // Mouth hands coding to orchestrators, so its chat turns skip the file-edit guidance. The session's medium decides,
@@ -971,10 +1031,8 @@ export class OodaEngine {
           const attemptPublish = (event: TurnEvent) => { if (attemptSignal === thisAttempt) publish(event); };
           const branch = attemptsStarted === 1 ? session : this.transcripts.getSession(sessionId);
           if (!branch || branch.rewriteGeneration !== snapshot.rewriteGeneration) throw new Error(branchChanged);
-          const stored = contextStrategy === "append" && runner.capabilities.supportsNativeResume
-            ? this.db.getBackendHandle(sessionId, runner.id) : null;
-          const handle = stored?.nativeHandleId && stored.rewriteGeneration === snapshot.rewriteGeneration
-            && stored.coveredThroughSeq < ingressSeq ? stored : null;
+          const handle = contextStrategy === "append" && runner.capabilities.supportsNativeResume
+            ? this.resumableHandle(sessionId, runner.id, snapshot.rewriteGeneration, ingressSeq) : null;
           // Cross-runner handoff: a resumed handle must see every uncovered message, and a runner with no handle
           // taking over from another (e.g. the first Pi→CLI failover) the full branch, not just the recent window.
           const handoff = contextStrategy === "append" && (attemptsStarted > 1 || this.hasForeignHandle(sessionId, runner.id));
@@ -1141,7 +1199,7 @@ export class OodaEngine {
         try { this.onTurnCommitted(sessionId, runId); } catch (err) { console.warn("[turn commit callback]", err); }
       }
       for (const { toolCallId, toolName, isError, durationMs } of result.toolCalls ?? []) {
-        if (!actions.get(toolCallId)) recordAction({
+        if (!actions.get(toolCallId) && !observedCalls.has(toolCallId)) recordAction({
           ...runnerAction(active, toolName), toolCallId, isError, durationMs, timestampMs: Date.now(),
         });
       }
@@ -1168,12 +1226,12 @@ export class OodaEngine {
         active?.unScopePolicy?.();
         this.active.delete(sessionId);
         this.activeByRunId.delete(runId);
-        if (error !== undefined || result?.aborted) this.db.settleIngressDispatch(ingress.eventId, "interrupted");
-        for (const action of actions.values()) {
-          if (!action) continue;
-          const { toolCallId, ...uncorrelated } = action;
-          this.observe(toolCallId !== undefined && correlatedCalls.has(toolCallId) ? action : uncorrelated);
+        if (error !== undefined || result?.aborted) {
+          this.db.settleIngressDispatch(ingress.eventId, "interrupted");
+          // The turn never reached the active leaf, so nothing it was shown is replayed.
+          if (wakeContextPersisted) this.resetWakeContributors(sessionId);
         }
+        for (const [key, action] of [...actions]) if (action) observeAction(key, action);
         this.observe({
           kind: "turn", phase: "end", ...turn, model: result?.model ?? model, isError: error !== undefined,
           aborted: result ? result.aborted : signal.aborted, durationMs: Date.now() - started, timestampMs: Date.now(),
@@ -1222,6 +1280,12 @@ export class OodaEngine {
     if (!(limit > 0) || window.length < limit || (window[0]?.seq ?? 0) <= 1) return window;
     return this.transcripts.readActiveBranch(sessionId, { tail: true, forContext: true, beforeUserSeq: ingressSeq, fromSeq: 0 })?.events
       ?? window;
+  }
+
+  /** The runner's native handle, if it still continues this branch. */
+  private resumableHandle(sessionId: string, runnerId: string, rewriteGeneration: string, ingressSeq: number) {
+    const stored = this.db.getBackendHandle(sessionId, runnerId);
+    return stored?.nativeHandleId && stored.rewriteGeneration === rewriteGeneration && stored.coveredThroughSeq < ingressSeq ? stored : null;
   }
 
   /** Whether another runner holds a native handle on this session (so this runner would be a cross-runner handoff). */

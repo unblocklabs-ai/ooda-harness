@@ -8,7 +8,7 @@
     "responder": null,
     "contextStrategy": "append",
     "streamIdleTimeoutSec": 180,
-    "streamStallMaxRetries": 2,
+    "streamStallMaxRetries": 3,
     "streamStallRetryDelayMs": 2000,
     "streamDegeneracyMaxWhitespaceChars": 512,
     "streamMaxResponseChars": 256000,
@@ -25,7 +25,8 @@
         "requireCodemode": true, "lanes": ["subagent", "user", "cron"], "minSessionTokens": 12000,
         "model": "gpt-6.1-terra", "reasoningEffort": "low", "rollupThresholdTokens": 12000, "keepRecentTurns": 20,
         "maxArgsChars": 6000, "maxResultChars": 12000, "maxVisibleChars": 4000,
-        "maxOutputTokens": 1600, "maxRollupOutputTokens": 3500, "catchupTimeoutMs": 15000
+        "maxOutputTokens": 1600, "maxRollupOutputTokens": 3500,
+        "requestTimeoutMs": 120000, "rollupTimeoutMs": 180000, "catchupTimeoutMs": 45000
       }
     },
     "cacheWarming": "off",
@@ -58,6 +59,8 @@
     "workerForkDefault": false,
     "defaultWaitCheckInSec": 900,
     "completionDebounceMs": 2000,
+    "maxMilestonesPerRun": 200,
+    "recentMilestones": 5,
     "monitor": { "pollStreakThreshold": 3, "consecErrThreshold": 3, "excerptChars": 300 },
     "evidence": { "maxShellCommands": 20, "shellCommandChars": 200, "maxClassifiedChars": 20000 },
     "profiles": {

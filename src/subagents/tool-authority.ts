@@ -97,9 +97,14 @@ export function controlAuthority(cap: Iterable<string> | undefined, guard: Itera
   return { allowed: new Set(cap), guarded: new Set(guard), isOwner };
 }
 
-export function dominatesToolAuthority(caller: ControlAuthority, target: ControlAuthority): boolean {
+/**
+ * Whether `caller` holds everything `target` does. A frozen target can name tools a later release retired: nobody can hold
+ * those, so names missing from `liveTools` (the current catalog; empty or absent = unknown, ignore nothing) do not count.
+ */
+export function dominatesToolAuthority(caller: ControlAuthority, target: ControlAuthority, liveTools?: ReadonlySet<string>): boolean {
   if (target.isOwner && !caller.isOwner) return false;
   for (const name of target.allowed) {
+    if (liveTools?.size && !liveTools.has(name)) continue;
     if (!caller.allowed.has(name) || (caller.guarded.has(name) && !target.guarded.has(name))) return false;
   }
   return true;

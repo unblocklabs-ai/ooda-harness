@@ -34,6 +34,8 @@ export interface ToolWhispererConfig {
   timeoutMs: number; // 0 = no extra deadline beyond turn signal
   maxDescriptionChars: number; // 0 = unlimited
   lanes?: TurnLane[]; // absent = all active lanes
+  recentTurns?: number; // User turns before this one shown to the scorer with their replies (default 4); 0 = none
+  recentTurnMaxChars?: number; // Per message in recentTurns (default 500); 0 = unlimited
   namedToolFastPath?: boolean; // absent/true = 0ms fast path when prompt explicitly names tools
   fallback?: "bm25" | "off"; // default "off"; when "bm25", falls back to local multi-field BM25 if scorer is unavailable/errors/times out
   bm25FallbackTopK?: number; // 0 = unlimited (inherits maxTools when maxTools > 0)
@@ -54,8 +56,11 @@ export interface ShadowNotebookConfig {
   maxVisibleChars?: number;
   maxOutputTokens?: number;
   maxRollupOutputTokens?: number;
-  requestTimeoutMs?: number; // 0 = unlimited
-  catchupTimeoutMs?: number;
+  requestTimeoutMs?: number; // Per turn entry (default 120000); 0 = unlimited
+  rollupTimeoutMs?: number; // Per digest rollup (default 180000); 0 = unlimited
+  rollupRetryBaseMs?: number; // First backoff after a failed rollup, doubling (default 60000); 0 = no backoff
+  rollupRetryMaxMs?: number; // Backoff ceiling (default 1800000); 0 = uncapped
+  catchupTimeoutMs?: number; // How long compaction waits for missing entries (default 45000); 0 = unlimited
 }
 
 export interface CompactionConfig {
@@ -133,8 +138,11 @@ export interface TurnRetryConfig {
 export interface HealthAlertsConfig {
   enabled: boolean;
   failureThreshold: number; // 0 = detector off
+  observingExpirySec?: number; // Forget failures that never reached the threshold after this long without another (default 21600); 0 = never
   notifyRecovery: boolean;
 }
+
+export type RunMilestone = { ts: number; phase: string; summary: string };
 
 export interface ChildRunTelemetry {
   depth: number;
@@ -151,6 +159,8 @@ export interface ChildRunTelemetry {
   /** The latest plan reported via report_progress `steps`. */
   steps?: ChildProgressStep[];
   planTitle?: string;
+  /** Every progress report in order, newest last; `subagents.maxMilestonesPerRun` bounds how many are kept. */
+  milestones?: RunMilestone[];
   lastActivityAt: number;
   lastTool: string | null;
   parentUserId?: string; // User on the spawning turn, not the conversation's peer.
@@ -226,7 +236,7 @@ export interface StructuredReport {
   blocker?: string;
 }
 
-export type InboxKind = "run_ended" | "timer" | "watch_fired" | "cron_result" | "alert" | "stall";
+export type InboxKind = "run_ended" | "timer" | "watch_fired" | "cron_result" | "alert" | "stall" | "check_in" | "checkpoint";
 /** One durable event Mouth owes a decision on. */
 export interface InboxItem {
   id: number;
@@ -261,6 +271,8 @@ export interface ObjectiveRecord {
   source: ObjectiveSource;
   cronJobId: string | null;
   cronJobInstanceId: string | null;
+  /** Caller-chosen identity of what this tracks; unique among a conversation's active objectives. */
+  dedupeKey: string | null;
   version: number;
   episode: number;
   title: string;
@@ -293,6 +305,11 @@ export interface ObjectiveRecord {
   /** The user's verbatim request, captured at creation and never rewritten. */
   originalRequest: string | null;
   deliverables: string[];
+  /** What the user will not trade away, and what is out of bounds. */
+  mustKeep: string[];
+  nonGoals: string[];
+  /** How often Mouth looks at work that is still running; null = no repeating check-in. */
+  checkInEveryMs: number | null;
   /** Minimum effort: finishing earlier is questioned once per pass. */
   continueUntil: number | null;
   deadlineAt: number | null;
@@ -336,6 +353,9 @@ export interface ObjectivesConfig {
     maxIterations: number; // passes per goal; 0 = unlimited
     maxDecisionReminders: number; // in-turn reminders; 0 = until one changes nothing
     maxWaitSec: number; // longest wait timer; 0 = unlimited
+    minCheckInSec: number; // soonest and most frequent check-in on running work; 0 = no floor
+    charterContextTurns: number; // earlier user messages kept with a short request that starts a goal; 0 = the triggering message only
+    charterShortRequestChars: number; // a request shorter than this is short; 0 = always keep the earlier messages
     stallBackoffSec: number; // first re-ask about an undecided goal, doubling up to maxWaitSec; 0 = never re-ask
   };
 }
@@ -393,7 +413,7 @@ export interface ObserveConfig {
     maxCandidates: number; // 0 = unlimited
     cooldownSec: number; // 0 = off
   };
-  situation: { enabled: boolean; maxItems: number; maxChars: number; surpriseWindowSec: number }; // 0 = unlimited
+  situation: { enabled: boolean; maxItems: number; maxChars: number; surpriseWindowSec: number; minSurprise?: number }; // 0 = unlimited; minSurprise in [0, 1], default 0.5
 }
 
 export interface CustomModelConfig {
@@ -511,6 +531,8 @@ export interface SubagentsConfig {
   /** `sessions_history` bounds each entry's payload strings to this many serialized chars; 0 = unlimited. */
   historyMaxEntryChars?: number;
   listLimit?: number; // 0 = all
+  maxMilestonesPerRun: number; // Newest progress reports kept per run; 0 = unlimited
+  recentMilestones: number; // Of those, shown in lists and director wakes (inspect and status show all); 0 = all
   statusPreviewChars: number; // Default 2000 (short results show in full; longer ones point to wait/status). 0 = full
   labelMaxWords: number; // 0 = unlimited
   labelMaxChars: number; // 0 = unlimited

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { Type, type Static } from "typebox";
 import { Check, Clean } from "typebox/value";
-import type { ToolCallContext } from "@unblocklabs/ooda-sdk";
+import type { JsonSchemaObject, ToolCallContext } from "@unblocklabs/ooda-sdk";
 import { thinkingLevelSchema } from "../config.ts";
 import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
@@ -12,14 +12,14 @@ import { watchView, type WatchRuntime } from "../signals/watches.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure, toolParameters } from "../tools/params.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorTools } from "../subagents/tool-names.ts";
-import { textList, toTextList, type StartOrchestrator } from "../subagents/tools.ts";
+import { childSummary, textList, toTextList, type StartOrchestrator } from "../subagents/tools.ts";
 import {
   assignmentJoinModes, objectiveBlockerKinds, objectiveStatuses,
   type HarnessTool, type ObjectiveNoteRecord, type ObjectiveOutcomeDeclaration, type ObjectiveRecord, type ObjectiveStatus,
   type OodaConfig,
 } from "../types.ts";
 import {
-  callerAuthoritySnapshot, canControlObjective, canDiscloseObjectiveToConversation, canReadConversation, canReadObjective,
+  belongsToJob, callerAuthoritySnapshot, canControlObjective, canDiscloseObjectiveToCaller, canReadConversation, canReadObjective,
   captureAuthorityCeiling, createObjectiveReader, filterNotesForAudience, filterTrustedNotes, live, objectiveCallerFromContext,
   objectiveCeilingAuthority, OPERATOR_CLI_AUTHOR, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
@@ -41,7 +41,7 @@ export interface ObjectiveToolDeps extends ObjectiveRuntimeDeps {
   /** Starts and steers the orchestrators working on a goal; without it the tool only tracks goals. */
   orchestrators?: {
     start: StartOrchestrator;
-    runs: Pick<SubagentManager, "message" | "statusSummary">;
+    runs: Pick<SubagentManager, "message" | "statusSummary" | "terminate">;
     /** Why this run may not act through the given retired tool's grant, or undefined. */
     denial(retiredName: string, params: Record<string, unknown>, ctx: ToolCallContext): Promise<string | undefined>;
   };
@@ -58,7 +58,7 @@ const blockerFields = {
   unblockHint: Type.Optional(text),
 };
 const time = Type.Optional(Type.Union([text, Type.Integer({ minimum: 0 }), Type.Null()]));
-const trackingActions = ["list", "inspect", "amend", "wait", "finish", "cancel", "watch", "unwatch", "get", "create", "update"] as const;
+const trackingActions = ["list", "inspect", "amend", "check_in", "wait", "finish", "cancel", "watch", "unwatch", "get", "create", "update"] as const;
 const assignmentActions = ["start", "continue", "steer", "resume"] as const;
 const assignment = Type.Object({
   task: Type.String({ minLength: 1, description: "This pass for one orchestrator: outcome, constraints, and what done looks like. Self-contained unless fork is true." }),
@@ -75,10 +75,14 @@ const objectivesParameters = Type.Object({
   action: literals([...assignmentActions, ...trackingActions]),
   ...assignmentFields,
   deliverables: Type.Optional(textList),
+  mustKeep: Type.Optional(Type.Union(textList.anyOf, { description: "What the user will not trade away. Replaces the list; [] clears it." })),
+  nonGoals: Type.Optional(Type.Union(textList.anyOf, { description: "What is out of bounds. Replaces the list; [] clears it." })),
+  checkInAt: time, checkInEvery: time,
   continueUntil: time, deadline: time, until: time,
   outcome: Type.Optional(literals(["achieved", "concluded"] as const)),
   summary: Type.Optional(text), reason: Type.Optional(text),
   objectiveId: Type.Optional(text),
+  dedupeKey: Type.Optional(Type.String({ minLength: 1, description: "create/start: a stable key for what this tracks (e.g. an incident or alert ID). While an active goal has it, that goal is reused instead of duplicated." })),
   scope: Type.Optional(literals(["conversation", "all"] as const)),
   statuses: Type.Optional(Type.Array(literals(objectiveStatuses))),
   includeParked: Type.Optional(Type.Boolean()),
@@ -100,6 +104,8 @@ const objectivesParameters = Type.Object({
   ttlSec: Type.Optional(Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 })),
   watchId: Type.Optional(text),
 });
+/** A run as `inspect` shows it; `start` and `continue` return its IDs, label, and status only. */
+const runView = JSON.parse(JSON.stringify(Type.Partial(childSummary))) as JsonSchemaObject;
 type ObjectivesInput = Static<typeof objectivesParameters>;
 /** One `objectives` tool call, after validation and caller resolution. */
 type ActionCall = {
@@ -113,7 +119,7 @@ const reportOutcomeParameters = Type.Object({
 });
 
 
-const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, deliverables, continueUntil (minimum effort), or deadline. wait records that nothing can move until reason is resolved (until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target. cancel stops it and its running work. create tracks a goal without starting work; update edits metadata, schedule, links, unparks a goal, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
+const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, mustKeep, nonGoals, deliverables, continueUntil (minimum effort), deadline, or check-ins. check_in only sets when you look at work that is still running: checkInEvery repeats (a duration like \"45m\"; 0 or null clears it), checkInAt is the next one (ISO time or \"45m\"); start and continue take both too, and the goal stays open. wait is for a goal with nothing running: it records that nothing can move until reason is resolved (until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target. cancel stops it and its running work for good; with runId it stops only that run and the goal stays open. create tracks a goal without starting work; update edits metadata, schedule, links, unparks a goal, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
 
 const trackingParameters = Type.Object({
   ...Object.fromEntries(Object.entries(objectivesParameters.properties).filter(([name]) => !(name in assignmentFields))),
@@ -133,10 +139,11 @@ function objectiveView(objective: ObjectiveRecord) {
     parked: objective.parkedAt !== null, source: objective.source, version: objective.version, episode: objective.episode,
     blockerKind: objective.blockerKind, blockerSummary: objective.blockerSummary, waitingOn: objective.waitingOn,
     unblockHint: objective.unblockHint, originMedium: objective.originMedium, originChatType: objective.originChatType,
-    cronJobId: objective.cronJobId, latestRunId: objective.latestRunId, autoAttemptCount: objective.autoAttemptCount,
+    cronJobId: objective.cronJobId, dedupeKey: objective.dedupeKey, latestRunId: objective.latestRunId, autoAttemptCount: objective.autoAttemptCount,
     outreachCount: objective.outreachCount, lastOutreachAt: iso(objective.lastOutreachAt), lastProgressAt: iso(objective.lastProgressAt),
     nextCheckAt: iso(objective.nextCheckAt), createdAt: iso(objective.createdAt), updatedAt: iso(objective.updatedAt),
-    closedAt: iso(objective.closedAt), deliverables: objective.deliverables, iterationCount: objective.iterationCount,
+    closedAt: iso(objective.closedAt), deliverables: objective.deliverables, mustKeep: objective.mustKeep, nonGoals: objective.nonGoals,
+    checkInEveryMs: objective.checkInEveryMs, iterationCount: objective.iterationCount,
     continueUntil: iso(objective.continueUntil), deadline: iso(objective.deadlineAt), terminalOutcome: objective.terminalOutcome,
   };
 }
@@ -176,6 +183,21 @@ function parseTime(value: string | number | null | undefined, now: number, field
   return parsed;
 }
 
+/** A repeat interval in ms; `0` and null both mean none. */
+function parseInterval(value: string | number | null | undefined, field: string): number | null | undefined {
+  if (value === undefined || value === null) return value;
+  const text = String(value).trim();
+  const relative = RELATIVE_DURATION_RE.exec(text);
+  const ms = relative ? Math.round(Number(relative[1]) * DURATION_UNITS_MS[relative[2].toLowerCase()]) : /^\d+$/.test(text) ? Number(text) : NaN;
+  if (!(ms <= MAX_DATE_MS)) {
+    throw new ObjectiveConflictError("invalid_input", null, `Invalid ${field}: ${value} (expected a duration like "45m" / "1h", milliseconds, or 0 for none)`);
+  }
+  return ms || null;
+}
+
+/** Unlike the other lists, an empty charter list is meaningful: it clears the field. */
+const charterList = (value: string | string[] | undefined) => value === undefined ? undefined : toTextList(value) ?? [];
+
 function nextCheckAt(value: ObjectivesInput["nextCheckAt"], now: number) {
   const requested = parseTime(value, now);
   return requested == null ? requested : Math.max(now + MIN_WAIT_MS, requested);
@@ -201,51 +223,100 @@ function visibleNotes<T extends Pick<ObjectiveNoteRecord, "conversationId">>(cal
 export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   const { db } = deps;
 
+  /** An exact lookup (by ID or dedupe key), so an owner may reach harness-internal goals from a shared channel. */
   function readable(caller: ObjectiveCaller, objective: ObjectiveRecord | null): objective is ObjectiveRecord {
     if (!objective || !canReadObjective(caller, objective)) return false;
-    const here = caller.conversationId ? new Set([caller.conversationId]) : undefined;
-    const linked = here && db.listObjectiveConversations(objective.objectiveId).some(({ conversationId }) => here.has(conversationId));
-    return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked ? here : undefined);
+    const linked = db.listObjectiveConversations(objective.objectiveId).some(({ conversationId }) => conversationId === caller.conversationId);
+    return canDiscloseObjectiveToCaller(caller, objective, { linked, explicit: true });
+  }
+
+  /** Active objective already tracking this `dedupeKey`, if the caller may see and control it. A cron run joins only its own job's (even across isolated runs with distinct conversations). */
+  function tracked({ input: { dedupeKey }, caller }: ActionCall): ObjectiveRecord | undefined {
+    if (dedupeKey === undefined) return;
+    if (caller.cronJob) {
+      return db.listObjectives({ statuses: ["open", "blocked"], dedupeKey })
+        .find((objective) => belongsToJob(objective, caller.cronJob)
+          && readable(caller, objective) && canControlObjective(caller, objective));
+    }
+    if (!caller.conversationId) return;
+    return db.listObjectives({ statuses: ["open", "blocked"], dedupeKey, originConversationId: caller.conversationId })
+      .find((objective) => readable(caller, objective) && canControlObjective(caller, objective));
+  }
+
+  /** Another sighting of a tracked goal: recorded as a note, never as a rewrite of the goal or its lifecycle. */
+  function reuse(call: ActionCall, current: ObjectiveRecord): ObjectiveRecord {
+    const { input, now } = call;
+    const blocked = current.status === "blocked";
+    return db.updateObjective({ ...decide(call, current), noteKind: "reused",
+      note: input.note ?? input.blockerSummary ?? input.objective ?? input.assignments?.[0]?.task ?? input.title ?? "Requested again",
+      ...(blocked && { blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint }),
+      ...(current.parkedAt === null && { nextCheckAt: nextCheckAt(input.nextCheckAt, now) }),
+    }).objective;
   }
 
   function list({ input, ctx, caller }: ActionCall) {
     const statuses: readonly ObjectiveStatus[] = input.statuses ?? ["open", "blocked"];
     const all = db.listObjectives({
-      statuses, includeParked: input.includeParked ?? true, ...(input.scope !== "all" && { conversationId: ctx.conversationId }),
+      statuses, includeParked: input.includeParked ?? true,
+      ...(input.scope !== "all" && !caller.cronJob && { conversationId: ctx.conversationId }),
     });
     // Authorize before limiting so hidden rows never consume the caller's page, preserving `total`.
     const canRead = createObjectiveReader(caller);
-    const here = caller.conversationId ? new Set([caller.conversationId]) : undefined;
     const linkedObjectiveIds = caller.conversationId ? db.listLinkedObjectiveIdsForConversation(caller.conversationId) : undefined;
-    const visible = all.filter((objective) => {
-      if (!canRead(objective)) return false;
-      const linked = linkedObjectiveIds?.has(objective.objectiveId) ? here : undefined;
-      return canDiscloseObjectiveToConversation(caller.cfg, objective, caller.chatType, caller.conversationId, linked);
-    });
+    const inDefaultScope = (objective: ObjectiveRecord) => input.scope === "all" || !caller.cronJob
+      || objective.originConversationId === ctx.conversationId || linkedObjectiveIds?.has(objective.objectiveId)
+      || belongsToJob(objective, caller.cronJob);
+    const visible = all.filter((objective) => inDefaultScope(objective) && canRead(objective)
+      && canDiscloseObjectiveToCaller(caller, objective,
+        { linked: linkedObjectiveIds?.has(objective.objectiveId), explicit: input.scope === "all" }));
     const limit = input.limit ?? 0;
     const page = limit > 0 ? visible.slice(0, limit) : visible;
     return result({ objectives: page.map(objectiveView), total: visible.length });
   }
 
-  function create({ input, ctx, caller, childRunId, now }: ActionCall) {
+  function create(call: ActionCall) {
+    const { input, ctx, caller, childRunId, now } = call;
     if (!input.title || !input.objective) return toolFailure("create requires title and objective");
     const conversation = db.getConversation(ctx.conversationId);
     if (!conversation) return toolFailure("This conversation is not tracked");
     const status = input.status ?? "open";
     if (status !== "open" && status !== "blocked") return toolFailure("A new objective must be open or blocked");
+    const existing = tracked(call);
+    if (existing) return result({ objective: objectiveView(reuse(call, existing)), reused: true });
     const created = db.createObjective({
-      source: "manual", title: input.title, objective: input.objective, status,
+      source: "manual", title: input.title, objective: input.objective, status, dedupeKey: input.dedupeKey,
+      cronJobId: caller.cronJob?.jobId, cronJobInstanceId: caller.cronJob?.jobInstanceId,
       blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
       ...originFromConversation(conversation), originPrincipal: ctx.principal,
       authorityCeiling: captureAuthorityCeiling(caller.toolAuthority, caller.toolConstraints, caller.grant),
       nextCheckAt: nextCheckAt(input.nextCheckAt, now), author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller), now,
+      mustKeep: charterList(input.mustKeep), nonGoals: charterList(input.nonGoals),
     });
     return result({ objective: objectiveView(created) });
   }
 
+  /** When Mouth next looks at running work, as given. A time of 0 clears it, like null. */
+  function checkIns({ checkInAt, checkInEvery }: ObjectivesInput, cfg: OodaConfig, now: number) {
+    const floor = cfg.objectives.director.minCheckInSec * 1000;
+    const at = checkInAt === 0 || checkInAt === "0" ? null : parseTime(checkInAt, now, "checkInAt");
+    const every = parseInterval(checkInEvery, "checkInEvery");
+    if (every && every < floor) {
+      throw new ObjectiveConflictError("invalid_input", null, `checkInEvery ${checkInEvery} is ${every} ms, below the ${floor / 1000}s minimum. `
+        + `Bare numbers are milliseconds: use a duration string like "30m" or "1h", or 0 / null for none`);
+    }
+    return { checkInAt: at && Math.max(now + floor, at), checkInEveryMs: every };
+  }
+
+  const nextCheckIn = (objectiveId: string) => {
+    const at = db.nextCheckInAt(objectiveId);
+    return at === null ? {} : { nextCheckInAt: iso(at) };
+  };
+
   /** The user's commitment, as given: absent fields stay untouched. */
-  function commitment({ deliverables, continueUntil, deadline }: ObjectivesInput, now: number) {
-    return { deliverables: toTextList(deliverables), continueUntil: parseTime(continueUntil, now, "continueUntil"), deadlineAt: parseTime(deadline, now, "deadline") };
+  function commitment(input: ObjectivesInput, cfg: OodaConfig, now: number) {
+    const { deliverables, continueUntil, deadline, mustKeep, nonGoals } = input;
+    return { ...checkIns(input, cfg, now), mustKeep: charterList(mustKeep), nonGoals: charterList(nonGoals),
+      deliverables: toTextList(deliverables), continueUntil: parseTime(continueUntil, now, "continueUntil"), deadlineAt: parseTime(deadline, now, "deadline") };
   }
 
   /** A deadline is one durable alarm in Mouth's inbox. */
@@ -268,13 +339,24 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     }
   }
 
+  /** `start`, unless its `dedupeKey` names a goal already tracked: then join that one, with a new pass only if nothing runs. */
+  function start(call: ActionCall) {
+    const existing = tracked(call);
+    if (!existing) return assign(call);
+    const running = db.listObjectiveRuns(existing.objectiveId).filter(({ status }) => status === "running");
+    const current = reuse(call, existing);
+    if (!running.length) return assign(call, current, { reused: true });
+    return result({ objective: objectiveView(current), reused: true,
+      runs: running.map(({ runId, label, childSessionId, status }) => ({ runId, label, childSessionId, status })) });
+  }
+
   /** `start` a goal or `continue` one: the same pass of one or more parallel assignments. */
-  function assign({ input, ctx, cfg, now }: ActionCall, current?: ObjectiveRecord) {
+  function assign({ input, ctx, cfg, now }: ActionCall, current?: ObjectiveRecord, extra?: { reused: true }) {
     // On an existing goal `objective` names this pass; the goal itself changes only through amend.
     const passes: (Static<typeof assignment> | undefined)[] = input.assignments ?? [current && input.objective ? { task: input.objective } : undefined];
     const goal = current ? undefined : input.objective ?? (passes.length > 1 ? undefined : passes[0]?.task);
     if (!current && !goal && passes.length > 1) return toolFailure("start with several assignments requires objective: the goal they share");
-    const committed = commitment(input, now);
+    const committed = commitment(input, cfg, now);
     const group = passes.length > 1 ? { groupId: randomUUID(), joinMode: input.joinMode ?? "all" as const } : undefined;
     let objectiveId = current?.objectiveId;
     const started: Record<string, unknown>[] = [];
@@ -283,7 +365,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       const first = started.length === 0;
       try {
         const run = deps.orchestrators!.start({
-          objectiveId, ...(!objectiveId && { objective: goal }), ...(!current && first && input.title && { objectiveTitle: input.title }),
+          objectiveId, ...(!objectiveId && { objective: goal, dedupeKey: input.dedupeKey }), ...(!current && first && input.title && { objectiveTitle: input.title }),
           focus: pass && pass.task !== goal ? pass.task : undefined,
           label: pass?.label ?? (passes.length === 1 ? input.title : undefined), context: pass?.context, constraints: pass?.constraints,
           fork: pass?.fork, profile: pass?.profile, model: pass?.model, thinkingLevel: pass?.thinkingLevel,
@@ -300,7 +382,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     if (!started.length) return toolFailure(errors.join("\n"));
     if (current) settleRetriedRuns(current.objectiveId);
     if (objective) armDeadline(cfg, objective, now);
-    return result({ ...(objective && { objective: objectiveView(objective) }), runs: started, ...(errors.length && { errors }) });
+    return result({ ...(objective && { objective: objectiveView(objective), ...nextCheckIn(objective.objectiveId) }), runs: started, ...(errors.length && { errors }), ...extra });
   }
 
   async function steer({ input, ctx }: ActionCall, current: ObjectiveRecord) {
@@ -320,10 +402,30 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
 
   function amend(call: ActionCall, current: ObjectiveRecord) {
     const { input, cfg, now } = call;
-    const { objective, changed } = db.updateObjective({ ...decide(call, current), title: input.title, objective: input.objective,
-      ...commitment(input, now), note: input.note, noteKind: "amended" });
+    // Always leave a note when the goal's text changes: running children's notebooks follow it from there.
+    const text = input.objective?.trim() === current.objective ? undefined : input.objective;
+    const { objective, changed } = db.updateObjective({ ...decide(call, current), title: input.title, objective: text,
+      ...commitment(input, cfg, now), note: input.note ?? (text && "Objective text amended"), noteKind: "amended" });
     armDeadline(cfg, objective, now);
-    return result({ objective: objectiveView(objective), changed });
+    return result({ objective: objectiveView(objective), changed, ...nextCheckIn(objective.objectiveId) });
+  }
+
+  /** Sets, moves, or clears check-ins on running work; the goal's status never changes. */
+  function checkIn(call: ActionCall, current: ObjectiveRecord) {
+    const { input, cfg, now } = call;
+    if (input.checkInAt === undefined && input.checkInEvery === undefined) return toolFailure("check_in requires checkInEvery or checkInAt (0 or null clears it)");
+    const { objective, changed } = db.updateObjective({ ...decide(call, current), ...checkIns(input, cfg, now), note: input.note });
+    return result({ objective: objectiveView(objective), changed, ...nextCheckIn(objective.objectiveId) });
+  }
+
+  /** Stops one running assignment so its goal can pivot; the goal stays open. */
+  function cancelRun({ input, ctx }: ActionCall, current: ObjectiveRecord) {
+    const run = db.listObjectiveRuns(current.objectiveId).find(({ runId }) => runId === input.runId);
+    if (!run) return toolFailure(`Run not found on this objective: ${input.runId}`);
+    if (run.status !== "running") return toolFailure(`Run ${run.runId} has already ended (${run.status})`);
+    const { runId } = run;
+    deps.orchestrators!.runs.terminate(ctx.sessionId, runId, input.reason ?? input.summary, ctx);
+    return result({ objective: objectiveView(current), cancelledRunId: runId });
   }
 
   function wait(call: ActionCall, current: ObjectiveRecord) {
@@ -363,14 +465,14 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   function get({ input, cfg, caller }: ActionCall, current: ObjectiveRecord) {
     const limit = input.noteLimit ?? cfg.objectives.director.maxNotesPerObjective;
     const notes = visibleNotes(caller, current, db.listObjectiveNotes(current.objectiveId, limit));
-    const { trusted, untrusted } = filterTrustedNotes(notes, objectiveCeilingAuthority(current));
+    const { trusted, untrusted } = filterTrustedNotes(notes, objectiveCeilingAuthority(current), caller.liveTools);
     const links = db.listObjectiveConversations(current.objectiveId);
     const shown = links.filter(({ conversationId }) => canReadConversation(caller, conversationId));
     const { orchestrators } = deps;
     const runs = visibleNotes(caller, current, db.listObjectiveRuns(current.objectiveId).map((run) =>
       ({ run, conversationId: db.getSessionById(run.parentSessionId)?.conversationId ?? "" })));
     return result({
-      objective: { ...objectiveView(current), originalRequest: current.originalRequest },
+      objective: { ...objectiveView(current), originalRequest: current.originalRequest }, ...nextCheckIn(current.objectiveId),
       ...(orchestrators && { runs: runs.map(({ run }) => orchestrators.runs.statusSummary(run)) }),
       notes: trusted.map((note) => ({ ...note, createdAt: iso(note.createdAt) })), untrustedEvidence: untrusted,
       conversations: shown.map(({ conversationId, role, linkedAt }) => {
@@ -421,7 +523,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return result({ objective: objectiveView(updated.objective), changed: updated.changed });
   }
 
-  async function denied(tool: "spawn" | "message", input: ObjectivesInput, ctx: ToolCallContext) {
+  async function denied(tool: "spawn" | "message" | "terminate", input: ObjectivesInput, ctx: ToolCallContext) {
     const denial = deps.orchestrators ? await deps.orchestrators.denial(orchestratorTools[tool], input, ctx) : "Orchestrators are unavailable";
     return denial === undefined ? undefined : toolFailure(denial);
   }
@@ -434,7 +536,11 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     isAvailable: () => live(deps.cfg).objectives.enabled === true,
     outputSchema: {
       type: "object", properties: {
-        objective: { type: "object" }, objectives: { type: "array", items: { type: "object" } },
+        objective: { type: "object" }, objectives: { type: "array", items: { type: "object" } }, total: { type: "integer" },
+        runs: { type: "array", items: runView }, errors: { type: "array", items: { type: "string" } },
+        deliveries: { type: "array", items: { type: "object" } }, cancelledRunId: { type: "string" },
+        reused: { type: "boolean" }, changed: { type: "boolean" }, nextCheckInAt: { type: "string" }, waitingUntil: { type: ["string", "null"] },
+        watch: { type: "object" }, firedImmediately: { type: "boolean" }, cancelled: { type: "array", items: { type: "object" } },
         notes: { type: "array", items: { type: "object" } }, untrustedEvidence: { type: "array", items: { type: "string" } },
         conversations: { type: "array", items: { type: "object" } }, hiddenConversations: { type: "integer" },
       },
@@ -452,7 +558,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       try {
         if (input.action === "list") return list(call);
         if (input.action === "create") return create(call);
-        if (input.action === "start") return await denied("spawn", input, ctx) ?? assign(call);
+        if (input.action === "start") return await denied("spawn", input, ctx) ?? start(call);
         if (!input.objectiveId) return toolFailure(`${input.action} requires objectiveId`);
         const current = db.getObjective(input.objectiveId);
         // Unreadable and nonexistent look the same.
@@ -464,8 +570,11 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
           case "continue": case "resume": return await denied("spawn", input, ctx) ?? assign(call, current);
           case "steer": return await denied("message", input, ctx) ?? await steer(call, current);
           case "amend": return amend(call, current);
+          case "check_in": return checkIn(call, current);
           case "wait": return wait(call, current);
-          case "finish": case "cancel": return await close(call, current);
+          case "cancel": if (input.runId) return await denied("terminate", input, ctx) ?? cancelRun(call, current);
+          // falls through
+          case "finish": return await close(call, current);
         }
         return update(call, current);
       } catch (err) {

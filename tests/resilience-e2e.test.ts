@@ -1352,3 +1352,27 @@ test("the operator CLI sends, closes incidents and resolves deliveries against a
     "Resolved op:lost as cancelled\n");
   assert.equal(db.getPendingDelivery("op:lost")?.lastError, "socket hang up | operator:cancelled: duplicate");
 });
+
+test("only routes failing now are degraded, and stale sub-threshold incidents expire", async (t) => {
+  const f = await fixture(t, { configure: (cfg) => { cfg.runtime.healthAlerts = { enabled: true, failureThreshold: 3, notifyRecovery: true }; } });
+  const { db } = f.daemon;
+  const now = Date.now();
+  const fail = (scopeKey: string, reason: string, at: number, baseSec: number) => db.recordRouteFailure({ scopeKey, reason, now: at, baseSec, maxSec: 0 });
+  fail("elapsed", "server_error", now - HOUR, 30);
+  fail("cooling", "server_error", now, 600);
+  fail("rejected", "auth_invalid", now - 48 * HOUR, 30);
+  fail("unpaid", "billing", now - 48 * HOUR, 30);
+  fail("uncooled-old", "server_error", now - 48 * HOUR, 0);
+  fail("uncooled-new", "server_error", now, 0);
+  fail("incident", "server_error", now - 48 * HOUR, 30);
+  const observe = (scopeKey: string, at: number, failureThreshold = 3) =>
+    db.recordHealthObservation({ scopeKey, component: "provider", ok: false, reason: "server_error", failureThreshold, now: at });
+  observe("incident", now - 48 * HOUR, 1);
+  observe("blip", now - 7 * HOUR);
+  observe("recent", now - HOUR);
+  const degraded = () => (f.daemon.status().degradedComponents as Array<{ scopeKey: string }>).map(({ scopeKey }) => scopeKey).sort();
+  assert.deepEqual(degraded(), ["cooling", "incident", "rejected", "uncooled-new", "unpaid"]);
+  assert.equal(db.pruneObservingIncidents(0), 0, "0 = never expire");
+  assert.equal(db.pruneObservingIncidents(now - 6 * HOUR), 1);
+  assert.deepEqual(db.listHealthIncidents({ activeOnly: true }).map(({ scopeKey }) => scopeKey).sort(), ["incident", "recent"]);
+});

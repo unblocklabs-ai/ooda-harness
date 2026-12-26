@@ -14,7 +14,7 @@ import { trackPending } from "../core/queue.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
 import { internalIdentityMedia, rawPrincipal, verifiedHandle } from "../identities.ts";
-import { bindCronWakeClaim } from "../objectives/wake.ts";
+import { bindCronWakeClaim } from "../objectives/cron-claims.ts";
 import type { StateDb } from "../store/db.ts";
 import { rawAuthority, resolveRunCaller, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { intersectSet, requireToolPolicy, type ToolAuthority } from "../tool-policy.ts";

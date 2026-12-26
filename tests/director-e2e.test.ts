@@ -7,6 +7,8 @@ import { test, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import type { MediumDeliveryTarget, OodaPluginApi, Principal, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { Check } from "typebox/value";
+import { liveNotebookObjective, openGoalsPin } from "../src/objectives/director.ts";
 import { ParentWakes } from "../src/subagents/parent-wake.ts";
 import { createObjectivesOperatorApi } from "../src/objectives/tools.ts";
 import { defaultConfig } from "../src/config.ts";
@@ -39,7 +41,8 @@ const command = ({ user, outputs }: Step): ResponsesReply | undefined => {
   return call ? outputs.length ? "ok" : { call: { name: "objectives", args: JSON.parse(call[0]) as Record<string, unknown> } } : undefined;
 };
 const goalId = ({ user }: Step) => /## Goal (\S+)/.exec(user)![1];
-const isWake = ({ user }: Step) => user.startsWith("[Director]") || user.startsWith("[Director: blocked challenge]");
+const isCheckIn = ({ user }: Step) => user.startsWith("[Director: check-in]");
+const isWake = (step: Step) => step.user.startsWith("[Director]") || step.user.startsWith("[Director: blocked challenge]") || isCheckIn(step);
 
 declare global {
   // eslint-disable-next-line no-var
@@ -732,4 +735,315 @@ test("Director recovers only the latest decision update and respects nested mess
   await Promise.all(wakes.pendingWakes());
   assert.ok(f.mouthSteps.some(step => step.user.includes("Internal alert") && step.outputs.length));
   assert.deepEqual(f.posts, [update, "Waiting for approval."]);
+});
+
+function gate() {
+  let open!: () => void;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { open, opened };
+}
+const near = (at: number | null, minutes: number) => at !== null && Math.abs(at - Date.now() - minutes * 60_000) < 30_000;
+/** The facts JSON a wake shows for its one goal. */
+const goalFacts = ({ user }: Step) => JSON.parse(/## Goal \S+\n(\{.*\})/.exec(user)![1]) as { status: string; stillRunning: Record<string, unknown>[] };
+
+test("a check-in wakes Mouth while work runs, repeats on its cadence, and ends with the wave or the goal", { timeout: 20_000 }, async (t) => {
+  const first = gate();
+  const second = gate();
+  const refused: string[] = [];
+  const f = await fixture(t, {
+    mouth: (step) => {
+      const direct = command(step);
+      if (direct) return direct;
+      if (isCheckIn(step)) return "NO_REPLY";
+      const objectiveId = goalId(step);
+      if (!step.outputs.length) return goals("check_in", { objectiveId, checkInAt: "1h" });
+      if (step.outputs.length === 1) refused.push(step.outputs[0]);
+      return step.outputs.length === 1 ? goals("finish", { objectiveId, summary: "Both in" }) : "Wrapped up.";
+    },
+    orchestrator: async ({ user, outputs }) => {
+      if (!outputs.length) await (user.includes("again") ? second : first).opened;
+      return outputs.length ? "done" : report("satisfied", "in");
+    },
+  });
+  await f.say(JSON.stringify({ action: "start", objective: "Survey", checkInAt: "30m", checkInEvery: "1h", assignments: [{ task: "track A" }, { task: "track B" }] }));
+  const goal = () => f.objectives()[0];
+  const { objectiveId } = goal();
+  const next = () => f.daemon.db.nextCheckInAt(objectiveId);
+  assert.ok(near(next(), 30), "the second assignment does not reset the first one's checkInAt");
+  assert.deepEqual([goal().status, goal().checkInEveryMs], ["open", HOUR]);
+
+  const db = f.raw();
+  db.prepare("UPDATE inbox SET due_at = 1 WHERE kind = 'check_in' AND done_at IS NULL").run();
+  f.daemon.tick();
+  await until("the check-in to settle", () => f.mouthSteps.some(isCheckIn) && f.daemon.subagents.pendingWakeCount === 0);
+  const checkIn = f.mouthSteps.filter(isCheckIn);
+  assert.equal(checkIn.length, 1, "no decision reminder while work runs");
+  assert.doesNotMatch(checkIn[0].user, /make one decision per goal/);
+  assert.equal(goalFacts(checkIn[0]).stillRunning.length, 2);
+  assert.deepEqual([goal().status, f.posts], ["open", []]);
+  assert.ok(near(next(), 60), "the cadence sets the next one");
+
+  await f.say(JSON.stringify({ action: "check_in", objectiveId, checkInAt: "2h" }));
+  assert.ok(near(next(), 120));
+  await f.say(JSON.stringify({ action: "amend", objectiveId, checkInEvery: 0 }));
+  assert.deepEqual([next(), goal().checkInEveryMs], [null, null]);
+  await f.say(JSON.stringify({ action: "check_in", objectiveId, checkInEvery: "45m" }));
+  assert.ok(near(next(), 45) && goal().status === "open");
+
+  // Cancelling one track is not cancelling the goal.
+  const [a] = f.daemon.db.listObjectiveRuns(objectiveId);
+  await f.say(JSON.stringify({ action: "cancel", objectiveId, runId: a.runId, reason: "pivot" }));
+  await until("track A to stop", () => f.daemon.db.getChildRun(a.runId)?.status === "killed");
+  assert.equal(goal().status, "open");
+  assert.ok(near(next(), 45), "track B still runs");
+
+  first.open();
+  await until("the goal to close", () => f.posts.includes("Wrapped up."));
+  assert.equal(next(), null, "a finished wave has nothing to check in on");
+  assert.match(refused[0], /Nothing is running on this objective/);
+
+  await f.say(JSON.stringify({ action: "continue", objectiveId, objective: "again" }));
+  assert.ok(near(next(), 45), "the next pass keeps the cadence");
+  await f.say(JSON.stringify({ action: "cancel", objectiveId, reason: "stop" }));
+  assert.equal(next(), null);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM inbox WHERE kind = 'check_in' AND done_at IS NULL").get()!.n, 0);
+});
+
+test("a running orchestrator is a live dashboard: every milestone, harness counts, and its workers", { timeout: 20_000 }, async (t) => {
+  const held = gate();
+  const progress = (phase: string, summary: string): ResponsesReply => ({ call: { name: "report", args: { kind: "progress", phase, summary } } });
+  const script = [progress("observe", "read the code"), progress("act", "first cut"), { call: { name: "process", args: { action: "run", command: "true" } } },
+    { call: { name: "subagents", args: { action: "spawn", task: "worker slice", label: "slice one", wakeOnComplete: false } } }] as ResponsesReply[];
+  const f = await fixture(t, {
+    configure: (cfg) => { cfg.subagents.recentMilestones = 1; },
+    mouth: async (step) => {
+      if (step.user.includes("worker slice")) { await held.opened; return "slice done"; }
+      if (isCheckIn(step)) return step.outputs.length ? "NO_REPLY" : goals("cancel", { objectiveId: goalId(step), runId: goalFacts(step).stillRunning[0].runId, reason: "pivot" });
+      return command(step) ?? (step.outputs.length ? "Done." : goals("finish", { objectiveId: goalId(step), summary: "Built" }));
+    },
+    orchestrator: async () => {
+      const next = script.shift();
+      if (next) return next;
+      await held.opened;
+      return "built";
+    },
+  });
+  await f.say(JSON.stringify({ action: "start", objective: "Build it", checkInEvery: "1h" }));
+  const { objectiveId } = f.objectives()[0];
+  await until("the worker to run", () => f.mouthSteps.some(({ user }) => user.includes("worker slice")));
+  await f.say(JSON.stringify({ action: "inspect", objectiveId }));
+  const inspected = JSON.parse(f.mouthSteps.at(-1)!.outputs[0]) as { nextCheckInAt: string; runs: Record<string, any>[] };
+  const [run] = inspected.runs;
+  assert.deepEqual(run.milestones.map(({ phase, summary }: Record<string, string>) => [phase, summary]), [["observe", "read the code"], ["act", "first cut"]]);
+  assert.deepEqual([run.harnessFacts.shellOk, run.harnessFacts.toolsErr, run.harnessFacts.toolsOk], [1, 0, 4]);
+  assert.deepEqual([run.activeWorkers, run.childCounts.running], [["slice one"], 1]);
+
+  const catalog = new Map(f.daemon.tools.list().map((tool) => [tool.name, tool.outputSchema as Record<string, any>]));
+  assert.ok(Check(catalog.get("objectives") as never, inspected));
+  for (const field of ["milestones", "harnessFacts", "activeWorkers"]) assert.ok(field in catalog.get("objectives")!.properties.runs.items.properties, field);
+
+  f.raw().prepare("UPDATE inbox SET due_at = 1 WHERE kind = 'check_in' AND done_at IS NULL").run();
+  f.daemon.tick();
+  await until("the check-in", () => f.mouthSteps.some(isCheckIn));
+  const [live] = goalFacts(f.mouthSteps.find(isCheckIn)!).stillRunning;
+  assert.deepEqual([live.phase, live.progressNote, live.toolsOk, live.toolsErr, live.filesEdited, live.shellOk, live.activeWorkers], ["act", "first cut", 4, 0, 0, 1, ["slice one"]]);
+  assert.ok(typeof live.turns === "number" && live.turns > 0 && live.elapsedMin === 0 && live.lastTool === "subagents");
+  assert.deepEqual((live.recentMilestones as { summary: string }[]).map(({ summary }) => summary), ["first cut"], "a wake shows subagents.recentMilestones");
+  await until("the goal to close", () => f.objectives()[0].status === "achieved");
+  assert.deepEqual([f.daemon.db.getChildRun(run.runId)!.status, f.daemon.db.listChildRuns(run.childSessionId)[0].status], ["killed", "killed"],
+    "a check-in may cancel one track and its workers, and the goal goes on to its own decision");
+  held.open();
+  assert.equal(f.daemon.db.getChildRun(run.runId)!.telemetry!.milestones!.length, 2, "the history outlives the run");
+});
+
+test("a pass started in a DM shows a shared channel's wake only that it runs", { timeout: 20_000 }, async (t) => {
+  const held = gate();
+  const f = await fixture(t, {
+    configure: (cfg) => { cfg.subagents.maxMilestonesPerRun = 1; },
+    mouth: (step) => command(step) ?? "NO_REPLY",
+    orchestrator: async ({ outputs }) => {
+      if (outputs.length > 1) { await held.opened; return "done"; }
+      return { call: { name: "report", args: { kind: "progress", phase: "act", summary: "private detail" } } };
+    },
+  });
+  t.after(held.open);
+  const team: Principal = { ...principal, channelId: "C-team", chatType: "channel" };
+  for (const [sender, action] of [[team, "start"], [principal, "continue"]] as const) {
+    await f.say(JSON.stringify({ action, objective: `${action} pass`, ...(action === "continue" && { objectiveId: f.objectives()[0].objectiveId, checkInEvery: "1h" }) }), sender);
+  }
+  const { objectiveId, originConversationId: conversationId } = f.objectives()[0];
+  await until("both to report", () => f.daemon.db.listObjectiveRuns(objectiveId).every(({ telemetry }) => telemetry?.progressNote));
+  const checkIn = f.raw().prepare("SELECT conversation_id FROM inbox WHERE kind = 'check_in' AND done_at IS NULL").get()!;
+  assert.notEqual(checkIn.conversation_id, conversationId, "supervision happens where the running pass was started");
+  const now = Date.now();
+  f.daemon.db.enqueueInboxItem({ conversationId, kind: "check_in", eventKey: "shared", objectiveId, dueAt: now, now });
+  f.daemon.tick();
+  await until("the shared wake", () => f.mouthSteps.some(isCheckIn));
+  const [shared, dm] = goalFacts(f.mouthSteps.find(isCheckIn)!).stillRunning;
+  assert.equal(shared.progressNote, "private detail");
+  assert.equal((shared.recentMilestones as unknown[]).length, 1, "maxMilestonesPerRun keeps the newest");
+  assert.deepEqual(Object.keys(dm), ["runId"]);
+});
+
+test("a short approval keeps the requirements it approves, and the charter reaches every wake, child, and pin", { timeout: 20_000 }, async (t) => {
+  const thesis = "I want a print profile that wins on speed, because that is what buyers compare first.";
+  const limits = "It has to stay under 210C, and please do not touch the hardware.";
+  const approval = "yeah send it bro!";
+  const assignments: string[] = [];
+  const f = await fixture(t, {
+    mouth: (step) => {
+      if (isWake(step)) return step.outputs.length ? "Noted." : goals("wait", { objectiveId: goalId(step), reason: "the user's go-ahead" });
+      if (![approval, "go"].includes(step.user)) return command(step) ?? "Makes sense.";
+      const charter = { mustKeep: ["under 210C"], nonGoals: ["hardware changes"], deliverables: ["profile.ini"] };
+      return step.outputs.length === 0 ? goals("start", { objective: "Fastest profile", assignments: [{ task: "Pass 1" }], ...charter })
+        : step.outputs.length === 1 && step.user === approval ? goals("start", { objective: "Write it up", assignments: [{ task: "Notes" }] }) : "on it";
+    },
+    orchestrator: ({ user, outputs }) => {
+      if (!outputs.length) assignments.push(user);
+      return outputs.length ? "done" : report("partial", "first numbers");
+    },
+  });
+  await f.say("Unrelated chatter from someone else", { ...principal, userId: "U-guest" });
+  for (const message of [thesis, limits, approval]) await f.say(message);
+  await until("both goals to wait", () => f.objectives().length === 2 && f.objectives().every(({ status }) => status === "blocked"));
+  const [goal, sameTurn] = f.objectives();
+  assert.equal(goal.originalRequest, [thesis, limits, approval].join("\n\n"));
+  assert.equal(sameTurn.originalRequest, goal.originalRequest, "a second goal of the same turn shares its context");
+  assert.deepEqual([goal.mustKeep, goal.nonGoals], [["under 210C"], ["hardware changes"]]);
+  const child = JSON.parse(/<objective>\n(.*)\n<\/objective>/.exec(assignments.find((user) => user.includes("Pass 1"))!)![1]) as Record<string, unknown>;
+  assert.deepEqual([child.mustKeep, child.nonGoals, child.deliverables, child.originalRequest], [["under 210C"], ["hardware changes"], ["profile.ini"], goal.originalRequest]);
+  const wake = f.mouthSteps.find((step) => isWake(step) && step.user.includes(goal.objectiveId))!.user;
+  assert.ok(wake.includes("Must keep:\n- under 210C\n\nNon-goals:\n- hardware changes\n\nDeliverables:\n- profile.ini") && wake.includes(thesis));
+  const { sessionId } = f.daemon.db.getLatestActiveRootSessionForConversation(goal.originConversationId)!;
+  const pin = openGoalsPin(f.cfg, f.daemon.db, sessionId, goal.originConversationId).join("");
+  assert.ok(pin.includes('"mustKeep":["under 210C"],"nonGoals":["hardware changes"]') && pin.includes(limits));
+
+  await f.say("go");
+  await until("the third goal", () => f.objectives().length === 3);
+  assert.equal(f.objectives()[2].originalRequest, "go", "context stops at the previous start");
+  await f.say("Now make a quiet one.");
+  f.daemon.cfg.objectives.director.charterContextTurns = 0;
+  await f.say("go");
+  await until("the fourth goal", () => f.objectives().length === 4);
+  assert.equal(f.objectives()[3].originalRequest, "go", "0 = the triggering message only");
+  await f.say(JSON.stringify({ action: "amend", objectiveId: goal.objectiveId, mustKeep: [], nonGoals: "no new filament" }));
+  const amended = f.daemon.db.getObjective(goal.objectiveId)!;
+  assert.deepEqual([amended.mustKeep, amended.nonGoals, amended.deliverables], [[], ["no new filament"], ["profile.ini"]]);
+});
+
+test("a checkpoint wakes Mouth while its orchestrator keeps running, and the steer reaches that same run", { timeout: 20_000 }, async (t) => {
+  const steered = gate();
+  const checkpoint = (summary: string, args: Record<string, unknown> = {}): ResponsesReply => ({ call: { name: "report", args: { kind: "checkpoint", summary, ...args } } });
+  const statuses: string[] = [];
+  const f = await fixture(t, {
+    mouth: (step) => {
+      if (isCheckIn(step)) {
+        if (step.outputs.length) { steered.open(); return "Relaxed the target to 20%."; }
+        const { stillRunning } = goalFacts(step);
+        const run = f.daemon.db.getChildRun(String(stillRunning[0].runId))!;
+        statuses.push(f.objectives()[0].status, run.status);
+        const { sessionId, conversationId } = f.daemon.db.getSessionById(run.parentSessionId)!;
+        const narrower = t.mock.method(f.daemon.engine, "getRunToolPolicy", () => ({ allowed: new Set(["message_orchestrator"]), guarded: new Set(), isOwner: true }));
+        assert.throws(() => f.daemon.subagents.assertSessionControl({ runId: "narrow", sessionId, conversationId, principal, lane: "user" }, run.childSessionId, "message_orchestrator"),
+          /Insufficient tool authority/, "a wake with fewer tools than the goal was opened with cannot steer it");
+        narrower.mock.restore();
+        return goals("steer", { objectiveId: goalId(step), runId: stillRunning[0].runId, message: "Relax it to 20% and wrap up" });
+      }
+      if (isWake(step)) // The user's 3h clock bounces the first finish; saying so again settles it.
+        return step.outputs.length && !step.outputs.at(-1)!.startsWith("Not finished yet") ? "Shipped at 20%." : goals("finish", { objectiveId: goalId(step), summary: "Reached 20%" });
+      return step.outputs.length ? "on it" : goals("start", { objective: "Cut print time 40%", continueUntil: "3h", assignments: [{ task: "Pass 1" }] });
+    },
+    orchestrator: async ({ user, outputs }) => {
+      if (user.includes("Relax it to 20%")) return outputs.length ? "Reached 20%." : report("satisfied", "20% reached");
+      if (!outputs.length) return checkpoint("40% is infeasible with this hotend", { question: "Relax the target?", options: ["relax to 20%", "swap the hotend"] });
+      await steered.opened;
+      return checkpoint("Trying the cooling curve meanwhile", { wakeParent: false });
+    },
+  });
+  await f.say(request);
+  await until("the goal to be questioned or closed", () => f.posts.length === 2);
+  assert.equal(f.posts[0], "Relaxed the target to 20%.");
+  assert.deepEqual(statuses, ["open", "running"]);
+  const wakes = f.mouthSteps.filter((step) => isCheckIn(step) && !step.outputs.length);
+  assert.equal(wakes.length, 1, "wakeParent: false only records");
+  assert.match(wakes[0].user, /A running assignment sent a checkpoint: \{.*"question":"Relax the target\?","options":\["relax to 20%","swap the hotend"\]/);
+  const { objectiveId } = f.objectives()[0];
+  const runs = f.daemon.db.listObjectiveRuns(objectiveId);
+  assert.deepEqual(runs.map(({ status, structuredReport }) => [status, structuredReport?.outcome]), [["completed", "satisfied"]], "one run, never restarted");
+  assert.deepEqual(runs[0].telemetry!.milestones!.map(({ phase }) => phase), ["checkpoint", "checkpoint"]);
+  assert.equal(f.daemon.db.listObjectiveNotes(objectiveId).filter(({ kind }) => kind === "checkpoint").length, 2);
+  const keys = f.raw().prepare("SELECT event_key, run_id FROM inbox WHERE kind = 'checkpoint'").all();
+  assert.equal(keys.length, 1);
+  assert.ok(String(keys[0].event_key).startsWith(`checkpoint:${objectiveId}:${runs[0].runId}:`));
+});
+
+test("a failed check-in wake keeps one backed-off check-in, and a turn's own reschedule wins over the cadence", { timeout: 20_000 }, async (t) => {
+  const held = gate();
+  let mode: "fail" | "reschedule-then-fail" | "reschedule" = "fail";
+  // After a failure nothing is resumed: recovered history, not the wake, is then the last user message.
+  const looking = ({ raw }: Step) => raw.includes("[Director: check-in]");
+  const f = await fixture(t, {
+    mouth: (step) => {
+      if (!looking(step)) return command(step) ?? "NO_REPLY";
+      const { objectiveId } = f.objectives()[0];
+      if (mode !== "fail" && !step.outputs.length) return goals("check_in", { objectiveId, checkInAt: "3h" });
+      return mode === "reschedule" ? "NO_REPLY" : { error: { status: 400, body: { error: { message: "bad request" } } } };
+    },
+    orchestrator: async () => { await held.opened; return "done"; },
+  });
+  t.after(held.open);
+  t.mock.method(console, "error", () => {});
+  await f.say(JSON.stringify({ action: "start", objective: "Survey", checkInEvery: "1h" }));
+  const { objectiveId } = f.objectives()[0];
+  const db = f.raw();
+  const pending = () => db.prepare("SELECT due_at, claimed_at FROM inbox WHERE kind = 'check_in' AND done_at IS NULL").all();
+  const wake = async () => {
+    const before = f.mouthSteps.filter(looking).length;
+    db.prepare("UPDATE inbox SET due_at = 1 WHERE kind = 'check_in' AND done_at IS NULL").run();
+    f.daemon.tick();
+    await until("the check-in wake", () => f.mouthSteps.filter(looking).length > before && f.daemon.director.pendingCount === 0);
+    assert.equal(pending().length, 1, mode);
+    assert.equal(pending()[0].claimed_at, null);
+  };
+  await wake();
+  const retry = Number(pending()[0].due_at) - Date.now();
+  assert.ok(retry > 0 && retry < 0.9 * HOUR, `the same item waits out the failure, not a whole cadence: ${retry}`);
+  for (mode of ["reschedule-then-fail", "reschedule"] as const) {
+    await wake();
+    assert.ok(near(f.daemon.db.nextCheckInAt(objectiveId), 180), mode);
+  }
+});
+
+test("a check-in cadence under the floor is refused with the unit it was read in", { timeout: 20_000 }, async (t) => {
+  const f = await fixture(t, { mouth: (step) => command(step) ?? "NO_REPLY", orchestrator: () => "done" });
+  const answer = async (args: Record<string, unknown>) => {
+    await f.say(JSON.stringify(args));
+    return f.mouthSteps.at(-1)!.outputs[0];
+  };
+  for (const checkInEvery of [30, "30", "5s"]) {
+    assert.match(await answer({ action: "start", objective: "Survey", checkInEvery }), /below the 10s minimum.*milliseconds.*30m.*1h/);
+  }
+  assert.deepEqual(f.objectives(), [], "nothing was started");
+  await answer({ action: "create", title: "Survey", objective: "Survey" });
+  const { objectiveId } = f.objectives()[0];
+  for (const [checkInEvery, stored] of [["10s", 10_000], [0, null], ["30m", HOUR / 2], [null, null]] as const) {
+    await answer({ action: "amend", objectiveId, checkInEvery });
+    assert.equal(f.objectives()[0].checkInEveryMs, stored);
+  }
+});
+
+test("amending the goal's text reaches a running child's notebook without a note; amending anything else leaves its pass alone", { timeout: 20_000 }, async (t) => {
+  const held = gate();
+  const f = await fixture(t, { mouth: (step) => command(step) ?? "NO_REPLY", orchestrator: async () => { await held.opened; return "done"; } });
+  t.after(held.open);
+  await f.say(JSON.stringify({ action: "start", objective: "Global goal", assignments: [{ task: "Focused pass" }] }));
+  const { objectiveId } = f.objectives()[0];
+  const { sessionId, conversationId } = f.daemon.db.getSessionById(f.daemon.db.listObjectiveRuns(objectiveId)[0].childSessionId)!;
+  const notebook = () => liveNotebookObjective(f.daemon.cfg, f.daemon.db, sessionId, conversationId);
+  await f.say(JSON.stringify({ action: "amend", objectiveId, checkInEvery: "1h", note: "look hourly" }));
+  await f.say(JSON.stringify({ action: "amend", objectiveId, objective: "Global goal", title: "Renamed" }));
+  assert.equal(notebook(), undefined);
+  await f.say(JSON.stringify({ action: "amend", objectiveId, objective: "Changed goal" }));
+  assert.equal(f.daemon.db.listObjectiveNotes(objectiveId).filter(({ kind }) => kind === "amended").length, 2);
+  assert.equal(notebook(), "Changed goal");
 });

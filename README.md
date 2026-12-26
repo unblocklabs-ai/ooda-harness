@@ -87,7 +87,7 @@ that database before starting `0.0.3` and migrating it.
   reset neither. Every stall retry also logs a `[pi] stream stall retry` warning to stderr.
   After a stall, Pi drops the partial reply and continues on a fresh session from
   the last completed tool result, up to `runtime.streamStallMaxRetries` times in a
-  row (default `2`; `0` disables it). Retry `n` waits
+  row (default `3`; `0` disables it). Retry `n` waits
   `runtime.streamStallRetryDelayMs * n` (default `2000`; `0` retries immediately).
   Override with `OODA_STREAM_STALL_MAX_RETRIES` and `OODA_STREAM_STALL_RETRY_DELAY_MS`.
   `runtime.streamMaxResponseChars` caps streamed non-thinking output (`text_delta` + `toolcall_delta`)
@@ -123,6 +123,16 @@ that database before starting `0.0.3` and migrating it.
   declares them where the new tool is granted. Orchestrators start fresh by default; pass `fork: true` to continue
   from the current Pi conversation.
   With `objectives.enabled`, the main session directs its goals through a durable inbox.
+  `checkInEvery` ("45m") and `checkInAt` on `objectives` start, continue, amend, or `check_in` wake it to supervise work
+  that is still running; the goal stays open, and pending check-ins end with the work. `objectives.director.minCheckInSec`
+  (default 10; 0 = no floor) bounds how soon. An orchestrator can ask for a look itself with
+  `report({ kind: "checkpoint", summary, question, options })` and keeps running. `cancel` with a `runId` stops one run and
+  leaves the goal open.
+  `mustKeep` and `nonGoals` record a goal's charter for every wake, child, and compaction. When a request shorter than
+  `objectives.director.charterShortRequestChars` (default 120; 0 = any length) starts a goal, up to
+  `charterContextTurns` (default 5; 0 = off) earlier messages from the same sender are kept with it.
+  Each run keeps its last `subagents.maxMilestonesPerRun` progress reports (default 200; 0 = unlimited): `inspect` shows
+  all of them, lists and wakes the last `subagents.recentMilestones` (default 5; 0 = all).
   On restart, Director recovers unresolved orchestrator results and open goals without running work or a wait.
   Legacy `objectives.director.enabled`, `objectives.steward`, `objectives.judge`, and `subagents.ledger` settings
   are ignored with a deprecation warning.

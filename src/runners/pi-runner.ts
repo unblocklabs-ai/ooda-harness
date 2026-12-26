@@ -361,6 +361,8 @@ export class PiRunner implements OodaRunner {
   recoverDirectorReply?: (runId: string) => boolean;
   /** Extra text pinned after compaction (director mode: the conversation's open goals). */
   compactionPin?: (sessionId: string, conversationId: string) => string[];
+  /** The live goal a session's shadow notebook should record, or undefined when its recorded objective stands. */
+  notebookObjective?: (sessionId: string, conversationId: string) => string | undefined;
   /** Tool calls whose old results were pruned on a cold cache, per session (sticky, so the new prefix stays cached). */
   private readonly prunedToolResults = new Map<string, Set<string>>();
   /** Image identities already omitted from the projection, per session (sticky, so the new prefix stays cached). */
@@ -763,8 +765,12 @@ export class PiRunner implements OodaRunner {
           };
         });
         const compaction = settings.compaction;
+        const liveObjective = () => this.notebookObjective?.(req.sessionId, req.conversationId);
+        const startedNotebook = this.db.notebookMeta(req.sessionId) !== undefined;
         const notebook: NotebookSession | undefined = !situated && compaction?.strategy === "shadow-notebook" ? {
-          sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, turnObjective, compaction,
+          sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, compaction,
+          // A later prompt ("yeah, send it") is a steer, not the objective: only a live goal replaces a recorded one.
+          get turnObjective() { return liveObjective() ?? (startedNotebook ? undefined : turnObjective); },
           complete: async (context, options) => {
             const cfg = compaction.shadowNotebook;
             const targetModel = cfg?.model ?? "gpt-6.1-terra";
@@ -1387,7 +1393,7 @@ export class PiRunner implements OodaRunner {
           else if (bounce !== undefined) {
             await session.sendCustomMessage({ customType: COMPLETION_GATE_BOUNCE, display: false, content: bounce }, { triggerTurn: true });
           }
-          // Continue from the committed branch. Idle/whitespace triggers are audit-only; runaway output delivers a self-healing hint.
+          // Continue from the committed branch. Idle triggers are audit-only; whitespace and runaway output deliver a self-healing hint.
           else {
             await session.sendCustomMessage(
               { customType: STALL_RETRY, display: false, content: retryCause, ...(deliverRetryCause && { details: { deliver: true } }) },
@@ -1425,12 +1431,13 @@ export class PiRunner implements OodaRunner {
         flushJournal(false); // Durably record the omission before the stalled transport is closed.
         throwIfPersistenceFailed();
         const attempt = ++stallAttempt;
-        deliverRetryCause = runaway;
+        deliverRetryCause = degenerate || runaway;
         // Name degenerate whitespace or runaway output only when that guard actually tripped.
         retryCause = runaway
           ? `Your previous response exceeded ${cause.maxResponseChars} characters and was aborted as runaway output. Split large payloads across smaller tool calls or generate large files with a script instead of emitting them inline.`
           : `The model provider stream ${degenerate ? "emitted degenerate whitespace" : "ended unexpectedly"
-          }; its incomplete response was discarded. Continue from the last completed step.`;
+          }; its incomplete response was discarded. Continue from the last completed step${
+            degenerate ? " with compact output and tool arguments: no padding, blank runs, or alignment whitespace" : ""}.`;
         req.onEvent?.({ type: "status", text: `Model provider ${runaway ? `exceeded max response size (${cause.maxResponseChars} chars)`
           : degenerate ? "emitted degenerate whitespace"
           : `stalled (${info.phase === "first-token" ? settings.streamFirstTokenTimeoutSec : settings.streamIdleTimeoutSec}s)`} — reconnecting (retry ${attempt}/${settings.streamStallMaxRetries})...` });
