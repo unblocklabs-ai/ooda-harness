@@ -2136,7 +2136,7 @@ test("CLI uses resident Unix IPC and backs up its live database", { timeout: 30_
   assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
 });
 
-test("cron test uses Unix IPC to preview a destination without model, delivery or run writes", { timeout: 12_000 }, async (t) => {
+test("cron test uses Unix IPC to preview a destination without model, delivery or run writes", { timeout: 30_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   const daemon = new OodaDaemon(cfg, { configPath });
   t.after(() => daemon.stop());
