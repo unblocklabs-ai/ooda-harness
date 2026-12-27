@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 13;
+export const OODA_PLUGIN_API_MINOR = 14;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -1674,6 +1674,24 @@ export interface OodaLogger {
 // ---------------------------------------------------------------------------
 // Plugin Manifest & Host Registration API
 // ---------------------------------------------------------------------------
+/** Something the agent can do in this environment, listed in the `<capabilities>` section of its system prompt (SDK 1.14). */
+export interface AgentCapability {
+  /** Stable id within this plugin (defaults to the plugin id for manifest declarations). */
+  id?: string;
+  /** Short human label (e.g., "macOS Desktop", "Browser", "MCP: solidcraft"). */
+  title?: string;
+  /** Concise description of what this capability enables and how to reach it (tools/skills). */
+  summary: string;
+  /**
+   * Tool names backing this capability (for caller ACL filtering).
+   * - Non-empty array: shown only when the caller is allowed at least one of these tools.
+   * - Omitted: core checks tools registered by this plugin; if the plugin registered tools, requires at least one allowed; if the plugin registered 0 tools, shown unconditionally.
+   */
+  tools?: readonly string[];
+  /** Optional bundled skill names the agent can read via `skills_read`. */
+  skills?: readonly string[];
+}
+
 export interface OodaPluginManifest {
   id: string;
   name: string;
@@ -1682,6 +1700,8 @@ export interface OodaPluginManifest {
   minSdkMinor?: number;
   entry: string;
   skills?: string[];
+  /** Static agent capability: a summary, or its full declaration. A runtime registration with the plugin's id wins (SDK 1.14). */
+  capability?: string | Omit<AgentCapability, "id">;
 }
 
 export interface OodaHostContext {
@@ -1848,6 +1868,11 @@ export interface OodaPluginApi {
   registerSensor?(sensor: OodaSensor): void;
   /** Register a tool relevance scorer for Core Tool Whisperer (SDK 1.9). */
   registerToolScorer?(scorer: ToolRelevanceScorer): () => void;
+  /**
+   * Tell the agent what this plugin lets it do (SDK 1.14). The same `id` (default: the plugin id) replaces the earlier entry,
+   * including the manifest's; the disposer removes it. Unrelated to `host.registerCapability`, which shares JS services.
+   */
+  registerAgentCapability?(capability: AgentCapability): () => void;
 }
 
 export interface OodaPluginDefinition {

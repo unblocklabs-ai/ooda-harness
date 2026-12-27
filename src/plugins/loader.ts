@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { assertCompatibleSdkVersion, isRecord, nonnegativeInteger, OODA_PLUGIN_API_MINOR } from "@unblocklabs/ooda-sdk";
 import type { OodaPluginApi, OodaPluginManifest } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
+import { isCapabilityDeclaration } from "../core/capabilities.ts";
 import { isPathInside } from "../core/paths.ts";
 import type { PluginConfig } from "../types.ts";
 
@@ -18,7 +19,7 @@ function checkManifest(value: unknown, id: string): asserts value is OodaPluginM
       typeof value.entry !== "string" || !value.entry) throw new Error(`Invalid OODA plugin manifest: ${id}`);
   if (value.id !== id) throw new Error(`Plugin id mismatch: expected ${id}, got ${value.id}`);
   assertCompatibleSdkVersion({ id: value.id, version: value.version, sdkApiVersion: value.sdkApiVersion });
-  const { minSdkMinor, skills } = value;
+  const { minSdkMinor, skills, capability } = value;
   if (minSdkMinor !== undefined) {
     const minor = nonnegativeInteger(minSdkMinor, undefined);
     if (minor === undefined) throw new Error(`Invalid minSdkMinor for plugin "${id}": expected a non-negative integer`);
@@ -30,6 +31,9 @@ function checkManifest(value: unknown, id: string): asserts value is OodaPluginM
   if (skills !== undefined && (!Array.isArray(skills) ||
       skills.some((dir) => typeof dir !== "string" || !dir.trim() || isAbsolute(dir)))) {
     throw new Error(`Invalid skills for plugin "${id}": expected relative directory paths`);
+  }
+  if (capability !== undefined && !(typeof capability === "string" ? capability.trim() : isCapabilityDeclaration(capability))) {
+    throw new Error(`Invalid capability for plugin "${id}": expected a non-empty summary, or { summary, title?, tools?, skills? }`);
   }
 }
 

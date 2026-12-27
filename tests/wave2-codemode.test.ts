@@ -123,7 +123,7 @@ test("codemode namespaces follow tool provenance and discovery never reveals too
       }
       // The only core tool, read_file, is a direct tool: declared once, not listed again in the catalog.
       assert.doesNotMatch(catalog, /^- core\b/m);
-      assert.match(description, /Available in codemode: core\(read_file\), mcp:benchmax\(render_views\), ooda-browser\(browse_probe\), ooda-macos\(mac_probe\), ooda-secret\(secret_probe\)/);
+      assert.match(description, /Available in codemode: mcp:benchmax\(render_views\), ooda-browser\(browse_probe\), ooda-macos\(mac_probe\), ooda-secret\(secret_probe\)/);
       // Revoke one tool mid-run, as a config reload does.
       const [{ runId }] = engine.listActiveTurns();
       tools.updateRunPolicy(runId, { allowed: new Set(granted.filter((name) => name !== "secret_probe")), guarded: new Set(),
@@ -194,7 +194,7 @@ test("codemode-only lists direct tools once, keeps them callable, and gives thei
     assert.match(description, /Direct tools are also callable in scripts as tools\.<name>\(args\)[^\n]*: direct_small$/m);
     assert.match(description, /return structured objects \(e\.g\., tools\.read_file\(\.\.\.\)\.content, tools\.process\(\.\.\.\)\.output\).*text\(r\)/);
     assert.equal(JSON.stringify(wire[0]).split("DIRECT_MARKER").length - 1, 1, "the direct schema is sent exactly once across tools[] and <codemode>");
-    assert.match(description, /Available in codemode: core\(direct_small, script_big\)/);
+    assert.match(description, /Available in codemode: core\(script_big\)/);
   });
 });
 
@@ -750,7 +750,7 @@ test("clean codemode completion preserves backend_handles across journalNested m
 
 test("codemode QuickJS sandbox exposes Web globals (URL, URLSearchParams, TextEncoder, TextDecoder, structuredClone) with accurate error line numbers", { timeout: 20_000 }, async (t) => {
   // The outdated caveat about missing URL/URLSearchParams is gone from the prompt.
-  assert.doesNotMatch(codemodePrompt({ extract: false, shield: false }), /no global URL/i);
+  assert.doesNotMatch(codemodePrompt({ extract: false }), /no global URL/i);
 
   const { cfg, daemon, engine } = await fixture(t);
   cfg.runtime.codemode = { ...cfg.runtime.codemode, mode: "only", inlineBudget: 0 };

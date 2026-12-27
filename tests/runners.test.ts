@@ -143,13 +143,13 @@ test("chat turns get no built-in style; prompt.style and matching modelStyles ar
   cfg.prompt.style = "Base style";
   assert.deepEqual(styleDirectives(cfg, "gateway/codex-lb/ GPT-6.2-SOL "), ["Base style", "First", "Second"]);
   assert.deepEqual(styleDirectives(cfg, gpt, "subagent"), ["Base style", "First", "Second"], "an explicit style wins on headless lanes too");
-  // Codemode names only tools the run declares and a shield that is active; the String.raw tip is always there.
-  const plain = codemodePrompt({ extract: false, shield: false });
-  assert.doesNotMatch(plain, /tools\.extract|tools\.decide|spills the raw text/);
+  // Codemode names only tools the run declares; the String.raw tip is always there.
+  const plain = codemodePrompt({ extract: false });
+  assert.doesNotMatch(plain, /tools\.extract|tools\.decide/);
   assert.match(plain, /template literals interpret backslashes.*String\.raw`\.\.\.`.*do not double-escape.*write_file/);
-  const full = codemodePrompt({ extract: true, shield: true });
+  const full = codemodePrompt({ extract: true });
   assert.match(full, /tools\.extract\/tools\.decide outputs/);
-  assert.match(full, /without head\/tail just to save context: the harness extracts large outputs and spills the raw text to disk/);
+  assert.doesNotMatch(full, /head\/tail|spills the raw text/, "shieldDiscipline is the only shield instruction");
 });
 
 test("reply style config preserves opt-outs and env precedence, and rejects invalid match patterns", (t) => {
@@ -3209,7 +3209,7 @@ test("outer codemode results pass host result transforms before compaction", { t
   const turn = await engine.runTurn({ sessionKey: "pi:outer-transform", principal, prompt: "Look it up" });
   // A registered result transform (the Output Shield) turns on its prompt promises, in the system prompt and codemode alike.
   assert.ok(firstRequest.includes(JSON.stringify(shieldDiscipline).slice(1, -1)));
-  assert.ok(firstRequest.includes("the harness extracts large outputs and spills the raw text to disk"));
+  assert.equal(firstRequest.split("head/tail").length - 1, 1, "the shield instruction is sent once");
   assert.deepEqual(seen, [["lookup", true, { key: "k" }, "Look it up"], ["codemode", false, { code }, "Look it up"]]);
   assert.equal(turn.toolCalls?.find(({ toolName }) => toolName === "codemode")?.resultText, "shielded");
 

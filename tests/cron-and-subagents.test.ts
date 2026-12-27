@@ -133,7 +133,7 @@ test("delegation config validates partial profiles and preserves explicit zero a
   assert.deepEqual(runtime.codemode.directTools, []);
   assert.equal(runtime.shutdownTimeoutMs, 0);
   assert.deepEqual(runtime.foreignContext, { maxChars: 0, maxExcerptChars: 256, maxLabelChars: 32 });
-  assert.deepEqual(prompt, { fleetFetchTimeoutMs: 0, fleetCacheTtlMs: 20, fleetErrorBackoffMs: 0 });
+  assert.deepEqual(prompt, { capabilities: true, fleetFetchTimeoutMs: 0, fleetCacheTtlMs: 20, fleetErrorBackoffMs: 0 });
   assert.equal(cron.commandMaxOutputChars, 128);
   assert.deepEqual(subagents.profiles, profiles);
   assert.equal(subagents.maxDepth, 0);

@@ -420,10 +420,36 @@ function transportKind(server: Record<string, unknown>): unknown {
   return transport === "streamable-http" ? "http" : transport;
 }
 
-/** Reload identity: transport aliases and `auth: "oauth"` (= an empty `oauth` object) compare by meaning. */
+const MAX_LEAD_CHARS = 240;
+
+/** The first sentence of a server's instructions: headings, fences, angle brackets and later paragraphs are left out, capped for prompt hygiene. */
+function leadSentence(instructions: string): string {
+  const lines = instructions.split(/\r?\n/).map(line => line.trim());
+  const skipped = (line: string) => !line || /^(?:#|```|~~~|[-=*_]{3,}$|<[^>]*>$)/.test(line);
+  const listItem = /^(?:[-*+]|\d+[.)])\s+/;
+  const start = lines.findIndex(line => !skipped(line));
+  if (start < 0) return "";
+  const end = lines.findIndex((line, i) => i > start && (skipped(line) || listItem.test(line)));
+  const clean = (text: string) => text.replace(listItem, "").replace(/[<>]/g, "").replace(/\s+/g, " ").trim();
+  const paragraph = clean(lines.slice(start, end < 0 ? undefined : end).join(" "));
+  if (!paragraph) return "";
+  const first = /^.*?(?<!\b(?:e\.g|i\.e|vs))[.!?](?=\s+[^a-z\s]|$)/.exec(paragraph)?.[0] ?? clean(lines[start]!);
+  return first.length > MAX_LEAD_CHARS ? `${first.slice(0, MAX_LEAD_CHARS - 1).trimEnd()}…` : first;
+}
+
+const CAPABILITY_SAMPLE_TOOLS = 5;
+
+function capabilitySummary(namespace: string, tools: readonly string[], instructions = ""): string {
+  const lead = leadSentence(instructions);
+  const count = `${tools.length} tool${tools.length === 1 ? "" : "s"}: \`${toolPrefix(namespace)}*\``;
+  if (lead) return `${lead.replace(/[^.!?]$/, end => end === ":" ? "." : `${end}.`)} ${count}.`;
+  return `${count} (${tools.length > CAPABILITY_SAMPLE_TOOLS ? "e.g. " : ""}${tools.slice(0, CAPABILITY_SAMPLE_TOOLS).join(", ")}).`;
+}
+
+/** Reload identity: transport aliases and `auth: "oauth"` (= an empty `oauth` object) compare by meaning; `capability` only affects the prompt. */
 function serverFingerprint(server: unknown): unknown {
   if (!isRecord(server)) return server;
-  const { auth, ...rest } = server;
+  const { auth, capability: _, ...rest } = server;
   return { ...rest, transport: transportKind(server), ...(auth === "oauth" ? { oauth: rest.oauth ?? {} } : auth !== undefined && { auth }) };
 }
 
@@ -537,7 +563,7 @@ export interface McpHealth {
   namespaceStatuses(): Array<{ namespace: string; toolPrefix: string; status: "pending" | "healthy" | "unreachable" | "registration_error"; error?: string }>;
 }
 
-type Catalog = Pick<ReadyConnection, "generation" | "catalog">;
+type Catalog = Pick<ReadyConnection, "generation" | "catalog" | "connection">;
 
 function matchesStructuredJson(text: string, structured: Record<string, unknown>, serialized: string): boolean {
   const trimmed = text.trim();
@@ -696,7 +722,11 @@ function wireName(namespace: string, remote: string, occupied: ReadonlySet<strin
 function configuredServers(raw: unknown): Record<string, unknown> {
   const servers = configObject(raw ?? {});
   const prefixes = new Set<string>();
-  for (const namespace of Object.keys(servers)) {
+  for (const [namespace, server] of Object.entries(servers)) {
+    const capability = isRecord(server) ? server.capability : undefined;
+    if (capability !== undefined && capability !== false && !(typeof capability === "string" && capability.trim())) {
+      throw new Error(`MCP server ${namespace} capability must be false or a non-empty string`);
+    }
     const prefix = toolPrefix(namespace);
     if (prefixes.has(prefix)) throw new Error(`MCP namespace prefix conflict: ${prefix}`);
     prefixes.add(prefix);
@@ -779,6 +809,9 @@ class McpManager {
   private readonly rediscovering = new Map<string, AbortSignal>();
   private readonly registrationErrors = new Map<string, string>();
   private readonly published = new Map<string, Map<string, string>>();
+  /** Server instructions as of publication, for the generated capability summary. */
+  private readonly instructions = new Map<string, string | undefined>();
+  private readonly capabilityDisposers = new Map<string, () => void>();
   private readonly connections = new Map<string, Connection>();
   /** Keyed by the resolved OAuth settings, so a changed tokenFile/import/redirect gets a fresh provider. */
   private readonly oauth = new Map<string, { key: string; provider: FileOAuthProvider }>();
@@ -875,6 +908,7 @@ class McpManager {
         this.degraded.delete(namespace);
       }
     }
+    for (const namespace of this.published.keys()) this.syncCapability(namespace);
     if (this.service.kind !== "running") return;
     for (const [namespace, server] of Object.entries(servers)) {
       if (isDisabled(server)) continue;
@@ -886,6 +920,7 @@ class McpManager {
   private markDegraded(namespace: string, error: unknown): void {
     if (this.shutdown.signal.aborted) return;
     this.degraded.set(namespace, safeErrorMessage(error));
+    this.syncCapability(namespace);
     this.warn(namespace, error);
   }
 
@@ -935,14 +970,35 @@ class McpManager {
   private heal(namespace: string, catalog: ReadonlyMap<string, RemoteTool>): void {
     const published = this.published.get(namespace)!;
     this.degraded.delete(namespace);
+    let activeTools: string[] | undefined;
     try {
       const toolNames = [...catalog.keys()].flatMap(remote => published.get(remote) ?? []);
       this.api.host.validateToolNamespace?.({ namespace, toolPrefix: toolPrefix(namespace), toolNames });
       this.registrationErrors.delete(namespace);
+      activeTools = toolNames;
     } catch (error) {
       this.registrationErrors.set(namespace, errorMessage(error));
       this.warn(namespace, error);
     }
+    this.syncCapability(namespace, activeTools);
+  }
+
+  /** Advertise a namespace while its published tools are usable and its config allows it; otherwise withdraw it. */
+  private syncCapability(namespace: string, activeTools?: readonly string[]): void {
+    const server = this.servers[namespace];
+    const tools = [...(activeTools ?? this.published.get(namespace)?.values() ?? [])];
+    if (this.shutdown.signal.aborted || !tools.length || this.degraded.has(namespace) || this.registrationErrors.has(namespace) ||
+        !isRecord(server) || server.enabled === false || server.capability === false) {
+      this.capabilityDisposers.get(namespace)?.();
+      this.capabilityDisposers.delete(namespace);
+      return;
+    }
+    const dispose = this.api.registerAgentCapability?.({
+      id: `mcp:${namespace}`, title: `MCP: ${namespace}`, tools,
+      summary: typeof server.capability === "string" ? server.capability
+        : capabilitySummary(namespace, tools, this.instructions.get(namespace)),
+    });
+    if (dispose) this.capabilityDisposers.set(namespace, dispose);
   }
 
   /**
@@ -952,7 +1008,7 @@ class McpManager {
    */
   private publish(discovered: ReadonlyMap<string, Catalog>, { afterBoot = false }: { afterBoot?: boolean } = {}): void {
     const occupied = new Set(this.api.host.listTools().map(tool => tool.name));
-    for (const [namespace, { generation, catalog }] of discovered) {
+    for (const [namespace, { generation, catalog, connection }] of discovered) {
       this.degraded.delete(namespace); // Transport is reachable, even if registration fails.
       const published = this.published.get(namespace) ?? new Map<string, string>();
       try {
@@ -984,6 +1040,8 @@ class McpManager {
         this.registrationErrors.set(namespace, errorMessage(error));
         this.warn(namespace, error);
       }
+      this.instructions.set(namespace, connection.client.getInstructions?.());
+      this.syncCapability(namespace);
     }
   }
 
@@ -1241,6 +1299,7 @@ class McpManager {
     this.service = { kind: "stopping", drain };
     this.rediscoveryEpoch.abort();
     this.shutdown.abort();
+    for (const namespace of this.capabilityDisposers.keys()) this.syncCapability(namespace);
     return drain;
   }
 

@@ -203,7 +203,7 @@ export function defaultConfig(): OodaConfig {
         idleTimeoutSec: 600,
       },
     },
-    prompt: { fleetFetchTimeoutMs: 5_000, fleetCacheTtlMs: 300_000, fleetErrorBackoffMs: 30_000 },
+    prompt: { capabilities: true, fleetFetchTimeoutMs: 5_000, fleetCacheTtlMs: 300_000, fleetErrorBackoffMs: 30_000 },
     tools: { processRetentionChars: 512_000, processRunTimeoutSec: 30, processLogTailChars: 16_000,
       webFetchMaxChars: 40_000, webFetchTimeoutSec: 30, webFetchMaxDownloadBytes: 10_485_760,
       killGraceMs: 500, webSearchDefaultCount: 8, webSearchMaxCount: 20, webSearchTimeoutSec: 15,
@@ -607,6 +607,7 @@ const reloadableSchemas = {
   prompt: Type.Object({
     style: Type.Optional(Type.String()),
     modelStyles: Type.Optional(Type.Array(Type.Object({ match: Type.String(), text: Type.String() }, { additionalProperties: false }))),
+    capabilities: Type.Optional(Type.Boolean()),
     fleetFetchTimeoutMs: nonnegativeInt, fleetCacheTtlMs: nonnegativeInt, fleetErrorBackoffMs: nonnegativeInt,
   }),
   tools: Type.Object({
@@ -621,6 +622,7 @@ const reloadableSchemas = {
   }),
   plugins: Type.Array(Type.Object({
     id: nonempty, package: nonempty, enabled: Type.Optional(Type.Boolean()),
+    capability: Type.Optional(Type.Union([Type.Literal(false), nonempty])),
     config: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   })),
   permissions: Type.Object({
@@ -897,6 +899,11 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   if (!["127.0.0.1", "::1", "localhost"].includes(cfg.api.host)) throw new Error("API host must be loopback");
   cfg.api.token = cfg.api.token.trim();
   if (new Set(cfg.plugins.map(({ id }) => id)).size !== cfg.plugins.length) throw new Error("Duplicate plugin id");
+  for (const plugin of cfg.plugins) {
+    if (typeof plugin.capability === "string" && !plugin.capability.trim()) {
+      throw new Error(`Invalid capability for plugin "${plugin.id}": expected false or a non-empty string`);
+    }
+  }
   for (const handle of cfg.identities?.owner ?? []) normalizeIdentityHandle(handle);
   // Bundle policy names and references must be validated together at the authority-loading boundary.
   if (!cfg.controlBundle) validateToolPolicyConfig(cfg);

@@ -14,7 +14,7 @@ export type { BrowserLiveConfig, BrowserLivePilotOptions, BrowserLivePilotResult
 
 export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")),
-  register({ host, registerTool, registerService }) {
+  register({ host, registerTool, registerService, registerAgentCapability }) {
     const manager = new BrowserManager(host.pluginConfig, path.join(host.stateDir, "browser-state.db"));
     const execConfig = resolveBrowserExecConfig(host.pluginConfig);
     const liveConfig = resolveBrowserLiveConfig(host.pluginConfig);
@@ -51,10 +51,16 @@ export default defineOodaPlugin({
       sessions: execSessions,
       getLifecycleSignal: () => pluginLifecycle.signal,
     };
-    registerTool(createBrowserTool(manager));
-    registerTool(createBrowserExecTool(execDeps));
-    if (liveConfig.enabled) {
-      registerTool(createBrowserLiveTool({ ...execDeps, liveConfig }));
-    }
+    const tools = [createBrowserTool(manager), createBrowserExecTool(execDeps),
+      ...(liveConfig.enabled ? [createBrowserLiveTool({ ...execDeps, liveConfig })] : [])];
+    for (const tool of tools) registerTool(tool);
+    registerAgentCapability?.({
+      title: "Browser",
+      summary: ["Drive a real Chromium browser with persistent profiles, so logins survive across sessions.",
+        "`browser_exec` scripts multi-step JavaScript automation (navigate, read, fill, click, screenshot, download) in one call; `browser` does single actions and tab management.",
+        liveConfig.enabled && "`browser_live` hands a whole web goal to an autonomous vision-capable pilot.",
+      ].filter(Boolean).join(" "),
+      tools: tools.map(({ name }) => name),
+    });
   },
 });

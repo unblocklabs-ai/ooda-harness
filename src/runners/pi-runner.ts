@@ -42,12 +42,11 @@ const COMPACTION_PIN = "ooda-compaction-pin";
 const joinReply = (kept: string, next: string, lane: TurnLane): string =>
   [kept, isSilentReply(next, lane) ? "" : next.trim()].filter(Boolean).join("\n\n");
 
-/** Mentions only tools the run declares and a shield that is actually active, so the prompt never promises either falsely. */
-export const codemodePrompt = ({ extract, shield, mouth = false }: { extract: boolean; shield: boolean; mouth?: boolean }) => [
+/** Mentions only tools the run declares, so the prompt never promises unavailable tools falsely. */
+export const codemodePrompt = ({ extract, mouth = false }: { extract: boolean; mouth?: boolean }) => [
   !mouth && "For independent direct tool calls (read_file, edit_file, write_file, process), emit multiple tool calls in a single turn to execute in parallel.",
   "Use codemode (with Promise.allSettled) when you need JS filtering, loops, chaining, or hidden tools (such as web_search or web_fetch).",
   `Inside codemode, project structured data (such as raw web_search arrays or JSON records) down to the fields you need before text()/return, and return extracted fields${extract ? ", top matches, or tools.extract/tools.decide outputs" : " or top matches"} rather than whole pages.`,
-  shield && "Run ordinary shell commands as-is, without head/tail just to save context: the harness extracts large outputs and spills the raw text to disk.",
   "Shell commands inside JS template literals interpret backslashes (\\n, \\(, \\d): use String.raw`...` to keep them literal (do not double-escape), or write multi-line scripts with write_file.",
 ].filter(Boolean).join(" ");
 
@@ -614,7 +613,7 @@ export class PiRunner implements OodaRunner {
         }, this.cfg.tools.inlineBase64MaxChars ?? defaultInlineBase64MaxChars);
       // Declared, not callable: a fork's prompt must match its parent's byte for byte.
       const lists = (name: string) => declares(name) && availableTools.some((tool) => tool.name === name);
-      const codemodeText = codemodePrompt({ extract: lists("extract") || lists("decide"), shield: this.tools.hasResultTransforms(), mouth: req.mouth });
+      const codemodeText = codemodePrompt({ extract: lists("extract") || lists("decide"), mouth: req.mouth });
       if (codemodeFactory && availableTools.some(({ name }) => name === "codemode")) {
         throw new Error('The tool name "codemode" is reserved when Pi codemode is enabled');
       }

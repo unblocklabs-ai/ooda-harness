@@ -157,6 +157,8 @@ that database before starting `0.0.3` and migrating it.
   Each `{ "match": "regex", "text": "instruction" }` uses a case-insensitive regex on the model ID
   after the last `/`. All matches append in order.
   Both settings hot-reload and apply after profile and wake instructions.
+- `prompt.capabilities` (default `true`) lists what the loaded plugins and MCP servers let the agent do, in a `<capabilities>`
+  section of the static system prompt. See [Plugins](#plugins).
 - `completionGate` (opt-in: `enabled: true`) checks a work turn once when it wants to end, through the `ooda.turnCompletionGate.v1`
   capability (registered by `ooda-decisions`). One d1 call weighs the outcome, an external blocker, giving up early,
   and unverified claims. If the work is unfinished and nothing external blocks it, the same Pi session continues with
@@ -306,6 +308,13 @@ Add entries to `plugins` in `ooda.json`:
 
 Each MCP server can set `toolFilter.include` and/or `toolFilter.exclude` using
 raw tool names. An empty include list allows all names; exclusions always win.
+
+Plugins describe what the agent can do with them, through `capability` in `ooda.plugin.json` or
+`api.registerAgentCapability()`; each connected MCP server gets its own entry. A caller sees an entry only if it may use one
+of the tools behind it. To override, set `capability` next to a plugin's `package`: `false` hides all of its entries, and a
+string replaces the summary of its default entry (the one whose ID is the plugin ID). MCP entries are per server, so set
+`capability` (`false` or a string) on the server instead; for `ooda-mcp` itself only `false` has an effect. All of these
+hot-reload.
 
 The loader accepts npm names and local paths relative to `ooda.json`. Ship a
 compiled JS entry and an `ooda.plugin.json` manifest or default SDK definition.

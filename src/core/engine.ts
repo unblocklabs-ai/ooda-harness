@@ -19,6 +19,7 @@ import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
+import { AgentCapabilities } from "./capabilities.ts";
 import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, sharedChatContext, styleDirectives } from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
@@ -304,6 +305,7 @@ export class OodaEngine {
   private readonly tools: ToolRegistry;
   private readonly detachToolObserver: () => void;
   private readonly promptSnapshots = new SessionPromptSnapshots();
+  readonly agentCapabilities = new AgentCapabilities();
   private policy: ToolPolicyResolver;
   readonly hasCompletionSink: (principal: Principal) => boolean;
   /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
@@ -927,7 +929,8 @@ export class OodaEngine {
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
         : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
-          this.tools.hasResultTransforms());
+          this.tools.hasResultTransforms(), this.agentCapabilities.render(cfg, allowed,
+            (pluginId) => this.tools.catalog().filter((tool) => tool.pluginId === pluginId).map(({ name }) => name)));
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)

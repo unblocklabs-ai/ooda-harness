@@ -708,5 +708,10 @@ export default defineOodaPlugin({
     };
     api.registerTool(decide);
     api.registerTool(extract);
+    api.registerAgentCapability?.({
+      title: "Decisions",
+      summary: "Fast typed judgments over large text or images: `decide` answers yes/no, choice and score questions with calibrated probabilities; `extract` pulls structured fields and verbatim spans.",
+      tools: [decide.name, extract.name],
+    });
   },
 });

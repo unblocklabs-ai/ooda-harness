@@ -102,6 +102,11 @@ const TURN_RECOVERY_MIN_REARM_MS = 1_000;
 const OUTBOUND_INTENT_CONFLICT = /conflicting session, medium, target, or run ID/;
 type OwnerTarget = { medium: string; target: MediumDeliveryTarget; conversationId: string | null };
 
+/** `plugin` with `source`'s prompt-only capability override, which applies live even when the rest of its edit cannot. */
+function withCapabilityOf({ capability: _, ...plugin }: PluginConfig, { capability }: PluginConfig): PluginConfig {
+  return capability === undefined ? plugin : { ...plugin, capability };
+}
+
 /** Share the daemon's gate across HTTP, plugin ingress, and internal turn callers. */
 class DaemonEngine extends OodaEngine {
   private readonly admit: () => void;
@@ -833,6 +838,7 @@ export class OodaDaemon {
         this.cleanups.push(async () => { dispose(); });
         return dispose;
       },
+      registerAgentCapability: (capability) => engine.agentCapabilities.register(plugin.id, capability),
       registerObservationSink: (sink) => engine.registerObservationSink(sink),
       registerService: (service) => {
         let stopped: Promise<void> | undefined;
@@ -873,8 +879,9 @@ export class OodaDaemon {
     const plugins = cfg.plugins.map((current) => {
       const same = next.plugins.find((item) => item.id === current.id && item.package === current.package &&
         (item.enabled ?? true) === (current.enabled ?? true));
-      return same && (isDeepStrictEqual(same.config, current.config) || this.reloadHandlers.get(current.id)?.size)
-        ? same : current;
+      if (!same) return current;
+      return isDeepStrictEqual(same.config, current.config) || this.reloadHandlers.get(current.id)?.size
+        ? same : withCapabilityOf(current, same);
     });
     const applied: OodaConfig = {
       ...cfg, config: next.config, agent: { ...next.agent, workspace, stateDir, id, name, timezone },
@@ -908,7 +915,7 @@ export class OodaDaemon {
         for (const [name, impl] of staging.capabilities) this.capabilities.set(name, { pluginId: plugin.id, impl });
         reloaded.push(plugin.id);
       } catch (err) {
-        plugins[i] = cfg.plugins[i];
+        plugins[i] = withCapabilityOf(cfg.plugins[i], plugin);
         if (plugin.id === "ooda-runner-claude") applied.runtime = { ...applied.runtime, claudeCli: cfg.runtime.claudeCli };
         if (plugin.id === "ooda-runner-codex") applied.runtime = { ...applied.runtime, codexCli: cfg.runtime.codexCli };
         failedPlugins.push(plugin.id);
@@ -1037,7 +1044,13 @@ export class OodaDaemon {
       checkStopping();
       const enabled = plugin.enabled !== false;
       const loaded = enabled ? await loadPlugin(plugin, dir, this.pluginApi(plugin)) : null;
-      if (loaded) this.pluginSkillDirs.push(...loaded.skillDirs);
+      if (loaded) {
+        this.pluginSkillDirs.push(...loaded.skillDirs);
+        const { capability, name } = loaded.manifest;
+        if (capability !== undefined && !this.engine.agentCapabilities.has(plugin.id)) {
+          this.engine.agentCapabilities.register(plugin.id, { title: name, ...(typeof capability === "string" ? { summary: capability } : capability), id: plugin.id });
+        }
+      }
       this.loadedPlugins.push({ id: plugin.id, package: plugin.package, version: loaded?.manifest.version ?? null,
         enabled, loaded: loaded !== null });
     }
@@ -1112,6 +1125,7 @@ export class OodaDaemon {
     }
     this.pluginRpcs.clear();
     this.capabilities.clear();
+    this.engine.agentCapabilities.clear();
     this.closeEventTools();
     this.transcripts.close();
     try { this.releaseLock?.(); }

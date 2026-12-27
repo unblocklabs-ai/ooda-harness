@@ -1059,14 +1059,16 @@ export function codemodeExtension(
             // inline catalog too would send each schema twice and spend the budget meant for script-only tools.
             const direct = mode === "only"
               ? [...listed.keys()].filter((name) => directTools.has(name) && declared.has(name)).sort() : [];
+            const directSet = new Set(direct);
             const changes = tool.prepareLoadout?.({ ...loadout,
-              callable: loadout.callable.filter(({ name }) => listed.has(name) && !direct.includes(name)),
+              callable: loadout.callable.filter(({ name }) => listed.has(name) && !directSet.has(name)),
             });
             const pinned = pinnedTools.filter(([name]) => !directTools.has(name) && listed.has(name))
               .map(([, signature]) => signature);
             const groups = new Map<string, string[]>();
             // Deferred tools (aliases such as `automations` beside `cron`) stay callable but are never listed.
-            for (const name of [...listed.keys()].sort()) if (loadout.getExposure(name) !== "deferred") {
+            // Direct tools are named above the menu, so they are left out of it.
+            for (const name of [...listed.keys()].sort()) if (!directSet.has(name) && loadout.getExposure(name) !== "deferred") {
               const provenance = listed.get(name)!;
               const names = groups.get(provenance) ?? [];
               names.push(name);

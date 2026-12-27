@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { defineOodaPlugin, errorMessage, type OodaPluginManifest } from "@unblocklabs/ooda-sdk";
-import { resolveMacosConfig } from "./config.ts";
+import { resolveMacosConfig, vncActive } from "./config.ts";
 import { DesktopLease } from "./desktop-lease.ts";
 import { PeekabooDriver, SessionFrameRegistry } from "./driver.ts";
 import { MacosExecRuntime, createMacosExecTool } from "./exec.ts";
@@ -46,7 +46,7 @@ export { createMacosTools } from "./tools.ts";
 
 export default defineOodaPlugin({
   manifest: JSON.parse(readFileSync(new URL("../ooda.plugin.json", import.meta.url), "utf8")) as OodaPluginManifest,
-  register({ host, registerTool, registerService }) {
+  register({ host, registerTool, registerService, registerAgentCapability }) {
     // Injected drivers use the tool factories directly, independent of the host OS.
     if (process.platform !== "darwin") {
       host.logger.info(`ooda-macos requires macOS; skipping desktop tools on ${process.platform}`);
@@ -113,8 +113,19 @@ export default defineOodaPlugin({
     const structuredTools = config.toolMode === "exec"
       ? allStructuredTools.filter((tool) => tool.name === "macos_desktop")
       : allStructuredTools;
-    for (const tool of structuredTools) registerTool(tool);
-    if (config.toolMode !== "tools") registerTool(execTool);
-    if (config.live.enabled) registerTool(createMacosLiveTool(deps));
+    const tools = [...structuredTools, ...(config.toolMode !== "tools" ? [execTool] : []),
+      ...(config.live.enabled ? [createMacosLiveTool(deps)] : [])];
+    for (const tool of tools) registerTool(tool);
+    registerAgentCapability?.({
+      title: "macOS Desktop",
+      summary: ["See and control this Mac's desktop and native apps.",
+        config.live.enabled && "`macos_live` hands a whole GUI goal to an autonomous vision-driven pilot.",
+        config.toolMode !== "tools" && "`macos_exec` runs deterministic scripted UI automation (launch, click, type, menus, dialogs, UI tree reads, screenshots) in one call.",
+        config.toolMode !== "exec" && "`macos_app`, `macos_screen`, `macos_act` and `macos_read_ui` do single steps: app focus/launch/quit, screenshots, input, and UI tree reads.",
+        "`macos_desktop` is a read-only look at open apps, displays, dialogs and prompts, with an optional screenshot.",
+        vncActive(config) && "Localhost Screen Sharing can reach protected prompts.",
+      ].filter(Boolean).join(" "),
+      tools: tools.map(({ name }) => name),
+    });
   },
 });

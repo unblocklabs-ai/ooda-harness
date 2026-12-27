@@ -167,14 +167,24 @@ class LoggieRuntime {
   }
 }
 
-function register({ host, registerService, registerObservationSink, registerTool }: OodaPluginApi): void {
+function capabilitySummary({ approvals, linear, meetings }: LoggieConfig): string {
+  return ["Call connected third-party APIs as yourself without ever handling raw credentials: `loggie_discover` lists connections and allowed operations, `loggie_call` runs one under your profile's permissions and approvals.",
+    approvals.enabled && "Guarded tool calls wait for a human approval.",
+    linear.enabled && "Linear issues delegated to you arrive as runs, and your reply is posted back.",
+    meetings.enabled && "Finished meeting transcripts arrive as turns.",
+  ].filter(Boolean).join(" ");
+}
+
+function register({ host, registerService, registerObservationSink, registerTool, registerAgentCapability }: OodaPluginApi): void {
   let raw = host.pluginConfig;
   let runtime: LoggieRuntime | undefined;
   let disposeGuard: (() => void) | undefined;
+  let disposeCapability: (() => void) | undefined;
   let sinkRegistered = false;
   let started = false;
   let tail = Promise.resolve();
-  for (const tool of createLoggieTools(() => runtime)) registerTool(tool);
+  const tools = createLoggieTools(() => runtime);
+  for (const tool of tools) registerTool(tool);
   const serialize = (work: () => Promise<void>) => {
     const result = tail.then(work);
     tail = result.catch(() => {});
@@ -194,8 +204,18 @@ function register({ host, registerService, registerObservationSink, registerTool
     }
   }
 
+  function configureCapability(config?: LoggieConfig) {
+    if (config?.tools.enabled) {
+      disposeCapability = registerAgentCapability?.({ title: "Loggie", summary: capabilitySummary(config), tools: tools.map(({ name }) => name) });
+    } else {
+      disposeCapability?.();
+      disposeCapability = undefined;
+    }
+  }
+
   async function activate(config: LoggieConfig) {
     configureGuard(config.approvals.enabled);
+    configureCapability(config);
     if (!config.meetings.enabled && !config.linear.enabled && !config.tools.enabled && !config.controlBundle.enabled &&
         !config.toolCatalog.enabled && !config.actionLogs.enabled && !config.approvals.enabled) return;
     let client: LoggieClient;
@@ -240,6 +260,7 @@ function register({ host, registerService, registerObservationSink, registerTool
         runtime = undefined;
         await previous?.stop();
         configureGuard(false);
+        configureCapability();
       });
     },
     onConfigReload: (next) => serialize(async () => {

@@ -559,6 +559,8 @@ export interface PluginConfig {
   id: string;
   package: string;
   enabled?: boolean;
+  /** `false` hides all of this plugin's agent capabilities; a string replaces the summary of its default one (`id` = plugin id). */
+  capability?: false | string;
   config?: Record<string, unknown>;
 }
 
@@ -639,6 +641,7 @@ export interface OodaConfig {
   prompt: {
     style?: string;
     modelStyles?: Array<{ match: string; text: string }>;
+    capabilities?: boolean; // default true; false omits <capabilities>
     fleetFetchTimeoutMs: number; // 0 = unlimited
     fleetCacheTtlMs: number; // 0 = no freshness window
     fleetErrorBackoffMs: number; // 0 = no backoff

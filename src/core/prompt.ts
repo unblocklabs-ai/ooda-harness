@@ -106,7 +106,7 @@ async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<strin
 
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
-  extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false,
+  extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, capabilities?: string,
 ): Promise<{ text: string; bootstrapPaths: string[] }> {
   const { workspace, systemPrompt } = cfg.agent;
   signal?.throwIfAborted();
@@ -116,7 +116,7 @@ export async function buildSystemPrompt(
   ]), signal, () => signal?.reason);
   // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
   const observe = lane === "subagent" ? undefined : observeFirst;
-  return { text: [override ?? systemPrompt, observe, outputShield ? shieldDiscipline : undefined, bootstrap.text, fleetText].filter(Boolean).join("\n\n"),
+  return { text: [override ?? systemPrompt, observe, outputShield ? shieldDiscipline : undefined, bootstrap.text, capabilities, fleetText].filter(Boolean).join("\n\n"),
     bootstrapPaths: bootstrap.bootstrapPaths };
 }
 
@@ -130,7 +130,7 @@ function fleetPromptSettled(cfg: OodaConfig): boolean {
 type BuiltPrompt = Awaited<ReturnType<typeof buildSystemPrompt>>;
 
 /**
- * Per-session snapshot of the assembled static prompt prefix (base prompt, bootstrap files, fleet prompt). Built on a
+ * Per-session snapshot of the assembled static prompt prefix (base prompt, capabilities, bootstrap files, fleet prompt). Built on a
  * session's first turn and reused after, so a mid-session bootstrap edit or fleet refetch never rewrites the cached
  * prefix of a live conversation. Callers forget a session on archive, ephemeral end, or compaction, and clear all
  * snapshots on config reload, so new sessions and intentional reloads pick up edits. A failed fleet fetch is never
@@ -163,13 +163,13 @@ export class SessionPromptSnapshots {
   }
 
   async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
-    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false): Promise<BuiltPrompt> {
+    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, capabilities?: string): Promise<BuiltPrompt> {
     const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
     const key = createHash("sha256").update(JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null,
-      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield])).digest("hex");
+      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield, capabilities ?? null])).digest("hex");
     const hit = this.sessions.get(sessionId)?.get(key);
     if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths] };
-    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield);
+    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield, capabilities);
     if (fleetPromptSettled(cfg)) {
       let snapshots = this.sessions.get(sessionId);
       if (!snapshots) this.sessions.set(sessionId, snapshots = new Map());

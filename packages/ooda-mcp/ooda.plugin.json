@@ -50,6 +50,18 @@
             "enabled": {
               "type": "boolean"
             },
+            "capability": {
+              "anyOf": [
+                {
+                  "const": false
+                },
+                {
+                  "type": "string",
+                  "minLength": 1
+                }
+              ],
+              "description": "This server's line in the agent's <capabilities> prompt section: false hides it, a string is used verbatim. Default: a summary from the server's instructions or tool list. Applies on config reload without a restart."
+            },
             "transport": {
               "type": "string",
               "enum": [
