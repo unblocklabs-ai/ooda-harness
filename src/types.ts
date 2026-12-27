@@ -357,7 +357,6 @@ export interface ObjectivesConfig {
     thinkingLevel?: ThinkingLevel; // retired and ignored: a wake runs at its session's own level
     maxIterations: number; // passes per goal; 0 = unlimited
     maxDecisionReminders: number; // in-turn reminders about goals left open with nothing running; 0 = off
-    wakeDebounceMs: number; // batch news about directed work into one wake within this window; 0 = same event-loop burst
     maxWaitSec: number; // longest wait timer; 0 = unlimited
     minCheckInSec: number; // soonest and most frequent check-in on running work; 0 = no floor
     charterContextTurns: number; // earlier user messages kept with a short request that starts a goal; 0 = the triggering message only

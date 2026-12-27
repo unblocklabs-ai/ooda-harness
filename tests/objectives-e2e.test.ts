@@ -121,7 +121,6 @@ async function fixture(t: TestContext, opts: FixtureOptions = {}) {
   Object.assign(cfg.api, { port: 0, socketPath: join(root, "ooda.sock"), token: "fixture-token" });
   cfg.cron.heartbeat.enabled = false;
   cfg.cron.pollIntervalMs = 3_600_000;
-  cfg.objectives.director.wakeDebounceMs = 0;
   cfg.runtime.backend = "fixture-model";
   cfg.permissions.admin = ["U-owner"];
   cfg.plugins = [{ id: PLUGIN_ID, package: PLUGIN_ID }];

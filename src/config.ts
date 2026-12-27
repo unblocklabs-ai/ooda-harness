@@ -277,7 +277,7 @@ export function defaultConfig(): OodaConfig {
       enabled: true,
       cron: { mode: "on_failure" },
       wake: { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10, maxObjectiveChars: 0 },
-      director: { maxNotesPerObjective: 8, maxIterations: 0, maxDecisionReminders: 0, wakeDebounceMs: 2000, maxWaitSec: 0, stallBackoffSec: 0,
+      director: { maxNotesPerObjective: 8, maxIterations: 0, maxDecisionReminders: 0, maxWaitSec: 0, stallBackoffSec: 0,
         minCheckInSec: 10, charterContextTurns: 5, charterShortRequestChars: 120 },
     },
     signals: { enabled: true, storeText: false, retentionDays: 30, maxPayloadBytes: 65_536 },
@@ -658,7 +658,7 @@ const reloadableSchemas = {
       maxThreadItems: nonnegativeInt, maxCrossThreadItems: nonnegativeInt, maxObjectiveChars: Type.Optional(nonnegativeInt) }),
     director: Type.Object({
       maxNotesPerObjective: nonnegativeInt, thinkingLevel: Type.Optional(thinkingLevelSchema), maxIterations: nonnegativeInt, maxDecisionReminders: nonnegativeInt,
-      wakeDebounceMs: Type.Integer({ minimum: 0, maximum: MAX_TIMER_MS }), maxWaitSec: seconds, stallBackoffSec: seconds,
+      maxWaitSec: seconds, stallBackoffSec: seconds,
       minCheckInSec: seconds, charterContextTurns: nonnegativeInt, charterShortRequestChars: nonnegativeInt,
     }),
   }),

@@ -79,7 +79,6 @@ async function fixture(t: TestContext, { mouth, orchestrator, configure, options
   cfg.runtime.providers["codex-lb"] = { api: "openai-responses", baseUrl, apiKey: "fixture",
     models: [{ id: "fixture", reasoning: true }] } as OodaConfig["runtime"]["providers"][string];
   cfg.cron.heartbeat.enabled = false;
-  cfg.objectives.director.wakeDebounceMs = 0;
   cfg.permissions.admin = ["U-owner"];
   cfg.plugins = [{ id: "director-e2e", package: "director-e2e" }];
   configure?.(cfg);
@@ -214,21 +213,6 @@ test("by default a wake may end without a decision: no reminder, no stall, and n
   await f.daemon.stop();
   quiet(await f.boot());
   assert.deepEqual(f.posts, []);
-});
-
-test("news about directed work within wakeDebounceMs shares one wake, and settling releases the window early", { timeout: 20_000 }, async (t) => {
-  const f = await fixture(t, {
-    configure: (cfg) => { cfg.objectives.director.wakeDebounceMs = 60_000; },
-    mouth: (step) => command(step) ?? "NO_REPLY",
-    orchestrator: ({ outputs }) => outputs.length ? "done" : report("satisfied", "in"),
-  });
-  const { sessionId } = await f.say(JSON.stringify({ action: "start", objective: "Survey", joinMode: "any", assignments: [{ task: "track A" }, { task: "track B" }] }));
-  await until("both tracks to end", () => f.daemon.db.listObjectiveRuns(f.objectives()[0].objectiveId).every(({ status }) => status === "completed"));
-  assert.deepEqual([f.mouthSteps.filter(isWake).length, f.daemon.subagents.pendingWakeCount], [0, 1], "the window is still open");
-  await f.daemon.subagents.settleSession(sessionId);
-  const wakes = f.mouthSteps.filter(isWake);
-  assert.equal(wakes.length, 1);
-  assert.equal(wakes[0].user.split("Assignment report:").length - 1, 2);
 });
 
 test("a blocked report is ordinary news: the goal stays open and Mouth chooses to pivot", { timeout: 20_000 }, async (t) => {

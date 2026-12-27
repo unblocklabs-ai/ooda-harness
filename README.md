@@ -128,8 +128,7 @@ that database before starting `0.0.3` and migrating it.
   (default 10; 0 = no floor) bounds how soon. An orchestrator can ask for a look itself with
   `report({ kind: "checkpoint", summary, question, options })` and keeps running. `cancel` with a `runId` stops one run and
   leaves the goal open and does not wake the main session again for it.
-  A wake offers choices and may end without one: act on the goal, post an update, or reply `NO_REPLY`. News that arrives
-  within `objectives.director.wakeDebounceMs` (default 2000; 0 = same event-loop burst) shares one wake. `joinMode` on
+  A wake offers choices and may end without one: act on the goal, post an update, or reply `NO_REPLY`. `joinMode` on
   parallel assignments is `all` (default: one wake when every one has ended), `any` (each), or `all_or_error` (also as soon
   as one is blocked or fails). `finish` works before `continueUntil` and returns the minutes left; `continue` reopens a
   finished or cancelled goal. Child runs may only `list`, `get`, or `inspect` goals.

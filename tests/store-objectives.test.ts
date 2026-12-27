@@ -69,8 +69,8 @@ test("objectives config defaults validate and keep 0 = unlimited knobs", () => {
   assert.equal(cfg.objectives.cron.mode, "on_failure");
   assert.deepEqual(cfg.objectives.wake, { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10,
     maxObjectiveChars: 0 });
-  const { maxDecisionReminders, stallBackoffSec, maxWaitSec, wakeDebounceMs } = cfg.objectives.director;
-  assert.deepEqual({ maxDecisionReminders, stallBackoffSec, maxWaitSec, wakeDebounceMs }, { maxDecisionReminders: 0, stallBackoffSec: 0, maxWaitSec: 0, wakeDebounceMs: 2000 });
+  const { maxDecisionReminders, stallBackoffSec, maxWaitSec } = cfg.objectives.director;
+  assert.deepEqual({ maxDecisionReminders, stallBackoffSec, maxWaitSec }, { maxDecisionReminders: 0, stallBackoffSec: 0, maxWaitSec: 0 });
   assert.deepEqual([cfg.completionGate.enabled, cfg.subagents.monitor.alertParent, cfg.subagents.defaultWaitCheckInSec], [false, false, 0]);
   assert.deepEqual(loadConfig(undefined, { authored: JSON.stringify({ objectives: { director: { thinkingLevel: "high" } } }) }).warnings, [],
     "the retired thinkingLevel is still accepted");

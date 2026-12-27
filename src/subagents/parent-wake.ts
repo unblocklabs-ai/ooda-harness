@@ -123,8 +123,8 @@ export class ParentWakes {
   /** Queues one director turn in Mouth's session. Undefined: the session is gone, or the turn was aborted. */
   async wakeDirector(wake: DirectorWake): Promise<WakeDelivery | undefined> {
     const { source, principal } = wake;
-    // News that arrives within the window shares this wake: `take` claims whatever is due once it closes.
-    const run = this.window(source.parentSessionId, this.options.cfg.objectives.director.wakeDebounceMs)
+    // One event-loop turn: siblings ending together share a wake, and the caller's own commit finishes first.
+    const run = new Promise<void>((resolve) => setImmediate(resolve))
       .then(() => this.runParentWake(source, "", "Goal update", principal, () => wake.take(), wake));
     return this.track(run, source.parentSessionId);
   }
