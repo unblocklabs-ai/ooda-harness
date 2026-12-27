@@ -1520,3 +1520,39 @@ test("textResult serializes structured values as compact JSON", () => {
   assert.deepEqual(textResult({ a: 1, b: [2, 3] }).content, [{ type: "text", text: '{"a":1,"b":[2,3]}' }]);
   assert.deepEqual(textResult("plain").content, [{ type: "text", text: "plain" }]);
 });
+
+test("shield escalation receives structured process exit status even when shielding raw envelope output", async t => {
+  const stateDir = await testDir(t);
+  const rawOutput = filler(450);
+  let escalationBody: Record<string, unknown> | undefined;
+  const d1 = d1Reply({ adequacy: 0.1 });
+  const server = await mockHttp(t, req => {
+    if (req.path === "/v1/responses") {
+      escalationBody = req.body;
+      return {
+        body: {
+          model: "gpt-6.1-terra",
+          status: "completed",
+          output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify({ status: "exit 1 (timed out)", summary: "Command failed.", items: [], noise_omitted: "", verbatim: "" }) }] }],
+        },
+      };
+    }
+    return d1(req);
+  });
+  const { transform } = await registerShield(t, stateDir, {
+    ...server.config,
+    shield: { thresholdChars: 1_000, escalateMinChars: 1_000 },
+  });
+  const transformed = await transform({
+    toolName: "process",
+    params: { command: "npm test" },
+    result: {
+      content: [{ type: "text", text: `[process run exit 1]\n${rawOutput}` }],
+      structuredContent: { action: "run", exitCode: 1, timedOut: true, output: rawOutput },
+    },
+    ctx: { sessionId: "exit-status" } as ToolCallContext,
+  });
+  assert.ok(escalationBody, "escalation endpoint was called");
+  assert.match(JSON.stringify(escalationBody), /Result status: exit 1, timed out/u);
+  assert.match(transformed.content[0]!.type === "text" ? transformed.content[0]!.text : "", /exit 1 \(timed out\)/u);
+});

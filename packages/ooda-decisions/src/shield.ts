@@ -27,6 +27,8 @@ export interface ShieldInput {
   params?: Readonly<Record<string, unknown>>;
   /** The tool calls a Codemode script actually made, which its source may hide behind an alias or helper. */
   nestedCalls?: ToolCallContext["nestedToolCalls"];
+  /** Structured outcome metadata (e.g. `exit 0`, `exit 1, timed out`) so escalated summaries never claim exit status is missing. */
+  resultStatus?: string;
   signal?: AbortSignal;
 }
 
@@ -61,6 +63,8 @@ export interface ShieldRequest {
   toolName: string;
   /** The call (or focus) the output answers. Already secret-masked. */
   request: string;
+  /** Optional structured status line (e.g. `exit 0`, `exit 1, timed out`). */
+  resultStatus?: string;
 }
 
 export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error" | "d1-input-limit";
@@ -621,7 +625,9 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
     if (config.escalateMinChars > 0 && raw.length <= config.escalateMinChars) return undefined;
     const startedAt = performance.now();
     try {
-      const escalated = await runner.escalate(masked, { toolName, request, reason, adequacy }, input.signal ?? new AbortController().signal)
+      const escalated = await runner.escalate(masked, {
+        toolName, request, reason, adequacy, ...(input.resultStatus && { resultStatus: input.resultStatus }),
+      }, input.signal ?? new AbortController().signal)
         .finally(() => { timing.escalatedDurationMs = Math.round(performance.now() - startedAt); });
       const summary = escalated.text.trim();
       if (!summary || (config.maxExtractedRatio > 0 && summary.length >= raw.length * config.maxExtractedRatio)) {

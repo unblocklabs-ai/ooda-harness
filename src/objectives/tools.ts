@@ -586,10 +586,18 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
         if (input.action === "list") return list(call);
         if (input.action === "create") return create(call);
         if (input.action === "start") return await denied("spawn", input, ctx) ?? start(call);
-        if (!input.objectiveId) return toolFailure(`${input.action} requires objectiveId`);
-        const current = db.getObjective(input.objectiveId);
+        let objectiveId = input.objectiveId;
+        if (!objectiveId && input.runId && (input.action === "steer" || input.action === "cancel")) {
+          const child = db.getChildRun(input.runId);
+          objectiveId = child?.objectiveId ?? (child ? db.getObjectiveForRun(child.runId)?.objectiveId : undefined);
+          if (!objectiveId) return toolFailure(`Run not found on any objective: ${input.runId}`);
+        }
+        if (!objectiveId) return toolFailure(`${input.action} requires objectiveId`);
+        const current = db.getObjective(objectiveId);
         // Unreadable and nonexistent look the same.
-        if (!readable(caller, current)) return toolFailure(`Objective not found: ${input.objectiveId}`);
+        if (!readable(caller, current)) {
+          return toolFailure(input.objectiveId ? `Objective not found: ${objectiveId}` : `Run not found on any objective: ${input.runId}`);
+        }
         if (input.action === "get" || input.action === "inspect") return get(call, current);
         if (!canControlObjective(caller, current)) return toolFailure("Insufficient authority to control this objective");
         if (input.action === "watch" || input.action === "unwatch") return watch(call, current);

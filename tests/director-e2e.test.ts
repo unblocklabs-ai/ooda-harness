@@ -1087,3 +1087,20 @@ test("an edited request is never shown as the user's verbatim words", { timeout:
   const { conversationId, sessionId } = f.daemon.db.getSessionById(f.daemon.db.getChildRun(f.objectives()[0].latestRunId!)!.parentSessionId)!;
   assert.match(openGoalsPin(f.cfg, f.daemon.db, sessionId, conversationId).join(), /"amendedRequest":"make it quiet too"/);
 });
+
+test("steer and cancel infer objectiveId from runId when objectiveId is omitted", { timeout: 20_000 }, async (t) => {
+  const held = gate();
+  const f = await fixture(t, {
+    mouth: (step) => command(step) ?? "NO_REPLY",
+    orchestrator: async () => { await held.opened; return "done"; },
+  });
+  t.after(held.open);
+  await f.say(JSON.stringify({ action: "start", objective: "Long investigation" }));
+  const [{ objectiveId }] = f.objectives();
+  const [{ runId }] = f.daemon.db.listObjectiveRuns(objectiveId);
+  await f.say(JSON.stringify({ action: "steer", runId, message: "Focus on BOM" }));
+  assert.match(f.mouthSteps.at(-1)!.outputs[0], /"deliveries":\[/);
+  await f.say(JSON.stringify({ action: "cancel", runId, reason: "Pivoting" }));
+  assert.match(f.mouthSteps.at(-1)!.outputs[0], new RegExp(`"cancelledRunId":"${runId}"`));
+  assert.equal(f.objectives()[0].status, "open", "single-run cancel by runId keeps the goal open");
+});

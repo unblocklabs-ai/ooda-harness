@@ -390,7 +390,7 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
       return answers.adequate.noul;
     },
     ...(decisionConfig.escalation ? {
-      async escalate(text, { toolName, request, reason }, signal) {
+      async escalate(text, { toolName, request, reason, resultStatus }, signal) {
         const mask = (value: string) => maskKey(value, decisionConfig.escalation?.apiKey ?? decision.apiKey);
         return withTimeoutSignal(escalationTimeoutMs, signal, () => new DOMException("Shield escalation timed out", "TimeoutError"),
           async (escSignal) => {
@@ -398,7 +398,7 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
             const content = mask(text);
             const ask = (jsonSchema?: EscalationJsonSchema) => client.escalate({
               content,
-              context: `Tool: ${toolName}\nCall/Goal:\n${mask(request)}\nEscalation trigger: d1 ${reason}`,
+              context: `Tool: ${toolName}\n${resultStatus ? `Result status: ${resultStatus}\n` : ""}Call/Goal:\n${mask(request)}\nEscalation trigger: d1 ${reason}`,
               instructions: distillInstructions,
               ...(jsonSchema && { jsonSchema }),
             }, { signal: escSignal, timeoutMs: 0 });
@@ -432,11 +432,23 @@ function parseEnvelope(text: string): Record<string, unknown> | undefined {
   try { return JSON.parse(text); } catch { /* Plain text, not an envelope. */ }
 }
 
+function structuredResultStatus(result: ToolExecutionResult): string | undefined {
+  const meta = result.structuredContent ?? result.details;
+  if (!meta) return undefined;
+  const parts: string[] = [];
+  if (typeof meta.exitCode === "number") parts.push(`exit ${meta.exitCode}`);
+  if (typeof meta.signal === "string" && meta.signal.trim()) parts.push(`signal ${meta.signal.trim()}`);
+  if (meta.timedOut === true) parts.push("timed out");
+  if (!parts.length && typeof meta.status === "number") parts.push(`HTTP ${meta.status}`);
+  return parts.length ? parts.join(", ") : undefined;
+}
+
 function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShield: ReturnType<typeof configuredShield>,
   logger?: Partial<OodaPluginApi["host"]["logger"]>) {
   return async ({ toolName, params, result, ctx }: Parameters<ToolResultTransform>[0], canPublish: () => boolean) => {
     const focus = typeof params.focus === "string" && params.focus.trim() ? params.focus : undefined;
     const objective = typeof ctx.objective === "string" && ctx.objective.trim() ? ctx.objective : undefined;
+    const resultStatus = structuredResultStatus(result);
     // A `process` wait/log poll carries no command of its own; its result names the command it is polling.
     const command = [params.command, result.details?.command, result.structuredContent?.command]
       .find((value): value is string => typeof value === "string" && value.trim() !== "");
@@ -451,7 +463,7 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       if (existing) return existing;
       const shielded = await applyShield({
         text, toolName, stateDir, sessionId: ctx.sessionId, isCodemodeNested: ctx.isCodemodeNested,
-        focus, objective, hint, params, nestedCalls, signal: ctx.signal,
+        focus, objective, hint, params, nestedCalls, resultStatus, signal: ctx.signal,
       }, canPublish, threshold);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
