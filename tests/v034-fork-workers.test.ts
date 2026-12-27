@@ -25,7 +25,8 @@ const isWorkerFork = (body: Body) => body.input.some((item) => item.role === "us
 const outputsSincePrompt = (input: Item[], prompt: string) =>
   input.slice(input.findIndex((item) => item.role === "user" && text(item) === prompt) + 1).filter(({ type }) => type === "function_call_output");
 
-async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply, configure?: (cfg: ReturnType<typeof defaultConfig>) => void) {
+async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply, configure?: (cfg: ReturnType<typeof defaultConfig>) => void,
+  onCliWake?: () => void) {
   const dir = await mkdtemp(join(tmpdir(), "ooda-v034-"));
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace: dir, stateDir: dir, skillsDirs: [], systemPrompt: "Base" });
@@ -43,7 +44,7 @@ async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply,
   configure?.(cfg);
   const configPath = join(dir, "ooda.json");
   await writeFile(configPath, JSON.stringify(cfg));
-  const daemon = new OodaDaemon(cfg, { localOnly: true, configPath });
+  const daemon = new OodaDaemon(cfg, { localOnly: true, configPath, onCliWake });
   t.after(async () => {
     try { await daemon.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
   });
@@ -197,9 +198,37 @@ test("a forked worker can call exactly its own grant: child-only tools deferred,
   assert(probed);
   assert.equal(probed.reported, true, "a child-only tool is callable from codemode on a fork");
   assert.ok(probed.all.includes("report") && probed.all.includes("lookup"));
-  for (const parentOnly of ["sessions_spawn", "subagents", "objectives"]) assert.ok(!probed.all.includes(parentOnly), parentOnly);
+  assert.ok(probed.all.includes("objectives"), "a child may read goals");
+  for (const parentOnly of ["sessions_spawn", "subagents"]) assert.ok(!probed.all.includes(parentOnly), parentOnly);
   assert.ok(!probed.all.includes("report_outcome"), "a worker has no objective to report on");
   const childWhisper = whispered.find(({ lane }) => lane === "subagent");
   assert(childWhisper);
   for (const name of childWhisper.names) assert.ok(probed.all.includes(name), `whispered ${name} is callable on the fork`);
+});
+
+test("a worker keeps its parent's exact objectives schema: Mouth's full one, an orchestrator's read-only one", { timeout: 20_000 }, async (t) => {
+  const isOrchestrator = (body: Body) => body.input.some((item) => item.role !== "user" && text(item).includes("OODA Loop Orchestrator"));
+  const split = new Set<boolean>();
+  const fork = (task: string) => ({ name: "subagents", args: { action: "spawn", task, fork: true, wakeOnComplete: false } });
+  const { wire, engine, subagents } = await forkDaemon(t, (body) => {
+    if (isWorkerFork(body)) return "slice done";
+    const orchestrator = isOrchestrator(body);
+    if (split.has(orchestrator)) return "ok";
+    split.add(orchestrator);
+    return { calls: orchestrator ? [fork("Inner slice")]
+      : [fork("Outer slice"), { name: "objectives", args: { action: "start", objective: "Split the repo" } }] };
+  }, (cfg) => { cfg.runtime.codemode.mode = "off"; cfg.subagents.cliOrchestration = true; }, () => {});
+  const { sessionId } = await engine.runTurn({ sessionKey: "fork-objectives", principal, prompt: "Split it" });
+  await subagents.settleSession(sessionId);
+  const objectivesTool = (body: Body) => JSON.stringify(body.tools.find(({ name }) => name === "objectives"));
+  const schemas = [false, true].map((orchestrator) => {
+    const mine = wire.map(({ body }) => body).filter((body) => isOrchestrator(body) === orchestrator);
+    const [parent, worker] = [mine.find((body) => !isWorkerFork(body))!, mine.find(isWorkerFork)!];
+    assert.ok(parent && worker, `orchestrator=${orchestrator}`);
+    assert.equal(JSON.stringify(worker.tools), JSON.stringify(parent.tools));
+    return objectivesTool(parent);
+  });
+  assert.match(schemas[0], /"finish"/);
+  assert.match(schemas[1], /Only the main session can change a goal/);
+  assert.doesNotMatch(schemas[1], /"finish"/);
 });

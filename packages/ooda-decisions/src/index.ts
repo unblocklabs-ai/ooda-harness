@@ -546,8 +546,10 @@ function registerShield(api: OodaPluginApi, config: OutputShieldConfig, models: 
   let stopped = false;
 
   api.registerToolResultTransform?.(async input => {
-    const { toolName, ctx: { sessionId, isCodemodeNested }, result } = input;
-    if (stopped || !isShieldEligible(config, toolName, isCodemodeNested)) return result;
+    const { toolName, params, ctx: { sessionId, isCodemodeNested }, result } = input;
+    // The caller asked for the full output of this one call. Elsewhere `raw` is some other tool's own parameter.
+    const raw = params.raw === true && (toolName === "process" || toolName === "web_fetch");
+    if (stopped || raw || !isShieldEligible(config, toolName, isCodemodeNested)) return result;
     const session = sessions.get(sessionId) ?? { kind: "open", writes: new Set<Promise<ToolExecutionResult>>() };
     if (session.kind !== "open") return result;
     sessions.set(sessionId, session);

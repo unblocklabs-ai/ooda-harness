@@ -503,8 +503,8 @@ test("progress cards are never treated as surviving child answers", { timeout: 5
   };
   const carded = await finish("Child only has a progress card");
   const [cardOnly] = prompts;
-  assert.match(cardOnly, /No final answer has been posted to this thread yet .* do NOT reply NO_REPLY\./);
-  assert.doesNotMatch(cardOnly, /already been posted directly to the originating thread, reply NO_REPLY/);
+  assert.match(cardOnly, /Nothing has been posted to the user's thread yet for this run/);
+  assert.match(cardOnly, /reply `NO_REPLY` if nothing needs to be posted right now/);
   assert.equal(f.db.getChildRun(carded)?.wakeDelivered, false);
   const posted = await finish("Child posts directly");
   assert.deepEqual(completionIds(prompts[1]), [posted]);
@@ -569,7 +569,7 @@ test("both worker and orchestrator posts reach Mouth with their thread writes", 
   };
   const uploaded = await finish("Upload artifact", true);
   assert.equal(parentTurns.length, 1, "a bare upload still requires Mouth review");
-  assert.doesNotMatch(parentTurns[0], /NO_REPLY/);
+  assert.match(parentTurns[0], /Check threadWrites below for what already reached the user's thread/);
   const completion = JSON.parse(parentTurns[0].split("Internal child completion:\n")[1]);
   assert.equal(completion.resultText, longResult);
   assert.deepEqual(completion.threadWrites, [{ action: "upload", fileName: "study.zip", fileIds: ["F1"], hasText: false }]);
@@ -582,7 +582,7 @@ test("both worker and orchestrator posts reach Mouth with their thread writes", 
   assert.deepEqual(completionIds(parentTurns[2]), [workerUpload], "a worker upload also needs a final answer");
   const runId = await finish("Post directly", false);
   assert.deepEqual(completionIds(parentTurns[3]), [runId]);
-  const hint = "If the complete answer is already posted to this thread, reply NO_REPLY.";
+  const hint = "Each child already posted a reply to the user's thread";
   assert.ok(parentTurns[3].includes(hint));
   assert.ok(parentTurns.slice(0, 3).every(prompt => !prompt.includes(hint)));
   f.cfg.subagents.completionDebounceMs = 60_000;

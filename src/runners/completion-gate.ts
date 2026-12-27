@@ -91,10 +91,28 @@ export interface CompletionGateRunOptions {
   signal: AbortSignal;
   /** Whether a child this turn's session spawned is still running. */
   childrenRunning?: () => boolean;
-  /** An orchestrator run: it may not finish while a child is still running. */
-  mustSettleChildren?: boolean;
   /** Optional sanitized telemetry sink invoked on every gate check (including skips, timeouts, and errors). */
   onCheck?: (entry: CompletionGateLogEntry) => void;
+}
+
+/**
+ * The deterministic anti-orphan check for a child run, independent of the opt-in gate below: the bounce text while a child
+ * it spawned is still running, or `undefined` to let it finish. A bounce that ran no new tool calls is not repeated, and a
+ * turn gets at most `maxBounces` (2 when that is 0) of them.
+ */
+export function settleChildrenCheck(
+  { config, lane, toolCalls, childrenRunning, onCheck }: Pick<CompletionGateRunOptions, "config" | "lane" | "toolCalls" | "onCheck"> & { childrenRunning: () => boolean },
+): () => string | undefined {
+  let bounces = 0;
+  let toolsAtBounce = -1;
+  return () => {
+    if (bounces >= (config().maxBounces || 2) || toolCalls.length === toolsAtBounce || !childrenRunning()) return;
+    toolsAtBounce = toolCalls.length;
+    bounces++;
+    try { onCheck?.({ lane, verdict: "bounce", reason: "children_running", bounces, toolCalls: toolCalls.length, durationMs: 0 }); }
+    catch { /* telemetry must never break turn release */ }
+    return CHILDREN_RUNNING;
+  };
 }
 
 /**
@@ -123,12 +141,6 @@ export function completionGateRun(options: CompletionGateRunOptions) {
       const gate = options.gate();
       const stalled = bounces > 0 && toolCalls.length === toolsAtBounce;
       const exhausted = cfg.maxBounces > 0 && bounces >= cfg.maxBounces;
-      if (options.mustSettleChildren && !stalled && !exhausted && options.childrenRunning?.()) {
-        emit({ lane: options.lane, verdict: "bounce", reason: "children_running", bounces: ++bounces, toolCalls: toolCalls.length,
-          durationMs: Date.now() - startedAt });
-        toolsAtBounce = toolCalls.length;
-        return CHILDREN_RUNNING;
-      }
       if (!gate || !cfg.enabled || !cfg.lanes.includes(options.lane)) return release("gate_off", startedAt);
       const { objective } = options;
       if (objective === null) return release("no_objective", startedAt);

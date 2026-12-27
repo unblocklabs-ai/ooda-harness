@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { RunnerRecordedToolCall, TurnCompletionGate, TurnCompletionGateResult } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
-import { completionGateRun, type CompletionGateLogEntry } from "../src/runners/completion-gate.ts";
+import { completionGateRun, settleChildrenCheck, type CompletionGateLogEntry } from "../src/runners/completion-gate.ts";
 import type { CompletionGateConfig } from "../src/types.ts";
 
 const call = (toolName: string, isError = false, action?: string): RunnerRecordedToolCall =>
@@ -15,8 +15,8 @@ const bounce = result({ verdict: "bounce", outcome: "incomplete", notAchievedPro
 /** A gate run over a scripted gate; `calls` is the live tool-call list the runner appends to. */
 function run(answers: Array<TurnCompletionGateResult | null | Error | "hang">, config: Partial<CompletionGateConfig> = {},
   calls: RunnerRecordedToolCall[] = [call("process")],
-  extra: { childrenRunning?: () => boolean; mustSettleChildren?: boolean; onCheck?: (entry: CompletionGateLogEntry) => void } = {}) {
-  const cfg = { ...defaultConfig().completionGate, ...config };
+  extra: { childrenRunning?: () => boolean; onCheck?: (entry: CompletionGateLogEntry) => void } = {}) {
+  const cfg = { ...defaultConfig().completionGate, enabled: true, ...config };
   const seen: Parameters<TurnCompletionGate>[0][] = [];
   const gate: TurnCompletionGate = async (input) => {
     seen.push(input);
@@ -37,9 +37,9 @@ async function delegated(calls: RunnerRecordedToolCall[], childrenRunning = fals
   return await gated.check("on it") === undefined && seen.length === 0;
 }
 
-test("completion gate defaults: on for CLI, subagent and cron only, 0.65 threshold, 2 bounces, 15 s", () => {
+test("completion gate defaults: off, and once enabled CLI, subagent and cron only, 0.65 threshold, 2 bounces, 15 s", () => {
   assert.deepEqual(defaultConfig().completionGate,
-    { enabled: true, lanes: ["cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65, maxBounces: 2, timeoutMs: 15_000 });
+    { enabled: false, lanes: ["cli", "subagent", "cron"], minToolCalls: 1, minConfidence: 0.65, maxBounces: 2, timeoutMs: 15_000 });
 });
 
 test("completion gate skips a 0-tool chat turn and a delegation ack without any d1 call", async () => {
@@ -79,14 +79,32 @@ test("completion gate reads the action: only spawning, starting, or continuing h
   assert.ok(!await delegated([spawn, wait]), "spawn then wait is real work");
 });
 
-test("an orchestrator cannot finish while its children run, even with the judge gate off", async () => {
+test("a child run cannot finish while its own children run, whatever the judge gate's config; a bounce that did nothing is not repeated", () => {
   let running = true;
-  const { gated, seen, calls } = run([], { enabled: false }, [call("subagents", false, "spawn")], { mustSettleChildren: true, childrenRunning: () => running });
-  assert.match(await gated.check("Reviewers are on it.") ?? "", /child agents are still running/);
+  const calls = [call("subagents", false, "spawn")];
+  const logs: CompletionGateLogEntry[] = [];
+  const check = settleChildrenCheck({ config: () => defaultConfig().completionGate, lane: "subagent", toolCalls: calls, childrenRunning: () => running, onCheck: (entry) => logs.push(entry) });
+  assert.match(check() ?? "", /child agents are still running/);
+  assert.equal(check(), undefined, "no new tool calls: let it end rather than loop");
+  calls.push(call("process"));
+  assert.match(check() ?? "", /child agents are still running/);
   calls.push(call("subagents", false, "wait"));
   running = false;
-  assert.equal(await gated.check("Reviewed and verified."), undefined);
-  assert.equal(seen.length, 0);
+  assert.equal(check(), undefined);
+  assert.deepEqual(logs.map(({ verdict, reason, bounces }) => [verdict, reason, bounces]), [["bounce", "children_running", 1], ["bounce", "children_running", 2]]);
+});
+
+test("a turn that keeps calling tools gets at most maxBounces settle-children bounces, and 2 when that is 0", () => {
+  for (const [maxBounces, expected] of [[0, 2], [1, 1], [3, 3]]) {
+    const calls = [call("process")];
+    const check = settleChildrenCheck({ config: () => ({ ...defaultConfig().completionGate, maxBounces }), lane: "subagent", toolCalls: calls, childrenRunning: () => true });
+    let bounces = 0;
+    for (let round = 0; round < 6; round++) {
+      if (check()) bounces++;
+      calls.push(call("process"));
+    }
+    assert.equal(bounces, expected, `maxBounces ${maxBounces}`);
+  }
 });
 
 test("completion gate releases on achieved and on an external blocker, and passes objective, facts, and threshold", async () => {

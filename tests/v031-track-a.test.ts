@@ -105,7 +105,7 @@ test("isAvailable withholds a tool from declarations, tool hints, and dispatch t
   assert.ok(hinted[1]?.includes("gated_probe"));
 });
 
-test("objectives and report_outcome are withheld unless objectives are enabled (report_outcome only in a child)", async (t) => {
+test("objectives and report_outcome are withheld unless objectives are enabled (report_outcome only in a child, which reads goals)", async (t) => {
   const f = await fixture(t);
   f.cfg.objectives.enabled = false;
   await f.daemon.engine.runTurn({ sessionKey: "parent", lane: "user", principal: owner, prompt: "disabled" });
@@ -130,8 +130,8 @@ test("objectives and report_outcome are withheld unless objectives are enabled (
   const mainOn = toolsOf(f.requests, ({ prompt }) => prompt === "enabled");
   const childReq = f.requests.find(({ lane, prompt }) => lane === "subagent" && prompt.includes("enabled child"))!;
   assert.ok(mainOn.includes("objectives") && !mainOn.includes("report_outcome"));
-  assert.ok(childReq.allowedToolNames?.includes("report_outcome") && !childReq.allowedToolNames.includes("objectives"));
-  assert.match(childReq.systemPrompt, /call report\(\{ kind: "result", outcome, summary \}\) once before finishing/i);
+  assert.ok(childReq.allowedToolNames?.includes("report_outcome") && childReq.allowedToolNames.includes("objectives"));
+  assert.match(childReq.systemPrompt, /Optional reporting[^]*report\(\{ kind: "result", outcome, summary \}\) records the outcome[^]*objectives\(\{ action: "inspect", objectiveId \}\) reads the goal/);
 });
 
 test("report_progress is withheld on non-subagent lanes and exposed on subagent turns", async (t) => {

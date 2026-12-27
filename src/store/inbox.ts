@@ -157,23 +157,33 @@ export function settleObjectiveInbox(db: DatabaseSync, objectiveId: string, now:
 }
 
 /**
- * Queues the wake a finished assignment owes Mouth. Joined-`all` siblings wake it once, when the last one ends; a
- * blocked or failed sibling wakes it right away. The payload snapshots the whole group at that moment.
+ * Queues the wake a finished assignment owes Mouth. `all` siblings wake it once, when the last one ends; `all_or_error` also
+ * does so right away for a blocked or failed one; `any` on each. A run its own parent stopped, or was told not to wake for,
+ * queues nothing unless it was the last of a joined group whose other reports no unfinished item covers. The payload snapshots the whole
+ * group at that moment.
  */
-export function enqueueRunEnded(db: DatabaseSync, run: ChildRunRecord, siblings: readonly ChildRunRecord[], conversationId: string, now: number): boolean {
-  const { runId, assignmentGroupId: groupId, structuredReport } = run;
-  const joined = groupId !== undefined && run.assignmentJoinMode === "all";
+export function enqueueRunEnded(
+  db: DatabaseSync, run: ChildRunRecord, siblings: readonly ChildRunRecord[], conversationId: string, now: number,
+  { cancelledByParent = false }: { cancelledByParent?: boolean } = {},
+): boolean {
+  const { assignmentGroupId: groupId, assignmentJoinMode: joinMode, structuredReport } = run;
+  const joined = groupId !== undefined && joinMode !== "any";
   const complete = siblings.every(({ status }) => status !== "running");
-  const urgent = run.status === "failed" || run.status === "interrupted"
+  const failed = run.status === "failed" || run.status === "interrupted"
     || structuredReport?.outcome === "blocked" || structuredReport?.outcome === "failed";
-  if (joined && !complete && !urgent) return false;
+  if (joined && !complete && !(joinMode === "all_or_error" && failed)) return false;
+  const wakes = ({ telemetry }: ChildRunRecord) => telemetry?.wakeOnComplete !== false;
+  // A turn over a claimed item reads the reports of every sibling that had ended by then; an unclaimed one will.
+  const covered = ({ runId, endedAt }: ChildRunRecord) => db.prepare("SELECT * FROM inbox WHERE objective_id = ? AND kind = 'run_ended' AND done_at IS NULL")
+    .all(run.objectiveId ?? null).map(mapInbox).some((item) => item.runId === runId
+      || (inboxRuns(item).some((named) => named.runId === runId) && (item.claimedAt === null || (endedAt !== null && endedAt < item.claimedAt))));
+  const subject = !cancelledByParent && wakes(run) ? run : joined && complete
+    ? siblings.findLast((sibling) => sibling.runId !== run.runId && !sibling.resolution && wakes(sibling) && !covered(sibling)) : undefined;
+  if (!subject) return false;
   return enqueueInboxItem(db, {
-    conversationId, kind: "run_ended", eventKey: joined && complete ? `run_ended:group:${groupId}` : `run_ended:${runId}`,
-    objectiveId: run.objectiveId, runId, dueAt: now, now,
+    conversationId, kind: "run_ended", eventKey: joined && complete ? `run_ended:group:${groupId}` : `run_ended:${run.runId}`,
+    objectiveId: run.objectiveId, runId: subject.runId, dueAt: now, now,
     payload: {
-      blockerClaimed: joined && complete
-        ? siblings.some(sibling => !sibling.resolution && sibling.structuredReport?.outcome === "blocked")
-        : structuredReport?.outcome === "blocked",
       ...(groupId && { assignmentGroupId: groupId }),
       assignments: siblings.map(({ runId, label, status, structuredReport }) => ({ runId, label, status, outcome: structuredReport?.outcome ?? null })),
     },

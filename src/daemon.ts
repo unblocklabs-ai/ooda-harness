@@ -242,7 +242,6 @@ export class OodaDaemon {
     this.subagents.drainInbox = (sessionId) => this.director.settleSession(sessionId);
     this.subagents.onAssignmentNews = (child) => this.director.assignmentNews(child);
     piRunner.decisionGuard = (runId) => this.director.guard(runId);
-    piRunner.recoverDirectorReply = (runId) => this.director.canRecoverReply(runId);
     piRunner.compactionPin = (sessionId, conversationId) => openGoalsPin(cfg, this.db, sessionId, conversationId);
     piRunner.notebookObjective = (sessionId, conversationId) => liveNotebookObjective(cfg, this.db, sessionId, conversationId);
     const objectiveDeps: ObjectiveRuntimeDeps = {

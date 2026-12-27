@@ -230,15 +230,12 @@ type ActiveRun = {
 export type ForkSurface = { tools: ForkToolSurface; provider?: string; model?: string; thinkingLevel?: ThinkingLevel };
 
 /**
- * Tools gated purely by lane: `objectives` never runs in a child, the reporting tools only run in one.
+ * Tools gated purely by lane: the reporting tools only run in a child. (`objectives` gates its own actions by lane.)
  * Where a run's lane cannot call them they still count toward its authority, so children inherit them and
  * control checks compare like with like, but they are never presented or executable there.
  */
-const laneGatedTools = new Set(["objectives", "report_outcome", "report"]);
+const laneGatedTools = new Set(["report_outcome", "report"]);
 const branchChanged = "Session branch changed before dispatch";
-function laneAllowsGatedTool(name: string, lane: TurnLane): boolean {
-  return name === "objectives" ? lane !== "subagent" : lane === "subagent";
-}
 
 function withAuthorityOnly(active: ActiveRun | undefined): RunToolGrant | undefined {
   const grant = active?.grant;
@@ -798,7 +795,7 @@ export class OodaEngine {
     try {
       const completionSink = mainTurn && this.hasCompletionSink(principal);
       const laneAllowsTool = (name: string): boolean => {
-        if (laneGatedTools.has(name)) return laneAllowsGatedTool(name, lane);
+        if (laneGatedTools.has(name)) return lane === "subagent";
         if (!orchestratorLifecycleTools.has(name)) return true;
         if (!cfg.subagents.enabled) return false;
         if (lane === "subagent") return name !== orchestratorTools.resolve && !!input.allowedToolNames?.includes(name);
@@ -916,8 +913,9 @@ export class OodaEngine {
         wakeContextPersisted,
       };
       const inherited = input.inheritedSystemPrompt;
-      // Mouth hands coding to orchestrators, so its chat turns skip the file-edit guidance. The session's medium decides,
-      // not the turn's sender: every turn of a session (users and wakes alike) keeps one cached prefix.
+      const readOnlyObjectives = input.inheritedToolSurface ? input.inheritedToolSurface.readOnlyObjectives === true : lane === "subagent";
+      // Mouth's chat turns skip the parallel file-tool guidance. The session's medium decides, not the turn's sender:
+      // every turn of a session (users and wakes alike) keeps one cached prefix.
       const mouth = input.inheritedToolSurface ? input.inheritedToolSurface.mouth === true
         : lane === "user" && conversation.medium !== "cli" && completionSink && allowed.has(orchestratorTools.spawn);
       // The sender authorizes the turn; the conversation limits what it can see.
@@ -929,7 +927,7 @@ export class OodaEngine {
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)
         : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
-          this.tools.hasResultTransforms(), mouth);
+          this.tools.hasResultTransforms());
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
@@ -1059,14 +1057,15 @@ export class OodaEngine {
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
             ...(gateObjective ? { objective: gateObjective } : noObjective && { objective: null }),
-            ...(mouth && { mouth }),
+            ...(mouth && { mouth }), ...(readOnlyObjectives && { readOnlyObjectives }),
             ...(input.inheritedToolSurface && { declaredToolNames: [...input.inheritedToolSurface.toolNames] }),
             ...(input.cacheAffinitySessionId !== undefined && { cacheAffinitySessionId: input.cacheAffinitySessionId }),
             signal: thisAttempt, onEvent: attemptPublish,
             ...(failoverAware && { deferTerminalCommit: true }),
           };
           active.forkSurface = {
-            tools: { toolNames: [...req.declaredToolNames ?? req.allowedToolNames ?? []], ...(codemodeOverride && { codemodeOverride }), ...(mouth && { mouth }) },
+            tools: { toolNames: [...req.declaredToolNames ?? req.allowedToolNames ?? []], ...(codemodeOverride && { codemodeOverride }), ...(mouth && { mouth }),
+              ...(readOnlyObjectives && { readOnlyObjectives }) },
             provider: attemptProvider, model: attemptModel, thinkingLevel: req.thinkingLevel,
           };
           const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({

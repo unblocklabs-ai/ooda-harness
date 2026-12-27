@@ -735,6 +735,21 @@ test("plugin shields raw process text in place under its status header, without 
   assert.equal(server.requests.length, 2, "the mirrored payload is shielded once");
 });
 
+test("raw: true returns one process or web_fetch call untouched, without a request or a spill", async t => {
+  const stateDir = await testDir(t);
+  const server = await mockHttp(t, d1Reply());
+  const { transform } = await registerShield(t, stateDir, server.config);
+  for (const [toolName, params] of [["process", { action: "run", command: "npm test" }], ["web_fetch", { url: "https://example.com" }]] as const) {
+    const result = { content: [{ type: "text" as const, text: filler(900) }] };
+    assert.equal(await transform({ toolName, params: { ...params, raw: true }, result, ctx: runContext }), result);
+  }
+  assert.equal(server.requests.length, 0);
+  assert.deepEqual(await readdir(stateDir), []);
+  const listing = { content: [{ type: "text" as const, text: filler(900) }] };
+  const other = await transform({ toolName: "codemode", params: { code: "1", raw: true }, result: listing, ctx: runContext });
+  assert.notEqual(other, listing, "another tool's own `raw` parameter does not skip the Shield");
+});
+
 test("plugin delivers ANSI-stripped passthrough text through every channel without shield metadata", async t => {
   const server = await mockHttp(t, d1Reply());
   const { transform } = await registerShield(t, await testDir(t), { ...server.config, shield: { thresholdChars: 1_000 } });

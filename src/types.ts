@@ -92,6 +92,8 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
    * cached prefix. Only `allowedToolNames` may actually run; the rest are refused at execution.
    */
   declaredToolNames?: string[];
+  /** `objectives` is declared with its read-only schema: a child run, or a worker forked from one. */
+  readOnlyObjectives?: true;
 };
 
 /** The tool surface of a parent's last model request, re-declared by a forked worker for KV-cache parity. */
@@ -100,6 +102,8 @@ export interface ForkToolSurface {
   codemodeOverride?: Partial<CodemodeConfig>;
   /** The parent is Mouth (it delegates coding), so its codemode prompt omits the parallel file-edit guidance. */
   mouth?: true;
+  /** The parent is itself a child run, so it declares the read-only `objectives` schema. */
+  readOnlyObjectives?: true;
 }
 
 export type ProfileBootstrapFile = string | { path: string; privateOnly?: boolean };
@@ -222,7 +226,8 @@ export type CronObjectiveMode = typeof cronObjectiveModes[number];
 /** How a goal ended; `concluded` is an honest wrap-up short of the target (stored with status `achieved`). */
 export const objectiveTerminalOutcomes = ["achieved", "concluded", "cancelled"] as const;
 export type ObjectiveTerminalOutcome = typeof objectiveTerminalOutcomes[number];
-export const assignmentJoinModes = ["all", "any"] as const;
+/** When a parallel pass wakes Mouth: `all` once every run ended, `all_or_error` also as soon as one is blocked or fails, `any` on each. */
+export const assignmentJoinModes = ["all", "any", "all_or_error"] as const;
 export type AssignmentJoinMode = typeof assignmentJoinModes[number];
 export const reportOutcomes = ["satisfied", "partial", "blocked", "failed"] as const;
 /** A child's `report({ kind: "result" })`: evidence for Mouth, never a goal transition. */
@@ -349,14 +354,15 @@ export interface ObjectivesConfig {
   };
   director: {
     maxNotesPerObjective: number; // 0 = all
-    thinkingLevel: ThinkingLevel; // blocked-challenge wakes
+    thinkingLevel?: ThinkingLevel; // retired and ignored: a wake runs at its session's own level
     maxIterations: number; // passes per goal; 0 = unlimited
-    maxDecisionReminders: number; // in-turn reminders; 0 = until one changes nothing
+    maxDecisionReminders: number; // in-turn reminders about goals left open with nothing running; 0 = off
+    wakeDebounceMs: number; // batch news about directed work into one wake within this window; 0 = same event-loop burst
     maxWaitSec: number; // longest wait timer; 0 = unlimited
     minCheckInSec: number; // soonest and most frequent check-in on running work; 0 = no floor
     charterContextTurns: number; // earlier user messages kept with a short request that starts a goal; 0 = the triggering message only
     charterShortRequestChars: number; // a request shorter than this is short; 0 = always keep the earlier messages
-    stallBackoffSec: number; // first re-ask about an undecided goal, doubling up to maxWaitSec; 0 = never re-ask
+    stallBackoffSec: number; // first re-ask about an undecided goal, doubling (up to maxWaitSec, if set); 0 = never re-ask
   };
 }
 
@@ -544,6 +550,7 @@ export interface SubagentsConfig {
     pollStreakThreshold: number; // Consecutive polling/sleep calls before a [STALL] badge; 0 = off
     consecErrThreshold: number; // Consecutive failed tool calls before an [ERROR_LOOP] badge; 0 = off
     excerptChars: number; // Chars kept per error excerpt; 0 = unlimited
+    alertParent: boolean; // true: a new badge also interrupts (or wakes) the parent; false: shown on status and dashboards only
   };
   evidence: { maxShellCommands: number; shellCommandChars: number; maxClassifiedChars: number }; // 0 = unlimited
   profiles: Record<string, SubagentProfileConfig>;

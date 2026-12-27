@@ -157,8 +157,9 @@ test("implicit process({ command }) without action counts shellOk, pollStreak, a
   assert.equal(stored.telemetry?.harnessFacts?.shellOk, 4);
 });
 
-test("CONFLICT and STALL / ERROR_LOOP reach an active parent once per state change; a re-steer re-arms a badge", async (t) => {
+test("with monitor.alertParent, CONFLICT and STALL / ERROR_LOOP reach an active parent once per state change; a re-steer re-arms a badge", async (t) => {
   const f = await fixture(t);
+  f.cfg.subagents.monitor.alertParent = true;
   const hold = gate();
   const ready = gate();
   const resteered = gate();
@@ -210,8 +211,9 @@ test("CONFLICT and STALL / ERROR_LOOP reach an active parent once per state chan
   assert.match(byLabel.failer ?? "", /^\[ERROR_LOOP: consecErr=4/);
 });
 
-test("severe alerts wake an idle parent once when wakeOnComplete is set; progress and wakeOnComplete: false never do", { timeout: 10_000 }, async (t) => {
+test("with monitor.alertParent, severe alerts wake an idle parent once when wakeOnComplete is set; progress and wakeOnComplete: false never do", { timeout: 10_000 }, async (t) => {
   const f = await fixture(t);
+  f.cfg.subagents.monitor.alertParent = true;
   const wakes: string[] = [];
   const edited = gate();
   const steps = [gate(), gate(), gate()];
@@ -262,6 +264,24 @@ test("severe alerts wake an idle parent once when wakeOnComplete is set; progres
   assert.equal(wakes.length, 3, wakes.join("\n---\n"));
   assert.ok(wakes.every((prompt) => !prompt.includes("progress")), "progress never wakes an idle parent");
   assert.deepEqual(f.steers, []);
+});
+
+test("badges are passive by default: shown on status, never sent to the parent", async (t) => {
+  const f = await fixture(t);
+  const [hold, ready] = [gate(), gate()];
+  f.setResponse(async (req) => {
+    if (req.lane !== "subagent") return "parent";
+    for (let i = 0; i < 4; i++) await f.call(req, "read_file", { path: "missing.txt" });
+    ready.release();
+    await hold.done;
+    return "done";
+  });
+  const child = f.daemon.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: owner, task: "job", profile: "worker", wakeOnComplete: true });
+  await ready.done;
+  assert.match(f.daemon.subagents.listStatus(f.parent.sessionId).children[0].alerts!.join(), /^\[ERROR_LOOP: consecErr=4/);
+  assert.deepEqual([f.steers, f.daemon.subagents.pendingWakeCount], [[], 0]);
+  hold.release();
+  await waitForChild(f.daemon.subagents, child.runId);
 });
 
 test("monitor thresholds of 0 turn the badges off; a productive call resets the poll streak", async (t) => {

@@ -127,13 +127,22 @@ that database before starting `0.0.3` and migrating it.
   that is still running; the goal stays open, and pending check-ins end with the work. `objectives.director.minCheckInSec`
   (default 10; 0 = no floor) bounds how soon. An orchestrator can ask for a look itself with
   `report({ kind: "checkpoint", summary, question, options })` and keeps running. `cancel` with a `runId` stops one run and
-  leaves the goal open.
+  leaves the goal open and does not wake the main session again for it.
+  A wake offers choices and may end without one: act on the goal, post an update, or reply `NO_REPLY`. News that arrives
+  within `objectives.director.wakeDebounceMs` (default 2000; 0 = same event-loop burst) shares one wake. `joinMode` on
+  parallel assignments is `all` (default: one wake when every one has ended), `any` (each), or `all_or_error` (also as soon
+  as one is blocked or fails). `finish` works before `continueUntil` and returns the minutes left; `continue` reopens a
+  finished or cancelled goal. Child runs may only `list`, `get`, or `inspect` goals.
+  Off by default (0), opt in with a positive value under `objectives.director`: `maxDecisionReminders` (reminders in a turn
+  that leaves a goal open with nothing running), `stallBackoffSec` (ask again later, doubling each time), and
+  `maxWaitSec` (the longest `wait`; 0 also allows a wait without a time).
   `mustKeep` and `nonGoals` record a goal's charter for every wake, child, and compaction. When a request shorter than
   `objectives.director.charterShortRequestChars` (default 120; 0 = any length) starts a goal, up to
   `charterContextTurns` (default 5; 0 = off) earlier messages from the same sender are kept with it.
   Each run keeps its last `subagents.maxMilestonesPerRun` progress reports (default 200; 0 = unlimited): `inspect` shows
   all of them, lists and wakes the last `subagents.recentMilestones` (default 5; 0 = all).
-  On restart, Director recovers unresolved orchestrator results and open goals without running work or a wait.
+  On restart, Director recovers unresolved orchestrator results, and with `stallBackoffSec` set also open goals without
+  running work or a wait. `objectives.director.thinkingLevel` is accepted but no longer used.
   Legacy `objectives.director.enabled`, `objectives.steward`, `objectives.judge`, and `subagents.ledger` settings
   are ignored with a deprecation warning.
   With objectives disabled, `subagents.notifyOnRestartInterrupt` (default `true`) controls direct notices for
@@ -141,26 +150,24 @@ that database before starting `0.0.3` and migrating it.
   CLI turns skip that hop and work directly (with `subagents`) unless
   `subagents.cliOrchestration` is `true`; then `ooda chat` (in-process or against a running daemon)
   waits for the orchestrator and prints its completion replies.
-- Reply style is lane-aware. Chat mediums get the conversational reply style and the built-in GPT-5/6 and Codex
-  calibration. Headless turns (the `cli` medium, `subagent` and `cron` lanes) get a short execution style instead:
-  finish and verify the work, report only external blockers. A forked run keeps its parent's style, so its cached
-  prefix stays identical. Every lane's core prompt asks for in-place edits that keep existing interfaces and tests,
-  `read_file` over `cat`/`sed`, and no `head`/`tail` slicing just to save context (Shield extracts and spills).
-- `prompt.style` replaces the built-in reply or execution style; `""` turns it off.
-  `OODA_PROMPT_STYLE`, even when empty, overrides the file.
-  `prompt.modelStyles` replaces the built-in GPT-5/6 and Codex calibration; `[]` turns it off. Headless turns
-  apply only explicit `modelStyles`.
+- Chat turns get no built-in reply style: voice comes from `SOUL.md` or `prompt.style`. Headless turns (the `cli` medium,
+  `subagent` and `cron` lanes) get a two-sentence note to finish and verify the work, which `prompt.style` replaces
+  (`""` turns it off). `OODA_PROMPT_STYLE`, even when empty, overrides the file. A forked run keeps its parent's style, so
+  its cached prefix stays identical. Role, wake, and headless prompts all live in `src/core/roles.ts`.
+- `prompt.modelStyles` adds opt-in instructions per model, on every lane.
   Each `{ "match": "regex", "text": "instruction" }` uses a case-insensitive regex on the model ID
-  after the last `/`. All matches append in order. Omit either key to inherit its built-in.
+  after the last `/`. All matches append in order.
   Both settings hot-reload and apply after profile and wake instructions.
-- `completionGate` checks a work turn once when it wants to end, through the `ooda.turnCompletionGate.v1`
+- `completionGate` (opt-in: `enabled: true`) checks a work turn once when it wants to end, through the `ooda.turnCompletionGate.v1`
   capability (registered by `ooda-decisions`). One d1 call weighs the outcome, an external blocker, giving up early,
   and unverified claims. If the work is unfinished and nothing external blocks it, the same Pi session continues with
   one short tail message (the cached prefix is untouched). Otherwise the turn is released.
-  Defaults: `enabled: true`, `lanes: ["cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
+  Defaults: `enabled: false`, `lanes: ["cli", "subagent", "cron"]`, `minToolCalls: 1` (`0` checks even
   tool-less turns), `minConfidence: 0.65`, `maxBounces: 2` (`0` = unlimited), `timeoutMs: 15000` (`0` = unlimited).
   Plain chat, a delegation acknowledgement, and a bounce that ran no new tool calls are released with no d1 call.
   Any gate failure releases. A child's verdict contributes flags to its TrustedReceipt.
+  Independent of this gate, a child run that wants to end while its own children still run is always asked to wait for or
+  kill them, once per round of new tool calls and at most `maxBounces` times per turn (2 when that is 0).
   A failed cron job can notify the creator's conversation through the inbox. Set `objectiveMode` to `off`
   for jobs that should stay silent on failure. When the creator has no chat conversation, Director uses the
   job's announcement target. Repeated failures share one notice until a clean run. A pending notice still
@@ -168,7 +175,7 @@ that database before starting `0.0.3` and migrating it.
   Hot-reloads.
 - `subagents.profiles` can select a runner, provider, model, tool loadout, and codemode settings.
   A positive profile `codemode.maxWorkers` limits that profile within the shared Pi pool; zero adds no profile cap.
-  `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 900 (0 disables the timer).
+  `maxDepth` defaults to 2 (0 is unlimited). `defaultWaitCheckInSec` defaults to 0 (no timer).
   Workers are leaves: a non-orchestrator child never gets `subagents` (and cannot spawn
   through the manager) unless `subagents.allowWorkerSpawns` is `true` (default `false`) or its profile lists
   `subagents` in `toolsAllow`. `main -> orchestrator -> worker` is unaffected.
@@ -181,7 +188,7 @@ that database before starting `0.0.3` and migrating it.
   event; `includeRaw: true` returns full canonical rows) and clips long text head + tail so each entry stays near
   `subagents.historyMaxEntryChars` (default 4000; 0 = unlimited); pass `maxEntryChars: 0` for full entries.
   `completionDebounceMs` (default 2000; 0 = same event-loop burst) batches sibling completions into one parent wake.
-  Wait once with `subagents({action:"wait", runIds:[...]})`; override the timer with `checkInSec` or set it to `0` to park.
+  Wait once with `subagents({action:"wait", runIds:[...]})`; it parks until news arrives, or pass `checkInSec` for a timer.
   `subagents({action:"steer"})` delivers after the child's current step and its tools finish; `interrupt: true` cuts off
   its in-flight response (and skips a not-yet-started mutating call) so it resumes with the correction right away.
   While a Pi parent works, each model request ends with an ephemeral, never-persisted status block for its running
@@ -190,7 +197,10 @@ that database before starting `0.0.3` and migrating it.
   files read, files edited) shown above its own prose in `wait`, `list`, completion wakes, and the live status block.
   The block also flags `CONFLICT: <path>` when the parent and a live child (or two children) edit the same file, and
   badges running children with `[STALL: pollStreak=N]` / `[ERROR_LOOP: consecErr=N — …]` at
-  `subagents.monitor.pollStreakThreshold` / `consecErrThreshold` (default 3 each; 0 = off).
+  `subagents.monitor.pollStreakThreshold` / `consecErrThreshold` (default 3 each; 0 = off). Badges only show on status and dashboards unless
+  `subagents.monitor.alertParent` is `true` (default `false`), which also interrupts or wakes the parent.
+  Checks for a hung or failing worker are therefore opt-in: `alertParent`, a `subagents.defaultWaitCheckInSec` timer, and
+  `joinMode: "all_or_error"` on parallel assignments.
   `subagents.evidence` limits the shell commands recorded per turn (`maxShellCommands`, default 20),
   characters per command (`shellCommandChars`, default 200), and characters classified per result
   (`maxClassifiedChars`, default 20000). Set any limit to zero for unlimited evidence.
@@ -200,6 +210,7 @@ that database before starting `0.0.3` and migrating it.
 - `process` `run`/`log` show the model raw output (with one compact `[exit 1]`-style status line when the run failed,
   timed out, or was truncated); codemode scripts still get the structured result. `run`/`wait` always return all
   retained output (so d1 Shield sees it) and ignore a legacy `tailChars`; `log` keeps `tools.processLogTailChars`.
+  `raw: true` on a direct `process` or `web_fetch` call skips the Shield for that call.
   Output past `tools.processRetentionChars` streams in full to a spill file named in the status line. Child shells drop the
   env vars in `tools.childEnvStrip` (default: the harness's `CODEX_LB_API_KEY` / d1 keys; `[]` keeps them, e.g. for a
   shelled-out `codex` CLI that authenticates with `CODEX_LB_API_KEY`). In codemode, a printed `read_file` or `process` result renders the

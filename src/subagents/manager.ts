@@ -6,7 +6,7 @@ import {
 import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList, normalizePiModelRef, validatePiModel } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
-import { forkedWorkerPrompt, orchestratorPrompt, workerPrompt, type ReportTools } from "../core/roles.ts";
+import { campaignHorizon, forkedOrchestratorIntro, forkedWorkerPrompt, orchestratorPrompt, workerPrompt, type ReportTools } from "../core/roles.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
@@ -48,15 +48,14 @@ function childAllows(tool: string, toolCap: string[] | undefined, allowed: strin
   return toolCap?.includes(tool) ?? (!denied?.includes(tool) && (allowed?.includes(tool) ?? !orchestratorLifecycleTools.has(tool)));
 }
 
-/** The reporting tools a child may call, named as it must call them. Never tell a child to call a tool it does not have. */
+/** The goal and reporting tools a child may call, named as it must call them. Never tell a child to call a tool it does not have. */
 function reportTools(allows: (tool: string) => boolean, objectives: boolean): ReportTools {
+  const inspect = objectives && allows("objectives") ? { inspect: 'objectives({ action: "inspect", objectiveId })' } : {};
   if (allows("report")) return { progress: 'report({ kind: "progress", phase, summary })', result: 'report({ kind: "result", outcome, summary })',
-    checkpoint: 'report({ kind: "checkpoint", summary, question, options })' };
-  return { ...(allows("report_progress") && { progress: "report_progress({ phase, summary })" }),
+    checkpoint: 'report({ kind: "checkpoint", summary, question, options })', ...inspect };
+  return { ...inspect, ...(allows("report_progress") && { progress: "report_progress({ phase, summary })" }),
     ...(objectives && allows("report_outcome") && { result: "report_outcome" }) };
 }
-
-const forkedOrchestratorIntro = "The conversation above is inherited context. Carry out the user's latest request, scoped by any notes below; never reply with only an acknowledgment.";
 
 export interface SpawnInput {
   parentSessionId: string;
@@ -127,6 +126,8 @@ interface ChildWork {
   slot?: "ordinary" | "control";
   /** Run ID of the child turn currently executing; report_outcome must come from it. */
   activeTurnRunId?: string;
+  /** Its own parent conversation stopped it, so it owes that parent no wake. */
+  cancelledByParent?: boolean;
   /** The child's one turn has started; once it is no longer running, no queued prompt may run in its session. */
   turnStarted?: boolean;
   waitWakers: Set<(parentMessage?: true) => void>;
@@ -322,10 +323,10 @@ export class SubagentManager {
       ({ ...run, conversationId: this.db.getSessionById(run.parentSessionId)?.conversationId ?? null })) : [];
     const reports = filterNotesForAudience(this.db, runs, targetChatType, objective.originConversationId).flatMap(({ label, structuredReport }) =>
       structuredReport ? [{ assignment: label, ...structuredReport }] : []).slice(-this.cfg.objectives.director.maxNotesPerObjective);
-    const data = JSON.stringify({ objectiveId, title, goal, ...(originalRequest && { originalRequest }), ...(mustKeep.length && { mustKeep }),
+    const data = JSON.stringify({ objectiveId, title, goal, ...(originalRequest && { [this.db.isRequestAmended(objectiveId) ? "amendedRequest" : "originalRequest"]: originalRequest }),
+      ...(mustKeep.length && { mustKeep }),
       ...(nonGoals.length && { nonGoals }), ...(deliverables.length && { deliverables }),
-      // Mouth's clock. A child told a time to continue until fills it.
-      ...(continueUntil && { campaignHorizon: `${new Date(continueUntil).toISOString()} (Mouth's clock for the whole goal, not a minimum duration for this pass)` }), ...(deadlineAt && { deadline: new Date(deadlineAt).toISOString() }),
+      ...(continueUntil && { campaignHorizon: campaignHorizon(new Date(continueUntil).toISOString()) }), ...(deadlineAt && { deadline: new Date(deadlineAt).toISOString() }),
       blockerSummary, unblockHint, notes, ...(reports.length && { previousReports: reports }) }).replaceAll("<", "\\u003c");
     return `<objective>\n${data}\n</objective>\n\n`;
   }
@@ -471,7 +472,7 @@ export class SubagentManager {
     // The child's own grant decides, not its parent's declarations. A fork reaches undeclared tools only from codemode.
     const reporting = reportTools((tool) => childAllows(tool, toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames),
       this.cfg.objectives.enabled);
-    for (const kind of parentRoute ? ["progress", "result", "checkpoint"] as const : []) {
+    for (const kind of parentRoute ? ["progress", "result", "checkpoint", "inspect"] as const : []) {
       const call = reporting[kind];
       if (!call || parentRoute!.tools.toolNames.includes(call.split("(", 1)[0])) continue;
       reporting[kind] = (parentRoute!.tools.codemodeOverride?.mode ?? this.cfg.runtime.codemode.mode) === "off" ? undefined
@@ -910,7 +911,7 @@ export class SubagentManager {
     return facts;
   }
 
-  /** Tool execution hook: deterministic telemetry (no model calls, no IO), announcing each new badge or collision once. */
+  /** Tool execution hook: deterministic telemetry (no model calls, no IO), announcing each new collision (and, opt-in, badge) once. */
   observeToolResult(name: string, params: Record<string, unknown>, ctx: Pick<ToolCallContext, "sessionId" | "runId" | "workspace">,
     result: ToolExecutionResult): void {
     const facts = this.factsFor(ctx.sessionId, ctx.runId);
@@ -923,7 +924,7 @@ export class SubagentManager {
       for (const kind of facts.emittedBadges) if (!active.has(kind)) facts.emittedBadges.delete(kind);
       const fresh = badges.filter((badge) => !facts.emittedBadges.has(badgeKind(badge)));
       for (const badge of fresh) facts.emittedBadges.add(badgeKind(badge));
-      if (fresh.length) this.alert(work, this.alertLine(work, fresh.join(" ")));
+      if (fresh.length && this.cfg.subagents.monitor.alertParent) this.alert(work, this.alertLine(work, fresh.join(" ")));
     }
     if (result.isError || (name !== "write_file" && name !== "edit_file")) return;
     // An edit can collide in the tree this session runs in and in the tree it parents.
@@ -1315,6 +1316,7 @@ export class SubagentManager {
     const active = this.work.get(runId);
     if (isLedgerOrchestrator(root) && active && acceptsWork(active)) {
       this.db.resolveLedgerEntry(runId, "dismissed", reason ?? "Terminated by parent");
+      active.cancelledByParent = !caller || caller.conversationId === this.db.getSessionById(root.parentSessionId)?.conversationId;
     }
     return this.stopChildren([...descendants, root.childSessionId],
       { status: "killed", error: reason ?? null });
@@ -1520,7 +1522,7 @@ export class SubagentManager {
     const subscribers = [...this.subscribers.get(child.runId) ?? []];
     let terminal: ReturnType<StateDb["finishChildRun"]>;
     try {
-      terminal = this.db.finishChildRun(child);
+      terminal = this.db.finishChildRun(child, { cancelledByParent: work.cancelledByParent });
     } catch (cause) {
       // Keep ownership while SQLite still reports a running row. Later waits fail too.
       const failure = { cause };
@@ -1537,7 +1539,7 @@ export class SubagentManager {
       this.parentFacts.delete(child.parentSessionId);
       this.emittedCollisions.delete(child.parentSessionId);
     }
-    // A goal's assignment (even a killed one) owes Mouth a decision, whatever it was asked to wake.
+    // What a goal's assignment owes Mouth was queued with its commit.
     const directed = this.cfg.objectives.enabled && objective !== null && isLedgerOrchestrator(stored);
     const wake = directed ? this.stopping ? undefined : () => this.onAssignmentNews?.(stored)
       : work.telemetry.wakeOnComplete && !stopping && !this.stopping

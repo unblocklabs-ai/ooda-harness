@@ -57,11 +57,11 @@
     "maxDepth": 2,
     "allowWorkerSpawns": false,
     "workerForkDefault": false,
-    "defaultWaitCheckInSec": 900,
+    "defaultWaitCheckInSec": 0,
     "completionDebounceMs": 2000,
     "maxMilestonesPerRun": 200,
     "recentMilestones": 5,
-    "monitor": { "pollStreakThreshold": 3, "consecErrThreshold": 3, "excerptChars": 300 },
+    "monitor": { "pollStreakThreshold": 3, "consecErrThreshold": 3, "excerptChars": 300, "alertParent": false },
     "evidence": { "maxShellCommands": 20, "shellCommandChars": 200, "maxClassifiedChars": 20000 },
     "profiles": {
       "orchestrator": { "codemode": { "mode": "only" }, "bootstrapFiles": ["ORCHESTRATOR.md"] },

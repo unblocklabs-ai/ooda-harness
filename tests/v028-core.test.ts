@@ -8,10 +8,10 @@ import { piSessionSettings } from "../src/runners/pi-runner.ts";
 import { createToolWhisperer } from "../src/tools/whisperer.ts";
 import type { ToolRegistry } from "../src/tools/registry.ts";
 
-test("v0.0.28 defaults: unlimited codemode output, raised check-in, debounces, and lean Pi session settings", () => {
+test("v0.0.28 defaults: unlimited codemode output, untimed waits, debounces, and lean Pi session settings", () => {
   const cfg = defaultConfig();
   assert.equal(cfg.runtime.codemode.maxOutputTokens, 0);
-  assert.equal(cfg.subagents.defaultWaitCheckInSec, 900);
+  assert.equal(cfg.subagents.defaultWaitCheckInSec, 0);
   assert.equal(cfg.subagents.completionDebounceMs, 2000);
   assert.equal(cfg.cron.heartbeat.skipUnchanged, false);
   assert.deepEqual(cfg.runtime.compaction, { thresholdRatio: 0.8, thresholdTokens: 0, keepRecentTokens: 20_000 });

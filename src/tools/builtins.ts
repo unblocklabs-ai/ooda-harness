@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { nonnegativeInteger } from "@unblocklabs/ooda-sdk";
+import { nonnegativeInteger, type JsonSchemaObject } from "@unblocklabs/ooda-sdk";
 import { expandHome } from "../config.ts";
 import { isPathInside } from "../core/paths.ts";
 import { trackPending } from "../core/queue.ts";
@@ -66,6 +66,7 @@ interface CachedSkillContent {
   bodyWords: readonly string[];
 }
 
+const rawOutput: JsonSchemaObject = { type: "boolean", description: "true returns this call's full output, skipping automatic extraction of large results." };
 const MAX_SKILL_CACHE = 1_024;
 const skillContentCache = new Map<string, CachedSkillContent>();
 
@@ -216,6 +217,7 @@ export class ProcessManager {
           timeoutSec: { type: "number", minimum: 0, description: cfg.tools.processRunTimeoutSec > 0
             ? `Timeout for run/wait in seconds (default: ${cfg.tools.processRunTimeoutSec}s; 0 = unlimited).`
             : "Timeout for run/wait in seconds (default: unlimited; 0 = unlimited)." },
+          raw: rawOutput,
         },
       },
       outputSchema: {
@@ -588,7 +590,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
     label: "Web Fetch",
     description: "Fetch readable text over HTTP(S), or save a binary/PDF response to disk and return its path.",
     parameters: { type: "object", required: ["url"], properties: {
-      url: { type: "string" }, maxChars: { type: "number", description: "Maximum body characters; 0 keeps the full response." },
+      url: { type: "string" }, maxChars: { type: "number", description: "Maximum body characters; 0 keeps the full response." }, raw: rawOutput,
     } },
     outputSchema: {
       type: "object", required: ["ok", "url", "status", "contentType"], properties: {

@@ -16,7 +16,7 @@ import { daemonHealthCheck } from "../src/cli/checks.ts";
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon, TURN_RETRY_FAILED_NOTICE, TURN_RETRY_NOTICE } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
-import { completionDirective } from "../src/subagents/parent-wake.ts";
+import { completionDirective } from "../src/core/roles.ts";
 import type { OodaConfig } from "../src/types.ts";
 import { responsesServer } from "./helpers/responses-server.ts";
 

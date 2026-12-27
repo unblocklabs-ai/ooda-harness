@@ -18,7 +18,7 @@ import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, sharedChatContext, shieldDiscipline, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, executionStyle, observeFirst, sharedChatContext, shieldDiscipline, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { codemodePrompt, createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, piToolResultEvent, withNestedImages } from "../src/runners/pi-history.ts";
@@ -125,35 +125,24 @@ test("CLI runners use their own shutdown grace, including explicit immediate kil
   }
 });
 
-test("reply style gates calibration on the bare model ID and appends all custom matches in order", () => {
+test("chat turns get no built-in style; prompt.style and matching modelStyles are opt-in, and headless turns get the execution note", () => {
   const cfg = defaultConfig();
-  assert.deepEqual(styleDirectives(cfg, "codex-lb/gpt-6.2-sol"), [replyStyle, gptStyle]);
-  assert.deepEqual(styleDirectives(cfg, "anthropic/claude-opus-5-5"), [replyStyle]);
-  assert.deepEqual(styleDirectives(cfg), [replyStyle]);
-  assert.deepEqual(styleDirectives(cfg, ""), [replyStyle]);
-  cfg.prompt.style = "Base style";
+  const gpt = "codex-lb/gpt-6.2-sol";
+  for (const [lane, medium] of [[undefined, undefined], ["user", "slack"], ["cli", "slack"]] as const) {
+    assert.deepEqual(styleDirectives(cfg, gpt, lane, medium), [], `${lane}/${medium}`);
+  }
+  for (const [lane, medium] of [["cli", "cli"], ["user", "cli"], ["subagent", "subagent"], ["cron", "slack"]] as const) {
+    assert.deepEqual(styleDirectives(cfg, gpt, lane, medium), [executionStyle], `${lane}/${medium}`);
+  }
   cfg.prompt.modelStyles = [
     { match: "^gpt", text: "First" }, { match: "^codex-lb/", text: "Provider must not match" },
     { match: "-sol$", text: "Second" },
   ];
+  assert.deepEqual(styleDirectives(cfg, gpt, "user", "slack"), ["First", "Second"]);
+  assert.deepEqual(styleDirectives(cfg, "anthropic/claude-opus-5-5", "user", "slack"), []);
+  cfg.prompt.style = "Base style";
   assert.deepEqual(styleDirectives(cfg, "gateway/codex-lb/ GPT-6.2-SOL "), ["Base style", "First", "Second"]);
-});
-
-test("reply style is lane-aware: chat mediums keep the reply style, headless CLI/worker/cron lanes get the execution style", () => {
-  const cfg = defaultConfig();
-  const gpt = "codex-lb/gpt-6.2-sol";
-  assert.deepEqual(styleDirectives(cfg, gpt, "user", "slack"), [replyStyle, gptStyle]);
-  assert.deepEqual(styleDirectives(cfg, gpt, "cli", "slack"), [replyStyle, gptStyle], "a Slack-bound CLI-lane turn is still chat");
-  for (const [lane, medium] of [["cli", "cli"], ["user", "cli"], ["subagent", "subagent"], ["cron", "slack"]] as const) {
-    assert.deepEqual(styleDirectives(cfg, gpt, lane, medium), [executionStyle], `${lane}/${medium}`);
-  }
-  for (const chatTone of ["Write like a person in chat", "Casual talk gets a casual reply"]) {
-    assert.ok(!styleDirectives(cfg, gpt, "subagent").join("\n").includes(chatTone));
-  }
-  assert.match(replyStyle, /Unfinished work you can still finish or verify yourself is not a reportable state/);
-  assert.doesNotMatch(replyStyle, /Report real failures and unfinished work plainly/);
-  assert.match(workDiscipline, /edit_file.*existing test to fit your change is a warning sign.*read_file \(startLine\/endLine\)/);
-  assert.match(shieldDiscipline, /head\/tail.*extracts large tool outputs/);
+  assert.deepEqual(styleDirectives(cfg, gpt, "subagent"), ["Base style", "First", "Second"], "an explicit style wins on headless lanes too");
   // Codemode names only tools the run declares and a shield that is active; the String.raw tip is always there.
   const plain = codemodePrompt({ extract: false, shield: false });
   assert.doesNotMatch(plain, /tools\.extract|tools\.decide|spills the raw text/);
@@ -161,11 +150,6 @@ test("reply style is lane-aware: chat mediums keep the reply style, headless CLI
   const full = codemodePrompt({ extract: true, shield: true });
   assert.match(full, /tools\.extract\/tools\.decide outputs/);
   assert.match(full, /without head\/tail just to save context: the harness extracts large outputs and spills the raw text to disk/);
-  // Explicit overrides still win on headless lanes.
-  cfg.prompt.style = "Operator style";
-  cfg.prompt.modelStyles = [{ match: "^gpt", text: "Operator GPT calibration" }];
-  assert.deepEqual(styleDirectives(cfg, gpt, "subagent"), ["Operator style", "Operator GPT calibration"]);
-  assert.deepEqual(styleDirectives(cfg, gpt, "user", "slack"), ["Operator style", "Operator GPT calibration"]);
 });
 
 test("reply style config preserves opt-outs and env precedence, and rejects invalid match patterns", (t) => {
@@ -174,16 +158,15 @@ test("reply style config preserves opt-outs and env precedence, and rejects inva
   delete process.env.OODA_PROMPT_STYLE;
   const read = (prompt: Partial<OodaConfig["prompt"]>) =>
     loadConfig(undefined, { authored: JSON.stringify({ prompt }) }).config;
-  const prompt = { style: "", modelStyles: [] };
+  const modelStyles = [{ match: "^gpt", text: "Calibration" }];
   const model = "codex-lb/gpt-6.2-sol";
-  assert.deepEqual(styleDirectives(read(prompt), model), []);
-  assert.deepEqual(styleDirectives(read({ ...prompt, modelStyles: undefined }), model), [gptStyle]);
-  assert.deepEqual(styleDirectives(read({ ...prompt, style: undefined }), model), [replyStyle]);
+  assert.deepEqual(styleDirectives(read({}), model), []);
+  assert.deepEqual(styleDirectives(read({ style: "", modelStyles }), model, "subagent"), ["Calibration"], "an empty style drops the headless note");
   process.env.OODA_PROMPT_STYLE = "Style from env";
-  assert.deepEqual(styleDirectives(read(prompt), model), ["Style from env"]);
+  assert.deepEqual(styleDirectives(read({ style: "", modelStyles: [] }), model), ["Style from env"]);
   process.env.OODA_PROMPT_STYLE = "";
-  assert.deepEqual(styleDirectives(read({ ...prompt, style: "Style from file" }), model), []);
-  assert.throws(() => read({ ...prompt, modelStyles: [{ match: "[", text: "Invalid" }] }),
+  assert.deepEqual(styleDirectives(read({ style: "Style from file" }), model), []);
+  assert.throws(() => read({ modelStyles: [{ match: "[", text: "Invalid" }] }),
     /Invalid regex in prompt\.modelStyles\[0\]\.match/);
 });
 
@@ -204,7 +187,7 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   const cfg = defaultConfig();
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base instructions" });
   cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
-  const publicPrompt = `Base instructions\n\n${observeFirst}\n\n${workDiscipline}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
+  const publicPrompt = `Base instructions\n\n${observeFirst}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
   for (const chatType of ["channel", "group"] as const) {
     assert.equal((await buildSystemPrompt(cfg, { medium: "slack", chatType })).text, publicPrompt);
   }
@@ -214,11 +197,11 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
   cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
   assert.equal((await buildSystemPrompt(cfg, principal, "Turn override")).text,
-    `Turn override\n\n${observeFirst}\n\n${workDiscipline}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
+    `Turn override\n\n${observeFirst}\n\n## CUSTOM.md\n\nCustom rules.\n\n## SOUL.md\n\nUpdated persona.`);
   cfg.agent.bootstrapFiles = [];
-  assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}\n\n${workDiscipline}`);
+  assert.equal((await buildSystemPrompt(cfg, principal)).text, `Base instructions\n\n${observeFirst}`);
   assert.equal((await buildSystemPrompt(cfg, principal, undefined, "user", undefined, undefined, true)).text,
-    `Base instructions\n\n${observeFirst}\n\n${workDiscipline} ${shieldDiscipline}`, "the shield promise only while a shield is active");
+    `Base instructions\n\n${observeFirst}\n\n${shieldDiscipline}`, "the shield promise only while a shield is active");
 });
 
 test("aborting the first fleet prompt caller leaves the shared fetch alive for another turn", { timeout: 5000 }, async (t) => {
@@ -572,7 +555,7 @@ for await (const line of input) {
   if (m.type === 'control_request') {
     assert.equal(m.request.subtype, 'initialize');
     const persona = resumed ? 'Updated persona' : 'Original persona';
-    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\n' + persona + '\n\n' + ${JSON.stringify(replyStyle)});
+    assert.equal(m.request.appendSystemPrompt, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\n' + persona);
     send({ type: 'control_response', response: { subtype: 'success', request_id: m.request_id } });
   } else if (m.type === 'user') {
     const context = 'recalled memory\n\n';
@@ -1029,7 +1012,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.match(tool, /^[A-Za-z0-9_-]{1,64}$/);
       assert.equal(lookup.inputSchema.properties.key.type, 'string');
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\nOriginal persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nOriginal persona');
       assert.equal(params.config.project_doc_max_bytes, 0);
       writeFileSync('persisted-tool', tool);
       reply(id, { thread: { id: threadId } });
@@ -1038,7 +1021,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       assert.ok(initialized);
       assert.equal(params.threadId, threadId);
       assert.equal(params.model, 'gpt-5-fixture');
-      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst + "\n\n" + workDiscipline)} + '\n\n## SOUL.md\n\nUpdated persona\n\n' + ${JSON.stringify(replyStyle + "\n\n" + gptStyle)});
+      assert.equal(params.developerInstructions, 'test instructions\n\n' + ${JSON.stringify(observeFirst)} + '\n\n## SOUL.md\n\nUpdated persona');
       if (readFileSync('persisted-tool', 'utf8') === 'missing') {
         send({ id, error: { code: -32600, message: 'no rollout found for thread id ' + threadId } });
         break;
@@ -1208,7 +1191,7 @@ test("Codex app-server resumes, dedupes tools, scopes approvals, and steers and 
   await assert.rejects(runner.runTurn({
     ...input, agentId: cfg.agent.id, sessionId, runId: "resume-check", conversationId: "conversation",
     lane: "api", contextStrategy: "append", prompt: "next", nativeHandleId: first.nativeHandleId,
-    systemPrompt: `test instructions\n\n${observeFirst}\n\n${workDiscipline}\n\n## SOUL.md\n\nUpdated persona\n\n` + replyStyle + "\n\n" + gptStyle, wakeContextBlocks: [],
+    systemPrompt: `test instructions\n\n${observeFirst}\n\n## SOUL.md\n\nUpdated persona`, wakeContextBlocks: [],
   }), { code: "MISSING_NATIVE_HANDLE" });
 });
 
@@ -2289,7 +2272,7 @@ test("CLI main turns act directly (no orchestrator controls) unless subagents.cl
   assert.deepEqual(seen.map(({ goalActions }) => [goalActions.includes('"start"'), goalActions.includes('"continue"')]), [[false, false], [true, true], [false, false]]);
   assert.doesNotMatch(direct.system, /You are Mouth/);
   assert.match(direct.system, /Worker fan-out:[^]*subagents\(\{ action: \\"spawn\\" \}\)/);
-  assert.match(orchestrated.system, /call objectives\(\{ action: \\"start\\" \}\) directly right away, not subagents/);
+  assert.match(orchestrated.system, /You are Mouth:[^]*objectives\(\{ action: \\"start\\" \}\) starts background work and returns immediately/);
 });
 
 test("internal wakes verify completion and need an explicit objective to fork", { timeout: 10_000 }, async (t) => {
@@ -2335,13 +2318,13 @@ test("internal wakes verify completion and need an explicit objective to fork", 
   assert.equal((await engine.runTurn({ ...parent, prompt: "Original completion payload", internalWake: "child_completion" })).text, "Verified result");
   assert.equal((await engine.runTurn({ ...parent, prompt: "Original reminder payload", internalWake: "orchestrator_reminder" })).text, "Follow-up queued");
   await subagents.settleSession(sessionId);
-  assert.ok(prompts.regular.includes("call spawn_orchestrator directly right away"));
-  assert.ok(!prompts.restricted.includes("call spawn_orchestrator directly right away"));
+  assert.ok(prompts.regular.includes("spawn_orchestrator starts background work"));
+  assert.ok(!prompts.restricted.includes("spawn_orchestrator starts background work"));
   // Wakes keep the delegation policy in place, so the cached system prompt prefix is identical across turns.
   assert.equal(prompts.reminder, prompts.regular);
   assert.equal(prompts.completion, prompts.regular);
   assert.equal(prompts.scheduledCompletion, prompts.regular);
-  assert.match(completionUser ?? "", /Verify its result against the objective.*Do not delegate the completed work again/);
+  assert.match(completionUser ?? "", /Verify its result against the objective.*The next step is yours to choose/);
   assert.equal(toolErrors.length, 2);
   for (const error of toolErrors) assert.match(error ?? "", /explicit objective.*internal wake/i);
   const [child] = subagents.list(sessionId);
@@ -2407,7 +2390,7 @@ test("a worker completion resumes a fork's inherited prompt and request after ha
     assert.match(prompt, /Root prompt prefix for fork recovery/);
     assert.match(prompt, /Check harbor maintenance receipts/);
     assert.match(prompt, /Worker launched/);
-    assert.match(prompt, /never reply with only an acknowledgment/);
+    assert.match(prompt, /an acknowledgment alone does not complete it/);
     assert.ok(db.getBackendHandle(child.childSessionId, "pi"), "managed continuation remains in append mode");
     assert.ok(before);
     assert.equal(db.loadPiSession(child.childSessionId)?.forkBaseLeafId, before);
@@ -5185,7 +5168,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
           "skills_read", "subagents", "write_file"]);
         for (const marker of ["Full execution bootstrap marker", "Heavy execution policy marker", "Heavy tool documentation marker",
           "Nested execution policy marker", "Routing persona marker", "Fleet policy marker", "Wake policy marker"]) assert.ok(systemPrompt.includes(marker), marker);
-        assert.ok(systemPrompt.includes([replyStyle, gptStyle].join("\n\n")));
+        assert.ok(!systemPrompt.includes(executionStyle), "a chat turn gets no built-in style");
         if (user.includes("[Director]")) {
           if (!output) {
             wakeRequests++;
@@ -5194,12 +5177,12 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
             return { name: "objectives", args: { action: "finish", objectiveId, outcome: "achieved", summary: "Verified." } };
           }
           assert.deepEqual(system, originalSystem);
-          assert.match(user, /Check them against the original request/);
+          assert.match(user, /Nothing is running on the goal now, the next step is yours to choose/);
           assert.match(user, /orchestrator receipt verified/);
           assert.match(output, /achieved/);
           return "Verified and complete.";
         }
-        assert.match(systemPrompt, /call objectives\(\{ action: "start" \}\) directly right away, not subagents/);
+        assert.match(systemPrompt, /objectives\(\{ action: "start" \}\) starts background work and returns immediately/);
         originalSystem ??= system;
         assert.deepEqual(system, originalSystem);
         if (user.includes("Can you still respond?")) {
@@ -5224,9 +5207,7 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
         assert.match(raw, /Please delegate the work/);
         assert.doesNotMatch(raw, /Can you still respond/);
         assert.match(systemPrompt, /OODA Loop Orchestrator/);
-        // Subagent lanes get the headless execution style, not the chat reply style.
         assert.ok(systemPrompt.includes("\n\n" + executionStyle));
-        assert.ok(!systemPrompt.includes(replyStyle));
         assert.deepEqual(declared, ["codemode", "lookup", "report", "subagents"]);
         assert.match(tools.find(({ name }) => name === "codemode")?.description ?? "", /tools\.write_file\(/);
         const wait = tools.find(({ name }) => name === "subagents")?.parameters?.properties;
@@ -5242,7 +5223,6 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
       }
       assert.equal(model, workerModel);
       assert.ok(systemPrompt.includes([workerPolicy, executionStyle].join("\n\n")));
-      assert.ok(!systemPrompt.includes(gptStyle), "headless lanes skip the built-in chat calibration");
       assert.deepEqual(declared, leaf ? ["codemode", "edit_file", "lookup", "process", "read_file", "report", "skills_read", "write_file"]
         : ["codemode", "edit_file", "lookup", "process", "read_file", "report", "skills_read", "subagents", "write_file"]);
       if (output) {
@@ -5297,9 +5277,6 @@ test("Pi Main can use codemode and delegate directly without blocking its thread
     assert.deepEqual(receipts.map(({ sessionId, medium, status, externalId }) => ({ sessionId, medium, status, externalId })),
       [{ sessionId: parentSessionId, medium: "slack", status: "committed", externalId: "posted" }]);
     assert.equal(subagents.getStatus(parentSessionId)[0].workers.length, 0);
-    const deliveredPrompt = originalSystem?.map(({ content }) => content).join("\n") ?? "";
-    assert.match(deliveredPrompt, /flags an obvious flaw in a reversible draft[^\n]+own it in one line and fix or re-render it now \(or delegate when the main-session delegation instructions apply/);
-    assert.match(deliveredPrompt, /save confirmation for external or irreversible actions like printing, sending, deploying, or deleting/);
   });
 });
 
@@ -5448,7 +5425,7 @@ function scriptGate(engine: { getRunner(id?: string): unknown }, verdicts: Array
 test("Pi completion gate continues an unfinished turn in the same session with one tail bounce, and keeps it in history",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
-    cfg.completionGate.lanes = ["user"];
+    Object.assign(cfg.completionGate, { enabled: true, lanes: ["user"] });
     cfg.runtime.codemode.mode = "off";
     const bodies: PiFixtureRequest[] = [];
     configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
@@ -5482,7 +5459,7 @@ test("Pi completion gate continues an unfinished turn in the same session with o
 
 test("Pi completion gate releases when a bounce runs no new tools, without opening a root Objective", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start } = await fixture(t, "pi");
-  cfg.completionGate.lanes = ["user"];
+  Object.assign(cfg.completionGate, { enabled: true, lanes: ["user"] });
   cfg.runtime.codemode.mode = "off";
   const bodies: PiFixtureRequest[] = [];
   configurePiFixture(cfg, await piFixtureEndpoint(t, (body) => {
@@ -5507,7 +5484,7 @@ test("Pi completion gate releases when a bounce runs no new tools, without openi
 test("Pi completion gate skips an internal wake's tool-using turn: no gate call, no Objective from its wake prompt",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
-    cfg.completionGate.lanes = ["user"];
+    Object.assign(cfg.completionGate, { enabled: true, lanes: ["user"] });
     cfg.runtime.codemode.mode = "off";
     let requests = 0;
     configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Relayed."));
@@ -5524,6 +5501,7 @@ test("Pi completion gate skips an internal wake's tool-using turn: no gate call,
 test("Pi completion gate: incomplete cron turns do not open objectives",
   { timeout: 10_000 }, async (t) => {
     const { cfg, db, engine, start } = await fixture(t, "pi");
+    cfg.completionGate.enabled = true;
     cfg.runtime.codemode.mode = "off";
     let requests = 0;
     configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Partly done."));
@@ -5545,7 +5523,7 @@ test("Pi completion gate: incomplete cron turns do not open objectives",
 
 test("Pi completion gate fails open: with no registered gate or a failing one, the turn ends normally", { timeout: 10_000 }, async (t) => {
   const { cfg, engine, start } = await fixture(t, "pi");
-  cfg.completionGate.lanes = ["user"];
+  Object.assign(cfg.completionGate, { enabled: true, lanes: ["user"] });
   cfg.runtime.codemode.mode = "off";
   let requests = 0;
   configurePiFixture(cfg, await piFixtureEndpoint(t, () => ++requests % 2 ? { name: "lookup", args: { key: "one" } } : "Done."));
@@ -5654,7 +5632,7 @@ test("Pi custom provider models pass xhigh/max through when reasoning is true, h
 
 test("Pi does not credit a parallel check that started before an edit landed", { timeout: 10_000 }, async (t) => {
   const { cfg, dir, engine, start } = await fixture(t, "pi");
-  cfg.completionGate.lanes = ["user"];
+  Object.assign(cfg.completionGate, { enabled: true, lanes: ["user"] });
   cfg.runtime.codemode.mode = "off";
   await writeFile(join(dir, "a.ts"), "old");
   let request = 0;

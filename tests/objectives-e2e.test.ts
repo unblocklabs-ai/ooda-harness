@@ -121,6 +121,7 @@ async function fixture(t: TestContext, opts: FixtureOptions = {}) {
   Object.assign(cfg.api, { port: 0, socketPath: join(root, "ooda.sock"), token: "fixture-token" });
   cfg.cron.heartbeat.enabled = false;
   cfg.cron.pollIntervalMs = 3_600_000;
+  cfg.objectives.director.wakeDebounceMs = 0;
   cfg.runtime.backend = "fixture-model";
   cfg.permissions.admin = ["U-owner"];
   cfg.plugins = [{ id: PLUGIN_ID, package: PLUGIN_ID }];
@@ -221,7 +222,7 @@ function holdUntilAborted(started?: (req: RunnerTurnRequest) => void): Handler {
   };
 }
 
-test("gate 2: concurrent resumes create parallel attempts; cancelling kills both and blocks re-spawning", async (t) => {
+test("gate 2: concurrent resumes create parallel attempts; cancelling kills both, and only a new pass reopens the goal", async (t) => {
   const { daemon, harness, raw, userTurn, toolAs, createObjective, objective } = await fixture(t);
   const started: string[] = [];
   const running = deferred();
@@ -243,16 +244,15 @@ test("gate 2: concurrent resumes create parallel attempts; cancelling kills both
   assert.equal(attempts(), 2);
 
   // Cancelling through the objectives tool kills the running attempt tree.
-  assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "cancelled" })), /cancel/);
-  detailsOf(await toolAs(owner, "objectives", { action: "cancel", objectiveId: id }));
+  detailsOf(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "cancelled" }));
   for (const result of ok) {
     const killed = await waitForChild(daemon.subagents, (result.details as SpawnDetails).runId);
     assert.equal(killed?.status, "killed");
   }
   assert.equal(objective(id).status, "cancelled", "the kill's terminal commit never resurrects the objective");
-  assert.match(errorText(await toolAs(owner, "spawn_orchestrator", { objectiveId: id, fork: false })), /cancel/i);
-  assert.equal(attempts(), 2);
-  assert.equal(started.length, 2);
+  assert.match(errorText(await toolAs(owner, "objectives", { action: "amend", objectiveId: id, title: "Edited" })), /cancelled; use continue to reopen it/);
+  detailsOf(await toolAs(owner, "objectives", { action: "continue", objectiveId: id, objective: "one more try" }));
+  assert.deepEqual([objective(id).status, objective(id).closedAt, attempts()], ["open", null, 3]);
 });
 
 test("gate 4: a v0.0.20 snapshot upgrades additively and an older writer's terminal row reconciles on boot", async (t) => {
@@ -336,7 +336,7 @@ test("objective create and update floor immediate checks and preserve explicit r
   assert.equal(objective(objectiveId).nextCheckAt, null);
 });
 
-test("a failed timer turn releases the same wait for retry after reopening its goal", async t => {
+test("a failed timer turn releases the same wait for retry and leaves its goal as Mouth left it", async t => {
   const { daemon, harness, createObjective, toolAs, raw, objective } = await fixture(t);
   const objectiveId = await createObjective(owner, "Supplier");
   detailsOf(await toolAs(owner, "objectives", { action: "wait", objectiveId, reason: "supplier reply", until: Date.now() + 60_000 }));
@@ -345,7 +345,7 @@ test("a failed timer turn releases the same wait for retry after reopening its g
   const now = Date.now();
   daemon.director.drain();
   await daemon.subagents.settleSession(daemon.db.getSessionByKey(sessionKeyOf(owner))!.sessionId);
-  assert.equal(objective(objectiveId).status, "open");
+  assert.equal(objective(objectiveId).status, "blocked");
   const [retry] = daemon.db.listDueInboxItems(now + 3_600_000);
   assert.equal(retry?.id, timer.id);
   assert.ok(retry.dueAt >= now + 300_000);
@@ -479,9 +479,6 @@ test("gate 4: the wake contributor skips warm chat and never leaks a private DM 
   assert.deepEqual(payload.otherThreads.map(({ id: otherId }: { id: string }) => otherId), [id]);
   assert.equal(payload.thread, undefined);
 
-  for (const fields of [{ status: "achieved" }, { status: "blocked" }, { status: "parked" }, { park: true }]) {
-    assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, ...fields })), /finish.*cancel|wait/);
-  }
   detailsOf(await toolAs(owner, "objectives", { action: "finish", objectiveId: id, summary: "Done" }));
   assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after close"), ["<open_objectives>none</open_objectives>"]);
   assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after tombstone"), []);
@@ -633,15 +630,18 @@ test("review: sessions_spawn cannot inject steward, objective, or orchestrator f
   assert.match(errorText(await toolAs(owner, "sessions_spawn", { task: "sneaky", profile: "orchestrator" })), /spawn_orchestrator/);
 });
 
-test("review: objectives is denied in the subagent lane and report_outcome binds only to the executing child turn", async (t) => {
+test("review: a child only reads objectives, and report_outcome binds only to the executing child turn", async (t) => {
   const { daemon, harness, toolAs, objective } = await fixture(t);
-  const seen: { objectives?: string; foreign?: string; own?: ToolResult; childTools?: string[] } = {};
+  const seen: { list?: ToolResult; inspect?: ToolResult; refused: string[]; foreign?: string; own?: ToolResult; childTools?: string[] } = { refused: [] };
   harness.handlers.push(async (req, call) => {
     if (req.lane !== "subagent" || !req.prompt.includes("REPORT")) return;
     seen.childTools = [...req.allowedToolNames ?? []];
-    seen.objectives = await call("objectives", { action: "list" })
-      .then((out) => out.isError ? `error: ${JSON.stringify(out.content)}` : "allowed", (err: Error) => `refused: ${err.message}`);
-    const { runId } = daemon.db.getChildRunBySession(req.sessionId)!;
+    const { runId, objectiveId } = daemon.db.getChildRunBySession(req.sessionId)!;
+    seen.list = await call("objectives", { action: "list" });
+    seen.inspect = await call("objectives", { action: "inspect", objectiveId });
+    for (const args of [{ action: "finish" }, { action: "amend", title: "Mine" }, { action: "update", status: "achieved" }, { action: "continue" }, { action: "cancel" }]) {
+      seen.refused.push(errorText(await call("objectives", { ...args, objectiveId })));
+    }
     try {
       daemon.subagents.recordChildOutcomeDeclaration(runId, { outcome: "achieved" }, "some-other-turn");
       seen.foreign = "accepted";
@@ -655,14 +655,50 @@ test("review: objectives is denied in the subagent lane and report_outcome binds
   assert.ok(mainTurn.allowedToolNames.includes("objectives"));
   const child = await waitForChild(daemon.subagents, spawned.runId);
   assert.equal(child?.status, "completed");
-  assert.ok(seen.childTools?.includes("report_outcome") && !seen.childTools.includes("objectives"));
-  assert.match(seen.objectives ?? "", /refused|error/);
+  assert.ok(seen.childTools?.includes("report_outcome") && seen.childTools.includes("objectives"));
+  // The goal began in a DM, yet its own child may read it.
+  assert.deepEqual(detailsOf<{ objectives: ObjectiveRecord[] }>(seen.list!).objectives.map(({ objectiveId }) => objectiveId), [spawned.objectiveId]);
+  assert.equal(detailsOf<{ objective: ObjectiveRecord }>(seen.inspect!).objective.objective, "REPORT the vault state");
+  assert.ok(seen.refused.length === 5 && seen.refused.every((message) => message.includes("A child run can only read goals")), seen.refused.join());
   assert.match(seen.foreign ?? "", /active objective attempt/, "a foreign turn cannot declare for the child");
   assert.ok(!seen.own?.isError, JSON.stringify(seen.own?.content));
   assert.throws(() => daemon.subagents.recordChildOutcomeDeclaration(spawned.runId, { outcome: "achieved" }, child!.telemetry?.turnRunId),
     /active objective attempt/, "a finished child can no longer declare");
   assert.equal(child?.structuredReport?.outcome, "blocked");
   assert.equal(objective(spawned.objectiveId!).status, "open");
+});
+
+test("a goal closes, waits, parks, and reopens without mandatory fields, and update changes every field it offers", async (t) => {
+  const { toolAs, createObjective, objective } = await fixture(t);
+  const id = await createObjective(owner, "Loose goal");
+  const act = async (action: string, args: Record<string, unknown> = {}) =>
+    detailsOf<Record<string, unknown>>(await toolAs(owner, "objectives", { action, objectiveId: id, ...args }));
+  assert.equal((await act("wait")).waitingUntil, null, "maxWaitSec 0: untimed");
+  assert.deepEqual([objective(id).status, objective(id).blockerSummary], ["blocked", null]);
+  await act("update", { status: "open", deliverables: ["report.md"], originalRequest: "please", continueUntil: "1h" });
+  assert.deepEqual([objective(id).status, objective(id).deliverables, objective(id).originalRequest], ["open", ["report.md"], "please"]);
+  await act("update", { status: "parked", deliverables: [] });
+  assert.ok(objective(id).parkedAt !== null && !objective(id).deliverables.length);
+  await act("update", { park: false });
+  const finished = await act("finish");
+  assert.deepEqual([finished.earlyFinish, finished.continueUntilRemainingMin, objective(id).status], [true, 60, "achieved"]);
+  await act("update", { status: "open", continueUntil: null });
+  assert.equal(objective(id).closedAt, null);
+  assert.equal((await act("update", { status: "achieved", outcome: "concluded" })).earlyFinish, undefined);
+  assert.equal(objective(id).terminalOutcome, "concluded");
+  // update ends and blocks a goal exactly as finish and wait do.
+  assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "parked" })), /closed goal cannot be parked/);
+  assert.match(errorText(await toolAs(owner, "objectives", { action: "update", objectiveId: id, status: "blocked" })), /finished; use continue/);
+  await act("update", { status: "open", continueUntil: "1h" });
+  const waiting = await act("update", { status: "blocked", reason: "supplier reply", until: "30m", title: "Loose end" });
+  assert.ok(Date.parse(String(waiting.waitingUntil)) > Date.now() + 29 * 60_000);
+  assert.deepEqual([objective(id).status, objective(id).blockerSummary, objective(id).title], ["blocked", "supplier reply", "Loose end"]);
+  await act("update", { status: "blocked", title: "Renamed" });
+  assert.equal(objective(id).blockerSummary, "supplier reply", "an edit that repeats the status leaves the wait alone");
+  const closed = await act("update", { status: "achieved", summary: "Shipped" });
+  assert.deepEqual([closed.earlyFinish, closed.continueUntilRemainingMin], [true, 60]);
+  const { notes } = await act("inspect") as { notes: { kind: string; summary: string }[] };
+  assert.deepEqual([notes.at(-1)!.kind, notes.at(-1)!.summary], ["finished", "Shipped"]);
 });
 
 test("review: sessions_search and sessions_list never reveal steward briefings or a private DM to a guest", async (t) => {

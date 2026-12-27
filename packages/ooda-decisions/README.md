@@ -18,7 +18,7 @@ The default endpoint is `https://codex.unblocklabs.ai/v1/decisions`. `model` (de
 The plugin masks secrets before dispatch. Legacy worker audit, health monitor, and objective judge settings
 are ignored with a deprecation warning.
 
-- `completionGate` (`enabled: true`, `minConfidence: 0.65`, `maxResultChars: 4000`; `0` = unlimited): `ooda.turnCompletionGate.v1`, one batched call per work turn over `(objective, final reply, harness facts)`. It asks four questions: outcome (`achieved` / `blocked` / `incomplete`), `external_blocker`, `gave_up_early`, and `unverified_claim`. It bounces when `1 - P(achieved)` or either audit flag reaches the threshold and `external_blocker` does not. It never gates on the 3-way choice's own confidence, which collapses when `blocked` and `incomplete` split the probability. ooda-core passes its own `completionGate.minConfidence`, which overrides this default. It fails open to `null`.
+- `completionGate` (`enabled: true`, `minConfidence: 0.65`, `maxResultChars: 4000`; `0` = unlimited): registers `ooda.turnCompletionGate.v1`, which ooda-core calls only when its own `completionGate.enabled` is `true` (default `false`): one batched call per work turn over `(objective, final reply, harness facts)`. It asks four questions: outcome (`achieved` / `blocked` / `incomplete`), `external_blocker`, `gave_up_early`, and `unverified_claim`. It bounces when `1 - P(achieved)` or either audit flag reaches the threshold and `external_blocker` does not. It never gates on the 3-way choice's own confidence, which collapses when `blocked` and `incomplete` split the probability. ooda-core passes its own `completionGate.minConfidence`, which overrides this default. It fails open to `null`.
 
 ## Pre-tool guard
 
@@ -56,7 +56,7 @@ When the calls reject an output of at least `searchListingMinChars` that is pure
 
 Each escalation attempt records an `escalationOutcome` (`ok`, `timeout`, `aborted`, `http_error`, `rejected`, or `error`) and, unless `ok`, an `escalationError` in the shield result and log line. Its deadline is the plugin's `escalation.timeoutMs`, and `escalation.maxOutputTokens` bounds its answer. When it times out on an output of at least `fallbackSpillChars`, the shield saves the output and returns its head and tail.
 
-Only when both calls pass is the raw output saved locally and replaced by the excerpt plus a spill pointer. Any error, timeout, missing credential, empty or invalid span set, low adequacy, insufficient size reduction, or failed spill returns the original result unchanged. Eligible output is sent to the configured endpoint; choose one authorized to receive it.
+Only when both calls pass is the raw output saved locally and replaced by the excerpt plus a spill pointer. Any error, timeout, missing credential, empty or invalid span set, low adequacy, insufficient size reduction, or failed spill returns the original result unchanged. Eligible output is sent to the configured endpoint; choose one authorized to receive it. A direct `process` or `web_fetch` call with `raw: true` skips the shield entirely.
 
 | `shield` setting | Default | Behavior |
 | --- | --- | --- |

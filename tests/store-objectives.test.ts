@@ -59,11 +59,21 @@ function fixture(t: TestContext) {
   return { db, dir, sessionId, conversationId, origin, spawn, finish };
 }
 
+const exec = (db: StateDb, sql: string) => {
+  const raw = new DatabaseSync(db.dbPath);
+  try { raw.exec(sql); } finally { raw.close(); }
+};
+
 test("objectives config defaults validate and keep 0 = unlimited knobs", () => {
   const cfg = defaultConfig();
   assert.equal(cfg.objectives.cron.mode, "on_failure");
   assert.deepEqual(cfg.objectives.wake, { crossThreadScope: "private_same_principal", maxThreadItems: 0, maxCrossThreadItems: 10,
     maxObjectiveChars: 0 });
+  const { maxDecisionReminders, stallBackoffSec, maxWaitSec, wakeDebounceMs } = cfg.objectives.director;
+  assert.deepEqual({ maxDecisionReminders, stallBackoffSec, maxWaitSec, wakeDebounceMs }, { maxDecisionReminders: 0, stallBackoffSec: 0, maxWaitSec: 0, wakeDebounceMs: 2000 });
+  assert.deepEqual([cfg.completionGate.enabled, cfg.subagents.monitor.alertParent, cfg.subagents.defaultWaitCheckInSec], [false, false, 0]);
+  assert.deepEqual(loadConfig(undefined, { authored: JSON.stringify({ objectives: { director: { thinkingLevel: "high" } } }) }).warnings, [],
+    "the retired thinkingLevel is still accepted");
   const loaded = loadConfig(undefined, { authored: JSON.stringify({
     objectives: { director: { enabled: false }, steward: { maxAutoAttempts: 1 }, judge: { minConfidence: 2 } },
     subagents: { ledger: { enabled: true } },
@@ -94,7 +104,7 @@ test("spawning creates an objective atomically and links origin, attempt, and no
   assert.equal(spawn().objective, null);
 });
 
-test("resume allows parallel attempts, enforces CAS version, and refuses cancelled objectives", (t) => {
+test("resume allows parallel attempts, enforces CAS version, and reopens cancelled objectives", (t) => {
   const { db, spawn, finish } = fixture(t);
   const first = spawn({});
   const objectiveId = first.objective!.objectiveId;
@@ -109,8 +119,8 @@ test("resume allows parallel attempts, enforces CAS version, and refuses cancell
   db.updateObjective({ objectiveId, status: "cancelled", author: "user", now: Date.now() });
   finish(resumed.child, "killed");
   assert.equal(db.getObjective(objectiveId)?.status, "cancelled", "terminal commit never resurrects a cancellation");
-  assert.throws(() => spawn({ mode: "resume", objectiveId }),
-    (err: unknown) => err instanceof ObjectiveConflictError && err.code === "cancelled");
+  const reopened = spawn({ mode: "resume", objectiveId }).objective!;
+  assert.deepEqual([reopened.status, reopened.closedAt, reopened.terminalOutcome], ["open", null, null]);
 });
 
 test("cron jobs round-trip a per-job objective mode", (t) => {
@@ -424,7 +434,7 @@ test("unassigned manual goals stay quiet until explicitly scheduled", t => {
   assert.deepEqual(db.listDueInboxItems(now).map(item => [item.objectiveId, item.kind]), [[objectiveId, "timer"]]);
 });
 
-test("joined startup snapshots challenge an unresolved blocked sibling even when the latest run succeeded", t => {
+test("startup recovery queues one snapshot for a joined group, and asks about undecided goals only when told to", t => {
   const { db, spawn } = fixture(t);
   const now = Date.now();
   const first = spawn({}, now);
@@ -435,8 +445,63 @@ test("joined startup snapshots challenge an unresolved blocked sibling even when
     raw.prepare("UPDATE child_runs SET structured_report_json = ? WHERE run_id = ?")
       .run(JSON.stringify({ outcome: "blocked", summary: "Approval" }), first.child.runId);
   } finally { raw.close(); }
-  db.reconcileOnStartup(now + 2);
-  assert.deepEqual(db.listDueInboxItems(now + 2).map(i => [i.runId, i.payload.blockerClaimed]), [[last.child.runId, true]]);
+  spawn({}, now + 2);
+  exec(db, "UPDATE child_runs SET status = 'completed', resolution = 'resolved' WHERE run_id = 'run-3'");
+  db.reconcileOnStartup(now + 3, [], false);
+  const items = db.listDueInboxItems(now + 3);
+  assert.deepEqual(items.map(({ kind, runId }) => [kind, runId]), [["run_ended", last.child.runId]]);
+  assert.deepEqual((items[0].payload.assignments as { outcome: string | null }[]).map(({ outcome }) => outcome), ["blocked", null]);
+  db.reconcileOnStartup(now + 3);
+  assert.deepEqual(db.listDueInboxItems(now + 3).map(({ kind }) => kind), ["run_ended", "stall"]);
+});
+
+test("a finished run queues its wake by joinMode, and none when its parent stopped it or declined one", t => {
+  const { db, spawn } = fixture(t);
+  const objectiveId = spawn({}).objective!.objectiveId;
+  /** Ends each run of a group in turn; returns the run each queued wake reports for, or null where none was queued. */
+  const wakes = (joinMode: ChildRunRecord["assignmentJoinMode"], ends: { outcome?: "blocked"; killed?: boolean; quiet?: boolean }[]) => {
+    const group = ends.map(({ quiet }) => {
+      const { child } = spawn({ mode: "resume", objectiveId });
+      return db.upsertChildRun({ ...child, telemetry: { ...child.telemetry!, ...(quiet && { wakeOnComplete: false }) } });
+    });
+    exec(db, `UPDATE child_runs SET assignment_group_id = '${group[0].runId}', assignment_join_mode = '${joinMode}' WHERE run_id IN (${group.map(({ runId }) => `'${runId}'`).join()})`);
+    return ends.map(({ outcome, killed }, index) => {
+      const child = db.getChildRun(group[index].runId)!;
+      if (killed) db.resolveLedgerEntry(child.runId, "dismissed", "Terminated by parent");
+      db.finishChildRun({ ...child, status: killed ? "killed" : "completed", endedAt: Date.now(),
+        ...(outcome && { structuredReport: { outcome, summary: "stuck" } }) }, { cancelledByParent: killed });
+      const items = db.listDueInboxItems();
+      db.markInboxDone(items.map(({ id }) => id));
+      return items.length ? group.findIndex(({ runId }) => runId === items[0].runId) : null;
+    });
+  };
+  assert.deepEqual(wakes("all", [{ outcome: "blocked" }, {}, {}]), [null, null, 2], "all waits for every sibling");
+  assert.deepEqual(wakes("all_or_error", [{ outcome: "blocked" }, {}, {}]), [0, null, 2]);
+  assert.deepEqual(wakes("any", [{}, {}]), [0, 1]);
+  assert.deepEqual(wakes("any", [{ killed: true }, { quiet: true }, {}]), [null, null, 2], "no wake for its own cancellation or wakeOnComplete: false");
+  assert.deepEqual(wakes("all", [{}, { killed: true }]), [null, 0], "cancelling the last sibling releases the reports held for it");
+  assert.deepEqual(wakes("all", [{ killed: true }, { killed: true }]), [null, null]);
+});
+
+test("cancelling the last sibling during an all_or_error turn repeats no report that turn holds, and keeps one it does not", t => {
+  for (const heldAfterClaim of [false, true]) {
+    const { db, spawn } = fixture(t);
+    const first = spawn({});
+    const objectiveId = first.objective!.objectiveId;
+    const group = [first.child, spawn({ mode: "resume", objectiveId }).child, spawn({ mode: "resume", objectiveId }).child].map(({ runId }) => runId);
+    exec(db, `UPDATE child_runs SET assignment_group_id = 'g', assignment_join_mode = 'all_or_error'`);
+    const end = (runId: string, endedAt: number, over: Partial<ChildRunRecord> = {}, cancelledByParent = false) =>
+      db.finishChildRun({ ...db.getChildRun(runId)!, status: "completed", endedAt, ...over }, { cancelledByParent });
+    const now = Date.now();
+    end(group[0], now, { structuredReport: { outcome: "blocked", summary: "stuck" } });
+    if (!heldAfterClaim) end(group[1], now + 1);
+    const conversationId = db.listDueInboxItems(now + 5)[0].conversationId;
+    assert.equal(db.claimDueInboxForConversation(conversationId, now + 5).length, 1);
+    if (heldAfterClaim) end(group[1], now + 6);
+    db.resolveLedgerEntry(group[2], "dismissed", "Terminated by parent");
+    end(group[2], now + 7, { status: "killed" }, true);
+    assert.deepEqual(db.listDueInboxItems(now + 10).map(({ runId }) => runId), heldAfterClaim ? [group[1]] : []);
+  }
 });
 
 test("a committed Director turn owns its reply until delivery or boot recovery", t => {

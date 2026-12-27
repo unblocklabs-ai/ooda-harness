@@ -26,9 +26,9 @@ import { createFacts, harnessFacts, observeTool } from "../subagents/harness-fac
 import type { ToolRegistry } from "../tools/registry.ts";
 import type { CustomModelConfig, CustomProviderConfig, OodaConfig } from "../types.ts";
 import { boundedErrorResult, codemodeExtension, collapseErrorText, collapseReplacedCodemodeCatalog, collapseToolErrors, contentText, foreignToolContext, messageText,
-  cacheWarmUsage, lastCacheWarmAt, mapPiEntryToCanonicalEvents, recoveredDirectorEvent, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
+  cacheWarmUsage, lastCacheWarmAt, mapPiEntryToCanonicalEvents, mergeRecentImages, piNestedToolCallEvent, piToolResultEvent, projectImages, pruneColdToolResults, recoveredPiToolContext, terminalAssistantText, withBoundedToolErrors,
   shieldDetails, withOriginalImages, withoutNestedRecords } from "./pi-history.ts";
-import { COMPLETION_GATE_BOUNCE, completionGateRun } from "./completion-gate.ts";
+import { COMPLETION_GATE_BOUNCE, completionGateRun, settleChildrenCheck, type CompletionGateLogEntry } from "./completion-gate.ts";
 import { createHostedVideoRead } from "./openai-video.ts";
 import { createStreamWatchdog, type StreamIdleError, type StreamStallInfo, type StreamWatchdog } from "./stream-idle.ts";
 import { ShadowNotebookManager, type NotebookSession } from "./shadow-notebook.ts";
@@ -355,10 +355,8 @@ export class PiRunner implements OodaRunner {
   onModelRequest?: (sessionId: string) => void;
   /** The registered `ooda.turnCompletionGate.v1`, read when a turn wants to end. */
   completionGate?: () => TurnCompletionGate | undefined;
-  /** Director mode: what a cleanly finished turn still owes (an open goal with no decision), or undefined to let it end. */
+  /** Director mode, opt-in: a reminder for a turn that left an open goal undecided, or undefined to let it end. */
   decisionGuard?: (runId: string) => string | undefined;
-  /** Only a Director decision without an answer receipt may promote the last pre-tool update. */
-  recoverDirectorReply?: (runId: string) => boolean;
   /** Extra text pinned after compaction (director mode: the conversation's open goals). */
   compactionPin?: (sessionId: string, conversationId: string) => string[];
   /** The live goal a session's shadow notebook should record, or undefined when its recorded objective stands. */
@@ -565,7 +563,7 @@ export class PiRunner implements OodaRunner {
       const allowed = req.allowedToolNames;
       const declares = (name: string) => declared ? declared.includes(name) : this.tools.runAllows(req.runId, name);
       const availableTools = this.tools.list(declared && allowed ? [...new Set([...declared, ...allowed])] : declared ?? allowed)
-        .map((tool) => presentTool(tool, (name) => (declared ?? allowed)?.includes(name) ?? true));
+        .map((tool) => presentTool(tool, (name) => (declared ?? allowed)?.includes(name) ?? true, req.readOnlyObjectives));
       const callable = (name: string) => (!allowed || allowed.includes(name)) && this.tools.runAllows(req.runId, name);
       // Registered and callable, but never declared to the model or listed in codemode.
       const toolNames = availableTools.map(({ name }) => name);
@@ -1009,19 +1007,18 @@ export class PiRunner implements OodaRunner {
       const toolCalls: RunnerRecordedToolCall[] = [];
       // Harness-counted facts for this turn (root or child), for the completion gate.
       const facts = createFacts(req.runId, this.cfg.subagents.evidence);
+      const childrenRunning = () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running");
+      const onCheck = (entry: CompletionGateLogEntry) => {
+        process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
+      };
+      const unsettled = req.lane === "subagent" ? settleChildrenCheck({ config: () => this.cfg.completionGate, lane: req.lane, toolCalls, childrenRunning, onCheck }) : undefined;
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,
         objective: req.objective === null ? null : req.objective?.trim() || req.prompt, toolCalls, facts: () => harnessFacts(facts, { shellEvidence: true }), signal,
-        mustSettleChildren: req.lane === "subagent",
-        childrenRunning: () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running"),
-        onCheck: (entry) => {
-          process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
-        } });
+        childrenRunning, onCheck });
       const usage = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, cost: 0 };
       let terminalText = "";
       // Reply text a decision reminder interrupted: unlike a completion bounce, the reminder does not replace it.
       let keptText = "";
-      // Pre-tool user update text on an internal wake, preserved if the model later ends on NO_REPLY after running tools.
-      let lastPreToolText = "";
       let providerError: string | undefined;
       let providerAborted = false;
       let journaledThrough = persistedCount;
@@ -1288,12 +1285,6 @@ export class PiRunner implements OodaRunner {
               providerError = message.stopReason === "error" ? message.errorMessage || "Pi model request failed" : undefined;
               providerAborted = message.stopReason === "aborted";
               terminalText = terminalAssistantText(message);
-              if (message.stopReason === "toolUse") {
-                const pre = messageText(message.content).trim();
-                lastPreToolText = isSilentReply(pre, req.lane) ? "" : pre;
-              } else if (terminalText.trim() && !isSilentReply(terminalText, req.lane)) {
-                lastPreToolText = "";
-              }
               facts.turns++;
               usage.inputTokens += message.usage.input;
               usage.outputTokens += message.usage.output;
@@ -1411,7 +1402,7 @@ export class PiRunner implements OodaRunner {
         if (turn.terminalCause?.kind !== "stall") {
           // A cleanly finished run may still have unfinished work: the completion gate can continue the same session.
           if (turn.terminalCause || signal.aborted || providerError || providerAborted) break;
-          bounce = await gate.check(terminalText);
+          bounce = unsettled?.() ?? await gate.check(terminalText);
           throwIfPersistenceFailed();
           if (bounce === undefined && !signal.aborted && (bounce = this.decisionGuard?.(req.runId)) !== undefined) {
             keptText = joinReply(keptText, terminalText, req.lane);
@@ -1477,10 +1468,7 @@ export class PiRunner implements OodaRunner {
       const cacheWarm = cacheWarmUsage(entries.slice(beforePrompt));
       if (cacheWarm) for (const key of Object.keys(usage) as (keyof typeof usage)[]) usage[key] += cacheWarm[key];
       let deferredCommit: (() => void) | undefined;
-      const recovered = !keptText && lastPreToolText && isSilentReply(terminalText, req.lane)
-        && !providerError && !providerAborted && !signal.aborted && this.recoverDirectorReply?.(req.runId);
       if (keptText) terminalText = joinReply(keptText, terminalText, req.lane);
-      else if (recovered) terminalText = lastPreToolText;
       const noReply = isSilentReply(terminalText, req.lane);
       const final = { ...result(noReply ? "" : terminalText), usage: { ...usage, ...(cacheWarm && { cacheWarm }) }, noReply, toolCalls, ...(providerAborted ? { aborted: true } : {}),
         ...(gate.verdict && { completionGateVerdict: gate.verdict }),
@@ -1499,7 +1487,6 @@ export class PiRunner implements OodaRunner {
           events: [
             ...turnEntries.flatMap((entry) => mapPiEntryToCanonicalEvents(entry, req, promptEntryId, nativeResultKeys, this.cfg.storage)),
             ...nestedJournalEvents,
-            ...(recovered ? [recoveredDirectorEvent(req.runId, terminalText)] : []),
           ],
         };
         const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);

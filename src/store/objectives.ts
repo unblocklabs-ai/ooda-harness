@@ -59,7 +59,7 @@ type Blocker = Partial<Pick<ObjectiveRecord, "blockerKind" | "blockerSummary" | 
 export type Commitment = Partial<Pick<ObjectiveRecord, "deliverables" | "mustKeep" | "nonGoals" | "continueUntil" | "deadlineAt" | "checkInEveryMs">>;
 
 export type CreateObjectiveInput = Origin & Blocker & Commitment & {
-  /** The user's verbatim request. Written once, here. */
+  /** The user's verbatim request; `amend` can correct or clear it. */
   originalRequest?: string | null;
   objectiveId?: string;
   source?: ObjectiveSource;
@@ -131,6 +131,8 @@ export type ObjectiveUpdateInput = Blocker & Commitment & {
   park?: boolean;
   title?: string;
   objective?: string;
+  /** null clears it. */
+  originalRequest?: string | null;
   nextCheckAt?: number | null;
   linkConversationId?: string;
   note?: string;
@@ -257,6 +259,12 @@ export function listObjectiveNotes(db: DatabaseSync, objectiveId: string, limit 
     .all(objectiveId, sqlLimit(limit)).reverse().map(mapNote);
 }
 
+/** Whether `originalRequest` was edited after the goal began, so it is no longer the user's verbatim text. */
+export function isRequestAmended(db: DatabaseSync, objectiveId: string): boolean {
+  return !!db.prepare("SELECT 1 FROM objective_notes WHERE objective_id = ? AND json_type(detail_json, '$.patch.original_request') IS NOT NULL LIMIT 1")
+    .get(objectiveId);
+}
+
 export function listObjectiveConversations(db: DatabaseSync, objectiveId: string): ObjectiveConversationLink[] {
   return db.prepare("SELECT * FROM objective_conversations WHERE objective_id = ? ORDER BY linked_at, conversation_id")
     .all(objectiveId).map(mapLink);
@@ -281,10 +289,10 @@ function assertVersion(current: ObjectiveRecord, expectedVersion: number | undef
   }
 }
 
-/** A cancelled objective is final: nothing resumes or edits it. */
+/** Only a new pass reopens a cancelled objective; nothing edits it before that. */
 function assertNotCancelled(current: ObjectiveRecord): void {
   if (current.status === "cancelled") {
-    throw new ObjectiveConflictError("cancelled", current.objectiveId, `Objective ${current.objectiveId} is cancelled`);
+    throw new ObjectiveConflictError("cancelled", current.objectiveId, `Objective ${current.objectiveId} is cancelled; use continue to reopen it`);
   }
 }
 
@@ -312,7 +320,7 @@ function linkObjectiveConversation(
 type Patch = Partial<Record<
   | "status" | "parked_at" | "blocker_kind" | "blocker_summary" | "unblock_hint" | "waiting_on" | "title" | "objective"
   | "latest_run_id" | "last_progress_at" | "next_check_at" | "dedupe_key"
-  | "closed_at"
+  | "closed_at" | "original_request"
   | "deliverables" | "must_keep" | "non_goals" | "check_in_every_ms" | "continue_until" | "deadline_at" | "iteration_count" | "terminal_outcome",
   SQLInputValue
 >>;
@@ -348,7 +356,7 @@ function blockerPatch(blocker: Blocker | null | undefined, fallbackKind: Objecti
 const listPatch = (items: string[] | undefined) => items && (items.length ? json(items) : null);
 
 function commitmentPatch({ deliverables, mustKeep, nonGoals, continueUntil, deadlineAt, checkInEveryMs }: Commitment): Patch {
-  return { deliverables: deliverables && json(deliverables), must_keep: listPatch(mustKeep), non_goals: listPatch(nonGoals),
+  return { deliverables: listPatch(deliverables), must_keep: listPatch(mustKeep), non_goals: listPatch(nonGoals),
     continue_until: continueUntil, deadline_at: deadlineAt, check_in_every_ms: checkInEveryMs };
 }
 
@@ -433,7 +441,6 @@ export function bindChildRunObjective(
   } else {
     if (!input.objectiveId) throw new ObjectiveConflictError("invalid_input", null, "Resuming an objective requires objectiveId");
     const current = requireObjective(db, input.objectiveId);
-    assertNotCancelled(current);
     assertVersion(current, input.expectedVersion);
     joinsPass = child.assignmentGroupId !== undefined && listObjectiveRuns(db, current.objectiveId, child.assignmentGroupId).length > 0;
     const { maxIterations = 0 } = input;
@@ -469,8 +476,10 @@ function settleClosedRuns(db: DatabaseSync, goal: ObjectiveRecord, now: number, 
     .run(goal.status === "cancelled" ? "dismissed" : "resolved", note ?? "Objective closed", now, goal.objectiveId);
 }
 
-/** The goal stays exactly as Mouth left it, and Mouth is owed a decision (queued atomically). */
-export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, now: number): ObjectiveRecord | null {
+/** The goal stays exactly as Mouth left it, and the wake Mouth is owed is queued atomically. */
+export function recordDirectedRunEnded(
+  db: DatabaseSync, child: ChildRunRecord, now: number, opts?: Parameters<typeof enqueueRunEnded>[5],
+): ObjectiveRecord | null {
   const current = getObjectiveForRun(db, child.runId);
   if (!current || child.status === "running") return null;
   const { structuredReport: report } = child;
@@ -487,7 +496,7 @@ export function recordDirectedRunEnded(db: DatabaseSync, child: ChildRunRecord, 
   const parent = db.prepare("SELECT conversation_id FROM sessions WHERE session_id = ?").get(child.parentSessionId);
   if (parent && isLedgerOrchestrator(child)) {
     const siblings = child.assignmentGroupId ? listObjectiveRuns(db, current.objectiveId, child.assignmentGroupId) : [child];
-    enqueueRunEnded(db, { ...child, objectiveId: current.objectiveId }, siblings, String(parent.conversation_id), now);
+    enqueueRunEnded(db, { ...child, objectiveId: current.objectiveId }, siblings, String(parent.conversation_id), now, opts);
   }
   return next;
 }
@@ -574,6 +583,10 @@ export function updateObjective(
   const patch: Patch = {};
   if (input.title !== undefined) patch.title = requireText(input.title, "title", current.objectiveId);
   if (input.objective !== undefined) patch.objective = requireText(input.objective, "objective", current.objectiveId);
+  if (input.originalRequest !== undefined) {
+    const request = input.originalRequest?.trim() ? input.originalRequest : null;
+    if (request !== current.originalRequest) patch.original_request = request;
+  }
   if (statusChanged) {
     patch.status = status;
     patch.last_progress_at = now;
@@ -623,7 +636,8 @@ export function updateObjective(
   if (input.linkConversationId !== undefined) {
     linkObjectiveConversation(db, current.objectiveId, input.linkConversationId, now);
   }
-  const summary = input.note?.trim() || (statusChanged ? `Status ${current.status} → ${status}` : "");
+  const summary = input.note?.trim() || (statusChanged ? `Status ${current.status} → ${status}`
+    : patch.original_request !== undefined ? "Original request amended" : "");
   const note = summary ? addObjectiveNote(db, {
     objectiveId: current.objectiveId, kind: input.noteKind ?? (statusChanged ? "status_changed" : "note"),
     author: input.author, authorAuthority: input.authorAuthority, conversationId: input.conversationId ?? null,

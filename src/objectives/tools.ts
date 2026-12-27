@@ -7,7 +7,7 @@ import { errorMessage } from "../core/errors.ts";
 import { verifiedHandle } from "../identities.ts";
 import { ObjectiveConflictError, SignalInputError } from "../store/db.ts";
 import { isLedgerOrchestrator } from "../store/ledger.ts";
-import { HARNESS_AUTHOR, originFromConversation } from "../store/objectives.ts";
+import { isActiveObjective, originFromConversation, type ObjectiveUpdateInput } from "../store/objectives.ts";
 import { watchView, type WatchRuntime } from "../signals/watches.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure, toolParameters } from "../tools/params.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
@@ -49,7 +49,7 @@ export interface ObjectiveToolDeps extends ObjectiveRuntimeDeps {
   watches?: Pick<WatchRuntime, "arm" | "unwatch">;
 }
 
-const literals = <T extends string>(values: readonly T[]) => Type.Union(values.map((value) => Type.Literal(value)));
+const literals = <T extends string>(values: readonly T[], options?: { description: string }) => Type.Union(values.map((value) => Type.Literal(value)), options);
 const text = Type.String({ minLength: 1 });
 const blockerFields = {
   blockerKind: Type.Optional(literals(objectiveBlockerKinds)),
@@ -60,6 +60,9 @@ const blockerFields = {
 const time = Type.Optional(Type.Union([text, Type.Integer({ minimum: 0 }), Type.Null()]));
 const trackingActions = ["list", "inspect", "amend", "check_in", "wait", "finish", "cancel", "watch", "unwatch", "get", "create", "update"] as const;
 const assignmentActions = ["start", "continue", "steer", "resume"] as const;
+/** What a child run may do with goals: read them. Only the main session changes one. */
+const readActions = ["list", "get", "inspect"] as const;
+const charterFields = ["mustKeep", "nonGoals", "deliverables"] as const;
 const assignment = Type.Object({
   task: Type.String({ minLength: 1, description: "This pass for one orchestrator: outcome, constraints, and what done looks like. Self-contained unless fork is true." }),
   label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable title shown on the live task card." })),
@@ -68,13 +71,13 @@ const assignment = Type.Object({
 });
 const assignmentFields = {
   assignments: Type.Optional(Type.Array(assignment, { minItems: 1, description: "start/continue: one orchestrator per item, run in parallel. Omit to run one on objective: the goal for start, this pass for continue." })),
-  joinMode: Type.Optional(literals(assignmentJoinModes)),
+  joinMode: Type.Optional(literals(assignmentJoinModes, { description: "When parallel assignments wake you: all (default) once every one has ended, any on each, all_or_error once all ended or as soon as one is blocked or fails." })),
   message: Type.Optional(text), runId: Type.Optional(text),
 };
 const objectivesParameters = Type.Object({
   action: literals([...assignmentActions, ...trackingActions]),
   ...assignmentFields,
-  deliverables: Type.Optional(textList),
+  deliverables: Type.Optional(Type.Union(textList.anyOf, { description: "What the user should end up with. Replaces the list; [] clears it." })),
   mustKeep: Type.Optional(Type.Union(textList.anyOf, { description: "What the user will not trade away. Replaces the list; [] clears it." })),
   nonGoals: Type.Optional(Type.Union(textList.anyOf, { description: "What is out of bounds. Replaces the list; [] clears it." })),
   checkInAt: time, checkInEvery: time,
@@ -90,6 +93,7 @@ const objectivesParameters = Type.Object({
   noteLimit: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER })),
   title: Type.Optional(text),
   objective: Type.Optional(text),
+  originalRequest: Type.Optional(Type.Union([text, Type.Null()], { description: "amend/update: replaces the recorded user request; null clears it." })),
   status: Type.Optional(literals([...objectiveStatuses, "parked"] as const)),
   ...blockerFields,
   park: Type.Optional(Type.Boolean()),
@@ -119,16 +123,24 @@ const reportOutcomeParameters = Type.Object({
 });
 
 
-const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, mustKeep, nonGoals, deliverables, continueUntil (minimum effort), deadline, or check-ins. check_in only sets when you look at work that is still running: checkInEvery repeats (a duration like \"45m\"; 0 or null clears it), checkInAt is the next one (ISO time or \"45m\"); start and continue take both too, and the goal stays open. wait is for a goal with nothing running: it records that nothing can move until reason is resolved (until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target. cancel stops it and its running work for good; with runId it stops only that run and the goal stays open. create tracks a goal without starting work; update edits metadata, schedule, links, unparks a goal, or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
+const trackingDescription = "list and inspect read goals visible here (inspect: request, runs, reports, notes). amend changes the goal text, mustKeep, nonGoals, deliverables, originalRequest, continueUntil (how long the user wants work to go on), deadline, or check-ins. check_in only sets when you look at work that is still running: checkInEvery repeats (a duration like \"45m\"; 0 or null clears it), checkInAt is the next one (ISO time or \"45m\"); start and continue take both too, and the goal stays open. wait records that a goal is waiting (optional reason, and until: when to look again). finish closes it as achieved, or concluded for an honest wrap-up short of the target, with an optional summary; before continueUntil it also returns earlyFinish and the minutes left. cancel stops it and its running work; with runId it stops only that run and the goal stays open. A finished or cancelled goal can be reopened with continue. create tracks a goal without starting work; update edits any of these fields directly (also status, park/unpark, blocker fields, nextCheckAt, linkConversationId) or adds a note; watch arms a zero-token Typed Watch (match: {kind, key, ...}; whenState: {key, status, equals}; sensor: {type: http|tcp|command|script, ...}) that wakes the objective when the signal/condition occurs; unwatch cancels one (watchId) or all.";
 
 const trackingParameters = Type.Object({
   ...Object.fromEntries(Object.entries(objectivesParameters.properties).filter(([name]) => !(name in assignmentFields))),
   action: literals(trackingActions),
 });
 
-/** What a run that may not start orchestrators (CLI direct mode, a narrower policy) is shown of `objectives`. */
-export function presentTool(tool: HarnessTool, granted: (name: string) => boolean): HarnessTool {
-  return tool.name !== "objectives" || granted(orchestratorTools.spawn) ? tool
+const readParameters = Type.Object({
+  ...Type.Pick(objectivesParameters, ["objectiveId", "scope", "statuses", "includeParked", "limit", "noteLimit"]).properties,
+  action: literals(readActions),
+});
+
+/** What a run is shown of `objectives`: a child (`readOnly`) its reads; one that may not start orchestrators (CLI direct mode, a narrower policy) no assignments. */
+export function presentTool(tool: HarnessTool, granted: (name: string) => boolean, readOnly = false): HarnessTool {
+  if (tool.name !== "objectives") return tool;
+  if (readOnly) return { ...tool, description: "Read the goals visible here: list them, or inspect one (its request, runs, reports, and notes). Only the main session can change a goal.",
+    parameters: toolParameters(readParameters) };
+  return granted(orchestratorTools.spawn) ? tool
     : { ...tool, description: `Track goals across turns and threads. ${trackingDescription}`, parameters: toolParameters(trackingParameters) };
 }
 
@@ -223,9 +235,14 @@ function visibleNotes<T extends Pick<ObjectiveNoteRecord, "conversationId">>(cal
 export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   const { db } = deps;
 
+  /** A child's own goal: its handoff already carries it, wherever the goal began. */
+  const isOwnGoal = (caller: ObjectiveCaller, { objectiveId }: ObjectiveRecord) => caller.lane === "subagent" && !!caller.sessionId
+    && db.getChildRunBySession(caller.sessionId)?.objectiveId === objectiveId;
+
   /** An exact lookup (by ID or dedupe key), so an owner may reach harness-internal goals from a shared channel. */
   function readable(caller: ObjectiveCaller, objective: ObjectiveRecord | null): objective is ObjectiveRecord {
     if (!objective || !canReadObjective(caller, objective)) return false;
+    if (isOwnGoal(caller, objective)) return true;
     const linked = db.listObjectiveConversations(objective.objectiveId).some(({ conversationId }) => conversationId === caller.conversationId);
     return canDiscloseObjectiveToCaller(caller, objective, { linked, explicit: true });
   }
@@ -267,8 +284,8 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       || objective.originConversationId === ctx.conversationId || linkedObjectiveIds?.has(objective.objectiveId)
       || belongsToJob(objective, caller.cronJob);
     const visible = all.filter((objective) => inDefaultScope(objective) && canRead(objective)
-      && canDiscloseObjectiveToCaller(caller, objective,
-        { linked: linkedObjectiveIds?.has(objective.objectiveId), explicit: input.scope === "all" }));
+      && (isOwnGoal(caller, objective) || canDiscloseObjectiveToCaller(caller, objective,
+        { linked: linkedObjectiveIds?.has(objective.objectiveId), explicit: input.scope === "all" })));
     const limit = input.limit ?? 0;
     const page = limit > 0 ? visible.slice(0, limit) : visible;
     return result({ objectives: page.map(objectiveView), total: visible.length });
@@ -316,7 +333,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   function commitment(input: ObjectivesInput, cfg: OodaConfig, now: number) {
     const { deliverables, continueUntil, deadline, mustKeep, nonGoals } = input;
     return { ...checkIns(input, cfg, now), mustKeep: charterList(mustKeep), nonGoals: charterList(nonGoals),
-      deliverables: toTextList(deliverables), continueUntil: parseTime(continueUntil, now, "continueUntil"), deadlineAt: parseTime(deadline, now, "deadline") };
+      deliverables: charterList(deliverables), continueUntil: parseTime(continueUntil, now, "continueUntil"), deadlineAt: parseTime(deadline, now, "deadline") };
   }
 
   /** A deadline is one durable alarm in Mouth's inbox. */
@@ -332,7 +349,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     const runs = db.listObjectiveRuns(objectiveId);
     const unseen = db.listUnseenRunIds(objectiveId);
     const awaited = new Set(runs.flatMap(({ status, assignmentJoinMode, assignmentGroupId }) =>
-      status === "running" && assignmentJoinMode === "all" ? [assignmentGroupId] : []));
+      status === "running" && assignmentJoinMode !== "any" ? [assignmentGroupId] : []));
     for (const run of runs) {
       if (run.status === "running" || run.resolution || !isLedgerOrchestrator(run)) continue;
       if (!unseen.has(run.runId) && !(run.assignmentGroupId && awaited.has(run.assignmentGroupId))) db.resolveLedgerEntry(run.runId, "retried", "Continued with a new pass");
@@ -400,14 +417,24 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       conversationId: ctx.conversationId, runId: childRunId ?? null };
   }
 
-  function amend(call: ActionCall, current: ObjectiveRecord) {
-    const { input, cfg, now } = call;
-    // Always leave a note when the goal's text changes: running children's notebooks follow it from there.
+  /** The goal's text, title, request, and commitment as given. Running children's notebooks follow an "amended" note. */
+  function goalPatch({ input, cfg, now }: ActionCall, current: ObjectiveRecord) {
     const text = input.objective?.trim() === current.objective ? undefined : input.objective;
-    const { objective, changed } = db.updateObjective({ ...decide(call, current), title: input.title, objective: text,
-      ...commitment(input, cfg, now), note: input.note ?? (text && "Objective text amended"), noteKind: "amended" });
+    return { ...commitment(input, cfg, now), title: input.title, objective: text, originalRequest: input.originalRequest,
+      note: input.note ?? (text && "Objective text amended"), ...(text && { noteKind: "amended" }) };
+  }
+
+  /** New goal text keeps the charter it was written with: name what stayed, so the caller can decide whether it still fits. */
+  function retained({ input }: ActionCall, before: ObjectiveRecord, after: ObjectiveRecord) {
+    const kept = before.objective === after.objective ? [] : charterFields.filter((field) => input[field] === undefined && after[field].length);
+    return kept.length ? { retainedCharter: Object.fromEntries(kept.map((field) => [field, after[field]])) } : {};
+  }
+
+  function amend(call: ActionCall, current: ObjectiveRecord) {
+    const { cfg, now } = call;
+    const { objective, changed } = db.updateObjective({ ...decide(call, current), noteKind: "amended", ...goalPatch(call, current) });
     armDeadline(cfg, objective, now);
-    return result({ objective: objectiveView(objective), changed, ...nextCheckIn(objective.objectiveId) });
+    return result({ objective: objectiveView(objective), changed, ...retained(call, current, objective), ...nextCheckIn(objective.objectiveId) });
   }
 
   /** Sets, moves, or clears check-ins on running work; the goal's status never changes. */
@@ -428,38 +455,39 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return result({ objective: objectiveView(current), cancelledRunId: runId });
   }
 
-  function wait(call: ActionCall, current: ObjectiveRecord) {
+  /** What a direct edit does to the deadline alarm: set anew when the deadline moved or the goal became active again. */
+  function rearmDeadline({ input, cfg, now }: ActionCall, before: ObjectiveRecord, after: ObjectiveRecord) {
+    if (isActiveObjective(after) && (input.deadline !== undefined || (!isActiveObjective(before) && after.deadlineAt !== null && after.deadlineAt > now))) {
+      armDeadline(cfg, after, now);
+    }
+  }
+
+  /** `edits` are the other fields an `update` changes along with the status. */
+  function wait(call: ActionCall, current: ObjectiveRecord, edits: Partial<ObjectiveUpdateInput> = {}) {
     const { input, cfg, now } = call;
-    const reason = input.reason ?? input.blockerSummary;
-    if (!reason) return toolFailure("wait requires reason: what has to happen before work can continue");
+    const reason = input.reason ?? input.blockerSummary ?? null;
     if (current.status === "achieved") return toolFailure("This objective is finished; use continue to reopen it");
     const { maxWaitSec } = cfg.objectives.director;
     // Untimed only when waits are unlimited; the floor keeps a past time from waking Mouth in a loop.
     const latest = maxWaitSec > 0 ? now + maxWaitSec * 1000 : null;
     const requested = parseTime(input.until ?? input.nextCheckAt, now, "until") ?? latest;
     const until = requested === null ? null : Math.max(now + MIN_WAIT_MS, Math.min(requested, latest ?? requested));
-    const { objective } = db.updateObjective({ ...decide(call, current), status: "blocked", blockerKind: input.blockerKind, blockerSummary: reason,
-      waitingOn: input.waitingOn, unblockHint: input.unblockHint, note: reason, noteKind: "waiting", nextCheckAt: null, wakeAt: until });
-    return result({ objective: objectiveView(objective), waitingUntil: iso(until) });
+    const { objective } = db.updateObjective({ ...decide(call, current), ...edits, status: "blocked", blockerKind: input.blockerKind, blockerSummary: reason,
+      waitingOn: input.waitingOn, unblockHint: input.unblockHint, note: edits.note ?? reason ?? "Waiting", noteKind: edits.noteKind ?? "waiting",
+      nextCheckAt: null, wakeAt: until });
+    rearmDeadline(call, current, objective);
+    return result({ objective: objectiveView(objective), waitingUntil: iso(until), ...retained(call, current, objective) });
   }
 
-  async function close(call: ActionCall, current: ObjectiveRecord) {
+  async function close(call: ActionCall, current: ObjectiveRecord, cancel: boolean, edits: Partial<ObjectiveUpdateInput> = {}) {
     const { input, ctx, now } = call;
-    const cancel = input.action === "cancel";
     const summary = input.summary ?? input.reason ?? input.note;
-    if (!cancel && !summary) return toolFailure("finish requires summary: what was reached, and what was not");
-    const { objectiveId, continueUntil, iterationCount: iteration } = current;
-    if (!cancel && continueUntil !== null && now < continueUntil && !db.listObjectiveNotes(objectiveId).some(({ kind, detail }) =>
-      kind === "finish_bounced" && (detail as { iteration?: number } | null)?.iteration === iteration)) {
-      db.addObjectiveNote({ objectiveId, kind: "finish_bounced", author: HARNESS_AUTHOR, summary: "Finish questioned: the minimum effort is not spent",
-        detail: { iteration }, now });
-      return toolFailure(`Not finished yet: the user asked for work to continue until ${iso(continueUntil)}, ${Math.ceil((continueUntil - now) / 60_000)} minutes from now. `
-        + "Start another pass with continue: deepen, verify, or try a different approach. If the user asked to stop, use cancel. If no useful work is left, call finish again and say so.");
-    }
-    const { objective } = db.updateObjective({ ...decide(call, current), status: cancel ? "cancelled" : "achieved",
-      terminalOutcome: cancel ? "cancelled" : input.outcome ?? "achieved", note: summary, noteKind: cancel ? "status_changed" : "finished" });
-    await deps.onCancelObjective?.(objectiveId, summary ?? "Cancelled", ctx);
-    return result({ objective: objectiveView(objective) });
+    const { objective } = db.updateObjective({ ...decide(call, current), ...edits, status: cancel ? "cancelled" : "achieved",
+      terminalOutcome: cancel ? "cancelled" : input.outcome ?? "achieved", note: summary ?? edits.note, noteKind: cancel ? "status_changed" : "finished" });
+    const { objectiveId, continueUntil } = objective;
+    const remainingMin = cancel || continueUntil === null ? 0 : Math.ceil((continueUntil - now) / 60_000);
+    await deps.onCancelObjective?.(objectiveId, summary ?? (cancel ? "Cancelled" : "Finished"), ctx);
+    return result({ objective: objectiveView(objective), ...(remainingMin > 0 && { earlyFinish: true, continueUntilRemainingMin: remainingMin }) });
   }
 
   function get({ input, cfg, caller }: ActionCall, current: ObjectiveRecord) {
@@ -498,29 +526,26 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
     return result({ watch: watchView(armed.watch), firedImmediately: armed.firedImmediately });
   }
 
-  function update({ input, ctx, cfg, caller, childRunId, now }: ActionCall, current: ObjectiveRecord) {
-    if (input.park || (input.status !== undefined && input.status !== current.status)) {
-      return toolFailure("update cannot change a goal's lifecycle. Use finish, cancel, wait, or continue.");
-    }
+  /** Edits a goal directly; a status that ends or blocks it goes through close() or wait(). `parked` is a status here, as the schema offers it. */
+  async function update(call: ActionCall, current: ObjectiveRecord) {
+    const { input, caller, now } = call;
     const link = input.linkConversationId;
     if (link !== undefined && (!db.getConversation(link) || !canReadConversation(caller, link))) {
       return toolFailure(`Conversation not found: ${link}`);
     }
-    const updated = db.updateObjective({
-      objectiveId: current.objectiveId, expectedVersion: input.expectedVersion, now,
-      author: authorLabel(caller, childRunId), authorAuthority: callerAuthoritySnapshot(caller),
-      conversationId: ctx.conversationId, runId: childRunId ?? null,
-      park: input.unpark ? false : undefined,
-      title: input.title, objective: input.objective,
+    const { status } = input;
+    const park = status === "parked" || (input.unpark || status === "open" ? false : input.park);
+    if (park && current.closedAt !== null) return toolFailure("A closed goal cannot be parked; use continue to reopen it");
+    const edits: Partial<ObjectiveUpdateInput> = {
+      ...goalPatch(call, current), expectedVersion: input.expectedVersion, park, linkConversationId: link,
       blockerKind: input.blockerKind, blockerSummary: input.blockerSummary, waitingOn: input.waitingOn, unblockHint: input.unblockHint,
       nextCheckAt: nextCheckAt(input.nextCheckAt, now),
-      linkConversationId: link, note: input.note,
-    });
-    const { parkedAt, deadlineAt } = updated.objective;
-    if (current.parkedAt !== null && parkedAt === null && deadlineAt !== null && deadlineAt > now) {
-      armDeadline(cfg, updated.objective, now);
-    }
-    return result({ objective: objectiveView(updated.objective), changed: updated.changed });
+    };
+    if ((status === "achieved" || status === "cancelled") && status !== current.status) return close(call, current, status === "cancelled", edits);
+    if (status === "blocked" && (status !== current.status || (input.until ?? input.nextCheckAt) !== undefined)) return wait(call, current, edits);
+    const { objective, changed } = db.updateObjective({ ...decide(call, current), ...edits, status: status === "parked" ? undefined : status });
+    rearmDeadline(call, current, objective);
+    return result({ objective: objectiveView(objective), changed, ...retained(call, current, objective), ...nextCheckIn(objective.objectiveId) });
   }
 
   async function denied(tool: "spawn" | "message" | "terminate", input: ObjectivesInput, ctx: ToolCallContext) {
@@ -531,7 +556,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   const objectives: HarnessTool = {
     name: objectiveToolNames[0],
     label: "Objectives",
-    description: `Start, direct, and close goals. start opens a goal and puts orchestrators on it in the background (objective: the goal and acceptance criteria; assignments: one or more parallel passes; joinMode all wakes you when every one ends or one is blocked or failed, any on each); it returns immediately. continue runs the next pass on objectiveId. steer sends message to its running orchestrators (or runId). ${trackingDescription}`,
+    description: `Start, direct, and close goals. start opens a goal and puts orchestrators on it in the background (objective: the goal and acceptance criteria; assignments: one or more parallel passes; joinMode says when they wake you); it returns immediately. continue runs the next pass on objectiveId. steer sends message to its running orchestrators (or runId). ${trackingDescription}`,
     parameters: toolParameters(objectivesParameters),
     isAvailable: () => live(deps.cfg).objectives.enabled === true,
     outputSchema: {
@@ -539,18 +564,20 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
         objective: { type: "object" }, objectives: { type: "array", items: { type: "object" } }, total: { type: "integer" },
         runs: { type: "array", items: runView }, errors: { type: "array", items: { type: "string" } },
         deliveries: { type: "array", items: { type: "object" } }, cancelledRunId: { type: "string" },
-        reused: { type: "boolean" }, changed: { type: "boolean" }, nextCheckInAt: { type: "string" }, waitingUntil: { type: ["string", "null"] },
+        reused: { type: "boolean" }, changed: { type: "boolean" }, retainedCharter: { type: "object" },
+        earlyFinish: { type: "boolean" }, continueUntilRemainingMin: { type: "integer" }, nextCheckInAt: { type: "string" }, waitingUntil: { type: ["string", "null"] },
         watch: { type: "object" }, firedImmediately: { type: "boolean" }, cancelled: { type: "array", items: { type: "object" } },
         notes: { type: "array", items: { type: "object" } }, untrustedEvidence: { type: "array", items: { type: "string" } },
         conversations: { type: "array", items: { type: "object" } }, hiddenConversations: { type: "integer" },
       },
     },
     async execute(raw, ctx) {
-      // Defense in depth with the engine's lane gate: a child reports through report_outcome only.
-      if (ctx.lane === "subagent") return toolFailure("objectives tool is not available inside a subagent run; use report instead");
       const params = Clean(objectivesParameters, omitBlankOptionalStrings(raw, ["action"]));
       if (!Check(objectivesParameters, params)) return toolFailure("Invalid objectives parameters");
       const input = params as ObjectivesInput;
+      if (ctx.lane === "subagent" && !(readActions as readonly string[]).includes(input.action)) {
+        return toolFailure("A child run can only read goals (list, get, inspect). Use report to tell your parent what should change");
+      }
       const cfg = live(deps.cfg);
       if (!cfg.objectives.enabled) return toolFailure("Objectives are disabled");
       const caller = objectiveCallerFromContext(deps, ctx);
@@ -574,9 +601,9 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
           case "wait": return wait(call, current);
           case "cancel": if (input.runId) return await denied("terminate", input, ctx) ?? cancelRun(call, current);
           // falls through
-          case "finish": return await close(call, current);
+          case "finish": return await close(call, current, input.action === "cancel");
         }
-        return update(call, current);
+        return await update(call, current);
       } catch (err) {
         if (err instanceof ObjectiveConflictError) return toolFailure(`${err.code}: ${err.message}`);
         if (err instanceof SignalInputError) return toolFailure(err.message);

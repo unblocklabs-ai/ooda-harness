@@ -12,7 +12,7 @@ import { createStreamIdleWatchdog } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
-import { observeFirst, SessionPromptSnapshots, sharedChatContext, workDiscipline, replyStyle } from "../src/core/prompt.ts";
+import { observeFirst, SessionPromptSnapshots, sharedChatContext } from "../src/core/prompt.ts";
 import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
 import { loadIdentities } from "../src/identities.ts";
 import { WATCH_CONSUMER, WatchRuntime } from "../src/signals/watches.ts";
@@ -432,12 +432,10 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
   assert.equal(captured[0].systemPrompt, [
     "Base system prompt",
     observeFirst,
-    workDiscipline,
     "## SOUL.md\n\nShared soul guidance",
     "Fleet shared prompt",
     "ADD-A",
     "ADD-B",
-    replyStyle,
   ].join("\n\n"));
   assert.deepEqual(captured[0].wakeContextBlocks, ["CTX-A", "CTX-B", sharedChatContext()]);
 
@@ -455,7 +453,7 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
     bootstrapFiles: [{ path: "TASK.md" }],
   });
   assert.equal(fleetHits, hitsBefore, "inheritedSystemPrompt must not call buildSystemPrompt");
-  assert.equal(captured[1].systemPrompt, ["PARENT EXACT BYTES", "ADD-B", replyStyle].join("\n\n"));
+  assert.equal(captured[1].systemPrompt, ["PARENT EXACT BYTES", "ADD-B"].join("\n\n"), "a chat parent's fork gets no style its prefix lacks");
   assert.match(captured[1].prompt, /## PRIVATE\.md\n\nPrivate DM only guidance/);
   assert.match(captured[1].prompt, /## TASK\.md\n\nTask-specific bootstrap/);
   assert.doesNotMatch(captured[1].prompt, /Shared soul guidance/);

@@ -1365,10 +1365,10 @@ export class StateDb {
   }
 
   /** A tracked assignment and its decision request commit together. */
-  finishChildRun(run: ChildRunRecord) {
+  finishChildRun(run: ChildRunRecord, opts?: Parameters<typeof objectives.recordDirectedRunEnded>[3]) {
     return this.write(() => {
       const child = this.upsertChildRun(run);
-      const updated = child.objectiveId ? objectives.recordDirectedRunEnded(this.db, child, child.endedAt ?? Date.now()) : null;
+      const updated = child.objectiveId ? objectives.recordDirectedRunEnded(this.db, child, child.endedAt ?? Date.now(), opts) : null;
       return { child, objective: updated };
     });
   }
@@ -1955,6 +1955,7 @@ export class StateDb {
   getObjective(objectiveId: string) { return objectives.getObjective(this.db, objectiveId); }
   getObjectiveForRun(runId: string) { return objectives.getObjectiveForRun(this.db, runId); }
   listObjectives(filter?: objectives.ObjectiveListFilter) { return objectives.listObjectives(this.db, filter); }
+  isRequestAmended(objectiveId: string) { return objectives.isRequestAmended(this.db, objectiveId); }
   listObjectiveNotes(objectiveId: string, limit = 0) { return objectives.listObjectiveNotes(this.db, objectiveId, limit); }
   listObjectiveConversations(objectiveId: string) { return objectives.listObjectiveConversations(this.db, objectiveId); }
   listLinkedObjectiveIdsForConversation(conversationId: string) {
@@ -1971,8 +1972,9 @@ export class StateDb {
       return objectives.addObjectiveNote(this.db, note);
     });
   }
-  /** Idempotent handoff from older writers, including a crash between a child commit and its wake. */
-  reconcileOnStartup(now = Date.now(), except: readonly number[] = []) {
+  /** Idempotent handoff from older writers, including a crash between a child commit and its wake. `askUndecided` also asks
+   * Mouth about every goal left open with nothing running. */
+  reconcileOnStartup(now = Date.now(), except: readonly number[] = [], askUndecided = true) {
     this.write(() => {
       inbox.releaseClaimedInbox(this.db, { except });
       for (const run of ledger.listOrchestratorLedger(this.db, { unresolvedOnly: true })) {
@@ -1994,7 +1996,7 @@ export class StateDb {
       }
       objectives.enqueueScheduledChecks(this.db, now);
       inbox.settleIdleCheckIns(this.db, now);
-      for (const goal of this.listUndecidedObjectives()) {
+      if (askUndecided) for (const goal of this.listUndecidedObjectives()) {
         inbox.enqueueInboxItem(this.db, { conversationId: goal.originConversationId, kind: "stall",
           eventKey: `recovery:${goal.objectiveId}:${now}`, objectiveId: goal.objectiveId, dueAt: now, now,
           payload: { reason: "The service restarted while this goal had no recorded decision" } });
