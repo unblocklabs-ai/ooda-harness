@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { IngressDeniedError, isOodaRunnerError, isRecord, OodaRunnerError } from "@unblocklabs/ooda-sdk";
 import type {
-  CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, ObservationSignal,
+  CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, MessageAddressing, ObservationSignal,
   MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ThinkingLevel, ToolCallContext, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution,
   WakeContributor,
@@ -19,7 +19,7 @@ import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
-import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, styleDirectives } from "./prompt.ts";
+import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, sharedChatContext, styleDirectives } from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
 import {
@@ -1050,8 +1050,12 @@ export class OodaEngine {
             autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
             systemPrompt: systemPrompt.text,
             // Wake context is built once, before routing: `tools.<name>()` codemode hints only apply to a Pi attempt.
-            wakeContextBlocks: contributions.flatMap((item, index) =>
-              runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
+            wakeContextBlocks: [
+              ...contributions.flatMap((item, index) =>
+                runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
+              ...(lane === "user" && !internalWake && !input.suppressHumanIngress && isSharedAudience(conversation.chatType)
+                ? [sharedChatContext(ingress.payload.addressing as MessageAddressing | undefined)] : []),
+            ],
             recentEvents, nativeHandleId: handle?.nativeHandleId, coveredThroughSeq: handle?.coveredThroughSeq,
             allowedToolNames: [...active.grant?.allowed ?? allowedToolNames], codemodeOverride, codemodeScope: input.codemodeScope,
             ...(gateObjective ? { objective: gateObjective } : noObjective && { objective: null }),

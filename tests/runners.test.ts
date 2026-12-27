@@ -18,7 +18,7 @@ import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, shieldDiscipline, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, executionStyle, gptStyle, observeFirst, sharedChatContext, shieldDiscipline, workDiscipline, replyStyle, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { codemodePrompt, createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, piToolResultEvent, withNestedImages } from "../src/runners/pi-history.ts";
@@ -2575,7 +2575,8 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
   const childrenEntered = piGate();
   const children: string[] = [];
   const baseUrl = await piFixtureEndpoint(t, async ({ input, model }) => {
-    const user = JSON.stringify(input.findLast(({ role }) => role === "user"));
+    const user = JSON.stringify(input.findLast(({ role, content }) =>
+      role === "user" && !JSON.stringify(content ?? "").includes("<shared_chat>")));
     const system = input.filter(({ role }) => role === "system" || role === "developer");
     const raw = JSON.stringify(input);
     if (user.includes("Internal child completion:")) return "NO_REPLY";
@@ -5669,4 +5670,71 @@ test("Pi does not credit a parallel check that started before an edit landed", {
   assert.equal(seen[0]?.harnessFacts.editedAfterLastShellCheck, true);
   assert.deepEqual(seen[0]?.harnessFacts.filesEdited, ["a.ts"]);
   assert.deepEqual(seen[0]?.harnessFacts.shellCommands?.map(({ exitCode, afterLastEdit }) => [exitCode, afterLastEdit]), [[0, undefined]]);
+});
+
+test("shared_chat wake context reflects persisted addressing on shared user turns and never leaks into DMs, internal wakes, or crons", async (t) => {
+  const { db, engine, start } = await fixture(t, "pi");
+  const seen: { sessionKey: string; lane: string; systemPrompt: string; blocks: string[] }[] = [];
+  engine.registerRunner({
+    id: "capture", capabilities: {
+      supportsFreshFrame: true, supportsNativeResume: false, supportsLiveSteer: false, enforcesHarnessToolList: false, supportsImages: false,
+    },
+    async runTurn(req) {
+      seen.push({ sessionKey: req.sessionKey, lane: req.lane, systemPrompt: req.systemPrompt, blocks: [...req.wakeContextBlocks] });
+      return { sessionId: req.sessionId, runId: req.runId, runner: "capture", model: "m", durationMs: 1, text: "NO_REPLY" };
+    },
+    async steer() { return false; },
+    async abort() { return false; },
+    async dispose() {},
+  });
+  await start();
+  const groupPrincipal = { medium: "slack", accountId: "T1", channelId: "C1", threadId: "1.0", chatType: "group" as const, userId: "U1" };
+  const dmPrincipal = { medium: "slack", accountId: "T1", channelId: "D1", chatType: "direct" as const, userId: "U1" };
+  const dispatch = async (eventKey: string, sessionKey: string, p: typeof groupPrincipal | typeof dmPrincipal,
+    addressing?: { mentioned: boolean; selfMention?: string; allowSilentReply: boolean }, lane?: "user" | "cron") => {
+    const receipt = db.commitIngress({ eventKey, sessionKey, prompt: "just a test msg is fine", principal: p, addressing, lane });
+    assert.ok(receipt.eventId);
+    await engine.dispatchTurn({ sessionId: receipt.sessionId, sessionKey, prompt: "just a test msg is fine", principal: p,
+      ingressEventId: receipt.eventId, runner: "capture" });
+    return receipt;
+  };
+
+  // 1. Unmentioned shared turn with allowSilentReply: true gets selfMention + teammate norm + NO_REPLY clause.
+  await dispatch("ev-1", "slack:group:C1:thread:1.0", groupPrincipal, { mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true });
+  assert.equal(seen[0].blocks.length, 1);
+  assert.match(seen[0].blocks[0], /<shared_chat>[\s\S]*Your mention tag here is <@UBOT>\./);
+  assert.match(seen[0].blocks[0], /Don't relay or parrot/);
+  assert.match(seen[0].blocks[0], /reply with exactly NO_REPLY/);
+  assert.doesNotMatch(seen[0].systemPrompt, /shared_chat|NO_REPLY/);
+
+  // 2. Mentioned shared turn gets selfMention + teammate norm, without the unmentioned NO_REPLY clause.
+  await dispatch("ev-2", "slack:group:C1:thread:1.0", groupPrincipal, { mentioned: true, selfMention: "<@UBOT>", allowSilentReply: false });
+  assert.match(seen[1].blocks[0], /Your mention tag here is <@UBOT>\./);
+  assert.doesNotMatch(seen[1].blocks[0], /you were not directly addressed/);
+
+  // 3. Unmentioned shared turn with allowSilentReply: false respects the opt-out.
+  await dispatch("ev-3", "slack:group:C1:thread:1.0", groupPrincipal, { mentioned: false, selfMention: "<@UBOT>", allowSilentReply: false });
+  assert.doesNotMatch(seen[2].blocks[0], /reply with exactly NO_REPLY/);
+
+  // 4. Persisted addressing survives actual requeue + re-dispatch recovery.
+  const requeued = db.commitIngress({ eventKey: "ev-recover", sessionKey: "slack:group:C1:thread:2.0", prompt: "just a test msg is fine",
+    principal: groupPrincipal, addressing: { mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true } });
+  assert.equal(db.claimIngressDispatch(requeued.eventId!, "interrupted-run"), true);
+  db.settleIngressDispatch(requeued.eventId!, "interrupted");
+  assert.equal(db.requeueIngressForRecovery(requeued.eventId!), true);
+  await engine.dispatchTurn({ sessionId: requeued.sessionId, sessionKey: "slack:group:C1:thread:2.0",
+    prompt: "just a test msg is fine", principal: groupPrincipal, ingressEventId: requeued.eventId!, runner: "capture" });
+  assert.match(seen[3].blocks[0], /Your mention tag here is <@UBOT>\.[\s\S]*On this message, you were not directly addressed/);
+
+  // 5. DMs, internal wakes (Director), suppressHumanIngress (sessions_send), and cron turns never receive <shared_chat>.
+  await dispatch("ev-4", "slack:dm:D1", dmPrincipal, { mentioned: true, selfMention: "<@UBOT>", allowSilentReply: false });
+  await engine.runTurn({ sessionKey: "slack:group:C1:thread:1.0", principal: groupPrincipal, lane: "user", prompt: "[Director] Goal update",
+    internalWake: "child_completion", runner: "capture" });
+  await engine.runTurn({ sessionKey: "slack:group:C1:thread:1.0", principal: groupPrincipal, lane: "user", prompt: "Cross-session note",
+    suppressHumanIngress: true, runner: "capture" });
+  await dispatch("ev-5", "cron:job-1", groupPrincipal, { mentioned: false, allowSilentReply: true }, "cron");
+  for (const turn of seen.slice(4)) {
+    assert.ok(!turn.blocks.some((b) => b.includes("<shared_chat>")), `unexpected <shared_chat> on ${turn.sessionKey}/${turn.lane}`);
+  }
+  assert.equal(sharedChatContext({ mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true }).includes("<@UBOT>"), true);
 });

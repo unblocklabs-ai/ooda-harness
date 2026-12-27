@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { isPathInside } from "./paths.ts";
-import { raceAbort, type TurnLane } from "@unblocklabs/ooda-sdk";
+import { raceAbort, type MessageAddressing, type TurnLane } from "@unblocklabs/ooda-sdk";
 import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
 import { observeFirst } from "./roles.ts";
@@ -54,6 +54,21 @@ const fleetCache = new WeakMap<OodaConfig, {
 export const workDiscipline = "Use edit_file for targeted changes in place (or write_file for whole-file rewrites only when you have read the complete current file) and keep existing interfaces and tests; editing an existing test to fit your change is a warning sign. Read files with read_file (startLine/endLine), not cat or sed.";
 /** Appended to workDiscipline only while an output shield is active: otherwise it would be a false promise. */
 export const shieldDiscipline = "Do not cut shell output with head/tail just to save context: the harness extracts large tool outputs and spills the raw text to disk.";
+
+/**
+ * Turn-scoped shared-conversation norm rendered by core on fresh shared user turns only (never on Director wakes,
+ * forked workers, crons, or DMs). Adapts to factual `addressing` metadata supplied by medium adapters.
+ */
+export function sharedChatContext(addressing?: MessageAddressing): string {
+  const parts = [
+    addressing?.selfMention ? `Your mention tag here is ${addressing.selfMention}.` : undefined,
+    "Participants can read this conversation directly. Don't relay or parrot their messages, and don't tag someone to repeat what they already saw. Recognize replies to your own questions even without a mention.",
+    addressing && !addressing.mentioned && addressing.allowSilentReply
+      ? "On this message, you were not directly addressed. If others are talking to each other, reply with exactly NO_REPLY unless you have something genuinely useful to contribute."
+      : undefined,
+  ].filter(Boolean);
+  return `<shared_chat>\n${parts.join(" ")}\n</shared_chat>`;
+}
 
 async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<string> {
   signal?.throwIfAborted();

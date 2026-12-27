@@ -10,7 +10,7 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 12;
+export const OODA_PLUGIN_API_MINOR = 13;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -1105,6 +1105,15 @@ export interface OodaService {
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
 }
 
+/** Factual addressing metadata for an inbound message in a shared conversation (SDK 1.13). */
+export interface MessageAddressing {
+  mentioned: boolean;
+  /** Medium-native self mention token (e.g. `<@U123>` in Slack) so the model recognizes when it was tagged. */
+  selfMention?: string;
+  /** Whether this channel/rule allows the model to answer with NO_REPLY when unmentioned. */
+  allowSilentReply: boolean;
+}
+
 export interface IngestMessageInput {
   eventKey: string; // unique idempotency key for ingress dedupe
   sessionKey: string;
@@ -1116,6 +1125,8 @@ export interface IngestMessageInput {
   principal: Principal;
   occurredAt?: number;
   title?: string;
+  /** Factual shared-room addressing metadata (SDK 1.13); core renders the shared-chat norm from it. */
+  addressing?: MessageAddressing;
   /** Optional opaque medium-owned recovery metadata persisted with queued ingress (SDK 1.1). */
   recoveryMeta?: Record<string, unknown>;
 }

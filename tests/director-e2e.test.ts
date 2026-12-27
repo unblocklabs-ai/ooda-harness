@@ -63,8 +63,8 @@ async function fixture(t: TestContext, { mouth, orchestrator, configure, options
   const { baseUrl } = await responsesServer<Body>(t, ({ input, reasoning }) => {
     const system = input.filter(({ role }) => role === "system" || role === "developer").map(text).join("\n");
     const at = input.findLastIndex(({ role }) => role === "user");
-    // A thread's first turn has its goal list in a message of its own, after the prompt.
-    const listed = text(input[at]).startsWith("<open_objectives>") ? `\n${text(input[at])}` : "";
+    // Wake context blocks (`<open_objectives>`, `<shared_chat>`) ride in a `role: "user"` message after the prompt.
+    const listed = /^<(?:open_objectives|shared_chat)>/.test(text(input[at])) ? `\n${text(input[at])}` : "";
     const user = listed ? text(input[input.findLastIndex(({ role }, index) => role === "user" && index < at)]) + listed : text(input[at]);
     const step: Step = { user, raw: JSON.stringify(input), effort: reasoning?.effort,
       outputs: input.slice(at + 1).filter(({ type }) => type === "function_call_output").map(text) };

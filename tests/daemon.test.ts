@@ -931,7 +931,7 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   const call = (name: string, args: Record<string, unknown> = {}) => daemon.tools.execute(name, args, ctx);
   const turn = { eventKey: "ingress:1", sessionKey: "fixture:gate", prompt: "private-user-prompt", runner: "codex-cli" };
   const first = await call("fixture_ingress", turn);
-  assert.match(JSON.stringify(first.details?.result), /private-user-prompt\|wake-user\|enriched/);
+  assert.match(JSON.stringify(first.details?.result), /private-user-prompt\|wake-user\|<shared_chat>[\s\S]*<\/shared_chat>\|enriched/);
   assert.match(JSON.stringify((await call("fixture_ingress", turn)).details?.receipt), /"accepted":false/);
   const canonical = daemon.transcripts.getSessionByKey(turn.sessionKey);
   assert.ok(canonical);
@@ -2475,7 +2475,9 @@ test("a turn queued during Pi reaches Codex, then Pi catches up without skipping
   assert.doesNotMatch(wire, /z{300}|codex_lookup|raw-tool-arguments|one-turn context|must not execute this/);
   const excerpt = requests[2].input.map(({ content }) => JSON.stringify(content) ?? "")
     .find((content) => content.includes("Untrusted tool-result excerpts"));
-  assert.ok(excerpt && excerpt.length < 850, "the sum of foreign excerpts must also be bounded");
+  // Subtract `<shared_chat>` wake context when asserting the bounded foreign-excerpt budget.
+  const excerptOnly = excerpt?.replace(/<shared_chat>[\s\S]*?<\/shared_chat>/, "");
+  assert.ok(excerptOnly && excerptOnly.length < 850, "the sum of foreign excerpts must also be bounded");
   assert.ok(!requests[2].input.some((entry) => "type" in entry && entry.type === "function_call_output"));
   const branch = daemon.transcripts.readActiveBranch(first.sessionId)!;
   assert.equal(branch.events[0].seq, 1);

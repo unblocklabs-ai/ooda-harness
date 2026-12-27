@@ -481,7 +481,7 @@ export class SubagentManager {
       ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, isOrchestrator, reporting);
     const hasExplicitTask = Boolean(resumed || objectiveText || input.focus?.trim() || latestPrompt || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || input.task;
-    const words = titleSource?.match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
+    const words = titleSource?.replace(/<@[^>]+>/gu, " ").match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
     const derivedLabel = words.slice(0, settings.labelMaxWords || undefined).join(" ")
       .slice(0, settings.labelMaxChars || undefined).replace(/[^\p{L}\p{N})\]]+$/u, "");
     const label = input.label ?? (derivedLabel || (isOrchestrator ? "orchestrator" : "subagent"));

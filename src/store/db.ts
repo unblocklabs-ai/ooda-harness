@@ -855,7 +855,7 @@ export class StateDb {
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
         visibility: { display, attachments: input.attachments, isBot },
         payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane,
-          internalWake: input.internalWake },
+          internalWake: input.internalWake, ...(input.addressing && { addressing: input.addressing }) },
       }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
       this.db.prepare(`INSERT INTO ingress_dispatches

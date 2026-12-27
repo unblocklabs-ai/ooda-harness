@@ -12,7 +12,7 @@ import { createStreamIdleWatchdog } from "@unblocklabs/ooda-sdk";
 import { defaultConfig } from "../src/config.ts";
 import { OodaEngine } from "../src/core/engine.ts";
 import { HarnessEventBus } from "../src/core/events.ts";
-import { observeFirst, SessionPromptSnapshots, workDiscipline, replyStyle } from "../src/core/prompt.ts";
+import { observeFirst, SessionPromptSnapshots, sharedChatContext, workDiscipline, replyStyle } from "../src/core/prompt.ts";
 import { HEARTBEAT_CRON_ID } from "../src/cron/read.ts";
 import { loadIdentities } from "../src/identities.ts";
 import { WATCH_CONSUMER, WatchRuntime } from "../src/signals/watches.ts";
@@ -439,7 +439,7 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
     "ADD-B",
     replyStyle,
   ].join("\n\n"));
-  assert.deepEqual(captured[0].wakeContextBlocks, ["CTX-A", "CTX-B"]);
+  assert.deepEqual(captured[0].wakeContextBlocks, ["CTX-A", "CTX-B", sharedChatContext()]);
 
   // 2. Inherited system prompt bypasses buildSystemPrompt completely (0 extra fleet HTTP hits)
   // while still running contributors and loading taskBootstrap on ingressSeq === 1.
