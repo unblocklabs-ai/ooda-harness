@@ -471,6 +471,18 @@ export interface CodexCliConfig {
   configOverrides?: Record<string, unknown>;
 }
 
+export interface AgyCliConfig {
+  command: string;
+  model: string;
+  dangerouslySkipPermissions: boolean;
+  mode: string | null;
+  sandbox: boolean;
+  agent: string | null;
+  settings: string | null; // inline JSON object or a path to a JSON file
+  idleTimeoutSec: number; // 0 = off
+  extraArgs?: string[];
+}
+
 export interface PermissionsConfig {
   mode: "autonomous";
   autoApproveRunnerPrompts: boolean;
@@ -642,6 +654,7 @@ export interface OodaConfig {
     healthAlerts: HealthAlertsConfig;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;
+    agyCli: AgyCliConfig;
   };
   prompt: {
     style?: string;

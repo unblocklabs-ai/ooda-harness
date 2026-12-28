@@ -122,7 +122,7 @@ class ClaudeCliRunner implements OodaRunner {
 
   get defaultModel(): string {
     const { model } = this.host.pluginConfig;
-    return typeof model === "string" ? model : "claude-opus-5-5";
+    return typeof model === "string" ? model : "claude-opus-5-6";
   }
 
   runTurn(req: TurnRequest): Promise<TurnResult> {

@@ -81,24 +81,29 @@ export function daemonHealthCheck(live: DaemonStatus): Check {
 }
 
 const runners = {
-  "claude-cli": { plugin: "ooda-runner-claude", args: ["auth", "status"], login: 'Run "claude auth login"', legacy: "claudeCli",
+  "claude-cli": { plugin: "ooda-runner-claude", bin: "claude", args: ["auth", "status"], login: 'Run "claude auth login"', legacy: "claudeCli",
     // The same login store the runner plugin uses (packages/ooda-runner-claude, packages/ooda-runner-codex).
     env: (config: Record<string, unknown>) => typeof config.configDir === "string" ? { CLAUDE_CONFIG_DIR: config.configDir } : {} },
-  "codex-cli": { plugin: "ooda-runner-codex", args: ["login", "status"], login: 'Run "codex login"', legacy: "codexCli",
+  "codex-cli": { plugin: "ooda-runner-codex", bin: "codex", args: ["login", "status"], login: 'Run "codex login"', legacy: "codexCli",
     env: (config: Record<string, unknown>) => typeof config.codexHome === "string" && config.codexHome ? { CODEX_HOME: config.codexHome } : {} },
+  "agy-cli": { plugin: "ooda-runner-agy", bin: "agy", args: ["login", "--status"],
+    login: 'Run "agy login" (or "agy login --no-browser" over SSH)', legacy: "agyCli", env: () => ({}) },
 } as const;
 
 /**
- * Is a CLI runner the config actually routes to logged in? Only for an enabled runner plugin named by
- * runtime.backend or runtime.fallbacks (an unused runner never alarms). Probe output is parsed, never echoed.
+ * Is a CLI runner the config actually routes to logged in? Checks enabled runner plugins named by
+ * runtime.backend, runtime.fallbacks, subagents.defaultBackend, or any subagents.profiles.*.runner.
+ * Probe output is parsed, never echoed.
  */
 function runnerAuthCheck(config: OodaConfig, plugins: PluginConfig[], runner: keyof typeof runners, bin: string | null,
   timeoutMs: number): Check | undefined {
   const { plugin, args, login, legacy, env } = runners[runner];
   const primary = config.runtime.backend === runner;
   const enabled = plugins.find(({ id }) => id === plugin);
+  const subagentUses = config.subagents.defaultBackend === runner
+    || Object.values(config.subagents.profiles ?? {}).some((profile) => profile.runner === runner);
   if (!bin || timeoutMs <= 0 || !enabled
-    || (!primary && !config.runtime.fallbacks?.some((target) => target.runner === runner))) return undefined;
+    || (!primary && !subagentUses && !config.runtime.fallbacks?.some((target) => target.runner === runner))) return undefined;
   const id = `${runner}-auth`;
   const unauthed = (detail: string): Check => ({ id, status: primary ? "fail" : "warn", detail, fix: login });
   // The plugin's own config wins over the legacy runtime.*Cli block, as the daemon merges them.
@@ -113,9 +118,9 @@ function runnerAuthCheck(config: OodaConfig, plugins: PluginConfig[], runner: ke
   }
   // A crash (killed by a signal) says nothing about the login: warn, even for the primary runner.
   if (result.status === null) return { id, status: "warn", detail: `Could not check the ${runner} login: ${probe} was killed by ${result.signal}` };
-  if (runner === "codex-cli") {
-    return result.status === 0 ? { id, status: "pass", detail: "codex-cli is logged in" }
-      : unauthed(`codex-cli is not logged in (${probe} exited ${result.status})`);
+  if (runner !== "claude-cli") {
+    return result.status === 0 ? { id, status: "pass", detail: `${runner} is logged in` }
+      : unauthed(`${runner} is not logged in (${probe} exited ${result.status})`);
   }
   let loggedIn: unknown;
   try { loggedIn = (JSON.parse(result.stdout) as { loggedIn?: unknown })?.loggedIn; } catch { /* reported below */ }
@@ -132,7 +137,7 @@ function runnerAuthCheck(config: OodaConfig, plugins: PluginConfig[], runner: ke
  * for a configured provider, a non-empty key when one is set or required (or a stored `ooda auth` credential).
  */
 export async function fallbackRoutesCheck(config: OodaConfig, plugins: PluginConfig[],
-  binaries: { claude: string | null; codex: string | null } | null): Promise<Check | undefined> {
+  binaries: { claude: string | null; codex: string | null; agy: string | null } | null): Promise<Check | undefined> {
   const fallbacks = config.runtime.fallbacks ?? [];
   if (!fallbacks.length) return undefined;
   // The Pi runner's own lookup: the bundled catalog plus runtime.providers, without refreshing over the network.
@@ -144,9 +149,9 @@ export async function fallbackRoutesCheck(config: OodaConfig, plugins: PluginCon
   const issues = fallbacks.flatMap((target, index) => {
     const where = `runtime.fallbacks[${index}] (${target.runner === "pi" ? `pi:${target.provider}/${target.model}` : target.runner})`;
     if (target.runner !== "pi") {
-      const { plugin } = runners[target.runner];
+      const { plugin, bin } = runners[target.runner];
       if (!plugins.some(({ id }) => id === plugin)) return [`${where}: runner plugin ${plugin} is not enabled, so failover skips it`];
-      return binaries && !binaries[target.runner === "claude-cli" ? "claude" : "codex"] ? [`${where}: ${target.runner} binary not found`] : [];
+      return binaries && !binaries[bin] ? [`${where}: ${target.runner} binary not found`] : [];
     }
     const provider = Object.hasOwn(config.runtime.providers, target.provider) ? config.runtime.providers[target.provider] : undefined;
     // A credential from `ooda auth login` stands in for a missing or empty configured key.
@@ -173,6 +178,7 @@ export function runnerBinaries(config: OodaConfig | undefined, plugins: PluginCo
   return {
     claude: checkBin(pluginCommand("ooda-runner-claude") ?? config?.runtime.claudeCli.command ?? "claude"),
     codex: checkBin(pluginCommand("ooda-runner-codex") ?? config?.runtime.codexCli.command ?? "codex"),
+    agy: checkBin(pluginCommand("ooda-runner-agy") ?? config?.runtime.agyCli.command ?? "agy"),
   };
 }
 
@@ -193,7 +199,7 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
 
   const plugins = config?.plugins.filter((plugin) => plugin.enabled !== false) ?? [];
   const binaries = {
-    ...preflight ? { claude: null, codex: null } : runnerBinaries(config, plugins),
+    ...preflight ? { claude: null, codex: null, agy: null } : runnerBinaries(config, plugins),
     chrome: preflight ? null : checkBin("google-chrome-stable") ?? checkBin("google-chrome") ?? checkBin("chromium")
       ?? checkBin("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
   };
@@ -282,14 +288,18 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       } catch (err) { status = "warn"; detail = errorMessage(err); }
       checks.push({ id: "version-sync", status, detail });
       for (const check of [runnerAuthCheck(config, plugins, "claude-cli", binaries.claude, authTimeoutMs),
-        runnerAuthCheck(config, plugins, "codex-cli", binaries.codex, authTimeoutMs)]) if (check) checks.push(check);
+        runnerAuthCheck(config, plugins, "codex-cli", binaries.codex, authTimeoutMs),
+        runnerAuthCheck(config, plugins, "agy-cli", binaries.agy, authTimeoutMs)]) if (check) checks.push(check);
     }
     if (identities) checks.push(ownerDeliveryCheck(config.ownerDelivery, ownerDm, liveMediums));
   }
   if (!preflight) {
-    const missing = Object.entries(binaries).filter(([, binary]) => !binary).map(([name]) => name);
+    // Antigravity is opt-in: a missing `agy` matters only to a config that uses it.
+    const usesAgy = plugins.some(({ id }) => id === runners["agy-cli"].plugin) || config?.runtime.backend === "agy-cli"
+      || config?.runtime.fallbacks?.some(({ runner }) => runner === "agy-cli") === true;
+    const missing = Object.entries(binaries).filter(([name, binary]) => !binary && (name !== "agy" || usesAgy)).map(([name]) => name);
     checks.push({ id: "binaries", status: missing.length ? "warn" : "pass",
-      detail: missing.length ? `Optional binaries not found: ${missing.join(", ")}` : "Claude, Codex and Chrome found" });
+      detail: missing.length ? `Optional binaries not found: ${missing.join(", ")}` : `Claude, Codex${binaries.agy ? ", Antigravity" : ""} and Chrome found` });
   }
   return {
     ok: !checks.some(({ status }) => status === "fail"),

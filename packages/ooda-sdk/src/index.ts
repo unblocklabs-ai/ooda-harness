@@ -24,7 +24,7 @@ export const SDK_MINOR_VERSION = OODA_PLUGIN_API_MINOR;
 /** One candidate in an ordered `[primary, ...fallbacks]` route list. CLI targets omit `model` to use the plugin default. */
 export type FallbackTarget =
   | { runner: "pi"; provider: string; model: string }
-  | { runner: "claude-cli" | "codex-cli"; model?: string };
+  | { runner: "claude-cli" | "codex-cli" | "agy-cli"; model?: string };
 
 export type RunnerFailureKind =
   | "rate_limit" | "overload" | "server_error" | "network" | "timeout"
@@ -891,6 +891,8 @@ export interface RunnerCapabilities {
   supportsLiveSteer: boolean;
   enforcesHarnessToolList: boolean;
   supportsImages: boolean;
+  /** False when the model cannot call OODA host tools through this runner; role prompts then omit lifecycle/delegation tool instructions. Default true. */
+  bridgesHarnessTools?: boolean;
   commitsOwnTranscript?: boolean;
   detectsSilentReply?: boolean;
 }
@@ -910,7 +912,7 @@ export interface MailboxSteer {
 }
 
 export interface OodaRunner {
-  readonly id: string; // e.g. "pi", "codex-cli", "claude-cli"
+  readonly id: string; // e.g. "pi", "codex-cli", "claude-cli", "agy-cli"
   readonly capabilities: RunnerCapabilities;
   /** Current model used when a turn does not select one, if known before dispatch. */
   readonly defaultModel?: string;

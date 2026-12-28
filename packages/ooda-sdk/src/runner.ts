@@ -1,5 +1,5 @@
 /**
- * @unblocklabs/ooda-sdk/runner — Node-only helpers shared by CLI-backed runners (Claude, Codex).
+ * @unblocklabs/ooda-sdk/runner — Node-only helpers shared by CLI-backed runners (Claude, Codex, Antigravity).
  * Not part of the zero-import SDK root: this subpath may use node:* modules.
  */
 import type { ChildProcess } from "node:child_process";

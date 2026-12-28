@@ -18,7 +18,7 @@ export function describeCronRouting(cfg: Pick<OodaConfig, "runtime">, job: JobRo
   const runner = job.runner ?? cfg.runtime.backend;
   const primary: FallbackTarget = runner === "pi"
     ? { runner, provider: job.provider ?? cfg.runtime.provider, model: job.model ?? cfg.runtime.model }
-    : { runner: runner as "claude-cli" | "codex-cli", ...(job.model && { model: job.model }) };
+    : { runner: runner as "claude-cli" | "codex-cli" | "agy-cli", ...(job.model && { model: job.model }) };
   const routes = resolveFallbackChain(cfg, { primary, jobFallbacks: job.fallbacks });
   const fallbackSource = job.fallbacks !== undefined ? "job" : "runtime";
   const primaryScope = routeScopeKey(cfg, routes[0]);

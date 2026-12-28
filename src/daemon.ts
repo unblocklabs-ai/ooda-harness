@@ -730,7 +730,8 @@ export class OodaDaemon {
   private resolvedPluginConfig(plugin: PluginConfig, runtime = this.cfg.runtime): Record<string, unknown> {
     // Preserve legacy CLI settings only for the matching runner plugin.
     const runnerConfig = plugin.id === "ooda-runner-claude" ? runtime.claudeCli
-      : plugin.id === "ooda-runner-codex" ? runtime.codexCli : {};
+      : plugin.id === "ooda-runner-codex" ? runtime.codexCli
+      : plugin.id === "ooda-runner-agy" ? runtime.agyCli : {};
     return structuredClone({ ...runnerConfig, ...plugin.config });
   }
 
@@ -925,6 +926,7 @@ export class OodaDaemon {
         plugins[i] = withCapabilityOf(cfg.plugins[i], plugin);
         if (plugin.id === "ooda-runner-claude") applied.runtime = { ...applied.runtime, claudeCli: cfg.runtime.claudeCli };
         if (plugin.id === "ooda-runner-codex") applied.runtime = { ...applied.runtime, codexCli: cfg.runtime.codexCli };
+        if (plugin.id === "ooda-runner-agy") applied.runtime = { ...applied.runtime, agyCli: cfg.runtime.agyCli };
         failedPlugins.push(plugin.id);
         console.warn(`[reload:${plugin.id}]`, err);
       } finally {

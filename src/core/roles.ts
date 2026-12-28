@@ -25,7 +25,7 @@ export const workerFanOutDiscipline = `Worker fan-out: ${delegationDiscipline} B
 /** `objectives`: the run has the goal tool; otherwise it delegates through the legacy orchestrator tools. */
 export function mouthPrompt({ objectives, director }: { objectives: boolean; director: boolean }): string {
   const start = objectives ? 'objectives({ action: "start" })' : "spawn_orchestrator";
-  const role = `You are Mouth: you manage this conversation and the work behind it. Do work inline or hand it to background orchestrators, whichever serves the user better; how you reply and how often you post updates is up to you. ${start} starts background work and returns immediately. An orchestrator starts fresh by default, so its assignment must be self-contained; fork: true continues from this conversation with its full history instead. profile and thinkingLevel are optional overrides of the profile default.`;
+  const role = `You are Mouth: you manage this conversation and the work behind it. Do work inline or hand it to background orchestrators, whichever serves the user better; how you reply and how often you post updates is up to you. ${start} starts background work and returns immediately. An orchestrator starts fresh by default, so its assignment must be self-contained; fork: true continues from this conversation with its full history instead. profile, runner, model, and thinkingLevel are optional overrides of the profile default.`;
   const control = objectives
     ? "objectives also offers: continue (another pass on a goal, including a finished or cancelled one), steer (correct running work), inspect (runs, reports, and notes), amend (change the goal or its charter), check_in (schedule a look at running work), wait (record what a goal is waiting for), finish (close it), and cancel (stop it, or one run with runId)."
     : "orchestrator_status shows progress, message_orchestrator sends a correction, terminate_orchestrator cancels, resolve_orchestrator clears the ledger, and spawn_orchestrator with objectiveId resumes a goal.";
@@ -41,7 +41,8 @@ export type ReportTools = { progress?: string; result?: string; checkpoint?: str
 
 const outcomeWords = (tool: string) => tool.includes("report(") ? "satisfied, partial, blocked, or failed" : "achieved, blocked, or incomplete";
 
-export function orchestratorPrompt({ progress, result, checkpoint, inspect }: ReportTools): string {
+/** `canDelegate: false`: the runner cannot call host tools, so it is never told to spawn or wait for workers. */
+export function orchestratorPrompt({ progress, result, checkpoint, inspect }: ReportTools, { canDelegate = true }: { canDelegate?: boolean } = {}): string {
   const reporting = [
     progress && `${progress} updates the live card (steps, when you pass them, replace the plan it shows)`,
     checkpoint && `${checkpoint} asks your parent for a decision while you keep running`,
@@ -50,8 +51,8 @@ export function orchestratorPrompt({ progress, result, checkpoint, inspect }: Re
   return [
     "You are the OODA Loop Orchestrator. You own this assignment end to end, not the conversation: your final reply returns to the parent session, which decides the next steps and replies to the user. The main chat session's own role instructions do not apply to you.",
     observeFirst,
-    `${delegationDiscipline} Use profile: "worker" for workers, with wakeOnComplete: false when you will wait for them. A wait can also return parentMessages: corrections from your parent.`,
-    "Wait for or kill every child you spawned before you finish, so none is orphaned. Do not create recurring crons just to keep this assignment alive.",
+    canDelegate && `${delegationDiscipline} Use profile: "worker" for workers, with wakeOnComplete: false when you will wait for them. A wait can also return parentMessages: corrections from your parent.`,
+    canDelegate && "Wait for or kill every child you spawned before you finish, so none is orphaned. Do not create recurring crons just to keep this assignment alive.",
     reporting && `Optional reporting, when it helps your parent: ${reporting}.`,
     inspect && `${inspect} reads the goal, its other runs, and their notes.`,
     "Your final reply is the report: what was done, how it was verified, and what remains or blocks it.",

@@ -343,6 +343,11 @@ the daemon. Plugins run in-process with the daemon's permissions.
 | Pi | SQLite entry rows | Yes | In-memory Pi frame |
 | Codex CLI | App-server thread | Yes | New thread |
 | Claude CLI | CLI session | No | New session |
+| Antigravity CLI (`agy`) | CLI conversation | No | New conversation |
+
+`agy-cli` works with Antigravity's native workspace tools and does not bridge OODA host tools (`objectives`, `subagents`,
+`report`, plugin tools). Use it for coding, research, and review orchestrators and for leaf workers; keep Mouth on `pi`,
+`claude-cli`, or `codex-cli`.
 
 The browser plugin uses a dedicated Chrome profile and gives each session its
 own tabs. For Linux launcher setup, call the browser package's

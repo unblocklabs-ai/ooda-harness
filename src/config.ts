@@ -192,7 +192,7 @@ export function defaultConfig(): OodaConfig {
       healthAlerts: { enabled: true, failureThreshold: 3, notifyRecovery: true },
       claudeCli: {
         command: "claude",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         permissionMode: null,
         idleTimeoutSec: 600,
         configDir: null,
@@ -203,6 +203,16 @@ export function defaultConfig(): OodaConfig {
         codexHome: null,
         approvalPolicy: "never",
         sandboxMode: "danger-full-access",
+        idleTimeoutSec: 600,
+      },
+      agyCli: {
+        command: "agy",
+        model: "gemini-4-neon-medium",
+        dangerouslySkipPermissions: true,
+        mode: null,
+        sandbox: false,
+        agent: null,
+        settings: null,
         idleTimeoutSec: 600,
       },
     },
@@ -466,7 +476,7 @@ const codemodeSchema = Type.Object({
 const fallbackTargetSchema = Type.Union([
   Type.Object({ runner: Type.Literal("pi"), provider: nonempty, model: nonempty }, { additionalProperties: false }),
   Type.Object({
-    runner: literals(["claude-cli", "codex-cli"]), model: Type.Optional(nonempty),
+    runner: literals(["claude-cli", "codex-cli", "agy-cli"]), model: Type.Optional(nonempty),
   }, { additionalProperties: false }),
 ]);
 export const fallbackTargetsSchema = Type.Array(fallbackTargetSchema);
@@ -616,6 +626,11 @@ const reloadableSchemas = {
     codexCli: Type.Object({
       command: Type.String(), model: Type.String(), codexHome: nullableString, approvalPolicy: Type.String(),
       sandboxMode: Type.String(), idleTimeoutSec: Type.Optional(seconds), configOverrides: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+    }),
+    agyCli: Type.Object({
+      command: Type.String(), model: Type.String(), dangerouslySkipPermissions: Type.Boolean(), mode: nullableString,
+      sandbox: Type.Boolean(), agent: nullableString, settings: nullableString, idleTimeoutSec: Type.Number({ minimum: 0 }),
+      extraArgs: Type.Optional(strings),
     }),
   }),
   prompt: Type.Object({

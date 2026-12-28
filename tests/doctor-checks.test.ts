@@ -188,3 +188,39 @@ test("login probes read the login store the runner uses, and a crashed probe onl
   const codexKilled = await doctor({ backend: "codex-cli" }, runnerPlugins(claude, await script("codex-killed", 'process.kill(process.pid, "SIGKILL");')));
   assert.equal(codexKilled("codex-cli-auth")?.status, "warn");
 });
+
+test("doctor checks the agy binary, its fallback route, and `agy login --status` by exit code alone", { timeout: 60_000 }, async (t) => {
+  const { bin, doctor, script, dir } = await home(t);
+  const plugin = (command: string) => [{ id: "ooda-runner-agy", package: "@unblocklabs/ooda-runner-agy", config: { command } }];
+  const signedIn = await script("agy-in", 'process.exitCode = process.argv.slice(2).join(" ") === "login --status" ? 0 : 3;');
+  const signedOut = await bin("agy-out", "owner@example.com", 1);
+
+  let check = await doctor({ backend: "agy-cli" }, plugin(signedIn));
+  assert.deepEqual({ ...check("agy-cli-auth") }, { id: "agy-cli-auth", status: "pass", detail: "agy-cli is logged in" });
+  assert.doesNotMatch(check("binaries")?.detail ?? "", /agy/);
+  check = await doctor({ backend: "agy-cli" }, plugin(signedOut));
+  assert.deepEqual({ ...check("agy-cli-auth") }, { id: "agy-cli-auth", status: "fail",
+    detail: "agy-cli is not logged in (`login --status` exited 1)", fix: 'Run "agy login" (or "agy login --no-browser" over SSH)' });
+  check = await doctor({ fallbacks: [{ runner: "agy-cli" }] }, plugin(signedOut));
+  assert.deepEqual([check("agy-cli-auth")?.status, check("runtime-fallbacks")?.status], ["warn", "pass"]);
+  check = await doctor({}, plugin(signedOut));
+  assert.equal(check("agy-cli-auth"), undefined, "an unreferenced runner never alarms");
+
+  // Without a plugin command, the legacy runtime.agyCli.command is what the daemon runs.
+  check = await doctor({ fallbacks: [{ runner: "agy-cli" }], agyCli: { command: join(dir, "missing-agy") } },
+    [{ id: "ooda-runner-agy", package: "@unblocklabs/ooda-runner-agy" }]);
+  assert.equal(check("runtime-fallbacks")?.detail, "runtime.fallbacks[0] (agy-cli): agy-cli binary not found");
+  assert.match(check("binaries")?.detail ?? "", /not found: .*agy/);
+  // A missing agy is news only to a config that enables or routes to it.
+  const missing = { agyCli: { command: join(dir, "missing-agy") } };
+  const installed = [{ id: "ooda-runner-agy", package: "@unblocklabs/ooda-runner-agy" }];
+  for (const [runtime, plugins, warns] of [
+    [{}, [], false], [{}, [{ ...installed[0], enabled: false }], false], [{}, installed, true],
+    [{ backend: "agy-cli" }, [], true], [{ fallbacks: [{ runner: "agy-cli" }] }, [], true],
+  ] as const) {
+    check = await doctor({ ...missing, ...runtime }, [...plugins]);
+    assert.equal(/agy|Antigravity/.test(check("binaries")?.detail ?? ""), warns, JSON.stringify([runtime, plugins]));
+  }
+  check = await doctor({ fallbacks: [{ runner: "agy-cli" }] }, []);
+  assert.equal(check("runtime-fallbacks")?.detail, "runtime.fallbacks[0] (agy-cli): runner plugin ooda-runner-agy is not enabled, so failover skips it");
+});

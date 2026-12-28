@@ -123,6 +123,8 @@ type TurnOverrides = {
   /** What the run must accomplish, for the completion gate (defaults to the user's request, then the prompt). */
   objective?: string;
   systemPromptAddition?: string;
+  /** Per-attempt role prompt builder when failover can cross the tool-bridging boundary. */
+  systemPromptAdditionForRunner?: (bridgesHarnessTools: boolean) => string | undefined;
   inheritedSystemPrompt?: AssembledPrompt;
   /** A forked worker re-declares its parent's tools and codemode menu; its own grant still decides what runs. */
   inheritedToolSurface?: ForkToolSurface;
@@ -380,9 +382,12 @@ export class OodaEngine {
 
   getRunner(id = this.cfg.runtime.backend): OodaRunner {
     const runner = this.runners.get(id);
-    if (!runner) throw new Error(`No runner registered: ${id}`);
+    if (!runner) throw new Error(`No runner registered: ${id} (registered: ${[...this.runners.keys()].join(", ") || "none"})`);
     return runner;
   }
+
+  /** Whether the runner's model can call OODA host tools. An unregistered runner is assumed to: dispatch reports it. */
+  bridgesHarnessTools(id: string): boolean { return this.runners.get(id)?.capabilities.bridgesHarnessTools !== false; }
 
   resolveToolPolicy(principal: Principal, lane: TurnLane, options?: { policyName?: string; jobId?: string }): RunToolGrant {
     return this.policy.resolve(principal, lane, options);
@@ -998,14 +1003,17 @@ export class OodaEngine {
         const headless = styleDirectives(cfg, attemptModel, "subagent");
         return headless[0] && inherited.additions.includes(headless[0]) ? headless : styleDirectives(cfg, attemptModel);
       };
-      const assemble = (attemptModel: string | undefined): AssembledPrompt => {
+      const assemble = (attemptModel: string | undefined, bridgesTools: boolean): AssembledPrompt => {
+        const roleAddition = input.systemPromptAdditionForRunner
+          ? input.systemPromptAdditionForRunner(bridgesTools)
+          : input.systemPromptAddition;
         const additions = [
           ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
-          input.systemPromptAddition,
+          roleAddition,
           ...styles(attemptModel),
         ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
         return {
-          text: [base.text, delegate ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && cfg.objectives.enabled }) : undefined, fanOut ? workerFanOutDiscipline : undefined, ...additions]
+          text: [base.text, delegate && bridgesTools ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && cfg.objectives.enabled }) : undefined, fanOut && bridgesTools ? workerFanOutDiscipline : undefined, ...additions]
             .filter(Boolean).join("\n\n"),
           bootstrapPaths: base.bootstrapPaths, additions: [...(inherited?.additions ?? []), ...additions],
         };
@@ -1059,7 +1067,7 @@ export class OodaEngine {
           active.toolCalled = false;
           outputStarted = visibleOutput = afterTool = false;
           terminalText = "";
-          const systemPrompt = assemble(attemptModel);
+          const systemPrompt = assemble(attemptModel, runner.capabilities.bridgesHarnessTools !== false);
           active.systemPrompt = systemPrompt;
           const attemptPublish = (event: TurnEvent) => { if (attemptSignal === thisAttempt) publish(event); };
           const branch = attemptsStarted === 1 ? session : this.transcripts.getSession(sessionId);
@@ -1298,7 +1306,7 @@ export class OodaEngine {
   private primaryTarget(runnerId: string, provider: string | undefined, model: string | undefined, explicitModel: string | undefined): FallbackTarget {
     if (runnerId === "pi") return { runner: "pi", provider: provider ?? this.cfg.runtime.provider, model: model ?? this.cfg.runtime.model };
     // CLI (and plugin) runners keep an unset model unset: the runner applies its own default, never the Pi model.
-    return { runner: runnerId as "claude-cli" | "codex-cli", ...(explicitModel ? { model: explicitModel } : {}) };
+    return { runner: runnerId as "claude-cli" | "codex-cli" | "agy-cli", ...(explicitModel ? { model: explicitModel } : {}) };
   }
 
   /**

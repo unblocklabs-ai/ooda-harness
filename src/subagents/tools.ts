@@ -37,6 +37,8 @@ function tool<T extends TObject>(
 }
 
 const text = Type.String({ minLength: 1 });
+export const runnerField = Type.String({ minLength: 1,
+  description: "Optional runner override (e.g. 'pi', 'claude-cli', 'codex-cli', 'agy-cli'). Omit to inherit the profile default." });
 const limit = Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }));
 const targetFields = { sessionId: Type.Optional(text), sessionKey: Type.Optional(text) };
 const nullableText = Type.Union([Type.String(), Type.Null()]);
@@ -248,14 +250,15 @@ export const toTextList = (value: string | string[] | undefined): string[] | und
 };
 
 export type OrchestratorStart = Pick<SpawnInput, "fork" | "focus" | "objective" | "objectiveTitle" | "objectiveId" | "context" | "label" | "constraints"
-  | "profile" | "model" | "thinkingLevel" | "assignment" | "commitment" | "dedupeKey">;
+  | "profile" | "backend" | "model" | "thinkingLevel" | "assignment" | "commitment" | "dedupeKey">
+  & { /** Alias for `backend`; wins when both are set. */ runner?: SpawnInput["backend"] };
 export type StartOrchestrator = (params: OrchestratorStart, ctx: ToolCallContext) => ReturnType<SubagentManager["spawn"]>;
 
 /** The one way a turn starts an orchestrator, whichever tool asked. */
 export function orchestratorStarter(subagents: SubagentManager, cfg: OodaConfig): StartOrchestrator {
-  return ({ model, thinkingLevel, profile = "orchestrator", ...params }, ctx) => {
+  return ({ runner, backend, model, thinkingLevel, profile = "orchestrator", ...params }, ctx) => {
     return subagents.spawn({
-      ...params, model, thinkingLevel,
+      ...params, backend: runner ?? backend, model, thinkingLevel,
       profile: profile === "default" && !cfg.subagents.profiles?.default ? "orchestrator" : profile,
       parentSessionId: ctx.sessionId, principal: ctx.principal, caller: ctx,
       parentRunId: ctx.runId, parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId,
@@ -284,7 +287,7 @@ export function createSubagentAndSessionTools(
     objective: Type.Optional(Type.String({ minLength: 1, description: "Optional done criteria the worker's final turn is checked against. Defaults to task." })),
     fork: Type.Optional(Type.Boolean({ description: `true: continue from this conversation (scout once, then batch-spawn forked workers so none cold-reads the repo). false: start fresh, for a long/noisy thread, an unrelated subtask, or clean-room verification. Default: ${cfg.subagents.workerForkDefault === true}.` })),
     label: Type.Optional(text), model: Type.Optional(text),
-    backend: Type.Optional(text), runner: Type.Optional(text), profile: Type.Optional(text), provider: Type.Optional(text),
+    backend: Type.Optional(text), runner: Type.Optional(runnerField), profile: Type.Optional(text), provider: Type.Optional(text),
     thinkingLevel: Type.Optional(thinkingLevelSchema), wakeOnComplete: Type.Optional(Type.Boolean()),
   };
   const spawnWorker = (params: Static<TObject<typeof workerFields>> & { task?: string }, ctx: ToolCallContext) => {
@@ -292,7 +295,7 @@ export function createSubagentAndSessionTools(
     // Explicit allowlist: a worker can never inject caller, objectiveId, or isOrchestrator.
     const { task, objective, fork, label, model, backend, runner, profile, provider, thinkingLevel, wakeOnComplete } = params;
     const { runId, childSessionId, status, telemetry } = subagents.spawn({
-      task, objective, fork, label, model, backend: backend ?? runner, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
+      task, objective, fork, label, model, backend: runner ?? backend, profile, provider, thinkingLevel, wakeOnComplete, caller: ctx,
       isOrchestrator: false, parentSessionId: ctx.sessionId, parentRunId: ctx.runId,
       parentToolCallId: ctx.parentToolCallId ?? ctx.toolCallId, principal: ctx.principal, originPrincipal: ctx.originPrincipal,
     });
@@ -314,12 +317,12 @@ export function createSubagentAndSessionTools(
       objective: Type.Optional(Type.String({ minLength: 1, description: "The goal and acceptance criteria the orchestrator owns; its final turn is checked against it." })), objectiveId: objectiveIdField, context: Type.Optional(Type.String()),
       label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable task title shown on the live Slack task card (e.g., 'Check Valhalla storage')" })),
       constraints: Type.Optional(text),
-      profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(Type.Union(thinkingLevelSchema.anyOf, {
+      profile: Type.Optional(text), backend: Type.Optional(text), runner: Type.Optional(runnerField), model: Type.Optional(text), thinkingLevel: Type.Optional(Type.Union(thinkingLevelSchema.anyOf, {
         description: "Optional override. Omit to inherit the profile default; pass only when intentionally overriding.",
       })),
-    }), ({ fork, focus, objective, objectiveId, context, label, constraints, profile, model, thinkingLevel }, ctx) => {
+    }), ({ fork, focus, objective, objectiveId, context, label, constraints, profile, backend, runner, model, thinkingLevel }, ctx) => {
       // Explicit allowlist: no model-supplied field outside the schema can reach the spawn input.
-      const run = startOrchestrator({ fork, focus, objective, objectiveId, context, label, constraints, profile, model, thinkingLevel }, ctx);
+      const run = startOrchestrator({ fork, focus, objective, objectiveId, context, label, constraints, profile, backend, runner, model, thinkingLevel }, ctx);
       return result({ runId: run.runId, childSessionId: run.childSessionId, status: run.status, ...(run.objectiveId && { objectiveId: run.objectiveId }) });
     }, Type.Object({ ...childRef, objectiveId: objectiveIdField })),
     orchestratorControl(tool(names.status, "Inspect your orchestrators and their active workers.", Type.Object({

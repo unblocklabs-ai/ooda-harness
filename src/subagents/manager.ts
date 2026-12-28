@@ -89,7 +89,7 @@ export interface SpawnInput {
 }
 
 function childPrompts(
-  input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, isOrchestrator: boolean, tools: ReportTools,
+  input: SpawnInput, profile: SubagentProfileConfig | undefined, forked: boolean, isOrchestrator: boolean, tools: ReportTools, canDelegate: boolean,
 ) {
   const context = input.context ?? input.task;
   const scope = [
@@ -103,13 +103,13 @@ function childPrompts(
   const task = [requested || "Latest request in the parent conversation", constraints].filter(Boolean).join("\n\n");
   const label = input.label?.trim() && `Label: ${input.label}`;
   const profileText = profile?.systemPrompt && `Profile instructions:\n${profile.systemPrompt}`;
-  const handoff = !forked ? task : (isOrchestrator ? [orchestratorPrompt(tools), forkedOrchestratorIntro, label, ...scope, constraints, profileText]
+  const handoff = !forked ? task : (isOrchestrator ? [orchestratorPrompt(tools, { canDelegate }), forkedOrchestratorIntro, label, ...scope, constraints, profileText]
     : [forkedWorkerPrompt(tools), label, `Your slice:\n${task}`, profileText]).filter(Boolean).join("\n\n");
   return { task, handoff };
 }
 
 function forkTurnOptions(inheritedSystemPrompt: DispatchTurnInput["inheritedSystemPrompt"]) {
-  return { contextStrategy: "append" as const, systemPromptAddition: undefined, inheritedSystemPrompt };
+  return { contextStrategy: "append" as const, systemPromptAddition: undefined, systemPromptAdditionForRunner: undefined, inheritedSystemPrompt };
 }
 
 interface ChildWork {
@@ -231,13 +231,13 @@ export class SubagentManager {
     const name = profile ?? undefined;
     const profileConfig = this.profile(name);
     const route = profileConfig;
-    const options = this.profileTurnOptions(profileConfig, name, isOrchestrator, telemetry?.toolCap);
+    const options = this.profileTurnOptions(profileConfig, name, isOrchestrator, telemetry?.toolCap, this.engine.bridgesHarnessTools(child.runner));
     return {
       ...options,
       ...childCeiling(telemetry),
       ...(telemetry?.forked && forkTurnOptions(this.db.getPiForkPrompt(sessionId))),
       ...(telemetry?.forked && !isOrchestrator && { inheritedToolSurface: this.db.getPiForkTools(sessionId) }),
-      provider: telemetry?.provider ?? route?.provider,
+      provider: telemetry?.provider ?? this.routeProvider(route, child.runner),
       thinkingLevel: telemetry?.thinkingLevel ?? route?.thinkingLevel,
       runner: child.runner, model: child.model ?? undefined, originPrincipal,
       // Continuations keep the spawn's route contract: the profile chain, else runtime.fallbacks unless pinned.
@@ -253,7 +253,18 @@ export class SubagentManager {
     if (name !== "orchestrator" && name !== "worker") throw new Error(`Unknown subagent profile: ${name}`);
   }
 
-  private profileTurnOptions(profile: SubagentProfileConfig | undefined, name?: string, isOrchestrator?: boolean, toolCap?: string[]) {
+  /** The runner a child gets when its caller names none. */
+  private defaultBackend(route: SubagentProfileConfig | undefined): BackendKind {
+    return route?.runner ?? this.cfg.subagents.defaultBackend ?? this.cfg.runtime.backend;
+  }
+
+  /** The profile's provider, unless the child was switched to a CLI runner that the profile was not written for. */
+  private routeProvider(route: SubagentProfileConfig | undefined, backend: BackendKind): string | undefined {
+    return backend === "pi" || backend === this.defaultBackend(route) ? route?.provider : undefined;
+  }
+
+  private profileTurnOptions(profile: SubagentProfileConfig | undefined, name: string | undefined, isOrchestrator: boolean | undefined,
+    toolCap: string[] | undefined, bridgesTools: boolean) {
     const expand = (selectors?: string[]) => selectors?.some((name) => /[:*]/.test(name))
       ? [...this.engine.expandToolSelectors(selectors)] : selectors;
     const allowedToolNames = toolCap === undefined && profile?.toolsAllow ? expand(withWorkerSpawn(profile.toolsAllow)) : undefined;
@@ -263,10 +274,15 @@ export class SubagentManager {
     const deniedToolNames = toolCap !== undefined ? undefined : leaf ? unionTools(profileDenied, workerSpawnTools) : profileDenied;
     const allows = (tool: string) => childAllows(tool, toolCap, allowedToolNames, deniedToolNames);
     const directTools = profileDirectTools(profile, allows, isOrchestrator);
-    const role = isOrchestrator ? orchestratorPrompt : workerPrompt;
+    const rolePromptFor = (bridges: boolean) => {
+      const reporting = bridges ? reportTools(allows, this.cfg.objectives.enabled) : {};
+      const role = isOrchestrator ? orchestratorPrompt(reporting, { canDelegate: bridges }) : workerPrompt(reporting);
+      return [role, profile?.systemPrompt].filter(Boolean).join("\n\n");
+    };
     return {
       provider: profile?.provider, thinkingLevel: profile?.thinkingLevel,
-      systemPromptAddition: [role(reportTools(allows, this.cfg.objectives.enabled)), profile?.systemPrompt].filter(Boolean).join("\n\n"),
+      systemPromptAddition: rolePromptFor(bridgesTools),
+      systemPromptAdditionForRunner: rolePromptFor,
       bootstrapFiles: profile?.bootstrapFiles,
       codemodeOverride: directTools === undefined ? profile?.codemode
         : { ...profile?.codemode, directTools },
@@ -433,7 +449,11 @@ export class SubagentManager {
     if (isOrchestrator && fromInternalWake && !resumed && !objectiveText) {
       throw new Error("An explicit objective is required when spawning an orchestrator from an internal wake");
     }
-    const backend = input.backend ?? route?.runner ?? settings.defaultBackend ?? this.cfg.runtime.backend;
+    const defaultBackend = this.defaultBackend(route);
+    const backend = input.backend ?? defaultBackend;
+    // The configured model belongs to the configured runner: a caller who switches only the runner gets that runner's default.
+    const switchedRunner = backend !== defaultBackend;
+    const routeProvider = this.routeProvider(route, backend);
     // Only a caller's own runner/provider/model choice pins the route; profile and default routing do not.
     const explicitRoutePin = input.backend !== undefined || input.provider !== undefined || input.model !== undefined;
     // Orchestrators start fresh unless asked to fork; so do workers, unless subagents.workerForkDefault.
@@ -442,8 +462,10 @@ export class SubagentManager {
       ? this.engine.getActiveAppendRunner(input.parentSessionId, input.parentRunId) : undefined;
     const forkPoint = parentRunner instanceof PiRunner && input.parentToolCallId
       ? parentRunner.forkPoint(input.parentSessionId, input.parentToolCallId) : undefined;
-    if (!isOrchestrator && input.fork === true && !forkPoint) {
-      const why = backend !== "pi" ? `the worker runs on the "${backend}" backend, and only Pi workers can fork`
+    // An orchestrator on Pi without a fork point still starts fresh; on another runner it never could have forked.
+    if (input.fork === true && !forkPoint && (!isOrchestrator || backend !== "pi")) {
+      const child = isOrchestrator ? "orchestrator" : "worker";
+      const why = backend !== "pi" ? `the ${child} runs on the "${backend}" backend, and only Pi ${child}s can fork`
         : !parentRunner ? "this parent is not a live Pi turn with append context"
           : "this conversation has no complete fork point at this call";
       throw new Error(`Cannot fork: ${why}. Retry with fork: false and a self-contained task (goal, owned paths, do-not-touch files, done criteria).`);
@@ -453,12 +475,16 @@ export class SubagentManager {
     const parentRoute = forkPoint && !isOrchestrator ? this.engine.captureForkSurface(input.parentSessionId) : undefined;
     const inheritRoute = parentRoute && input.provider === undefined && input.model === undefined ? parentRoute : undefined;
     const pinnedProvider = input.provider ?? inheritRoute?.provider;
-    const requestedModel = input.model ?? inheritRoute?.model ?? route?.model ?? settings.defaultModel;
+    const requestedModel = input.model ?? inheritRoute?.model ?? (switchedRunner ? null : route?.model ?? settings.defaultModel);
     // A Pi child may name its model `<provider>/<model>`; only a provider split from it is new route state.
-    const ref = backend === "pi" && requestedModel ? normalizePiModelRef(this.cfg, pinnedProvider ?? route?.provider, requestedModel) : undefined;
+    const ref = backend === "pi" && requestedModel ? normalizePiModelRef(this.cfg, pinnedProvider ?? routeProvider, requestedModel) : undefined;
     if (input.model && ref) validatePiModel(this.cfg, ref);
+    // Validate an explicit caller runner before any goal or child run exists; default/profile routes may still fail over.
+    const bridgesTools = input.backend !== undefined
+      ? this.engine.getRunner(backend).capabilities.bridgesHarnessTools !== false
+      : this.engine.bridgesHarnessTools(backend);
     const model = ref?.model ?? requestedModel;
-    const provider = ref?.provider !== undefined && ref.provider !== (pinnedProvider ?? route?.provider) ? ref.provider : pinnedProvider;
+    const provider = ref?.provider !== undefined && ref.provider !== (pinnedProvider ?? routeProvider) ? ref.provider : pinnedProvider;
     const thinkingLevel = input.thinkingLevel ?? inheritRoute?.thinkingLevel;
     const userPrompt = resumed || !isOrchestrator ? undefined
       : this.engine.latestAuthorizedUserPrompt(parentSessionId, input.principal, input.parentRunId);
@@ -468,10 +494,10 @@ export class SubagentManager {
     // A focus alone tells a fork enough, but a fresh orchestrator needs the request it narrows.
     const latestPrompt = objectiveText || (forkPoint && input.focus?.trim()) ? undefined : userPrompt?.trim();
     const impliedTask = resumed?.objective || latestPrompt;
-    const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator, toolCap);
+    const profileOptions = this.profileTurnOptions(profile, input.profile, isOrchestrator, toolCap, bridgesTools);
     // The child's own grant decides, not its parent's declarations. A fork reaches undeclared tools only from codemode.
-    const reporting = reportTools((tool) => childAllows(tool, toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames),
-      this.cfg.objectives.enabled);
+    const reporting = bridgesTools ? reportTools((tool) => childAllows(tool, toolCap, profileOptions.allowedToolNames, profileOptions.deniedToolNames),
+      this.cfg.objectives.enabled) : {};
     for (const kind of parentRoute ? ["progress", "result", "checkpoint", "inspect"] as const : []) {
       const call = reporting[kind];
       if (!call || parentRoute!.tools.toolNames.includes(call.split("(", 1)[0])) continue;
@@ -479,7 +505,7 @@ export class SubagentManager {
         : `tools.${call} inside codemode`;
     }
     const { task, handoff } = childPrompts(!objectiveText && !input.task?.trim() && impliedTask
-      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, isOrchestrator, reporting);
+      ? { ...input, objective: impliedTask } : input, profile, !!forkPoint, isOrchestrator, reporting, bridgesTools);
     const hasExplicitTask = Boolean(resumed || objectiveText || input.focus?.trim() || latestPrompt || input.task?.trim());
     const titleSource = objectiveText || input.focus?.trim() || resumed?.title || latestPrompt || input.task;
     const words = titleSource?.replace(/<@[^>]+>/gu, " ").match(/[\p{L}\p{N}][^\s]*/gu) ?? [];
@@ -565,7 +591,7 @@ export class SubagentManager {
       // The gate judges this pass, not the whole campaign.
       objective: passObjective,
       ...(objectiveBlock && { cleanUserText: fromInternalWake ? "" : task }),
-      provider: provider ?? route?.provider, thinkingLevel: thinkingLevel ?? route?.thinkingLevel,
+      provider: provider ?? routeProvider, thinkingLevel: thinkingLevel ?? route?.thinkingLevel,
       ...(route?.fallbacks !== undefined && { fallbacks: route.fallbacks }),
       ...(explicitRoutePin && { explicitPin: true }),
       parentSessionId, title: label, principal, signal: abort.signal,

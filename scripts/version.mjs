@@ -16,6 +16,7 @@ export const PACKAGES = [
   { dir: "packages/ooda-otel", manifest: "packages/ooda-otel/ooda.plugin.json" },
   { dir: "packages/ooda-runner-claude", manifest: "packages/ooda-runner-claude/ooda.plugin.json" },
   { dir: "packages/ooda-runner-codex", manifest: "packages/ooda-runner-codex/ooda.plugin.json" },
+  { dir: "packages/ooda-runner-agy", manifest: "packages/ooda-runner-agy/ooda.plugin.json" },
   { dir: ".", manifest: null },
 ];
 

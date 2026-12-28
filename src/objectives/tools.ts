@@ -12,7 +12,7 @@ import { watchView, type WatchRuntime } from "../signals/watches.ts";
 import { jsonResult, omitBlankOptionalStrings, toolFailure, toolParameters } from "../tools/params.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import { orchestratorTools } from "../subagents/tool-names.ts";
-import { childSummary, textList, toTextList, type StartOrchestrator } from "../subagents/tools.ts";
+import { childSummary, runnerField, textList, toTextList, type StartOrchestrator } from "../subagents/tools.ts";
 import {
   assignmentJoinModes, objectiveBlockerKinds, objectiveStatuses,
   type HarnessTool, type ObjectiveNoteRecord, type ObjectiveOutcomeDeclaration, type ObjectiveRecord, type ObjectiveStatus,
@@ -67,7 +67,7 @@ const assignment = Type.Object({
   task: Type.String({ minLength: 1, description: "This pass for one orchestrator: outcome, constraints, and what done looks like. Self-contained unless fork is true." }),
   label: Type.Optional(Type.String({ minLength: 1, description: "Short human-readable title shown on the live task card." })),
   context: Type.Optional(text), constraints: Type.Optional(text), fork: Type.Optional(Type.Boolean()),
-  profile: Type.Optional(text), model: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
+  profile: Type.Optional(text), runner: Type.Optional(runnerField), model: Type.Optional(text), thinkingLevel: Type.Optional(thinkingLevelSchema),
 });
 const assignmentFields = {
   assignments: Type.Optional(Type.Array(assignment, { minItems: 1, description: "start/continue: one orchestrator per item, run in parallel. Omit to run one on objective: the goal for start, this pass for continue." })),
@@ -385,7 +385,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
           objectiveId, ...(!objectiveId && { objective: goal, dedupeKey: input.dedupeKey }), ...(!current && first && input.title && { objectiveTitle: input.title }),
           focus: pass && pass.task !== goal ? pass.task : undefined,
           label: pass?.label ?? (passes.length === 1 ? input.title : undefined), context: pass?.context, constraints: pass?.constraints,
-          fork: pass?.fork, profile: pass?.profile, model: pass?.model, thinkingLevel: pass?.thinkingLevel,
+          fork: pass?.fork, profile: pass?.profile, runner: pass?.runner, model: pass?.model, thinkingLevel: pass?.thinkingLevel,
           ...(first && { commitment: committed }), ...(group && { assignment: { ...group, index } }),
         }, ctx);
         objectiveId = run.objectiveId ?? objectiveId;
