@@ -75,6 +75,23 @@ that database before starting `0.0.3` and migrating it.
   `team-channel`. Presets use the separately installed Unblock Memory plugin;
   `solo-ea` and `team-channel` also use OODA Slack with `SLACK_APP_TOKEN` and
   `SLACK_BOT_TOKEN`. Configure Slack's allowlists before admitting team traffic.
+- SDK 1.15 media opt into durable replies with `dispatchTurn({ ..., reply: { owner: "host" } })`.
+  A medium that finishes its own draft uses `owner: "medium"` and calls `settleReply` with
+  the returned operation ID. Omitting `reply` preserves plugin-managed sends.
+- `runtime.mediumStart` retries failed starts independently of the API and cron.
+  Backoff starts at `baseDelaySec` (1) and doubles up to `maxDelaySec` (60, 0 for unlimited).
+  Both medium and delivery retries require a positive `baseDelaySec`.
+  Offline media consume no delivery attempts. See `mediumStates` in authenticated status.
+- `runtime.deliveryRetry` uses the same backoff settings (2 and 300 seconds).
+  `maxAttempts` (0) and `maxAgeSec` (86400) each accept 0 for unlimited.
+  Age limits apply even while a medium is offline or unregistered.
+  Inspect uncertain and failed sends with `ooda deliveries list --state unknown --state failed`.
+- `runtime.interruptedTurns.enabled` defaults to true. On restart, clean human turns return
+  to the medium queue up to `maxInterruptClaims` times (3, 0 for unlimited).
+  `resumeEffectfulPi` defaults to true and asks the model to verify prior tool effects.
+  Opaque submissions, turns with unknown effect history and turns with omitted inline
+  images get an interruption notice.
+  Claimed one-shot jobs never rerun automatically after a crash.
 - `runtime.contextStrategy` is `append`. Try `situated` per lane via
   `contextStrategyByLane`; `recentEventLimit` sets the recent-event window
   (`0` means no limit). `runtime.responder` is reserved and must be `null`.

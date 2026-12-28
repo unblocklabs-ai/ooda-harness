@@ -10,7 +10,9 @@
  */
 
 export const OODA_PLUGIN_API_VERSION = 1;
-export const OODA_PLUGIN_API_MINOR = 14;
+export const OODA_PLUGIN_API_MINOR = 15;
+
+export const turnReplyOperationId = (eventId: string) => `turn:${eventId}:final`;
 /** @deprecated Use `OODA_PLUGIN_API_VERSION`. */
 export const SDK_API_VERSION = OODA_PLUGIN_API_VERSION;
 /** @deprecated Use `OODA_PLUGIN_API_MINOR`. */
@@ -854,6 +856,10 @@ export interface CacheWarmUsage {
 }
 
 export interface RunnerTurnResult {
+  /** The reply is committed to the outbox. */
+  delivery?: { operationId: string; state: "pending" | "delivering" };
+  /** Shutdown stopped this turn. It stays recoverable. Host also sets aborted + noReply. */
+  interrupted?: true;
   runId: string;
   sessionId: string;
   text: string;
@@ -1068,6 +1074,8 @@ export interface MediumDeliveryTarget {
 }
 
 export interface MediumDeliveryOptions {
+  /** Remove any draft left under operationId and post nothing. */
+  retract?: true;
   native?: unknown;
   runId?: string;
   signal?: AbortSignal;
@@ -1079,6 +1087,9 @@ export interface MediumDeliveryOptions {
 }
 
 export interface OodaMedium {
+  readiness?(): "ready" | "connecting" | "degraded";
+  /** Accepted ingress whose reply is not final yet. */
+  pendingReplies?(): number;
   readonly id: string; // e.g. "slack", "imessage"
   start(): Promise<void>;
   stop(): Promise<void>;
@@ -1086,7 +1097,7 @@ export interface OodaMedium {
    * runId, when present, identifies the turn that produced this reply. A thrown error may carry
    * `definiteNotDelivered: true` only if the entire delivery was rejected before any message was posted.
    */
-  deliver(target: MediumDeliveryTarget, text: string, opts?: MediumDeliveryOptions): Promise<{ messageId?: string }>;
+  deliver(target: MediumDeliveryTarget, text: string, opts?: MediumDeliveryOptions): Promise<{ messageId?: string; externalId?: string }>;
   /** Resolve delivery aliases without posting or creating outbound intents. */
   previewDelivery?(target: MediumDeliveryTarget, opts?: { signal?: AbortSignal }): Promise<MediumDeliveryTarget>;
   onConfigReload?(nextPluginConfig: Record<string, unknown>): Promise<void> | void;
@@ -1175,6 +1186,8 @@ export interface IngestCommitReceipt {
 }
 
 export interface DispatchAcceptedTurnInput {
+  /** Opt in to the core outbox. Absent = the plugin posts result.text itself, as today. */
+  reply?: { owner: "host" | "medium"; native?: Record<string, unknown> };
   sessionId: string;
   /** The accepted receipt's event ID, when available. */
   ingressEventId?: string;
@@ -1705,6 +1718,14 @@ export interface OodaPluginManifest {
 }
 
 export interface OodaHostContext {
+  settleReply?(input: {
+    operationId: string;
+    outcome: "delivered" | "retry" | "unknown" | "failed";
+    messageId?: string;
+    externalId?: string;
+    error?: string;
+  }): void;
+  notifyMediumReady?(mediumId: string): void;
   readonly sdkApiVersion: number;
   readonly sdkMinorVersion: number;
   readonly agentId: string;

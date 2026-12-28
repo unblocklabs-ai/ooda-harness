@@ -1,6 +1,7 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import type { MediumDeliveryTarget } from "@unblocklabs/ooda-sdk";
 import { numberOrNull, parseJsonOrNull, sqlLimit, textOrNull, type Row } from "./records.ts";
+import type { TurnRetryConfig } from "../types.ts";
 import type { pendingDeliveryStates, turnRecoveryStates } from "./schema.ts";
 
 // Durable resilience state. Every writer here assumes the caller holds a write transaction (StateDb.write).
@@ -217,7 +218,7 @@ export function settleTurnRecovery(db: DatabaseSync, eventId: string, input: {
     .run(input.state, input.reason ?? null, input.now, input.now, eventId).changes > 0;
 }
 
-/** A replay that was running when the previous daemon stopped is never replayed again: it is exhausted. */
+/** Exhaust remaining orphan claims after triaging running retries with dispatched ingress. */
 export function recoverTurnRecoveriesOnBoot(db: DatabaseSync, now: number): TurnRecoveryRecord[] {
   return db.prepare(`UPDATE turn_recovery SET state = 'exhausted', reason = 'daemon_restart', next_at = NULL, settled_at = ?, updated_at = ?
     WHERE state = 'running' RETURNING *`).all(now, now).map(mapTurnRecovery);
@@ -340,6 +341,37 @@ export function clearRouteHealth(db: DatabaseSync, scopeKey: string): boolean {
 // Pending deliveries: one logical reply, retried as delivery only (never inference).
 // ---------------------------------------------------------------------------
 
+/** Exponential retry delay for the Nth retry (0-based round); `maxDelaySec = 0` is uncapped, Retry-After is a floor. */
+export function turnRetryDelayMs(round: number, retry: Pick<TurnRetryConfig, "baseDelaySec" | "maxDelaySec">, retryAfterMs?: number): number {
+  let ms = retry.baseDelaySec * 1000 * 2 ** Math.min(Math.max(0, round), 1023);
+  if (retry.maxDelaySec > 0) ms = Math.min(ms, retry.maxDelaySec * 1000);
+  if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > ms) ms = retryAfterMs;
+  return Math.min(Math.round(ms), Number.MAX_SAFE_INTEGER);
+}
+
+/** Transport retries must advance the clock even for fractional or unvalidated settings. */
+export function transportRetryDelayMs(round: number, retry: Pick<TurnRetryConfig, "baseDelaySec" | "maxDelaySec">) {
+  return Math.max(1, turnRetryDelayMs(round, retry));
+}
+
+export type DeliveryRoutes = { ready: ReadonlySet<string>; ownerMedium?: string; maxAgeMs?: number };
+export const ownerDeliveryKinds = ["health_alert", "owner_notice"];
+const ownerDeliverySql = "json_extract(payload_json, '$.kind') IN (SELECT value FROM json_each(?))";
+const ownerKindsJson = JSON.stringify(ownerDeliveryKinds);
+
+/** Avoid scanning verified conversations on every send or idle tick when no owner alert needs routing. */
+export function hasPendingOwnerDelivery(db: DatabaseSync): boolean {
+  return !!db.prepare(`SELECT 1 FROM pending_deliveries WHERE state = 'pending' AND ${ownerDeliverySql} LIMIT 1`).get(ownerKindsJson);
+}
+
+function readyFilter(routes?: DeliveryRoutes) {
+  if (!routes) return { sql: "", args: [] };
+  return {
+    sql: `AND CASE WHEN ${ownerDeliverySql} THEN ? ELSE medium END IN (SELECT value FROM json_each(?))`,
+    args: [ownerKindsJson, routes.ownerMedium ?? null, JSON.stringify([...routes.ready])],
+  };
+}
+
 export type PendingDeliveryState = typeof pendingDeliveryStates[number];
 
 export interface PendingDeliveryRecord {
@@ -385,11 +417,11 @@ export type EnqueuePendingDeliveryInput = {
 /** Insert-if-absent: a replayed enqueue returns the existing plan unchanged. */
 export function enqueuePendingDelivery(db: DatabaseSync, input: EnqueuePendingDeliveryInput, state: "pending" | "delivering" = "pending"): { delivery: PendingDeliveryRecord; created: boolean } {
   const inserted = db.prepare(`INSERT INTO pending_deliveries
-      (operation_id, session_id, run_id, event_id, medium, target_json, payload_json, state, next_at, mirror_conversation_id, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      (operation_id, session_id, run_id, event_id, medium, target_json, payload_json, state, attempts, next_at, mirror_conversation_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(operation_id) DO NOTHING RETURNING *`)
     .get(input.operationId, input.sessionId, input.runId ?? null, input.eventId ?? null, input.medium, JSON.stringify(input.target),
-      JSON.stringify(input.payload ?? null), state, input.nextAt ?? input.now, input.mirrorConversationId ?? null, input.now, input.now);
+      JSON.stringify(input.payload ?? null), state, Number(state === "delivering"), input.nextAt ?? input.now, input.mirrorConversationId ?? null, input.now, input.now);
   if (inserted) return { delivery: mapPendingDelivery(inserted), created: true };
   return { delivery: getPendingDelivery(db, input.operationId)!, created: false };
 }
@@ -400,11 +432,12 @@ export function getPendingDelivery(db: DatabaseSync, operationId: string): Pendi
 }
 
 /** Claim due deliveries (limit 0 = all) and count the attempt. */
-export function claimDuePendingDeliveries(db: DatabaseSync, now: number, limit = 0): PendingDeliveryRecord[] {
+export function claimDuePendingDeliveries(db: DatabaseSync, now: number, limit = 0, routes?: DeliveryRoutes): PendingDeliveryRecord[] {
+  const { sql, args } = readyFilter(routes);
   return db.prepare(`UPDATE pending_deliveries SET state = 'delivering', attempts = attempts + 1, updated_at = ?
     WHERE operation_id IN (SELECT operation_id FROM pending_deliveries
-      WHERE state = 'pending' AND (next_at IS NULL OR next_at <= ?) ORDER BY next_at, created_at, operation_id LIMIT ?)
-    RETURNING *`).all(now, now, sqlLimit(limit)).map(mapPendingDelivery)
+      WHERE state = 'pending' AND (next_at IS NULL OR next_at <= ?) ${sql} ORDER BY next_at, created_at, operation_id LIMIT ?)
+    RETURNING *`).all(now, now, ...args, sqlLimit(limit)).map(mapPendingDelivery)
     .sort((a, b) => (a.nextAt ?? 0) - (b.nextAt ?? 0) || a.createdAt - b.createdAt);
 }
 
@@ -416,7 +449,7 @@ export function settlePendingDelivery(db: DatabaseSync, operationId: string, sta
   const now = opts.now ?? Date.now();
   return db.prepare(`UPDATE pending_deliveries SET state = ?, next_at = ?, last_error = COALESCE(?, last_error), updated_at = ?
     WHERE operation_id = ? AND state IN ('pending', 'delivering')`)
-    .run(status, status === "pending" ? nextAt ?? now : null, opts.error ?? null, now, operationId).changes > 0;
+    .run(status, status === "pending" ? nextAt ?? now : null, opts.error?.slice(0, 500) ?? null, now, operationId).changes > 0;
 }
 
 export function listPendingDeliveries(db: DatabaseSync, opts: { states?: readonly PendingDeliveryState[]; sessionId?: string; limit?: number } = {}): PendingDeliveryRecord[] {
@@ -432,10 +465,14 @@ export function countPendingDeliveries(db: DatabaseSync, states: readonly Pendin
     .get(...states)?.count ?? 0);
 }
 
-/** Earliest scheduled `next_at` among `pending` deliveries (using `idx_pending_deliveries_due`), or null if none. */
-export function nextPendingDeliveryAt(db: DatabaseSync, now: number): number | null {
-  const row = db.prepare(`SELECT MIN(COALESCE(next_at, ?)) AS next_at FROM pending_deliveries WHERE state = 'pending'`).get(now);
-  return numberOrNull(row?.next_at);
+/** Wake for the earliest ready send or any expiry, including offline routes and deferred retries. */
+export function nextPendingDeliveryAt(db: DatabaseSync, now: number, routes?: DeliveryRoutes): number | null {
+  const { sql, args } = readyFilter(routes);
+  const row = db.prepare(`SELECT MIN(COALESCE(next_at, ?)) FILTER (WHERE 1 ${sql}) AS next_at,
+      MIN(created_at) AS oldest FROM pending_deliveries WHERE state = 'pending'`).get(now, ...args);
+  const next = numberOrNull(row?.next_at);
+  if (!routes?.maxAgeMs || row?.oldest == null) return next;
+  return Math.min(next ?? Infinity, Number(row.oldest) + routes.maxAgeMs);
 }
 
 /**

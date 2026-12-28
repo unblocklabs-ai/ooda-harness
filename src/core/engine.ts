@@ -18,7 +18,7 @@ import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } f
 import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
-import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest, TurnRetryConfig } from "../types.ts";
+import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { AgentCapabilities } from "./capabilities.ts";
 import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, sharedChatContext, styleDirectives } from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
@@ -28,7 +28,7 @@ import {
   canFailoverToNextCandidate, classifyRunnerFailure, configuredEndpointScopes, countsAgainstRouteHealth, independentRouteFailureKinds,
   isModelUnavailable, isRetryableTurnFailure, resolveFallbackChain, routeComponent, routeScopeKey, transientFailureKinds,
 } from "./failover.ts";
-import { clampRetryAfterMs } from "../store/resilience.ts";
+import { clampRetryAfterMs, turnRetryDelayMs } from "../store/resilience.ts";
 import { markEffectBarrierTripped } from "./outage.ts";
 import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
@@ -60,6 +60,7 @@ export interface TurnRecoveryAdmission {
   fallbacks: FallbackTarget[];
   /** Tool ceiling at admission; a replay intersects it with live policy. */
   allowedToolNames: string[];
+  native?: Record<string, unknown>;
   thinkingLevel?: ThinkingLevel;
   contextStrategy?: ContextStrategy;
   timeoutSec?: number;
@@ -100,15 +101,9 @@ export type TurnRecoveryOutcome = {
 export type TurnRecoveryDelivery = { record: TurnRecoveryRecord; admission: TurnRecoveryAdmission; result: RunnerTurnResult };
 /** A recovered answer's delivery hook: a returned plan is enqueued in the delivery outbox before the turn settles. */
 export type TurnRecoveryDeliver = (delivery: TurnRecoveryDelivery) =>
-  Promise<EnqueuePendingDeliveryInput | null | void> | EnqueuePendingDeliveryInput | null | void;
+  EnqueuePendingDeliveryInput | null | void;
 
-/** Exponential retry delay for the Nth retry (0-based round); `maxDelaySec = 0` is uncapped, Retry-After is a floor. */
-export function turnRetryDelayMs(round: number, retry: Pick<TurnRetryConfig, "baseDelaySec" | "maxDelaySec">, retryAfterMs?: number): number {
-  let ms = retry.baseDelaySec * 1000 * 2 ** Math.min(Math.max(0, round), 1023);
-  if (retry.maxDelaySec > 0) ms = Math.min(ms, retry.maxDelaySec * 1000);
-  if (retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > ms) ms = retryAfterMs;
-  return Math.min(Math.round(ms), Number.MAX_SAFE_INTEGER);
-}
+export { turnRetryDelayMs } from "../store/resilience.ts";
 
 /** The durable retry a failed turn was scheduled into, if any (attached to the error the turn threw). */
 export function turnRecoveryFromError(error: unknown): TurnRecoveryRecord | undefined {
@@ -167,6 +162,7 @@ type TurnOverrides = {
   durableRetry?: boolean;
   /** Internal: this execution is a durable retry claimed from `turn_recovery`. */
   recovery?: boolean;
+  completion?: TurnCommitRequest["completion"];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
   Pick<DispatchAcceptedTurnInput, "runner" | "model" | "thinkingLevel" | "contextStrategy" | "onEvent" | "cleanUserText"> & TurnOverrides & {
@@ -237,6 +233,8 @@ export type ForkSurface = { tools: ForkToolSurface; provider?: string; model?: s
  * control checks compare like with like, but they are never presented or executable there.
  */
 const laneGatedTools = new Set(["report_outcome", "report"]);
+const shutdownReason = new Error("Daemon shutdown");
+const replayNote = "A previous attempt was interrupted. Tools may have run without a recorded result; verify before repeating.";
 const branchChanged = "Session branch changed before dispatch";
 
 function withAuthorityOnly(active: ActiveRun | undefined): RunToolGrant | undefined {
@@ -313,6 +311,7 @@ export class OodaEngine {
   readonly hasCompletionSink: (principal: Principal) => boolean;
   /** Invoked after a turn's transcript committed (never for failed or aborted turns). */
   onTurnCommitted?: (sessionId: string, runId: string) => void;
+  supportsIdempotentDelivery?: (medium: string) => boolean;
   /**
    * Route health signal for every attempt that reached a provider/runner (success, or an outage-shaped failure).
    * Feeds zero-model health incidents and owner alerts; never carries secrets or user content.
@@ -669,6 +668,8 @@ export class OodaEngine {
     const mainTurn = lane === "user" || lane === "cli";
     const wakeKind = ingress.payload.internalWake;
     const internalWake = isInternalWake(wakeKind) ? wakeKind : undefined;
+    const humanAuthored = !internalWake && !ingress.visibility.isSynthetic && !principal.isBot && !ingress.payload.isBot
+      && !input.suppressHumanIngress;
     const primaryRunnerId = input.runner ?? cfg.runtime.backend;
     const model = input.model ?? this.runners.get(primaryRunnerId)?.defaultModel;
     const duplicate = (): RunnerTurnResult => ({
@@ -701,6 +702,9 @@ export class OodaEngine {
     const started = Date.now();
     const abort = new AbortController();
     const signal = input.signal ? AbortSignal.any([input.signal, abort.signal]) : abort.signal;
+    const preserveOnShutdown = () => cfg.runtime.interruptedTurns.enabled && signal.reason === shutdownReason
+      && humanAuthored && lane === "user"
+      && !!conversation.nativeChannelId && conversation.medium !== "cli";
     const timeoutSec = input.timeoutSec ?? cfg.runtime.timeoutSec;
     const timeoutError = new Error(`Agent turn timed out after ${timeoutSec}s`);
     let stopTimeout: (() => void) | undefined;
@@ -710,6 +714,7 @@ export class OodaEngine {
     const turn = { agentId, runId, sessionId, lane, runner: capable[0].runner.id };
     let result: RunnerTurnResult | undefined;
     let error: string | undefined;
+    let turnCommitted = false;
     // Each top-level call is observed as it ends, followed by its finished children in start order, so a tool's span
     // always precedes theirs. Whatever never ended is observed when the turn does.
     const actions = new Map<string | symbol, ActionObservation | undefined>();
@@ -791,6 +796,8 @@ export class OodaEngine {
     let attemptsStarted = 0;
     const fence: ToolEffectFence = (name) => {
       if (attemptSignal ? attemptSignal.aborted : attemptsStarted > 0) return `Tool ${name} was not run: its route attempt has ended`;
+      try { this.db.markReplayBlocked(ingress.eventId, 1); }
+      catch (err) { return `Tool ${name} was not run: could not persist the effect fence (${errorMessage(err)})`; }
       replayBlocked = true;
     };
     /** This execution owns the ingress claim (and so its settlement and turn telemetry). */
@@ -849,9 +856,30 @@ export class OodaEngine {
       const grant = scoped ? effective : undefined;
       if (!this.db.claimIngressDispatch(ingress.eventId, runId)) return duplicate();
       claimed = true;
-      // Authored by a human: no internal wake, synthetic event, or bot, and not suppressed by the dispatcher.
-      const humanAuthored = !internalWake && !ingress.visibility.isSynthetic && !principal.isBot && !ingress.payload.isBot
-        && !input.suppressHumanIngress;
+      const notedReplay = this.db.replayBlocked(ingress.eventId) === 1;
+      let delivery: RunnerTurnResult["delivery"];
+      const ownership = input.reply;
+      const baseCompletion: TurnCommitRequest["completion"] = input.completion ?? (ownership && {
+        plan: (answer) => {
+          const silent = answer.noReply || isSilentReply(answer.text, lane) || !answer.text.trim();
+          if (silent && ownership.owner === "host") return {};
+          const reply = this.db.turnReplyPlan({ sessionId, eventId: ingress.eventId }, conversationId, {
+            kind: silent ? "turn_retract" : "turn_final", text: silent ? "" : answer.text, native: ownership.native,
+          }, runId);
+          if (!reply || ownership.owner === "host") return { reply };
+          return { reply, state: "delivering", idempotent: this.supportsIdempotentDelivery?.(reply.medium) };
+        },
+      });
+      const completion: TurnCommitRequest["completion"] = {
+        plan: (answer) => baseCompletion?.plan(answer) ?? {},
+        recoveryEventId: baseCompletion?.recoveryEventId,
+        director: baseCompletion?.director,
+        onCommitted: (committed) => {
+          turnCommitted = true;
+          delivery = committed;
+          baseCompletion?.onCommitted?.(committed);
+        },
+      };
       // A real human turn whose answer can still be delivered later: a clean outage queues a durable retry.
       const retryEligible = input.durableRetry === true && !input.images?.length && this.turnRetryEnabled() && lane === "user"
         && humanAuthored && !session.parentSessionId && jobId === undefined && !input.parentMailbox;
@@ -1014,6 +1042,7 @@ export class OodaEngine {
         const { commitsOwnTranscript, detectsSilentReply } = runner.capabilities;
         // An opaque CLI may run native tools the harness never sees: its submission is itself an effect barrier.
         const opaque = runner.capabilities.enforcesHarnessToolList === false;
+        let previousFence = 0;
         /** The runner was invoked: from here a failure is the route's, before it is our own setup's. */
         let invoked = false;
         let next: "commit" | "failover" | "stop" = "stop";
@@ -1055,6 +1084,7 @@ export class OodaEngine {
             systemPrompt: systemPrompt.text,
             // Wake context is built once, before routing: `tools.<name>()` codemode hints only apply to a Pi attempt.
             wakeContextBlocks: [
+              ...(notedReplay ? [replayNote] : []),
               ...contributions.flatMap((item, index) =>
                 runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
               ...(lane === "user" && !internalWake && !input.suppressHumanIngress && isSharedAudience(conversation.chatType)
@@ -1075,7 +1105,8 @@ export class OodaEngine {
             provider: attemptProvider, model: attemptModel, thinkingLevel: req.thinkingLevel,
           };
           const commit = (request: RunnerTurnRequest): TurnCommitRequest => ({
-            ...request,
+            ...request, completion, preserveOnShutdown,
+            ...(notedReplay && { replayFromSeq: ingressSeq }),
             commitContext: {
               rewriteGeneration: snapshot.rewriteGeneration, ingressEventId: ingress.eventId,
               branchLeafEventId: branch.activeLeafEventId,
@@ -1093,6 +1124,10 @@ export class OodaEngine {
               throw err;
             }
           };
+          if (opaque) {
+            previousFence = this.db.replayBlocked(ingress.eventId) ?? 0;
+            this.db.markReplayBlocked(ingress.eventId, 2);
+          }
           invoked = true;
           try {
             attemptResult = await runRunner(req);
@@ -1131,6 +1166,9 @@ export class OodaEngine {
               : classifyRunnerFailure(err, { stage: "stream", runner: runner.id });
             // Before submission nothing can have run natively; after it, the outcome is unknowable.
             if (opaque) {
+              if (failure.stage === "preflight" || failure.stage === "connect") {
+                this.db.restorePreflightFence(ingress.eventId, replayBlocked ? Math.max(1, previousFence) : previousFence);
+              }
               if (failure.stage !== "preflight" && failure.stage !== "connect") {
                 replayBlocked = true;
                 // The CLI's native session now holds a partial turn; never resume it on failover or retry.
@@ -1170,7 +1208,7 @@ export class OodaEngine {
         if (!detectsSilentReply && isSilentReply(terminal, lane)) final = { ...final, noReply: true };
         // An opaque runner that returned aborted after submission may have run native tools: the barrier holds.
         if (opaque && final.aborted) replayBlocked = true;
-        if (!commitsOwnTranscript) {
+        if (!commitsOwnTranscript && !preserveOnShutdown()) {
           try {
             // An interrupted runner may return the old handle without ever sending this prompt.
             this.db.finishTurn(commitRequest, final.aborted && !outputStarted && !active.toolCalled
@@ -1183,9 +1221,13 @@ export class OodaEngine {
         attemptAbort.abort(); // Its stragglers never run once the attempt is committed (or failed to commit).
         // The model answered but its transcript could not be persisted: never retry inference.
         if (commitError) throw commitError;
-        result = final;
+        result = delivery ? { ...final, delivery } : final;
         if (final.aborted && replayBlocked) markEffectBarrierTripped(result);
         break;
+      }
+      if (preserveOnShutdown() && !turnCommitted) {
+        result = { ...duplicate(), interrupted: true, aborted: true };
+        return result;
       }
       if (result === undefined) {
         // Every eligible route failed (or none could run): one durable retry, or the last failure stands.
@@ -1217,6 +1259,10 @@ export class OodaEngine {
       if (signal.reason === timeoutError) throw timeoutError;
       return result;
     } catch (err) {
+      if (claimed && preserveOnShutdown() && !turnCommitted) {
+        result = { ...duplicate(), interrupted: true, aborted: true };
+        return result;
+      }
       error = errorMessage(err);
       console.error("[turn failed]", { sessionId, runId, runner: active?.runner.id ?? turn.runner, error });
       // Admission threw before the claim: claim the ingress now (nothing ran) so it settles as interrupted.
@@ -1236,7 +1282,7 @@ export class OodaEngine {
         this.active.delete(sessionId);
         this.activeByRunId.delete(runId);
         if (error !== undefined || result?.aborted) {
-          this.db.settleIngressDispatch(ingress.eventId, "interrupted");
+          if (!result?.interrupted) this.db.settleIngressDispatch(ingress.eventId, "interrupted");
           // The turn never reached the active leaf, so nothing it was shown is replayed.
           if (wakeContextPersisted) this.resetWakeContributors(sessionId);
         }
@@ -1373,6 +1419,7 @@ export class OodaEngine {
     const [primary, ...fallbacks] = turn.chain;
     return {
       v: 1, eligible: true, sessionId: turn.sessionId, sessionKey: turn.sessionKey, conversationId: turn.conversationId, lane: turn.lane,
+      ...(input.reply?.native && { native: input.reply.native }),
       principal: turn.principal, ...(input.originPrincipal && { originPrincipal: input.originPrincipal }),
       runner: primary.runner, ...(primary.runner === "pi" && { provider: primary.provider }),
       ...(primary.model !== undefined && { model: primary.model }), fallbacks, allowedToolNames: [...turn.allowedToolNames],
@@ -1445,8 +1492,9 @@ export class OodaEngine {
     if (!session || session.status === "archived" || session.sessionKey !== admission.sessionKey) return finish("exhausted", "session_unavailable");
     let result: RunnerTurnResult;
     try {
-      const replayed = await this.enqueue(session.sessionKey, async (): Promise<RunnerTurnResult | null> => {
+      const replayed = await this.enqueue(session.sessionKey, async () => {
         const ingress = this.transcripts.findActiveIngress(sessionId, "", admission.principal, eventId);
+        if (ingress && this.db.hasNewerHumanClaim(sessionId, ingress.seq)) return "superseded";
         if (!ingress || !this.db.requeueIngressForRecovery(eventId)) return null;
         return this.execute({
           sessionId, sessionKey: session.sessionKey, ingressEventId: eventId, prompt: "", principal: admission.principal,
@@ -1455,8 +1503,16 @@ export class OodaEngine {
           thinkingLevel: admission.thinkingLevel, contextStrategy: admission.contextStrategy, timeoutSec: admission.timeoutSec,
           policyName: admission.policyName, originPrincipal: admission.originPrincipal, maxIsOwner: admission.maxIsOwner,
           durableRetry: true, recovery: true,
+          completion: {
+            recoveryEventId: eventId,
+            plan: (result) => {
+              if (result.noReply || isSilentReply(result.text, admission.lane) || !result.text.trim()) return {};
+              return { reply: deliver?.({ record, admission, result }) ?? undefined };
+            },
+          },
         }, ingress);
       });
+      if (replayed === "superseded") return finish("cancelled", "superseded");
       if (!replayed) return finish("exhausted", "ingress_unavailable");
       result = replayed;
     } catch (err) {
@@ -1472,14 +1528,7 @@ export class OodaEngine {
       if (this.stopping) return outcome("rescheduled", { reason: "stopping", result });
       return finish("cancelled", "aborted", { result });
     }
-    // A silent (NO_REPLY) answer is settled but never delivered.
-    if (!result.noReply && deliver) {
-      try {
-        const plan = await deliver({ record, admission, result });
-        if (plan) this.db.enqueuePendingDelivery(plan);
-      } catch (err) { console.warn("[turn recovery] delivery failed", { eventId, error: errorMessage(err) }); }
-    }
-    return finish("settled", null, { result });
+    return outcome("settled", { result });
   }
 
   /**
@@ -1589,7 +1638,10 @@ export class OodaEngine {
 
   async dispose(): Promise<void> {
     this.stopping = true;
-    await Promise.allSettled([...this.active.keys()].map((id) => this.abort(id)));
+    await Promise.allSettled([...this.active].map(async ([id, active]) => {
+      active.abort.abort(shutdownReason);
+      await active.runner.abort(id);
+    }));
     await Promise.allSettled(this.pending);
     await Promise.allSettled([...this.runners.values()].map((runner) => runner.dispose()));
     this.detachToolObserver();

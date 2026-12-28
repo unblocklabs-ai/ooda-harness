@@ -10,6 +10,7 @@ import {
   type ToolCallContext, type ToolExecutionResult,
 } from "../types.ts";
 import type { SpawnInput, SubagentManager } from "./manager.ts";
+import { wakeCompletion } from "./parent-wake.ts";
 import { orchestratorTools } from "./tool-names.ts";
 
 const names = {
@@ -517,13 +518,15 @@ export function createSubagentAndSessionTools(
         return fail("Subagent is mid-run; use mode=steer to reach its active turn");
       }
       const admit = child ? () => subagents.acceptsQueuedPrompt(session.sessionId) : undefined;
+      const route = deliver && conversation && channelId ? { medium: conversation.medium, target: {
+        channelId, threadId: conversation.threadId ?? undefined, accountId: conversation.accountId ?? undefined,
+      } } : undefined;
       // Never hold the calling turn open while the target's keyed queue drains.
       void engine.runTurn({ originPrincipal: ctx.originPrincipal, ...subagents.queuedTurnOptions(ctx, session.sessionId),
         sessionKey: session.sessionKey, expectedSessionId: session.sessionId, lane: session.lane, prompt,
-        principal: ctx.principal, suppressHumanIngress: true, ...(admit && { admit }) }).then(async (reply) => {
-        if (!deliver || !conversation || !channelId || reply.aborted || reply.noReply || !reply.text.trim()) return;
-        await deliver(conversation.medium, { channelId, threadId: conversation.threadId ?? undefined,
-          accountId: conversation.accountId ?? undefined }, reply.text, reply);
+        principal: ctx.principal, suppressHumanIngress: true, completion: wakeCompletion(route), ...(admit && { admit }) }).then(async (reply) => {
+        if (!deliver || !route || reply.aborted || reply.noReply || !reply.text.trim()) return;
+        await deliver(route.medium, route.target, reply.text, reply);
       }).catch((err: unknown) => {
         if (err instanceof TurnNotAdmittedError) return;
         console.error(`[sessions_send] ${session.sessionId}:`, err);

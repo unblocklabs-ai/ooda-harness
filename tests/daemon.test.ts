@@ -974,7 +974,7 @@ test("daemon loads a compiled node_modules plugin and unifies ingress, loopback,
   const observations = captured?.observations as ObservationSignal[];
   const cronTurn = observations.find((item) => item.kind === "turn" && item.phase === "start" && item.sessionId === cronRun.sessionId);
   assert.ok(cronTurn && cronTurn.runId !== cronRun.id);
-  assert.deepEqual(captured?.deliveryContexts, [{ runId: cronTurn.runId }]);
+  assert.deepEqual(captured?.deliveryContexts, [{ runId: cronTurn.runId, operationId: `cron:${cronRun.id}` }]);
   assert.equal(daemon.transcripts.listOutboundIntents({ runId: cronTurn.runId })[0]?.intentId, `cron:${cronRun.id}`);
   assert.deepEqual([...new Set(observations.map(({ kind }) => kind))].sort(), ["action", "child_run", "model", "turn"]);
   assert.ok(observations.some((signal) => signal.kind === "child_run" && signal.label === "fixture-child"));
@@ -1068,7 +1068,7 @@ test("quiesce rejects busy daemons, then blocks admissions until unquiesced", { 
     const response = await request("/v1/quiesce");
     assert.equal(response.status, 409);
     assert.deepEqual(JSON.parse(response.body), { ok: false, busy: true, activeTurns, runningChildRuns: 0, runningCronRuns,
-      pendingIngress, activeRpcs: 0, activeReloads: 0, pendingWakes: 0, pendingObjectives: 0 });
+      backgroundProcesses: 0, pendingReplies: 0, pendingIngress, activeRpcs: 0, activeReloads: 0, pendingWakes: 0, pendingObjectives: 0 });
     assert.equal(daemon.status().quiescing, false);
   };
 
@@ -1149,7 +1149,7 @@ test("quiesce and shutdown count a director wake through outbound commit", { tim
     const busy = await unixRequest(apiSocket, "/v1/quiesce", null);
     assert.equal(busy.status, 409);
     assert.deepEqual(JSON.parse(busy.body), { ok: false, busy: true, activeTurns: 0, runningChildRuns: 0,
-      runningCronRuns: 0, pendingIngress: 0, activeRpcs: 0, activeReloads: 0, pendingWakes: 1, pendingObjectives: 1 });
+      runningCronRuns: 0, backgroundProcesses: 0, pendingReplies: 0, pendingIngress: 0, activeRpcs: 0, activeReloads: 0, pendingWakes: 1, pendingObjectives: 1 });
     assert.equal(daemon.status().quiescing, false);
     let stopped = false;
     void daemon.stop().then(() => { stopped = true; });
@@ -1573,7 +1573,7 @@ test("shutdown cancels cron promptly and stops the transport after an admitted r
   const run = await running;
   assert.match(run.error ?? "", /transport stopped after cancellation/);
   assert.deepEqual((await capture()).details?.mediumLifecycle, ["reactivated", "stop"]);
-  assert.deepEqual((await capture()).details?.deliveryContexts, [{}]);
+  assert.deepEqual((await capture()).details?.deliveryContexts, [{ operationId: `cron:${run.id}` }]);
   const sql = new DatabaseSync(daemon.db.dbPath, { readOnly: true });
   try {
     assert.deepEqual({ ...sql.prepare("SELECT status, run_id FROM outbound_intents WHERE operation_id = ?").get(`cron:${run.id}`) },
@@ -1796,6 +1796,7 @@ test("daemon reclaims a crashed socket and a dead PID, fences a second owner, an
       const queued = commit("queued across reboot");
       assert.ok(dispatched.eventId && queued.eventId);
       assert.equal(seed.claimIngressDispatch(dispatched.eventId, "lost-run"), true);
+      seed.markReplayBlocked(dispatched.eventId, 2); // Already submitted to an opaque runner.
       const job = daemon.cron.upsertJob({ id: "job", enabled: false, scheduleKind: "every", scheduleExpr: "1h",
         payloadKind: "agentTurn", payloadText: "Check status" });
       seed.recordCronRun({ id: "lost-cron", jobId: "job", startedAt: 1, endedAt: null, status: "running",
@@ -2133,6 +2134,8 @@ test("CLI uses resident Unix IPC and backs up its live database", { timeout: 30_
     sessionId: session.sessionId, sessionKey: session.sessionKey, conversationId: session.conversationId,
     agentId: cfg.agent.id, workspace: cfg.agent.workspace, principal, lane: "cli", runId: "process-stop",
   });
+  assert.equal(daemon.status().backgroundProcesses, 1);
+  assert.equal(daemon.quiesce().ok, false);
   const pid = proc.details?.pid;
   assert.ok(typeof pid === "number");
   await daemon.stop();
@@ -2629,7 +2632,7 @@ test("daemon boot recovery emits terminal child.lifecycle ended only for interru
   });
   const base = {
     parentSessionId: parent.sessionId, label: "Recover", task: "Work", runner: "fixture", model: "fixture",
-    status: "running" as const, medium: "slack", accountId: "default", channelId: "C1", threadId: "1.0",
+    status: "running" as const, medium: principal.medium, accountId: "default", channelId: "C1", threadId: "1.0",
     startedAt: Date.now() - 1000, endedAt: null, resultText: null, error: null,
   };
   seed.createChildRun({ sessionKey: "subagent:with-card", lane: "subagent", principal }, {

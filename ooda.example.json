@@ -4,6 +4,9 @@
     "stateDir": "~/.ooda/state-v2"
   },
   "runtime": {
+    "deliveryRetry": { "baseDelaySec": 2, "maxDelaySec": 300, "maxAttempts": 0, "maxAgeSec": 86400 },
+    "interruptedTurns": { "enabled": true, "maxInterruptClaims": 3, "resumeEffectfulPi": true },
+    "mediumStart": { "baseDelaySec": 1, "maxDelaySec": 60 },
     "backend": "pi",
     "responder": null,
     "contextStrategy": "append",

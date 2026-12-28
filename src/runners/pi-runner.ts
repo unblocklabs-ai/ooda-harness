@@ -663,9 +663,9 @@ export class PiRunner implements OodaRunner {
       const childHistory = forkRecovery
         ? this.db.readForkRecoveryMessages(req.sessionId, branchLeaf, settings.recentEventLimit, req.commitContext?.ingressEventId) : undefined;
       const history = childHistory?.events ?? catchUp;
-      const recoveryFromSeq = resume ? coveredThrough + 1 : forkRecovery ? 0 : catchUp[0]?.seq;
+      const recoveryFromSeq = resume ? coveredThrough + 1 : forkRecovery ? 0 : catchUp[0]?.seq ?? req.replayFromSeq;
       const toolLimit = forkRecovery ? settings.recentEventLimit : 0;
-      const recoveredTools = appendHistory && recoveryFromSeq !== undefined
+      const recoveredTools = (appendHistory || req.replayFromSeq !== undefined) && recoveryFromSeq !== undefined
         ? this.db.readUncoveredPiTools(req.sessionId, branchLeaf, recoveryFromSeq, toolLimit) : [];
       const recoveredContext = recoveredPiToolContext(recoveredTools);
       const missedHistory = history.flatMap((event) => {
@@ -1490,7 +1490,9 @@ export class PiRunner implements OodaRunner {
             ...nestedJournalEvents,
           ],
         };
-        const finishTurn = (outcome: RunnerTurnResult) => this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);
+        const finishTurn = (outcome: RunnerTurnResult) => {
+          if (!req.preserveOnShutdown?.()) this.db.finishTurn({ ...req, signal, commitContext }, outcome, delta);
+        };
         const commit = () => finishTurn(providerError ? { ...final, aborted: true } : final);
         if (req.deferTerminalCommit && providerError && !signal.aborted) {
           // A failed attempt the engine may fail over: leave the last good handle and leaf untouched. Its

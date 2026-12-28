@@ -1,12 +1,21 @@
 import { loadCliConfig as loadConfig } from "../authored.ts";
 import { cliChoice, count, parseArgs, printJson, requireDaemon, str, usage, type CommandContext } from "../context.ts";
-import { socketPath } from "../host.ts";
+import { socketPath, type DaemonStatus } from "../host.ts";
 import type { HealthIncidentRecord, PendingDeliveryRecord } from "../../store/resilience.ts";
 
 const time = (ms: number | null) => ms === null ? "-" : new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 /** `ooda health incidents [--open]` | `ooda health close <scopeKey> [--reason <text>]` */
 export async function health([sub, ...args]: string[], { configPath, json }: CommandContext): Promise<void> {
+  if (!sub) {
+    const socket = socketPath(loadConfig(configPath).config);
+    const { unknownDeliveries = 0, failedDeliveries = 0, mediumStates = [] } =
+      await requireDaemon<DaemonStatus>(socket, "/status", undefined, "Health");
+    if (json) return printJson({ unknownDeliveries, failedDeliveries, mediumStates });
+    console.log(`Deliveries  ${unknownDeliveries} unknown  ${failedDeliveries} failed`);
+    for (const { id, state, lastError } of mediumStates) console.log(`${id}  ${state}${lastError ? `  ${lastError}` : ""}`);
+    return;
+  }
   if (sub !== "incidents" && sub !== "close") throw usage("Usage: ooda health incidents [--open] | close <scopeKey> [--reason <text>]");
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
     ...(sub === "incidents" && { open: { type: "boolean" } }), ...(sub === "close" && { reason: { type: "string" } }),

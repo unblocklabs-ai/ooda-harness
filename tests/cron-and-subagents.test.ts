@@ -2234,3 +2234,86 @@ test("report_progress steps reach the lifecycle bus and telemetry; planTitle is 
   const preview = f.subagents.listStatus(f.parent.sessionId).children.find((item) => item.runId === runId);
   assert.ok(preview && !("steps" in preview) && !("planTitle" in preview), "preview omits full plan steps");
 });
+
+test("a crash during a claimed one-shot notifies only an untouched enabled instance without an announcement", async (t) => {
+  const f = await fixture(t);
+  const hold = gate();
+  f.setResponse(async () => { await hold.done; return { text: "done" }; });
+  const scheduleExpr = new Date(Date.now() - 1000).toISOString();
+  const ids = ["untouched", "edited", "disabled", "recreated", "announced"];
+  for (const id of ids) f.scheduler.upsertJob({
+    id, scheduleKind: "at", scheduleExpr, payloadKind: "agentTurn", payloadText: id,
+    creatorPrincipal: { principal: f.ctx.principal, lane: "user" }, objectiveMode: "on_failure",
+  });
+  const raw = new DatabaseSync(f.db.dbPath);
+  const copy = join(f.cfg.agent.workspace, "claimed.db");
+  try {
+    f.scheduler.start();
+    const claims = raw.prepare("SELECT id, job_id, claim_context_json FROM cron_runs WHERE status = 'running'").all();
+    assert.equal(claims.length, ids.length);
+    for (const claim of claims) {
+      const { v, slotAt, notice } = JSON.parse(String(claim.claim_context_json));
+      assert.deepEqual([v, slotAt, notice.item.payload.jobId], [1, Date.parse(scheduleExpr), claim.job_id]);
+    }
+    raw.prepare("VACUUM INTO ?").run(copy);
+  } finally {
+    raw.close();
+    hold.release();
+  }
+  const db = new StateDb(copy);
+  t.after(() => db.close());
+  const edited = db.getCronJob("edited")!;
+  db.upsertCronJob({ ...edited, name: "changed", updatedAt: edited.updatedAt + 1 });
+  db.upsertCronJob({ ...db.getCronJob("disabled")!, enabled: false });
+  const old = db.getCronJob("recreated")!;
+  db.deleteCronJob(old.id);
+  assert.notEqual(db.upsertCronJob(old).instanceId, old.instanceId);
+  const [run] = db.listCronRuns("announced");
+  db.enqueuePendingDelivery({ operationId: `cron:${run.id}`, sessionId: f.parent.sessionId, medium: "slack",
+    target: { channelId: "C1" }, payload: { text: "announced" }, now: Date.now() });
+  db.sweepInterruptedOnBoot();
+  db.sweepInterruptedOnBoot();
+  assert.deepEqual(db.listDueInboxItems().map(item => [item.kind, item.payload.jobId]), [["cron_result", "untouched"]]);
+  assert.equal(db.getCronJob("untouched")?.nextRunAt, null);
+  assert.equal(db.listCronRuns("untouched")[0].status, "interrupted");
+});
+
+test("a session reset during an ordinary parent wake leaves no stale reply for the outbox", { timeout: 5000 }, async t => {
+  const posts: string[] = [];
+  const f = await fixture(t, async (_medium, _target, text) => { posts.push(text); return {}; });
+  f.cfg.objectives.enabled = false;
+  f.cfg.subagents.completionDebounceMs = 0;
+  const started = gate(), release = gate();
+  f.setResponse(async req => {
+    if (req.lane === "user") {
+      started.release();
+      await release.done;
+      return { text: "stale answer" };
+    }
+    return { text: "child done" };
+  });
+  const { runId } = f.subagents.spawn({ parentSessionId: f.parent.sessionId, principal: f.ctx.principal,
+    task: "work", isOrchestrator: true, wakeOnComplete: true });
+  await started.done;
+  try {
+    assert.ok(f.db.archiveSession(f.parent.sessionId));
+    const fresh = f.db.ensureSession({ sessionKey: f.parent.sessionKey, principal: f.ctx.principal });
+    assert.notEqual(fresh.sessionId, f.parent.sessionId);
+  } finally { release.release(); }
+  await f.subagents.settleSession(f.parent.sessionId);
+  assert.equal(f.db.getChildRun(runId)?.wakeDelivered, false);
+  assert.deepEqual(posts, []);
+  assert.deepEqual(f.db.listPendingDeliveries(), []);
+});
+
+test("a policy error while planning a one-shot failure notice still consumes the slot", async t => {
+  const f = await fixture(t);
+  const job = f.scheduler.upsertJob({ scheduleKind: "at", scheduleExpr: new Date(Date.now() - 1000).toISOString(),
+    payloadKind: "agentTurn", payloadText: "run", creatorPrincipal: { principal: f.ctx.principal, lane: "user" } });
+  f.cfg.cron.policyName = "missing";
+  t.mock.method(f.engine, "resolveToolAuthority", () => { throw new Error("bad job policy"); });
+  f.scheduler.start();
+  await f.scheduler.drain();
+  assert.equal(f.db.getCronJob(job.id)?.nextRunAt, null);
+  assert.deepEqual(f.db.listCronRuns(job.id).map(r => [r.status, r.error]), [["error", "bad job policy"]]);
+});

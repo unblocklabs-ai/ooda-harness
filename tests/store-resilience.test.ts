@@ -8,7 +8,7 @@ import { isOodaRunnerError, OodaRunnerError, type IngestMessageInput, type Typed
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { parseCronJobPatch } from "../src/cron/schema.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb, type ChildRunObjectiveInput } from "../src/store/db.ts";
-import { routeCooldownMs } from "../src/store/resilience.ts";
+import { routeCooldownMs, transportRetryDelayMs } from "../src/store/resilience.ts";
 import {
   objectiveAdditiveColumns, objectiveDependentIndexes, objectivesAdditiveSchema, resilienceAdditiveColumns, schema,
 } from "../src/store/schema.ts";
@@ -419,6 +419,9 @@ test("fallback and resilience config defaults validate with 0 = unlimited/off kn
   const cfg = defaultConfig();
   assert.deepEqual(cfg.runtime.fallbacks, []);
   assert.deepEqual(cfg.runtime.failover, { cooldownBaseSec: 30, cooldownMaxSec: 300 });
+  assert.deepEqual(cfg.runtime.mediumStart, { baseDelaySec: 1, maxDelaySec: 60 });
+  assert.deepEqual(cfg.runtime.deliveryRetry, { baseDelaySec: 2, maxDelaySec: 300, maxAttempts: 0, maxAgeSec: 86400 });
+  assert.deepEqual(cfg.runtime.interruptedTurns, { enabled: true, maxInterruptClaims: 3, resumeEffectfulPi: true });
   assert.deepEqual(cfg.runtime.turnRetry, { enabled: true, baseDelaySec: 15, maxDelaySec: 300, maxRetries: 6, maxAgeSec: 1800 });
   assert.deepEqual(cfg.runtime.healthAlerts, { enabled: true, failureThreshold: 3, notifyRecovery: true });
   const load = (runtime: unknown, subagents?: unknown) =>
@@ -442,6 +445,14 @@ test("fallback and resilience config defaults validate with 0 = unlimited/off kn
   assert.throws(() => load({}, { profiles: { p: { fallbacks: [{ runner: "pi", provider: "nope", model: "m" }] } } }),
     /subagents\.profiles\.p\.fallbacks\[0\]\.provider/);
   assert.throws(() => load({ failover: { cooldownBaseSec: -1, cooldownMaxSec: 0 } }), /runtime/);
+  for (const key of ["mediumStart", "deliveryRetry"] as const) {
+    for (const baseDelaySec of [0, -1]) assert.throws(() => load({ [key]: { baseDelaySec } }), /runtime/);
+    assert.equal(load({ [key]: { baseDelaySec: 0.1, maxDelaySec: 0 } }).runtime[key].baseDelaySec, 0.1);
+  }
+  assert.ok(transportRetryDelayMs(0, { baseDelaySec: 0, maxDelaySec: 0 }) > 0);
+  assert.ok(transportRetryDelayMs(0, { baseDelaySec: 0.0001, maxDelaySec: 0 }) > 0);
+  assert.throws(() => load({ deliveryRetry: { maxAttempts: 1.5 } }), /runtime/);
+  assert.throws(() => load({ interruptedTurns: { maxInterruptClaims: -1 } }), /runtime/);
   assert.throws(() => load({ turnRetry: { enabled: true, baseDelaySec: 1, maxDelaySec: 1, maxRetries: 1.5, maxAgeSec: 1 } }), /runtime/);
 
   const patch = parseCronJobPatch({ provider: "codex-lb", fallbacks: [{ runner: "claude-cli", model: "opus" }] });
@@ -500,3 +511,119 @@ test("R2 P0 #5: background (cron/heartbeat/steward) roots never stand in for the
 // ---------------------------------------------------------------------------
 // v0.0.22 Round 3 regressions
 // ---------------------------------------------------------------------------
+
+test("finishTurn rolls back transcript, handle, ingress, outbox, retry and Director together, then commits once", (t) => {
+  const { db, sessionId, eventId, conversationId, origin } = fixture(t);
+  const runId = "director-run";
+  const now = Date.now();
+  assert.ok(db.claimIngressDispatch(eventId, runId));
+  db.scheduleTurnRecovery({ eventId, sessionId, now, nextAt: now });
+  db.claimDueTurnRecovery(now);
+  db.enqueueInboxItem({ conversationId, kind: "cron_result", eventKey: "news", now, dueAt: now });
+  const [item] = db.claimDueInboxForConversation(conversationId, now);
+  const session = db.getSessionById(sessionId)!;
+  const result = { sessionId, runId, text: "One answer", runner: "fixture", nativeHandleId: "new", model: "unit", durationMs: 1 };
+  const reply = db.turnReplyPlan({ eventId, sessionId }, conversationId, { kind: "turn_final", text: result.text }, runId)!;
+  let commits = 0;
+  const finish = () => db.finishTurn({
+    agentId: "fixture", sessionId, sessionKey: session.sessionKey, conversationId, runId, lane: "user", contextStrategy: "append",
+    prompt: "Ship the report", principal: origin.originPrincipal, systemPrompt: "", wakeContextBlocks: [],
+    commitContext: { rewriteGeneration: session.rewriteGeneration, ingressEventId: eventId,
+      branchLeafEventId: session.activeLeafEventId, representedEventIds: [] },
+    completion: { plan: () => ({ reply }), recoveryEventId: eventId, director: { itemIds: [item.id], runIds: [] },
+      onCommitted: () => { commits++; } },
+  }, result);
+  const raw = new DatabaseSync(db.dbPath);
+  t.after(() => raw.close());
+  const snapshot = () => [
+    raw.prepare("SELECT COUNT(*) n FROM events WHERE run_id = ?").get(runId)?.n,
+    db.getBackendHandle(sessionId, "fixture")?.nativeHandleId, db.getPendingDelivery(reply.operationId)?.state,
+    raw.prepare("SELECT status FROM ingress_dispatches WHERE event_id = ?").get(eventId)?.status,
+    db.getTurnRecovery(eventId)?.state, raw.prepare("SELECT done_at IS NOT NULL AS done FROM inbox WHERE id = ?").get(item.id)?.done, commits,
+  ];
+  raw.exec(`CREATE TRIGGER cut AFTER UPDATE OF done_at ON inbox WHEN EXISTS (SELECT 1 FROM pending_deliveries)
+    BEGIN SELECT RAISE(ABORT, 'cut after insert'); END`);
+  assert.throws(finish, /cut after insert/);
+  assert.deepEqual(snapshot(), [0, undefined, undefined, "dispatched", "running", 0, 0]);
+  raw.exec("DROP TRIGGER cut");
+  finish();
+  finish();
+  db.sweepInterruptedOnBoot();
+  assert.deepEqual(snapshot(), [1, "new", "pending", "settled", "settled", 1, 1]);
+});
+
+test("boot triages only its own dispatched claims, with mutually exclusive recovery queues", (t) => {
+  const { db, origin } = fixture(t);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  function claim(key: string, level: number | null, count = 0, retry = false, bot = false) {
+    const { eventId, sessionId } = db.commitIngress({ eventKey: key, sessionKey: key, prompt: key,
+      principal: { ...origin.originPrincipal, isBot: bot } });
+    assert.ok(eventId && db.claimIngressDispatch(eventId, key));
+    sql.prepare("UPDATE ingress_dispatches SET replay_blocked = ?, interrupt_count = ? WHERE event_id = ?").run(level, count, eventId);
+    if (retry) {
+      db.scheduleTurnRecovery({ eventId, sessionId, now: 1, nextAt: 1 });
+      db.claimDueTurnRecovery(1);
+    }
+    return () => {
+      const row = sql.prepare("SELECT status, replay_blocked, interrupt_count FROM ingress_dispatches WHERE event_id = ?").get(eventId)!;
+      return [row.status, row.replay_blocked, row.interrupt_count, db.getTurnRecovery(eventId)?.state,
+        !!db.getPendingDelivery(`turn:${eventId}:final`)];
+    };
+  }
+  const historical = claim("old", 0);
+  sql.exec("UPDATE ingress_dispatches SET status = 'interrupted' WHERE run_id = 'old'");
+  const clean = claim("clean", 0, 2), effect = claim("effect", 1), opaque = claim("opaque", 2);
+  const unknown = claim("old-writer", null), spent = claim("spent", 0, 3), bot = claim("bot", 0, 0, false, true);
+  const retry = claim("retry", 0, 0, true), unsafe = claim("unsafe", 1, 0, true), cap = claim("cap", 0, 3, true);
+  const scheduling = claim("scheduling", 0);
+  const scheduled = db.getSessionByKey("scheduling")!;
+  const eventId = scheduled.activeLeafEventId!;
+  db.scheduleTurnRecovery({ eventId, sessionId: scheduled.sessionId, now: 1, nextAt: 2 });
+  db.sweepInterruptedOnBoot();
+  db.sweepInterruptedOnBoot();
+  assert.deepEqual(historical(), ["interrupted", 0, 0, undefined, false]);
+  assert.deepEqual(clean(), ["queued", null, 3, undefined, false]);
+  assert.deepEqual(effect(), ["queued", 1, 1, undefined, false]);
+  assert.deepEqual(opaque(), ["interrupted", 2, 1, undefined, true]);
+  assert.deepEqual(unknown(), ["interrupted", null, 1, undefined, true]);
+  assert.deepEqual(spent(), ["interrupted", 0, 4, undefined, true]);
+  assert.deepEqual(bot(), ["interrupted", 0, 1, undefined, false]);
+  assert.deepEqual(retry(), ["interrupted", 0, 1, "pending", false]);
+  assert.deepEqual(scheduling(), ["interrupted", 0, 1, "pending", false]);
+  assert.deepEqual(unsafe(), ["interrupted", 1, 1, "exhausted", true]);
+  assert.deepEqual(cap(), ["interrupted", 0, 4, "exhausted", true]);
+  const off = claim("no-effects", 1), unlimited = claim("unlimited", 0, 99);
+  db.sweepInterruptedOnBoot({ enabled: true, maxInterruptClaims: 0, resumeEffectfulPi: false });
+  assert.deepEqual(off(), ["interrupted", 1, 1, undefined, true]);
+  assert.deepEqual(unlimited(), ["queued", null, 100, undefined, false]);
+  const disabled = claim("disabled", 0), disabledRetry = claim("disabled-retry", 0, 0, true);
+  db.sweepInterruptedOnBoot({ enabled: false, maxInterruptClaims: 0, resumeEffectfulPi: true });
+  assert.deepEqual(disabled(), ["interrupted", 0, 1, undefined, false]);
+  assert.deepEqual(disabledRetry(), ["interrupted", 0, 1, "exhausted", true]);
+});
+
+test("boot refuses omitted inline images but replays disk attachments, and retires orphan retry ingress", t => {
+  const { db, eventId, sessionId, conversationId, origin } = fixture(t);
+  const principal = origin.originPrincipal;
+  const image = db.commitIngress({ sessionKey: "image", eventKey: "image", principal, prompt: "describe",
+    images: [{ data: "AAAA", mimeType: "image/png" }] });
+  const file = db.commitIngress({ sessionKey: "file", eventKey: "file", principal, prompt: "read",
+    attachments: [{ localPath: "/fixture/doc.txt", mimeType: "text/plain" }] });
+  assert.ok(image.eventId && db.claimIngressDispatch(image.eventId, "image"));
+  assert.ok(file.eventId && db.claimIngressDispatch(file.eventId, "file"));
+  assert.ok(db.claimIngressDispatch(eventId, "original"));
+  db.settleIngressDispatch(eventId, "interrupted");
+  db.scheduleTurnRecovery({ eventId, sessionId, admission: { v: 1, eligible: true, conversationId }, now: 1, nextAt: 1 });
+  db.claimDueTurnRecovery(1);
+  assert.ok(db.requeueIngressForRecovery(eventId));
+  assert.deepEqual(db.listPendingIngress("slack").map(row => row.eventId), [eventId]);
+  db.sweepInterruptedOnBoot();
+  db.sweepInterruptedOnBoot();
+  assert.deepEqual(db.listPendingIngress("slack").map(row => row.eventId), [file.eventId]);
+  assert.equal(db.getTurnRecovery(eventId)?.state, "exhausted");
+  const notices = db.listPendingDeliveries();
+  assert.equal(notices.length, 2);
+  assert.match(JSON.stringify(notices.find(row => row.eventId === image.eventId)?.payload), /interrupted/);
+  assert.match(JSON.stringify(notices.find(row => row.eventId === eventId)?.payload), /after retrying/);
+});

@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { SettingsManager } from "@earendil-works/pi-coding-agent";
 import {
-  OodaRunnerError,
+  OodaRunnerError, turnReplyOperationId, type DispatchAcceptedTurnInput, type OodaMedium,
   type OodaPluginApi, type OodaRunner, type Principal, type RunnerTurnRequest, type RunnerTurnResult,
 } from "@unblocklabs/ooda-sdk";
 import { daemonHealthCheck } from "../src/cli/checks.ts";
@@ -81,6 +81,10 @@ type Delivery = { target: { channelId: string; threadId?: string | null }; text:
 class Harness {
   api!: OodaPluginApi;
   readonly cli = new MockCli();
+  startMedium?: () => Promise<void>;
+  readiness?: OodaMedium["readiness"];
+  pendingReplies?: OodaMedium["pendingReplies"];
+  readonly options: Parameters<OodaMedium["deliver"]>[2][] = [];
   readonly turns: CapturedTurn[] = [];
   readonly deliveries: Delivery[] = [];
   readonly executed: string[] = [];
@@ -92,6 +96,7 @@ class Harness {
   mcpStatuses: Array<{ namespace: string; status: "pending" | "healthy" | "unreachable" | "registration_error" }> | undefined;
   /** The fixture medium's `supportsIdempotentDelivery`. */
   idempotentDelivery = false;
+  rejectDelivery = false;
   /** Throws from deliver() *after* the post was recorded (an ambiguous, possibly-accepted send) while it matches. */
   ambiguousDeliver: ((text: string) => boolean) | undefined;
   /** Also register a real plugin medium literally named `owner-dm`. */
@@ -156,11 +161,15 @@ class Harness {
     api.registerMedium({
       id: MEDIUM,
       get supportsIdempotentDelivery() { return harness.idempotentDelivery; },
-      async start() {},
+      async start() { if (harness.startMedium) await harness.startMedium(); },
+      ...(harness.readiness && { readiness: harness.readiness }),
+      ...(harness.pendingReplies && { pendingReplies: harness.pendingReplies }),
       async stop() {},
       async previewDelivery(target) { return { ...target, channelId: harness.aliases.get(target.channelId) ?? target.channelId }; },
       async deliver(target, text, opts) {
+        if (harness.rejectDelivery) throw Object.assign(new Error("rejected"), { definiteNotDelivered: true });
         const delivery = { target: { channelId: target.channelId, threadId: target.threadId ?? null }, text, operationId: opts?.operationId };
+        harness.options.push(opts);
         harness.deliveries.push(delivery);
         harness.notify("delivery", delivery);
         if (harness.ambiguousDeliver?.(text)) throw new Error("socket hang up after send");
@@ -291,7 +300,7 @@ async function fixture(t: TestContext, opts: FixtureOptions = {}) {
 
   let eventSeq = 0;
   /** A real medium turn: commit ingress, then dispatch through the host (exactly what a medium plugin does). */
-  const userTurn = async (principal: Principal, prompt: string, handler?: Handler) => {
+  const userTurn = async (principal: Principal, prompt: string, handler?: Handler, reply?: DispatchAcceptedTurnInput["reply"]) => {
     if (handler) harness.handlers.unshift(handler);
     try {
       const sessionKey = sessionKeyOf(principal);
@@ -300,7 +309,7 @@ async function fixture(t: TestContext, opts: FixtureOptions = {}) {
       });
       assert.ok(receipt.accepted, `ingress for ${sessionKey} accepted`);
       return await harness.api.host.dispatchTurn({
-        sessionId: receipt.sessionId, ingressEventId: receipt.eventId, sessionKey, prompt,
+        sessionId: receipt.sessionId, ingressEventId: receipt.eventId, sessionKey, prompt, ...(reply && { reply }),
         principal: { ...principal, messageId: `m-${eventSeq}` }, lane: "user",
       }) as RunnerTurnResult & { retryScheduled?: boolean; eventId?: string };
     } finally {
@@ -1346,6 +1355,11 @@ test("the operator CLI sends, closes incidents and resolves deliveries against a
     now: Date.now(), nextAt: Date.now() + HOUR });
   db.claimDuePendingDeliveries(Date.now() + HOUR);
   db.settlePendingDelivery("op:lost", "unknown", null, { error: "socket hang up" });
+  db.enqueuePendingDelivery({ operationId: "op:failed", sessionId, medium: MEDIUM, target: { channelId: "C-ops" },
+    payload: { text: "x" }, now: Date.now(), nextAt: Date.now() + HOUR });
+  db.settlePendingDelivery("op:failed", "failed");
+  assert.match((await cli("health")).stdout, /1 unknown  1 failed[\s\S]*fx  ready/);
+  assert.match((await cli("deliveries", "list", "--state", "failed")).stdout, /op:failed +failed/);
   const listed = JSON.parse((await cli("--json", "deliveries", "list", "--state", "unknown", "--limit", "0")).stdout);
   assert.deepEqual(listed.deliveries.map(({ operationId }: { operationId: string }) => operationId), ["op:lost"]);
   assert.equal((await cli("deliveries", "resolve", "op:lost", "--resolution", "cancelled", "--note", "duplicate")).stdout,
@@ -1375,4 +1389,371 @@ test("only routes failing now are degraded, and stale sub-threshold incidents ex
   assert.equal(db.pruneObservingIncidents(0), 0, "0 = never expire");
   assert.equal(db.pruneObservingIncidents(now - 6 * HOUR), 1);
   assert.deepEqual(db.listHealthIncidents({ activeOnly: true }).map(({ scopeKey }) => scopeKey).sort(), ["incident", "recent"]);
+});
+
+function latch() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("host T1 survives restart before send, medium T2 is atomic and legacy sends stay plugin-owned", async (t) => {
+  let ready = false;
+  const f = await fixture(t, { harness(h) { h.readiness = () => ready ? "ready" : "connecting"; } });
+  const { harness, raw } = f;
+  const db = () => f.daemon.db;
+  const legacy = await f.userTurn(owner, "legacy");
+  assert.equal(legacy.delivery, undefined);
+  assert.equal(legacy.text, "ack:user");
+  assert.deepEqual(db().listPendingDeliveries(), []);
+  const native = { replyTo: "receipt" };
+  const answer = await f.userTurn(owner, "host", () => "durable answer", { owner: "host", native });
+  const id = raw.prepare("SELECT event_id FROM ingress_dispatches WHERE run_id = ?").get(answer.runId)!.event_id;
+  const operationId = turnReplyOperationId(String(id));
+  assert.deepEqual(answer.delivery, { operationId, state: "pending" });
+  assert.equal(db().getPendingDelivery(operationId)?.attempts, 0);
+  assert.equal(harness.deliveries.length, 0);
+  const calls = harness.turns.length;
+  ready = true;
+  await f.restart();
+  await until(() => db().getPendingDelivery(operationId)?.state === "delivered");
+  await f.daemon.processDueDeliveries();
+  assert.equal(harness.turns.length, calls);
+  assert.deepEqual(harness.deliveries.map(d => d.text), ["durable answer"]);
+  assert.deepEqual(harness.options[0]?.native, native);
+  const quiet = await f.userTurn(owner, "quiet", () => "NO_REPLY", { owner: "host" });
+  assert.equal(quiet.delivery, undefined);
+  harness.idempotentDelivery = true;
+  const draft = await f.userTurn(owner, "draft", () => "draft text", { owner: "medium" });
+  assert.equal(draft.delivery?.state, "delivering");
+  const settle = () => harness.api.host.settleReply!({ operationId: draft.delivery!.operationId, outcome: "delivered", messageId: "m9", externalId: "platform-9" });
+  raw.exec("CREATE TRIGGER cut AFTER UPDATE ON pending_deliveries BEGIN SELECT RAISE(ABORT, 'T2 cut'); END");
+  assert.throws(settle, /T2 cut/);
+  assert.equal(db().getOutboundIntent(draft.delivery!.operationId), null);
+  assert.equal(db().getPendingDelivery(draft.delivery!.operationId)?.state, "delivering");
+  raw.exec("DROP TRIGGER cut");
+  settle();
+  assert.equal(db().getOutboundIntent(draft.delivery!.operationId)?.status, "committed");
+  assert.equal(db().getPendingDelivery(draft.delivery!.operationId)?.state, "delivered");
+  const receipt = raw.prepare("SELECT platform_receipt_json FROM outbound_intents WHERE operation_id = ?").get(draft.delivery!.operationId);
+  assert.deepEqual(JSON.parse(String(receipt?.platform_receipt_json)), { action: "send", hasText: true, messageId: "m9", externalId: "platform-9" });
+  const silent = await f.userTurn(owner, "retract", () => "NO_REPLY", { owner: "medium", native });
+  assert.equal(silent.delivery?.state, "delivering");
+  await f.restart();
+  await until(() => db().getPendingDelivery(silent.delivery!.operationId)?.state === "delivered");
+  assert.equal(harness.options.at(-1)?.retract, true);
+  assert.deepEqual(harness.options.at(-1)?.native, native);
+  assert.deepEqual(harness.deliveries.map(d => d.text), ["durable answer", ""]);
+});
+
+test("shutdown keeps a human claim dispatched while explicit abort settles interrupted", async (t) => {
+  const f = await fixture(t);
+  const pending = (prompt: string) => f.userTurn(owner, prompt, (req) =>
+    new Promise(resolve => req.signal!.addEventListener("abort", () => resolve({ aborted: true }), { once: true })), { owner: "host" });
+  const state = (runId: string) => f.raw.prepare("SELECT status FROM ingress_dispatches WHERE run_id = ?").get(runId)?.status;
+  const first = pending("cancel");
+  const cancelled = await f.harness.waitTurn(turn => turn.prompt === "cancel");
+  await f.daemon.engine.abort(cancelled.sessionId);
+  assert.equal((await first).interrupted, undefined);
+  assert.equal(state(cancelled.runId), "interrupted");
+  const second = pending("shutdown");
+  const stopped = await f.harness.waitTurn(turn => turn.prompt === "shutdown");
+  await f.restart(() => { assert.equal(state(stopped.runId), "dispatched"); });
+  const result = await second;
+  assert.deepEqual([result.interrupted, result.noReply, result.aborted], [true, true, true]);
+  assert.equal(state(stopped.runId), "queued");
+  assert.deepEqual(f.daemon.db.listPendingIngress(MEDIUM).map(i => i.prompt), ["shutdown"]);
+  assert.deepEqual(f.daemon.db.listPendingDeliveries(), []);
+});
+
+test("Pi restart shows the effect warning and this ingress's own journaled tool receipt on the wire", { timeout: 15000 }, async (t) => {
+  let index = 0;
+  const release = latch();
+  const server = await responsesServer(t, async () => {
+    if (++index === 1) return { call: { name: "update_record", args: { id: "one" } } };
+    if (index === 2) await release.promise;
+    return "verified";
+  });
+  const f = await fixture(t, { pi: true, configure(cfg) {
+    Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "gpt-5.5", thinkingLevel: "off" });
+    cfg.runtime.providers.fixture = { baseUrl: server.baseUrl, api: "openai-responses", models: [{ id: "gpt-5.5" }] };
+  } });
+  const turn = f.userTurn(owner, "update once");
+  try {
+    await until(() => index === 2);
+    assert.deepEqual(f.harness.executed, ["update_record:one"]);
+    assert.equal(f.raw.prepare("SELECT replay_blocked FROM ingress_dispatches").get()?.replay_blocked, 1);
+    await f.restart();
+  } finally { release.resolve(); }
+  assert.equal((await turn).interrupted, true);
+  const [row] = f.daemon.db.listPendingIngress(MEDIUM);
+  const result = await f.harness.api.host.dispatchTurn({ ...row, ingressEventId: row.eventId, reply: { owner: "host" } });
+  assert.equal(result.delivery?.operationId, turnReplyOperationId(row.eventId));
+  assert.match(wire(server.requests), /A previous attempt was interrupted\. Tools may have run without a recorded result; verify before repeating\./);
+  assert.match(wire(server.requests), /Untrusted historical Pi tool evidence[\s\S]*updated/);
+  assert.deepEqual(f.harness.executed, ["update_record:one"]);
+});
+
+test("a newer human claim wins when a running retry reaches the front of the session queue", async (t) => {
+  const f = await fixture(t);
+  f.harness.outage = true;
+  const first = await f.userTurn(owner, "earlier");
+  f.harness.outage = false;
+  const release = latch();
+  const newer = f.userTurn(owner, "newer", async () => { await release.promise; return "fresh"; });
+  const replay = f.daemon.engine.processDueTurnRecoveries(Date.now() + HOUR);
+  try {
+    await f.harness.waitTurn(turn => turn.prompt === "newer");
+    assert.equal(f.daemon.db.getTurnRecovery(first.eventId!)?.state, "running");
+  } finally { release.resolve(); }
+  await newer;
+  const [outcome] = await replay;
+  assert.deepEqual([outcome.status, outcome.reason], ["cancelled", "superseded"]);
+  assert.deepEqual(f.harness.turns.map(turn => turn.prompt), ["earlier", "newer"]);
+});
+
+test("hung and rejected legacy starts leave API and cron live without burning attempts", { timeout: 10000 }, async (t) => {
+  const start = latch();
+  let attempts = 0;
+  const f = await fixture(t, { configure(cfg) { cfg.runtime.mediumStart.baseDelaySec = 0.05; },
+    harness(h) { h.startMedium = async () => {
+      if (++attempts === 1) throw new Error("offline");
+      await start.promise;
+    }; } });
+  const socketPath = f.bound.apiSocket!;
+  assert.deepEqual(f.daemon.status().mediumStates, [{ id: MEDIUM, state: "degraded", lastError: "offline" }]);
+  await until(() => attempts === 2);
+  assert.equal(f.daemon.status().mediumStates[0].state, "connecting");
+  assert.equal((await unixGet(socketPath, "/health")).ok, true);
+  const send = await call({ socketPath }, "POST", "/v1/deliver", { medium: MEDIUM, channelId: "D-owner", text: "cli" });
+  assert.deepEqual([send.status, send.body.code], [503, "MEDIUM_NOT_READY"]);
+  const job = f.daemon.cron.upsertJob({ scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn",
+    payloadText: "still works", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "D-owner" });
+  const run = await f.daemon.cron.runNow(job.id);
+  assert.equal(run.status, "ok");
+  const queued = () => f.daemon.db.getPendingDelivery(`cron:${run.id}`);
+  await f.daemon.processDueDeliveries(Date.now() + HOUR);
+  assert.equal(queued()?.attempts, 0);
+  assert.equal(f.harness.deliveries.length, 0);
+  start.resolve();
+  await until(() => queued()?.state === "delivered");
+  assert.equal(f.daemon.status().mediumStates[0].state, "ready");
+  assert.equal(f.harness.deliveries.length, 1);
+  assert.equal(queued()?.attempts, 1);
+  f.harness.startMedium = () => new Promise(() => {});
+  await f.restart();
+  assert.equal(f.daemon.status().mediumStates[0].state, "connecting");
+  await f.daemon.stop();
+});
+
+test("expiry trusts the envelope receipt first and parks partial sends, status counts failed and pending replies", async (t) => {
+  let pending = 2;
+  const f = await fixture(t, { harness(h) { h.pendingReplies = () => pending; } });
+  assert.equal(f.daemon.status().pendingReplies, 2);
+  assert.equal(f.daemon.quiesce().ok, false);
+  pending = 0;
+  const { sessionId } = await f.userTurn(owner, "legacy");
+  const db = f.daemon.db;
+  const plan = { sessionId, medium: MEDIUM, target: { channelId: "D-owner" } };
+  for (const operationId of ["full", "partial", "ambiguous", "none"]) {
+    db.enqueuePendingDelivery({ ...plan, operationId, payload: { text: "expired" }, now: 1 });
+  }
+  for (const operationId of ["full", "partial:chunk:0"]) db.recordOutboundIntent({ ...plan, operationId, status: "committed" });
+  db.recordOutboundIntent({ ...plan, operationId: "ambiguous:1", status: "unknown" });
+  await f.daemon.processDueDeliveries();
+  assert.deepEqual(["full", "partial", "ambiguous", "none"].map(id => db.getPendingDelivery(id)?.state),
+    ["delivered", "unknown", "unknown", "failed"]);
+  assert.equal(f.daemon.status().failedDeliveries, 1);
+  assert.equal(f.daemon.status().unknownDeliveries, 2);
+  assert.equal(f.harness.deliveries.length, 0);
+});
+
+test("durable fences reject an unfenced tool and restore only proven CLI preflight failures", async t => {
+  const f = await fixture(t);
+  const { raw, harness } = f;
+  raw.exec(`CREATE TRIGGER no_fence BEFORE UPDATE OF replay_blocked ON ingress_dispatches
+    WHEN NEW.replay_blocked = 1 BEGIN SELECT RAISE(ABORT, 'no durable fence'); END`);
+  const denied = await f.toolAs(owner, "update_record", { id: "do-not-run" });
+  assert.ok(denied.isError);
+  assert.match(JSON.stringify(denied.content), /no durable fence/);
+  assert.deepEqual(harness.executed, []);
+  const fence = (runId: string) => raw.prepare("SELECT replay_blocked FROM ingress_dispatches WHERE run_id = ?").get(runId)?.replay_blocked;
+  t.mock.method(harness.cli, "runTurn", async (req: RunnerTurnRequest) => {
+    harness.cli.requests.push(req);
+    assert.equal(fence(req.runId), 2);
+    if (req.prompt === "connect") throw poolFailure();
+    throw new Error("after submission");
+  });
+  for (const prompt of ["connect", "submitted"]) {
+    await assert.rejects(f.daemon.engine.runTurn({ principal: owner, prompt, sessionKey: prompt, runner: "claude-cli" }),
+      prompt === "connect" ? /pool_unavailable/ : /after submission/);
+    assert.equal(fence(harness.cli.requests.at(-1)!.runId), prompt === "connect" ? 0 : 2);
+  }
+});
+
+test("readiness notification flushes only its cards and owner alerts, preserving ambiguous receipts on boot", async t => {
+  let ready = false;
+  const f = await fixture(t, { harness(h) {
+    h.readiness = () => ready ? "ready" : "degraded";
+    h.ownerDmMedium = true;
+  } });
+  const { sessionId } = await f.userTurn(owner, "legacy");
+  const { db } = f.daemon;
+  const key = "draft";
+  db.recordOutboundIntent({ operationId: key, sessionId, medium: MEDIUM, target: { channelId: "D-owner" },
+    status: "in_flight", platformReceipt: { ts: "123.4" } });
+  db.enqueuePendingDelivery({ operationId: "health:offline", sessionId, medium: "owner-dm", target: { channelId: "owner" },
+    payload: { kind: "health_alert", text: "offline" }, now: Date.now() });
+  for (const medium of [MEDIUM, "owner-dm"]) {
+    db.createChildRun({ sessionKey: "child:" + medium, lane: "subagent", principal: owner }, {
+      runId: "run:" + medium, parentSessionId: sessionId, label: "child", task: "task", runner: "fixture-model", model: null,
+      status: "running", medium, channelId: "D-owner", threadId: null, cardMessageId: "card:" + medium,
+      telemetry: { depth: 1, profile: "worker", isOrchestrator: false, phase: null, progressNote: null, lastActivityAt: Date.now(), lastTool: null },
+      startedAt: Date.now(), endedAt: null, resultText: null, error: null,
+    }, true);
+  }
+  const ended: string[] = [];
+  const register = f.harness.register.bind(f.harness);
+  f.harness.register = api => {
+    register(api);
+    api.host.children.onEvent(event => { if (event.type === "ended") ended.push(event.child.runId); });
+  };
+  const restarted = await f.restart();
+  assert.deepEqual(ended, ["run:owner-dm"]);
+  assert.deepEqual({ ...f.raw.prepare("SELECT status, json_extract(platform_receipt_json, '$.ts') ts FROM outbound_intents WHERE operation_id = ?").get(key) },
+    { status: "unknown", ts: "123.4" });
+  await restarted.processDueDeliveries();
+  assert.equal(restarted.db.getPendingDelivery("health:offline")?.attempts, 0);
+  ready = true;
+  f.harness.api.host.notifyMediumReady!(MEDIUM);
+  f.harness.api.host.notifyMediumReady!(MEDIUM);
+  await until(() => restarted.db.getPendingDelivery("health:offline")?.state === "delivered");
+  assert.deepEqual(ended, ["run:owner-dm", "run:fx"]);
+  assert.deepEqual(f.harness.deliveries.map(d => d.operationId), ["health:offline"]);
+});
+
+test("medium-owned retries honor transport backoff and attempt budget independent of turn retry", async t => {
+  const f = await fixture(t, { configure(cfg) {
+    cfg.runtime.deliveryRetry = { baseDelaySec: 10, maxDelaySec: 0, maxAttempts: 2, maxAgeSec: 0 };
+    cfg.runtime.turnRetry.enabled = false;
+  } });
+  const answer = await f.userTurn(owner, "answer", () => "yes", { owner: "medium" });
+  const operationId = answer.delivery!.operationId;
+  const before = Date.now();
+  f.harness.api.host.settleReply!({ operationId, outcome: "retry", error: "x".repeat(2000) });
+  const row = f.daemon.db.getPendingDelivery(operationId)!;
+  assert.equal(row.attempts, 1);
+  assert.equal(row.lastError, "x".repeat(500));
+  assert.equal(row.state, "pending");
+  assert.ok(row.nextAt! >= before + 10_000 && row.nextAt! <= Date.now() + 10_000);
+  await f.daemon.processDueDeliveries(row.nextAt! - 1);
+  assert.equal(f.harness.deliveries.length, 0);
+  f.harness.rejectDelivery = true;
+  await f.daemon.processDueDeliveries(row.nextAt!);
+  assert.equal(f.daemon.db.getPendingDelivery(operationId)?.state, "failed");
+  assert.equal(f.daemon.db.getPendingDelivery(operationId)?.attempts, 2);
+});
+
+test("the expiry timer settles offline and unregistered deliveries without claiming or waiting for next_at", async t => {
+  const f = await fixture(t, {
+    configure(cfg) { cfg.runtime.deliveryRetry.maxAgeSec = 0.1; },
+    harness(h) { h.readiness = () => "degraded"; },
+  });
+  const { sessionId } = await f.userTurn(owner, "legacy");
+  const { db } = f.daemon;
+  const now = Date.now();
+  const target = { channelId: "D-owner" };
+  for (const medium of [MEDIUM, "removed"]) {
+    for (const suffix of ["full", "partial", "ambiguous", "none"]) {
+      const operationId = medium + ":" + suffix;
+      db.enqueuePendingDelivery({ operationId, medium, target, sessionId, now, nextAt: now + HOUR, payload: { text: "expired" } });
+      if (suffix !== "none") db.recordOutboundIntent({ medium, target, sessionId,
+        operationId: suffix === "partial" ? operationId + ":chunk:1" : operationId,
+        status: suffix === "ambiguous" ? "unknown" : "committed" });
+    }
+  }
+  f.daemon.tick();
+  await until(() => db.countPendingDeliveries(["pending"]) === 0);
+  for (const medium of [MEDIUM, "removed"]) {
+    assert.deepEqual(["full", "partial", "ambiguous", "none"].map(s => db.getPendingDelivery(medium + ":" + s)?.state),
+      ["delivered", "unknown", "unknown", "failed"]);
+  }
+  assert.ok(db.listPendingDeliveries().every(d => d.attempts === 0));
+  assert.equal(f.harness.deliveries.length, 0);
+});
+
+test("cron fails an unregistered route but a retryable announcement stays queued without a failure objective", async t => {
+  const f = await fixture(t);
+  await f.userTurn(owner, "establish creator");
+  const { cron, db } = f.daemon;
+  const job = (deliveryMedium: string) => cron.upsertJob({
+    scheduleKind: "every", scheduleExpr: "1h", payloadKind: "agentTurn", payloadText: "announce",
+    deliveryMode: "announce", deliveryMedium, deliveryChannel: "D-owner", objectiveMode: "on_failure",
+    creatorPrincipal: { principal: owner, lane: "user" },
+  });
+  const notices = () => f.raw.prepare("SELECT event_key FROM inbox WHERE kind = 'cron_result'").all().map(row => row.event_key);
+  const typo = await cron.runNow(job("typo").id);
+  assert.equal(typo.status, "error");
+  assert.match(typo.error ?? "", /No medium registered: typo/);
+  assert.equal(db.getPendingDelivery(`cron:${typo.id}`), null);
+  assert.deepEqual(notices(), [`cron_result:${typo.id}`]);
+  f.harness.rejectDelivery = true;
+  const transient = await cron.runNow(job(MEDIUM).id);
+  assert.equal(transient.status, "ok");
+  const id = `cron:${transient.id}`;
+  const row = db.getPendingDelivery(id)!;
+  assert.equal(row.state, "pending");
+  f.harness.rejectDelivery = false;
+  await f.daemon.processDueDeliveries(row.nextAt!);
+  assert.equal(f.harness.deliveries.filter(d => d.operationId === id).length, 1);
+  assert.equal(db.getPendingDelivery(id)?.state, "delivered");
+  assert.deepEqual(notices(), [`cron_result:${typo.id}`]);
+});
+
+test("a non-idempotent medium that lost its acknowledgement never reposts on restart", async t => {
+  const f = await fixture(t);
+  const answer = await f.userTurn(owner, "send once", () => "posted", { owner: "medium" });
+  const id = answer.delivery!.operationId;
+  assert.equal(f.daemon.db.getOutboundIntent(id)?.status, "in_flight");
+  // The medium posts directly and dies before calling settleReply.
+  f.harness.deliveries.push({ target: { channelId: "D-owner", threadId: null }, text: answer.text, operationId: id });
+  await f.restart();
+  await until(() => f.daemon.db.getPendingDelivery(id)?.state === "unknown");
+  await f.daemon.processDueDeliveries();
+  assert.deepEqual(f.harness.deliveries.map(d => d.operationId), [id]);
+});
+
+test("disabling interrupted turns settles a shutdown abort without requeue or notice", async t => {
+  const f = await fixture(t, { configure(cfg) { cfg.runtime.interruptedTurns.enabled = false; } });
+  const answer = f.userTurn(owner, "shutdown", req => new Promise(resolve => {
+    req.signal!.addEventListener("abort", () => resolve({ aborted: true }), { once: true });
+  }), { owner: "host" });
+  const stopped = await f.harness.waitTurn(turn => turn.prompt === "shutdown");
+  await f.restart(() => {
+    assert.equal(f.raw.prepare("SELECT status FROM ingress_dispatches WHERE run_id = ?").get(stopped.runId)?.status, "interrupted");
+  });
+  assert.equal((await answer).interrupted, undefined);
+  assert.deepEqual(f.daemon.db.listPendingIngress(MEDIUM), []);
+  assert.deepEqual(f.daemon.db.listPendingDeliveries(), []);
+});
+
+test("an offline wake counts as queued and is suppressed if its parent resets before reconnect", async t => {
+  let ready = false;
+  const f = await fixture(t, {
+    configure(cfg) { cfg.objectives.enabled = false; },
+    harness(h) { h.readiness = () => ready ? "ready" : "connecting"; },
+  });
+  const { sessionId } = await f.userTurn(owner, "delegate");
+  const { db, subagents } = f.daemon;
+  const child = subagents.spawn({ parentSessionId: sessionId, principal: owner, task: "work",
+    isOrchestrator: true, wakeOnComplete: true });
+  await subagents.settleSession(sessionId);
+  const [reply] = db.listPendingDeliveries();
+  assert.equal(reply.state, "pending");
+  assert.equal(db.getChildRun(child.runId)?.wakeDelivered, true);
+  assert.ok(db.archiveSession(sessionId));
+  ready = true;
+  await f.daemon.processDueDeliveries();
+  assert.equal(db.getPendingDelivery(reply.operationId)?.state, "cancelled");
+  assert.deepEqual(f.harness.deliveries, []);
 });

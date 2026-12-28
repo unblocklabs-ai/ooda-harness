@@ -3,13 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { isDeepStrictEqual } from "node:util";
-import { isSilentReply, maskSecretText, type SessionRecord } from "@unblocklabs/ooda-sdk";
+import { turnReplyOperationId, isRecord, isSilentReply, maskSecretText, type SessionRecord } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
   MediumDeliveryTarget, OodaHostContext, Principal, RunnerTurnResult, SignalDisposition, SignalInput, TranscriptCommitEvent, TurnLane,
   WakeContext, WorldStateRecord,
 } from "@unblocklabs/ooda-sdk";
-import { isAdminPrincipal } from "../config.ts";
+import { defaultConfig, isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { errorMessage } from "../core/errors.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
@@ -25,7 +25,7 @@ import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
 import * as resilience from "./resilience.ts";
 import * as signals from "./signals.ts";
-import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
+import { ACTIVE_BRANCH, ACTIVE_BRANCH_CTE, VISIBLE, getConversation, getSessionById, getSessionByKey, inspectReadOnly, listSessions, listVerifiedDirectConversations, mapConversation, mapEvent, mapSession, openReadOnly, numberOrNull, parseJsonOrNull, receiptIdentitySql, sqlLimit, textOrNull } from "./records.ts";
 import { projectToolCall } from "./turn-events.ts";
 import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, directorAdditiveColumns, directorAdditiveSchema,
@@ -280,7 +280,19 @@ function outboundDelivery(json: unknown) {
   };
 }
 
+export const TURN_RETRY_FAILED_NOTICE = "Sorry — I couldn't complete my answer to your earlier message after retrying. Please send it again if you still need it.";
+const interruptedNotice = "I was interrupted before I could finish. Please check any actions that may have run before asking me to try again.";
+type CronFailure = { item: inbox.InboxInput; defaultMode: CronObjectiveMode };
+
 export type TurnCommitRequest = RunnerTurnRequest & {
+  replayFromSeq?: number;
+  preserveOnShutdown?: () => boolean;
+  completion?: {
+    plan(result: RunnerTurnResult): { reply?: resilience.EnqueuePendingDeliveryInput; state?: "pending" | "delivering"; idempotent?: boolean };
+    recoveryEventId?: string;
+    director?: { itemIds: number[]; runIds: string[] };
+    onCommitted?(delivery?: RunnerTurnResult["delivery"]): void;
+  };
   /** Structured media owned by this ingress, never paths supplied by prompt text or another turn. */
   inboundAttachments?: CanonicalEvent["visibility"]["attachments"];
   /** Mouth's own turn (or a worker forked from it): it delegates coding, so its prompt omits file-edit guidance. */
@@ -304,6 +316,11 @@ export type TurnCommitRequest = RunnerTurnRequest & {
   deferTerminalCommit?: boolean;
 };
 type SessionInput = Pick<IngestMessageInput, "sessionKey" | "principal" | "title" | "lane">;
+const humanIngressSql = `e.kind = 'user' AND json_extract(e.payload_json, '$.internalWake') IS NULL
+  AND NOT COALESCE(json_extract(e.payload_json, '$.suppressHumanIngress'), 0)
+  AND NOT COALESCE(json_extract(e.payload_json, '$.isBot'), 0)
+  AND NOT COALESCE(json_extract(e.payload_json, '$.principal.isBot'), 0)
+  AND NOT COALESCE(json_extract(e.visibility_json, '$.isSynthetic'), 0)`;
 const internalLanes = new Set<string>(["cron", "heartbeat", "subagent", "api", "cli"]);
 
 export class StateDb {
@@ -517,6 +534,10 @@ export class StateDb {
     for (const [table, columns] of Object.entries(resilienceAdditiveColumns)) this.addMissingColumns(table, columns);
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_pending_deliveries_session ON pending_deliveries(session_id);");
     // Storage retention (v0.0.49+): must run on existing v1 databases too, not only fresh installs.
+    this.addMissingColumns("ingress_dispatches", [
+      ["replay_blocked", "INTEGER"],
+      ["interrupt_count", "INTEGER NOT NULL DEFAULT 0"],
+    ]);
     this.addMissingColumns("ingress_dedupe", [["session_id", "TEXT"]]);
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS idx_ingress_dedupe_event_id ON ingress_dedupe(event_id) WHERE event_id IS NOT NULL;
@@ -818,7 +839,7 @@ export class StateDb {
     }
   }
 
-  commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"] },
+  commitIngress(input: IngestMessageInput & { internalWake?: WakeContext["internalWake"]; suppressHumanIngress?: boolean },
     parentSessionId?: string | null, cfg?: OodaConfig): IngestCommitReceipt {
     if (!input.eventKey || !input.sessionKey) throw new Error("Ingress requires eventKey and sessionKey");
     return this.write((committed) => {
@@ -865,7 +886,7 @@ export class StateDb {
         idempotencyKey: input.eventKey, occurredAt: input.occurredAt,
         visibility: { display, attachments: input.attachments, isBot },
         payload: { text: display, prompt: input.prompt, images: input.images?.map(omittedImage), messageId, isBot, principal, lane,
-          internalWake: input.internalWake, ...(input.addressing && { addressing: input.addressing }) },
+          ...(input.suppressHumanIngress && { suppressHumanIngress: true }), internalWake: input.internalWake, ...(input.addressing && { addressing: input.addressing }) },
       }, committed, principal);
       this.db.prepare("UPDATE ingress_dedupe SET event_id = ? WHERE event_key = ?").run(event.eventId, input.eventKey);
       this.db.prepare(`INSERT INTO ingress_dispatches
@@ -878,8 +899,28 @@ export class StateDb {
   }
 
   claimIngressDispatch(eventId: string, runId: string): boolean {
-    return this.db.prepare(`UPDATE ingress_dispatches SET status = 'dispatched', run_id = ?, updated_at = ?
+    return this.db.prepare(`UPDATE ingress_dispatches SET status = 'dispatched', run_id = ?, replay_blocked = COALESCE(replay_blocked, 0), updated_at = ?
       WHERE event_id = ? AND status = 'queued'`).run(runId, Date.now(), eventId).changes > 0;
+  }
+
+  replayBlocked(eventId: string) {
+    return numberOrNull(this.db.prepare("SELECT replay_blocked FROM ingress_dispatches WHERE event_id = ?").get(eventId)?.replay_blocked);
+  }
+
+  markReplayBlocked(eventId: string, level: 1 | 2): void {
+    if (!this.db.prepare(`UPDATE ingress_dispatches SET replay_blocked = MAX(COALESCE(replay_blocked, 0), ?)
+      WHERE event_id = ? AND status = 'dispatched'`).run(level, eventId).changes) throw new Error("Ingress claim lost");
+  }
+
+  restorePreflightFence(eventId: string, previous: number): void {
+    this.db.prepare(`UPDATE ingress_dispatches SET replay_blocked = ?
+      WHERE event_id = ? AND status = 'dispatched' AND replay_blocked = 2`).run(previous, eventId);
+  }
+
+  hasNewerHumanClaim(sessionId: string, seq: number): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM ingress_dispatches d JOIN events e USING(event_id)
+      WHERE d.session_id = ? AND d.seq > ? AND d.run_id IS NOT NULL
+        AND COALESCE(json_extract(e.payload_json, '$.lane'), 'user') = 'user' AND ${humanIngressSql} LIMIT 1`).get(sessionId, seq);
   }
 
   /**
@@ -887,7 +928,7 @@ export class StateDb {
    * claim it. Never touches a settled ingress, so a turn that did answer is never answered twice.
    */
   requeueIngressForRecovery(eventId: string): boolean {
-    return this.db.prepare(`UPDATE ingress_dispatches SET status = 'queued', updated_at = ?
+    return this.db.prepare(`UPDATE ingress_dispatches SET status = 'queued', replay_blocked = NULLIF(replay_blocked, 0), updated_at = ?
       WHERE event_id = ? AND status IN ('interrupted', 'dispatched')`).run(Date.now(), eventId).changes > 0;
   }
 
@@ -926,10 +967,68 @@ export class StateDb {
       });
   }
 
-  sweepInterruptedOnBoot(): { interruptedChildren: ChildRunRecord[] } {
+  turnReplyPlan(record: Pick<resilience.TurnRecoveryRecord, "eventId" | "sessionId">, conversationId: string | undefined,
+    payload: { kind: string; text: string; native?: Record<string, unknown> }, runId?: string): resilience.EnqueuePendingDeliveryInput | undefined {
+    const conversation = conversationId && this.getConversation(conversationId);
+    if (!conversation || !conversation.nativeChannelId || conversation.medium === "cli") return;
+    return {
+      operationId: turnReplyOperationId(record.eventId), sessionId: record.sessionId, runId, eventId: record.eventId,
+      medium: conversation.medium,
+      target: { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId },
+      payload, now: Date.now(),
+    };
+  }
+
+  sweepInterruptedOnBoot(policy = defaultConfig().runtime.interruptedTurns): { interruptedChildren: ChildRunRecord[] } {
     return this.write(() => {
       const now = Date.now();
-      this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE status = 'dispatched'").run(now);
+      const interrupted = this.db.prepare(`UPDATE ingress_dispatches
+        SET status = 'interrupted', interrupt_count = interrupt_count + 1, updated_at = ?
+        WHERE status = 'dispatched'
+        RETURNING event_id, session_id, conversation_id, seq, replay_blocked, interrupt_count`).all(now);
+      const human = this.db.prepare(`SELECT json_array_length(e.payload_json, '$.images') AS inline_images
+        FROM events e JOIN sessions s USING(session_id)
+        WHERE e.event_id = ? AND s.status <> 'archived' AND COALESCE(json_extract(e.payload_json, '$.lane'), s.lane) = 'user'
+          AND ${humanIngressSql}`);
+      for (const row of interrupted) {
+        const eventId = String(row.event_id);
+        const sessionId = String(row.session_id);
+        const recovery = this.getTurnRecovery(eventId);
+        // A crash between scheduling a clean outage retry and unwinding its attempt leaves the retry in charge.
+        if (recovery?.state === "pending") continue;
+        const running = recovery?.state === "running";
+        const over = policy.maxInterruptClaims > 0 && Number(row.interrupt_count) > policy.maxInterruptClaims;
+        // A disabled restart policy still owes the existing durable retry its terminal notice.
+        const ingress = (policy.enabled || running) && human.get(eventId);
+        const canReplay = policy.enabled && !over && ingress && !ingress.inline_images;
+        const notice = ingress && this.turnReplyPlan({ eventId, sessionId }, String(row.conversation_id),
+          { kind: "turn_notice", text: over || running ? TURN_RETRY_FAILED_NOTICE : interruptedNotice });
+        if (running) {
+          // Only one queue can own the replay. A running retry already has its original admission.
+          if (notice && canReplay && row.replay_blocked === 0) {
+            this.db.prepare("UPDATE turn_recovery SET state = 'pending', next_at = ?, updated_at = ? WHERE event_id = ?").run(now, now, eventId);
+            continue;
+          }
+          resilience.settleTurnRecovery(this.db, eventId, { state: "exhausted", reason: "daemon_restart", now });
+        }
+        if (!notice) continue;
+        if (!running && canReplay && (row.replay_blocked === 0 || (row.replay_blocked === 1 && policy.resumeEffectfulPi))) {
+          this.requeueIngressForRecovery(eventId);
+        } else {
+          resilience.enqueuePendingDelivery(this.db, notice);
+        }
+      }
+      // A recovery claimed before dispatch has no matching transition. Keep the legacy conservative disposition.
+      for (const record of resilience.recoverTurnRecoveriesOnBoot(this.db, now)) {
+        // Replay can die between requeue and claim. Retire only that recovery's queued ingress.
+        this.db.prepare("UPDATE ingress_dispatches SET status = 'interrupted', updated_at = ? WHERE event_id = ? AND status = 'queued'")
+          .run(now, record.eventId);
+        const admission = record.admission;
+        if (!isRecord(admission) || admission.eligible !== true || typeof admission.conversationId !== "string") continue;
+        const plan = this.turnReplyPlan(record, admission.conversationId, { kind: "turn_notice", text: TURN_RETRY_FAILED_NOTICE });
+        if (plan) resilience.enqueuePendingDelivery(this.db, plan);
+      }
+      resilience.recoverPendingDeliveriesOnBoot(this.db, now);
       this.interruptCronRunsOnBoot(now);
       const interruptedChildren = ledger.interruptChildRuns(this.db, now);
       this.db.prepare("UPDATE outbound_intents SET status = 'unknown', updated_at = ? WHERE status = 'in_flight'").run(now);
@@ -1520,6 +1619,7 @@ export class StateDb {
       // rewind the leaf to this run's and clear or overwrite the newer handle. Everything was committed.
       if (commitContext && this.db.prepare(`SELECT 1 FROM ingress_dispatches
           WHERE event_id = ? AND run_id = ? AND status IN ('settled', 'interrupted')`).get(commitContext.ingressEventId, req.runId)) return;
+      if (req.preserveOnShutdown?.()) return;
       this.assertTurnBranch(req.sessionId, commitContext?.rewriteGeneration ?? pi?.rewriteGeneration);
       const aborted = result.aborted || req.signal?.aborted;
       if (pi) {
@@ -1565,6 +1665,26 @@ export class StateDb {
         this.updateBackendHandle(req.sessionId, result.runner, gap ? null : result.nativeHandleId);
       }
       if (commitContext) this.settleIngressDispatch(commitContext.ingressEventId, aborted ? "interrupted" : "settled");
+      const completion = req.completion;
+      if (!completion || aborted) return;
+      const { reply, state = "pending", idempotent } = completion.plan(result);
+      if (reply) {
+        const { created } = resilience.enqueuePendingDelivery(this.db, reply, state);
+        // The plugin may post as soon as T1 returns. A lost acknowledgement must not cause a second post.
+        if (created && state === "delivering" && !idempotent) {
+          const { operationId, sessionId, runId, medium, target } = reply;
+          this.upsertOutboundIntent({ operationId, sessionId, runId, medium, target, status: "in_flight" });
+        }
+      }
+      if (completion.recoveryEventId) {
+        resilience.settleTurnRecovery(this.db, completion.recoveryEventId, { state: "settled", now: Date.now() });
+      }
+      const { director, onCommitted } = completion;
+      if (director) this.finishDirectorTurn(director.itemIds, director.runIds);
+      if (onCommitted) onCommit(() => {
+        try { onCommitted(reply && { operationId: reply.operationId, state }); }
+        catch (err) { console.warn("[turn completion]", errorMessage(err)); }
+      });
     });
   }
 
@@ -1599,7 +1719,10 @@ export class StateDb {
   recordOutboundIntent(intent: OutboundIntent): void {
     // Persist the platform effect first. A failed mirror can be retried without resending.
     const row = this.upsertOutboundIntent(intent);
-    if (intent.status !== "committed") return;
+    if (intent.status === "committed") this.mirrorOutboundIntent(intent, row);
+  }
+
+  private mirrorOutboundIntent(intent: OutboundIntent, row: Record<string, unknown>): void {
     try {
       const write = outboundDelivery(row.platform_receipt_json);
       if (write.action !== "post" && write.action !== "send" && write.action !== "upload") return;
@@ -1616,6 +1739,43 @@ export class StateDb {
     } catch (err) {
       console.warn("[outbound] could not mirror committed delivery", { operationId: intent.operationId, error: errorMessage(err) });
     }
+  }
+
+  /** T2. The envelope receipt and transport state always advance together. */
+  settleReply(input: Parameters<NonNullable<OodaHostContext["settleReply"]>>[0],
+    retry: OodaConfig["runtime"]["deliveryRetry"], route?: Pick<OutboundIntent, "medium" | "target">, ambiguous = false): void {
+    this.write((_, onCommit) => {
+      const { operationId, outcome, messageId, externalId, error } = input;
+      const delivery = this.getPendingDelivery(operationId);
+      if (delivery?.state !== "delivering") return;
+      const { sessionId, runId, attempts, createdAt, payload } = delivery;
+      const { medium, target } = route ?? delivery;
+      const retract = isRecord(payload) && payload.kind === "turn_retract";
+      const intent: OutboundIntent = {
+        operationId, sessionId, runId, medium, target,
+        status: outcome === "delivered" ? "committed" : ambiguous || outcome === "unknown" ? "unknown" : "failed",
+        ...(outcome === "delivered" && { platformReceipt: { action: retract ? "delete" : "send", hasText: !retract, messageId, externalId } }),
+      };
+      const row = this.upsertOutboundIntent(intent);
+      if (intent.status === "committed") onCommit(() => this.mirrorOutboundIntent(intent, row));
+      const now = Date.now();
+      const spent = (retry.maxAttempts > 0 && attempts >= retry.maxAttempts)
+        || (retry.maxAgeSec > 0 && now - createdAt >= retry.maxAgeSec * 1000);
+      let state: "pending" | "delivered" | "failed" | "unknown";
+      if (row.status === "committed") state = "delivered";
+      else if (outcome !== "retry") state = outcome;
+      else if (!spent) state = "pending";
+      else state = this.hasDeliveryEffects(operationId) ? "unknown" : "failed";
+      const next = state === "pending" ? now + resilience.transportRetryDelayMs(attempts - 1, retry) : null;
+      resilience.settlePendingDelivery(this.db, operationId, state, next, { now, error });
+    });
+  }
+
+  /** The binary range [id + ":", id + ";") covers exactly the colon-delimited children, using the operation ID index. */
+  hasDeliveryEffects(operationId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM outbound_intents WHERE status IN ('committed', 'in_flight', 'unknown')
+      AND (operation_id = ? OR (operation_id >= ? AND operation_id < ?)) LIMIT 1`)
+      .get(operationId, operationId + ":", operationId + ";");
   }
 
   private upsertOutboundIntent(intent: OutboundIntent) {
@@ -1653,7 +1813,7 @@ export class StateDb {
         AND json_extract(outbound_intents.target_json, '$.threadId') IS json_extract(excluded.target_json, '$.threadId')
         AND json_extract(outbound_intents.target_json, '$.accountId') IS json_extract(excluded.target_json, '$.accountId')
         AND (outbound_intents.run_id IS NULL OR excluded.run_id IS NULL OR outbound_intents.run_id = excluded.run_id)
-      RETURNING run_id, platform_receipt_json`)
+      RETURNING run_id, status, platform_receipt_json`)
       .get({ status: intent.status, at, receipt: intent.platformReceipt == null ? null : JSON.stringify(intent.platformReceipt) },
         intent.operationId, intent.sessionId, intent.runId ?? null, intent.medium, JSON.stringify(intent.target));
     if (!updated) throw new Error(`Outbound operation ID has a conflicting session, medium, target, or run ID: ${intent.operationId}`);
@@ -1840,7 +2000,7 @@ export class StateDb {
    * CAS-claim a due slot. A one-shot `at` job keeps `enabled = 1` (operator intent) and consumes its slot by
    * setting `next_run_at = NULL`, so a failed one-shot still captures a failure objective.
    */
-  claimCronSlot(job: CronJobInstance, run: CronRunRecord, nextRunAt: number | null): boolean {
+  claimCronSlot(job: CronJobInstance, run: CronRunRecord, nextRunAt: number | null, notice?: CronFailure): boolean {
     return this.write(() => {
       const claimed = this.db.prepare(`UPDATE cron_jobs SET next_run_at = ?, updated_at = ?
         WHERE id = ? AND instance_id = ? AND enabled = 1 AND next_run_at = ? AND next_run_at <= ?
@@ -1849,6 +2009,10 @@ export class StateDb {
           job.scheduleKind, job.scheduleExpr, job.timezone);
       if (!claimed.changes) return false;
       this.recordCronRun(run, job.instanceId);
+      if (job.scheduleKind === "at") {
+        this.db.prepare("UPDATE cron_runs SET claim_context_json = ? WHERE id = ?")
+          .run(JSON.stringify({ v: 1, slotAt: job.nextRunAt, notice: notice ?? null }), run.id);
+      }
       return true;
     });
   }
@@ -1858,7 +2022,7 @@ export class StateDb {
     skip?: { from: number; to: number | null };
     /** Re-arm a one-shot whose claimed slot was paused (shutdown/maintenance), unless the job changed since the claim. */
     rearm?: number;
-    failure?: { item: inbox.InboxInput; defaultMode: CronObjectiveMode };
+    failure?: CronFailure;
   } = {}): void {
     this.write(() => {
       this.recordCronRun(run, job.instanceId);
@@ -1877,17 +2041,21 @@ export class StateDb {
         this.db.prepare("UPDATE cron_jobs SET failure_notified = 0 WHERE id = ? AND instance_id = ? AND failure_notified = 1")
           .run(job.id, job.instanceId);
       } else if (opts.failure) {
-        // Builtin heartbeats have no cron_jobs row. Only a pending notice suppresses another one.
-        const first = job.id === HEARTBEAT_CRON_ID ? opts.failure.defaultMode !== "off"
-          : this.db.prepare(`UPDATE cron_jobs SET failure_notified = 1
-            WHERE id = ? AND instance_id = ? AND enabled = 1 AND failure_notified = 0 AND COALESCE(objective_mode, ?) <> 'off'`)
-            .run(job.id, job.instanceId, opts.failure.defaultMode).changes > 0;
-        // A previous incident may still be awaiting its first Mouth turn.
-        if (first && !this.db.prepare(`SELECT 1 FROM inbox WHERE done_at IS NULL AND kind = 'cron_result'
-          AND json_extract(payload_json, '$.jobId') = ? AND json_extract(payload_json, '$.jobInstanceId') = ? LIMIT 1`)
-          .get(job.id, job.instanceId)) inbox.enqueueInboxItem(this.db, opts.failure.item);
+        this.notifyCronFailure(job.id, job.instanceId, opts.failure);
       }
     });
+  }
+
+  private notifyCronFailure(jobId: string, instanceId: string, failure: CronFailure) {
+    // Builtin heartbeats have no cron_jobs row. Only a pending notice suppresses another one.
+    const first = jobId === HEARTBEAT_CRON_ID ? failure.defaultMode !== "off"
+      : this.db.prepare(`UPDATE cron_jobs SET failure_notified = 1
+        WHERE id = ? AND instance_id = ? AND enabled = 1 AND failure_notified = 0 AND COALESCE(objective_mode, ?) <> 'off'`)
+        .run(jobId, instanceId, failure.defaultMode).changes > 0;
+    // A previous incident may still be awaiting its first Mouth turn.
+    if (first && !this.db.prepare(`SELECT 1 FROM inbox WHERE done_at IS NULL AND kind = 'cron_result'
+      AND json_extract(payload_json, '$.jobId') = ? AND json_extract(payload_json, '$.jobInstanceId') = ? LIMIT 1`)
+      .get(jobId, instanceId)) inbox.enqueueInboxItem(this.db, failure.item);
   }
 
   recordCronRun(run: CronRunRecord, jobInstanceId: string): void {
@@ -1919,6 +2087,23 @@ export class StateDb {
 
   private interruptCronRunsOnBoot(now: number): void {
     const error = "Interrupted by daemon restart";
+    const claims = this.db.prepare(`SELECT r.id, r.job_id, r.job_instance_id, r.claim_context_json
+      FROM cron_runs r JOIN cron_jobs j ON j.id = r.job_id AND j.instance_id = r.job_instance_id
+      WHERE r.status = 'running' AND j.updated_at = r.started_at AND j.enabled = 1
+        AND j.schedule_kind = 'at' AND j.next_run_at IS NULL AND r.claim_context_json IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM pending_deliveries WHERE operation_id = 'cron:' || r.id)`).all();
+    for (const row of claims) {
+      const context = parseJsonOrNull(row.claim_context_json);
+      if (!isRecord(context) || context.v !== 1 || typeof context.slotAt !== "number" || !isRecord(context.notice)) continue;
+      const { item, defaultMode } = context.notice;
+      if (!isRecord(item) || item.kind !== "cron_result" || item.eventKey !== `cron_result:${row.id}`
+        || typeof item.conversationId !== "string" || !isRecord(item.payload) || item.payload.jobInstanceId !== row.job_instance_id
+        || item.payload.jobId !== row.job_id || (defaultMode !== "off" && defaultMode !== "on_failure")) continue;
+      this.notifyCronFailure(String(row.job_id), String(row.job_instance_id), {
+        defaultMode,
+        item: { kind: item.kind, conversationId: item.conversationId, eventKey: item.eventKey, payload: item.payload, now, dueAt: now },
+      });
+    }
     this.db.prepare(`WITH interrupted AS (
         SELECT job_id, job_instance_id, MAX(started_at) AS started_at
         FROM cron_runs WHERE status = 'running' GROUP BY job_id, job_instance_id
@@ -2027,13 +2212,17 @@ export class StateDb {
     this.write(() => {
       // The immediate sender owns the row until it settles. Boot reclaims it if the daemon dies.
       if (reply) resilience.enqueuePendingDelivery(this.db, reply, "delivering");
-      const now = Date.now();
-      inbox.markInboxDone(this.db, ids, now);
-      objectives.rearmCheckIns(this.db, ids, now);
-      // The turn may already have retried or dismissed some of these assignments.
-      if (runIds.length) this.db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolution_note = 'Handled by Mouth', resolved_at = ?
-        WHERE resolution IS NULL AND run_id IN (SELECT value FROM json_each(?)) AND ${ledger.LEDGER_SCOPE_SQL}`).run(now, JSON.stringify(runIds));
+      this.finishDirectorTurn(ids, runIds);
     });
+  }
+
+  private finishDirectorTurn(ids: number[], runIds: string[]) {
+    const now = Date.now();
+    inbox.markInboxDone(this.db, ids, now);
+    objectives.rearmCheckIns(this.db, ids, now);
+    // The turn may already have retried or dismissed some of these assignments.
+    if (runIds.length) this.db.prepare(`UPDATE child_runs SET resolution = 'resolved', resolution_note = 'Handled by Mouth', resolved_at = ?
+      WHERE resolution IS NULL AND run_id IN (SELECT value FROM json_each(?)) AND ${ledger.LEDGER_SCOPE_SQL}`).run(now, JSON.stringify(runIds));
   }
 
   enqueueInboxItem(item: inbox.InboxInput) { return this.write(() => inbox.enqueueInboxItem(this.db, item)); }
@@ -2084,14 +2273,39 @@ export class StateDb {
 
   enqueuePendingDelivery(input: resilience.EnqueuePendingDeliveryInput) { return this.write(() => resilience.enqueuePendingDelivery(this.db, input)); }
   getPendingDelivery(operationId: string) { return resilience.getPendingDelivery(this.db, operationId); }
-  claimDuePendingDeliveries(now: number, limit = 0) { return this.write(() => resilience.claimDuePendingDeliveries(this.db, now, limit)); }
+  hasPendingOwnerDelivery() { return resilience.hasPendingOwnerDelivery(this.db); }
+  claimPendingDelivery(operationId: string, now: number) {
+    return this.write(() => {
+      const claimed = this.db.prepare(`UPDATE pending_deliveries SET state = 'delivering', attempts = attempts + 1, updated_at = ?
+        WHERE operation_id = ? AND state = 'pending' AND (next_at IS NULL OR next_at <= ?)`).run(now, operationId, now);
+      return claimed.changes ? this.getPendingDelivery(operationId) : null;
+    });
+  }
+  claimDuePendingDeliveries(now: number, limit = 0, routes?: resilience.DeliveryRoutes) {
+    return this.write(() => {
+      // Age is independent of transport readiness, next retry and the claim limit. No attempt is spent.
+      if (routes?.maxAgeMs) {
+        const expired = this.db.prepare(`SELECT operation_id FROM pending_deliveries
+          WHERE state = 'pending' AND created_at <= ?`).all(now - routes.maxAgeMs);
+        for (const row of expired) {
+          const id = String(row.operation_id);
+          const state = this.getOutboundIntent(id)?.status === "committed" ? "delivered"
+            : this.hasDeliveryEffects(id) ? "unknown" : "failed";
+          resilience.settlePendingDelivery(this.db, id, state, null, { now, error: state === "delivered" ? null : "max_age" });
+        }
+      }
+      return resilience.claimDuePendingDeliveries(this.db, now, limit, routes);
+    });
+  }
   settlePendingDelivery(operationId: string, status: Parameters<typeof resilience.settlePendingDelivery>[2], nextAt?: number | null,
     opts?: Parameters<typeof resilience.settlePendingDelivery>[4]) {
     return this.write(() => resilience.settlePendingDelivery(this.db, operationId, status, nextAt, opts));
   }
   listPendingDeliveries(opts?: Parameters<typeof resilience.listPendingDeliveries>[1]) { return resilience.listPendingDeliveries(this.db, opts); }
   countPendingDeliveries(states: readonly resilience.PendingDeliveryState[]) { return resilience.countPendingDeliveries(this.db, states); }
-  nextPendingDeliveryAt(now = Date.now()) { return resilience.nextPendingDeliveryAt(this.db, now); }
+  nextPendingDeliveryAt(now = Date.now(), routes?: resilience.DeliveryRoutes) {
+    return resilience.nextPendingDeliveryAt(this.db, now, routes);
+  }
   resolvePendingDelivery(operationId: string, resolution: Parameters<typeof resilience.resolvePendingDelivery>[2],
     opts: Parameters<typeof resilience.resolvePendingDelivery>[3]) {
     return this.write(() => resilience.resolvePendingDelivery(this.db, operationId, resolution, opts));

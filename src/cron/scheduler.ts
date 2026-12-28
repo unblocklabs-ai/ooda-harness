@@ -419,7 +419,7 @@ export class CronScheduler {
       ...(toolCap !== undefined && { toolCap }),
       ...(guardTools !== undefined && { guardTools }),
       ...(creatorPrincipal !== undefined && { creatorPrincipal }),
-      createdAt: previous?.createdAt ?? now, updatedAt: now, lastRunAt: previous?.lastRunAt ?? null,
+      createdAt: previous?.createdAt ?? now, updatedAt: previous ? Math.max(previous.updatedAt + 1, now) : now, lastRunAt: previous?.lastRunAt ?? null,
       lastStatus: previous?.lastStatus ?? null, lastError: previous?.lastError ?? null, nextRunAt: null,
     };
     // Only a supplied route field (including a `null` clear) normalizes a Pi model ref; unrelated patches leave it as stored.
@@ -528,7 +528,16 @@ export class CronScheduler {
         try {
           const run = newRun(job.id, now);
           const nextRunAt = job.scheduleKind === "at" ? null : nextRun(job, now);
-          if (this.db.claimCronSlot(job, run, nextRunAt)) {
+          let notice;
+          if (job.scheduleKind === "at" && this.cfg.objectives.enabled) {
+            try {
+              notice = this.failureNotice(job, { ...run, status: "error", error: "Interrupted by daemon restart" }, now, this.jobPolicy(job), true);
+            } catch (err) {
+              // Claim the slot anyway. Execution reports a broken policy as a terminal job error.
+              console.warn(`[cron claim notice] ${job.id}:`, errorMessage(err));
+            }
+          }
+          if (this.db.claimCronSlot(job, run, nextRunAt, notice)) {
             // The claim stamps updated_at; only a later write (an edit) may differ from this snapshot.
             void this.track({ ...job, updatedAt: run.startedAt }, { run, nextRunAt })
               .catch((err: unknown) => console.error(`[cron] ${job.id}:`, err));

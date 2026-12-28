@@ -70,6 +70,7 @@ function help(json: boolean): void {
   objectives close <id> [--status achieved|cancelled|parked] [--note <text>]
   message send --medium <id> --target <channelId> [--thread <id>] [--account <id>] [--operation-id <id>]
     [--message <text> | <text>]       Post once through a registered medium (a reused operation ID is never resent)
+  health                                      Show medium readiness and unknown or failed deliveries
   health incidents [--open] | close <scopeKey> [--reason <text>]
   deliveries list [--state <state>]... [--limit <N>] (0 = unlimited, the default)
   deliveries resolve <operationId> --resolution delivered|cancelled [--note <text>]`;

@@ -1,14 +1,13 @@
-import { type MediumDeliveryTarget, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
+import { isSilentReply, type MediumDeliveryTarget, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { childAlertWake, childCompletionWake, completionDirective, threadState } from "../core/roles.ts";
 import type { StateDb } from "../store/db.ts";
-import type { EnqueuePendingDeliveryInput } from "../store/resilience.ts";
 import type { ChildRunRecord, ChildRunTelemetry, OodaConfig, Principal } from "../types.ts";
 import { childCeiling, controlAuthority, dominatesToolAuthority, intersectTools, readAuthoritySnapshot, unionTools, uniqueAuthorities } from "./tool-authority.ts";
 import { trustedReceipt } from "./harness-facts.ts";
 
 export type Deliver = (medium: string, target: MediumDeliveryTarget, text: string,
-  source: Pick<RunnerTurnResult, "sessionId" | "runId">) => Promise<{ messageId?: string } | undefined>;
+  source: Pick<RunnerTurnResult, "sessionId" | "runId">) => Promise<{ messageId?: string } | "queued" | undefined>;
 const noPendingCompletions = Symbol("all child receipts were returned inline");
 
 export type ReplyRoute = { medium: string; target: MediumDeliveryTarget };
@@ -19,13 +18,27 @@ export type DirectorWake = {
   take(): ChildRunRecord[];
   compose(payloads: readonly Record<string, unknown>[]): string;
   onRunStart(runId: string): void;
-  commit(reply?: EnqueuePendingDeliveryInput): void;
+  settlement(): { itemIds: number[]; runIds: string[] };
+  onCommitted(): void;
   scheduleDeliveries(): void;
 };
 /** How a committed wake's reply fared; `error` is why a reply that should have been posted was not. */
 export type WakeDelivery = { delivered: boolean; silent: boolean; error?: unknown };
 /** The outbound intent of a wake's reply. A queued redelivery reuses it, so an ambiguous send is never posted twice. */
 export const wakeOperationId = (runId: string) => `wake:${runId}`;
+/** Commit the route with the answer. The daemon can then claim this same operation for immediate delivery. */
+export function wakeCompletion(route?: ReplyRoute, director?: DirectorWake, stale?: () => boolean): NonNullable<DispatchTurnInput["completion"]> {
+  return {
+    get director() { return director?.settlement(); },
+    plan: ({ sessionId, runId, text, noReply }) => {
+      if (!route || route.medium === "cli" || stale?.() || noReply || isSilentReply(text) || !text.trim()) return {};
+      return { reply: { operationId: wakeOperationId(runId), sessionId, runId, ...route,
+        payload: { kind: director ? "director_reply" : "wake_reply", text }, now: Date.now() } };
+    },
+    onCommitted: () => director?.onCommitted(),
+  };
+}
+
 export const nothingToDecide = Symbol("every inbox item was settled before its turn");
 
 type CompletionBatch = { children: Map<string, ChildRunRecord> };
@@ -235,6 +248,7 @@ export class ParentWakes {
       entry.telemetry?.isOrchestrator === false && this.hasCommittedChildDelivery(entry);
     let dispatchPrompt: string | undefined;
     let completions: ChildRunRecord[] = [];
+    const stale = () => !director && (this.abort.signal.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId);
     const result = await engine.runTurn({
       ...options,
       ...inherited,
@@ -258,19 +272,16 @@ export class ParentWakes {
         return dispatchPrompt;
       },
       ...(director && { onRunStart: (runId: string) => director.onRunStart(runId) }),
+      completion: wakeCompletion(target ? { medium, target } : undefined, director, stale),
       internalWake: "child_completion",
       originPrincipal: options?.originPrincipal ?? child.telemetry?.originPrincipal,
     });
     if (result.aborted) return;
-    const silent = result.noReply === true;
-    const reply = director && target && medium !== "cli" && !silent && result.text.trim()
-      ? { operationId: wakeOperationId(result.runId), sessionId: result.sessionId, runId: result.runId,
-        medium, target, payload: { kind: "director_reply", text: result.text }, now: Date.now() } : undefined;
-    director?.commit(reply);
+    const silent = result.noReply === true || isSilentReply(result.text);
     // The parent saw these results, even if no user-facing reply is delivered.
     db.acknowledgeChildWaitReceipts(parent.sessionId, completions.map(({ runId }) => runId), "wake");
     // A director's reply outlives shutdown in the outbox.
-    if (!director && (this.abort.signal.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId)) return;
+    if (stale()) return;
     let delivered = false;
     let error: unknown;
     if (silent) {
@@ -292,10 +303,7 @@ export class ParentWakes {
         if (!director) throw err;
         error = err;
       }
-      if (reply && director) {
-        db.settlePendingDelivery(reply.operationId, delivered ? "delivered" : "pending");
-        if (!delivered) director.scheduleDeliveries();
-      }
+      if (!delivered) director?.scheduleDeliveries();
     }
     return { delivered, silent, completions, ...(error !== undefined && { error }) };
   }

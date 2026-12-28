@@ -49,8 +49,9 @@ declare global {
 }
 
 /** `mouth` answers the conversation's turns, `orchestrator` every assignment's. */
-async function fixture(t: TestContext, { mouth, orchestrator, configure, options, deliver, idempotent }: {
+async function fixture(t: TestContext, { mouth, orchestrator, configure, options, deliver, idempotent, readiness }: {
   mouth: Script; orchestrator: Script; configure?: (cfg: OodaConfig) => void; options?: Partial<OodaDaemonOptions>;
+  readiness?: () => "ready" | "connecting";
   /** Runs before each post is recorded; throw to fail the send. */
   deliver?: (target: MediumDeliveryTarget, reply: string, operationId?: string) => void; idempotent?: boolean;
 }) {
@@ -91,7 +92,7 @@ async function fixture(t: TestContext, { mouth, orchestrator, configure, options
   await writeFile(configPath, JSON.stringify(cfg));
   const posts: string[] = [];
   globalThis.__directorE2E = (api) => api.registerMedium({
-    id: MEDIUM, async start() {}, async stop() {},
+    id: MEDIUM, async start() {}, async stop() {}, readiness,
     supportsIdempotentDelivery: idempotent,
     async deliver(target, reply, opts) {
       deliver?.(target, reply, opts?.operationId);
@@ -405,7 +406,7 @@ test("a wake whose post fails is redelivered from the outbox without another mod
     const turns = f.mouthSteps.length;
     // The SDK contract: an ambiguous send is repeated only by a medium that dedupes on the operation ID.
     await until("the outbox to settle", () => queued().state === (idempotent ? "delivered" : "unknown"));
-    if (!idempotent) assert.equal(queued().lastError, "outbound_unknown");
+    if (!idempotent) assert.equal(queued().lastError, "medium outage");
     assert.deepEqual(f.posts, idempotent ? ["Here is the result."] : []);
     assert.deepEqual(operations, Array(idempotent ? 2 : 1).fill(queued().operationId));
     assert.equal(f.mouthSteps.length, turns);
@@ -679,17 +680,19 @@ test("a definite first rejection retries the durable Director reply on a non-ide
     mouth: step => command(step) ?? (step.outputs.length ? "Built." : goals("finish", { objectiveId: goalId(step), summary: "Built" })),
     orchestrator: ({ outputs }) => outputs.length ? "done" : report("satisfied", "Built"),
   });
-  const statuses: string[] = [];
-  const record = f.daemon.db.recordOutboundIntent.bind(f.daemon.db);
-  t.mock.method(f.daemon.db, "recordOutboundIntent", (intent: Parameters<typeof record>[0]) => {
-    if (intent.operationId.startsWith("wake:")) statuses.push(intent.status);
-    record(intent);
-  });
+  // Capture the actual committed envelope transitions, including writes inside T2.
+  const db = f.raw();
+  db.exec(`CREATE TABLE observed_status (status TEXT);
+    CREATE TRIGGER first_intent AFTER INSERT ON outbound_intents WHEN NEW.operation_id LIKE 'wake:%'
+      BEGIN INSERT INTO observed_status VALUES (NEW.status); END;
+    CREATE TRIGGER later_intent AFTER UPDATE OF status ON outbound_intents WHEN NEW.operation_id LIKE 'wake:%'
+      BEGIN INSERT INTO observed_status VALUES (NEW.status); END;`);
   await f.say(JSON.stringify({ action: "start", objective: "Build it" }));
   await until("successful retry", () => f.daemon.db.listPendingDeliveries()[0]?.state === "delivered");
   const [row] = f.daemon.db.listPendingDeliveries();
   assert.deepEqual(attempts, Array(2).fill(`delivering:${row.operationId}`));
-  assert.deepEqual(statuses, ["in_flight", "failed", "in_flight", "committed"]);
+  assert.deepEqual(db.prepare("SELECT status FROM observed_status ORDER BY rowid").all().map(row => row.status),
+    ["in_flight", "failed", "in_flight", "committed"]);
   assert.deepEqual(f.posts, ["Built."]);
   assert.deepEqual(f.daemon.transcripts.listOutboundIntents({ operationId: row.operationId }).map(i => i.intentId), [row.operationId]);
 });
@@ -1087,4 +1090,37 @@ test("steer and cancel infer objectiveId from runId when objectiveId is omitted"
   await f.say(JSON.stringify({ action: "cancel", runId, reason: "Pivoting" }));
   assert.match(f.mouthSteps.at(-1)!.outputs[0], new RegExp(`"cancelledRunId":"${runId}"`));
   assert.equal(f.objectives()[0].status, "open", "single-run cancel by runId keeps the goal open");
+});
+
+test("a Director answer is durable with its inbox decision before Pi returns, then posts once after restart", async t => {
+  let ready = false;
+  const f = await fixture(t, {
+    readiness: () => ready ? "ready" : "connecting",
+    mouth: step => command(step) ?? (step.outputs.length ? "Built." : goals("finish", { objectiveId: goalId(step), summary: "Built" })),
+    orchestrator: ({ outputs }) => outputs.length ? "done" : report("satisfied", "Built"),
+  });
+  const raw = f.raw();
+  const snapshots: unknown[] = [];
+  const finish = f.daemon.db.finishTurn.bind(f.daemon.db);
+  t.mock.method(f.daemon.db, "finishTurn", (...args: Parameters<typeof finish>) => {
+    finish(...args);
+    if (!args[0].completion?.director) return;
+    snapshots.push([
+      raw.prepare("SELECT COUNT(*) n FROM events WHERE run_id = ? AND kind = 'assistant'").get(args[0].runId)?.n,
+      raw.prepare("SELECT COUNT(*) n FROM inbox WHERE done_at IS NULL").get()?.n,
+      raw.prepare("SELECT state FROM pending_deliveries WHERE run_id = ?").get(args[0].runId)?.state,
+    ]);
+  });
+  await f.say(JSON.stringify({ action: "start", objective: "Build it" }));
+  await until("the committed wake", () => snapshots.length > 0 && !f.daemon.subagents.pendingWakeCount);
+  assert.deepEqual(snapshots, [[1, 0, "pending"]]);
+  assert.deepEqual(f.posts, []);
+  const calls = f.mouthSteps.length;
+  await f.daemon.stop();
+  ready = true;
+  const next = await f.boot();
+  await until("the queued answer", () => next.db.listPendingDeliveries()[0]?.state === "delivered");
+  await next.processDueDeliveries();
+  assert.deepEqual(f.posts, ["Built."]);
+  assert.equal(f.mouthSteps.length, calls);
 });

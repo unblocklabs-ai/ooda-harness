@@ -202,6 +202,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
   let children = 1;
   let cronRuns = 0;
   let pendingIngress = 0;
+  let backgroundProcesses = 0, pendingReplies = 0;
   let legacyConversations: string[] | undefined;
   let now = 0;
   let running = true;
@@ -273,7 +274,7 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     res.end(JSON.stringify({ ok: true, pid: reportedPid ?? pid, version, failedPlugins, restartRequired,
       activeTurns: turn ? [{ sessionKey: "cli:work" }] : [],
       activeConversations: legacyConversations, runningChildRuns: legacyConversations ? undefined : children,
-      runningCronRuns: cronRuns, pendingIngress,
+      runningCronRuns: cronRuns, pendingIngress, backgroundProcesses, pendingReplies,
       runtimePath: omitted === "runtime" ? undefined : wrongRuntime ? path.dirname(runtime) : reportedRuntime ?? fs.realpathSync(runtime),
       configFingerprint: omitted === "config" ? undefined : wrongFingerprint ? "wrong-fingerprint" : createHash("sha256")
         .update(fs.readFileSync(path.join(path.dirname(runtime), "ooda.json"))).digest("hex") }));
@@ -328,8 +329,9 @@ async function resident(t: TestContext, socket: string, runtime: string, initial
     service,
     clock: { now: () => now, sleep: async (ms: number) => {
       now += ms;
-      if (idleOnSleep) { turn = false; children = 0; cronRuns = 0; pendingIngress = 0; legacyConversations = undefined; }
+      if (idleOnSleep) { backgroundProcesses = pendingReplies = 0; turn = false; children = 0; cronRuns = 0; pendingIngress = 0; legacyConversations = undefined; }
     } },
+    backgroundWork: (processes: number, replies: number) => { backgroundProcesses = processes; pendingReplies = replies; },
     idleAfterPoll: () => { idleOnSleep = true; },
     idle: () => { turn = false; children = 0; cronRuns = 0; legacyConversations = undefined; },
     reject: (target: string | undefined) => { rejectVersion = target; },
@@ -1250,7 +1252,7 @@ test("restart --wait retries busy ingress and quiesce races; --force requires a 
   fs.writeFileSync(path.join(config.agent.stateDir, "ooda.lock"), "");
   host.pendingIngress();
   await assert.rejects(manager.restart({}), { code: "DAEMON_BUSY", details: { activeTurns: [], activeConversations: [],
-    runningChildRuns: 0, runningCronRuns: 0, pendingIngress: 1, activeReloads: 0 } });
+    runningChildRuns: 0, runningCronRuns: 0, pendingIngress: 1, activeReloads: 0, backgroundProcesses: 0, pendingReplies: 0 } });
   assert.deepEqual(host.leases(), []);
   host.idleAfterPoll();
   host.timeouts(1);
@@ -1995,4 +1997,26 @@ test("doctor fails on a readable SQLite DB missing an OODA table", async (t) => 
     assert.match(check.detail, /missing.*cron_runs/i);
     return true;
   });
+});
+
+test("update guards count live processes and unfinalized replies independently, wait for idle or honor force", async (t) => {
+  const { root, configPath, config, socket } = home(t);
+  const runtime = path.join(root, "runtime");
+  installed(runtime, "0.0.2");
+  const host = await resident(t, socket, runtime, "0.0.2");
+  host.idle();
+  const manager = new Releases(configPath, config, { ...host, installer: fixtureInstaller, preflight: acceptPreflight });
+  const update = (version: string, opts = {}) => manager.stage(() => ({ dependencies: { [CORE]: version } }), opts);
+  host.backgroundWork(1, 0);
+  await assert.rejects(update("0.0.3"), { code: "DAEMON_BUSY", message: /1 background processes/ });
+  await assert.rejects(update("0.0.3", { waitSec: 0.1 }), { code: "DAEMON_BUSY" });
+  host.backgroundWork(0, 2);
+  await assert.rejects(update("0.0.3"), { code: "DAEMON_BUSY", message: /2 pending replies/ });
+  await assert.rejects(update("0.0.3", { waitSec: 0.1 }), { code: "DAEMON_BUSY" });
+  assert.equal(host.counts().stopCount, 0);
+  host.idleAfterPoll();
+  await update("0.0.3", { waitSec: 1 });
+  host.backgroundWork(1, 1);
+  await update("0.0.4", { force: true });
+  assert.equal(host.counts().startCount, 2);
 });

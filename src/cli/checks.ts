@@ -71,12 +71,13 @@ export function daemonHealthCheck(live: DaemonStatus): Check {
     incidents.length ? `open incidents: ${incidents.map(({ scopeKey, component }) =>
       component && component !== scopeKey ? `${scopeKey} (${component})` : scopeKey).join(", ")}` : "",
     live.degradedComponents?.length ? `degraded: ${live.degradedComponents.map(({ component }) => component).join(", ")}` : "",
+    live.failedDeliveries ? `${live.failedDeliveries} failed deliveries` : "",
     live.unknownDeliveries ? `${live.unknownDeliveries} unknown deliveries (never retried; reconcile by hand)` : "",
   ].filter(Boolean);
   return issues.length
     ? { id: "daemon-health", status: "warn", detail: issues.join("; "),
-      fix: "ooda health incidents --open | ooda deliveries list --state unknown (then ooda health close / ooda deliveries resolve)" }
-    : { id: "daemon-health", status: "pass", detail: "No failed plugins, open incidents, degraded components or unknown deliveries" };
+      fix: "ooda health incidents --open | ooda deliveries list --state unknown --state failed (then ooda health close / ooda deliveries resolve)" }
+    : { id: "daemon-health", status: "pass", detail: "No failed plugins, open incidents, degraded components or delivery issues" };
 }
 
 const runners = {

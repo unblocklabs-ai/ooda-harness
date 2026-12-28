@@ -180,6 +180,11 @@ function findExactSkill(files: ReturnType<typeof walkSkillFiles>, query: string)
 
 export class ProcessManager {
   private readonly processes = new Map<string, ManagedProcess>();
+  get runningCount(): number {
+    let running = 0;
+    for (const rec of this.processes.values()) if (rec.exitedAt === null) running++;
+    return running;
+  }
   private readonly foreground = new Set<Promise<unknown>>();
   private seq = 0;
   private readonly shutdown = new AbortController();

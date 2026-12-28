@@ -12,7 +12,6 @@ import { HARNESS_AUTHOR, isActiveObjective } from "../store/objectives.ts";
 import { ceilingKey, nothingToDecide, principalKey, type ReplyRoute } from "../subagents/parent-wake.ts";
 import { childCeiling } from "../subagents/tool-authority.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
-import type { EnqueuePendingDeliveryInput } from "../store/resilience.ts";
 import type { ChildRunRecord, InboxItem, ObjectiveAuthorityCeiling, ObjectiveRecord, OodaConfig, Principal } from "../types.ts";
 import { filterNotesForAudience } from "./access.ts";
 import { iso } from "./wake.ts";
@@ -121,9 +120,7 @@ export class ObjectiveDirector {
     }
   }
 
-  private commit(turn: DirectorTurn, reply?: EnqueuePendingDeliveryInput): void {
-    const { db } = this.deps;
-    db.commitDirectorTurn(turn.items.map(({ id }) => id), turn.runs.map(({ runId }) => runId), reply);
+  private committed(turn: DirectorTurn): void {
     turn.committed = true;
     this.stall(this.undecided(turn), Date.now(), turn.items);
   }
@@ -262,7 +259,8 @@ export class ObjectiveDirector {
           turn!.runId = runId;
           this.turns.set(runId, turn!);
         },
-        commit: (reply) => this.commit(turn!, reply),
+        settlement: () => ({ itemIds: turn!.items.map(({ id }) => id), runIds: turn!.runs.map(({ runId }) => runId) }),
+        onCommitted: () => this.committed(turn!),
         scheduleDeliveries: this.deps.scheduleDeliveries,
       });
       if (result?.error !== undefined) console.error("[director wake] reply not posted:", result.error);

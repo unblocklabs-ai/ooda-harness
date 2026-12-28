@@ -228,12 +228,17 @@ async function checkGuard(
     const runningCronRuns = status?.runningCronRuns ?? 0;
     const pendingIngress = status?.pendingIngress ?? 0;
     const activeReloads = status?.activeReloads ?? 0;
-    if (options.force || !(activeTurns.length || legacyConversations.length || runningChildRuns > 0 || runningCronRuns > 0 || pendingIngress > 0 || activeReloads > 0)) return status;
+    const backgroundProcesses = status?.backgroundProcesses ?? 0;
+    const pendingReplies = status?.pendingReplies ?? 0;
+    if (options.force || !(activeTurns.length || legacyConversations.length || runningChildRuns > 0 || runningCronRuns > 0 || pendingIngress > 0
+      || activeReloads > 0 || backgroundProcesses > 0 || pendingReplies > 0)) return status;
     if (options.waitSec === undefined || time.now() >= deadline) {
       throw busy(`Daemon busy: ${activeTurns.length} active turns, ${legacyConversations.length} active conversations, ${runningChildRuns} running child runs, ${runningCronRuns} running cron runs, ${pendingIngress} pending ingress` +
+        (backgroundProcesses ? `, ${backgroundProcesses} background processes` : "") +
+        (pendingReplies ? `, ${pendingReplies} pending replies` : "") +
         (activeReloads ? `, ${activeReloads} active config reloads` : "") +
         (options.waitSec === undefined ? "; use --wait or --force" : "; wait timed out"),
-      { activeTurns, activeConversations: legacyConversations, runningChildRuns, runningCronRuns, pendingIngress, activeReloads });
+      { activeTurns, activeConversations: legacyConversations, runningChildRuns, runningCronRuns, pendingIngress, activeReloads, backgroundProcesses, pendingReplies });
     }
     await time.sleep(Math.min(250, deadline - time.now()));
   }

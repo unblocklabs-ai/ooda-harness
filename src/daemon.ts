@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-  ATTENTION_GATE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
+  isRecord, ATTENTION_GATE_CAPABILITY, OODA_PLUGIN_API_MINOR, OODA_PLUGIN_API_VERSION,
   TURN_COMPLETION_GATE_CAPABILITY,
   type TurnCompletionGate,
 } from "@unblocklabs/ooda-sdk";
@@ -16,7 +16,7 @@ import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/serve
 import type { ReloadResult } from "./api/reload.ts";
 import { defaultCodemodeSpillRetentionSec, ensureHarnessDirs, findOwnerDirectConversation, getPackageVersion, isVerifiedOwner, loadConfig, resolveConfigPath, stateDbPath } from "./config.ts";
 import { loadAuthoritySnapshot } from "./control-bundle.ts";
-import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
+import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
 import { configuredEndpointScopes } from "./core/failover.ts";
 import { createLogger } from "./core/logger.ts";
@@ -39,8 +39,8 @@ import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
 import { ObserveRuntime } from "./signals/index.ts";
 import { PiRunner } from "./runners/pi-runner.ts";
 import { startPiSpillCleanup } from "./runners/pi-spills.ts";
-import { StateDb } from "./store/db.ts";
-import type { EnqueuePendingDeliveryInput, HealthIncidentRecord, PendingDeliveryRecord, TurnRecoveryRecord } from "./store/resilience.ts";
+import { StateDb, TURN_RETRY_FAILED_NOTICE } from "./store/db.ts";
+import { ownerDeliveryKinds, transportRetryDelayMs, type EnqueuePendingDeliveryInput, type HealthIncidentRecord, type PendingDeliveryRecord } from "./store/resilience.ts";
 import { OodaTranscriptReader } from "./store/transcript-reader.ts";
 import { wakeOperationId } from "./subagents/parent-wake.ts";
 import { OBJECTIVE_CONTROL_DENIED, SubagentManager } from "./subagents/manager.ts";
@@ -50,7 +50,7 @@ import { createEventTools } from "./tools/event-tools.ts";
 import { ToolPolicyResolver } from "./tool-policy.ts";
 import { ToolRegistry } from "./tools/registry.ts";
 import { createToolWhisperer, type ToolWhispererWakeContributor } from "./tools/whisperer.ts";
-import type { CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
+import type { ChildRunRecord, CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 import type { DispatchAcceptedTurnInput, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
 export interface OodaDaemonOptions {
@@ -82,11 +82,9 @@ const runtimePath = realpathSync(path.resolve(path.dirname(fileURLToPath(import.
 const DAEMON_TICK_MS = 30_000;
 /**
  * Informational pending_deliveries medium for zero-model owner alerts. Routing is by the payload's delivery
- * `kind` (OWNER_DELIVERY_KINDS), never by this name: a real plugin medium called `owner-dm` keeps its own replies.
+ * `kind` (ownerDeliveryKinds), never by this name: a real plugin medium called `owner-dm` keeps its own replies.
  */
 const OWNER_DM_DELIVERY = "owner-dm";
-/** Delivery kinds resolved to the verified owner DM at send time (`owner_notice`: rows queued by v0.0.22). */
-const OWNER_DELIVERY_KINDS: ReadonlySet<string> = new Set(["health_alert", "owner_notice"]);
 /** The `ooda-mcp` health capability (structural; the core never imports plugin code). */
 const MCP_HEALTH_CAPABILITY = "mcp.health";
 type McpNamespaceStatus = "pending" | "healthy" | "unreachable" | "registration_error";
@@ -97,8 +95,7 @@ type McpHealth = {
 };
 /** Fixed wording: a retry notice never echoes provider or user text. */
 export const TURN_RETRY_NOTICE = "The model service is temporarily unavailable. I'll retry automatically and answer here.";
-/** Fixed wording: a durable retry gave up (exhausted, replay failed, or its session went away). */
-export const TURN_RETRY_FAILED_NOTICE = "Sorry — I couldn't complete my answer to your earlier message after retrying. Please send it again if you still need it.";
+export { TURN_RETRY_FAILED_NOTICE };
 /** A recovery pass that claimed nothing never re-arms sooner than this (no 0 ms spin). */
 const TURN_RECOVERY_MIN_REARM_MS = 1_000;
 const OUTBOUND_INTENT_CONFLICT = /conflicting session, medium, target, or run ID/;
@@ -160,6 +157,10 @@ export class OodaDaemon {
   private releaseLock?: () => void;
   private readonly mediums = new Map<string, OodaMedium>();
   private readonly startedMedia = new Set<OodaMedium>();
+  private readonly mediumStarts = new Map<string, {
+    state: "ready" | "connecting" | "degraded"; lastError: string | null; cancel?: () => void;
+  }>();
+  private readonly interruptedCards = new Map<string, ChildRunRecord[]>();
   private readonly services = new Map<string, OodaService>();
   private stopStartingService?: () => Promise<void>;
   private readonly cleanups: (() => Promise<void>)[] = [];
@@ -210,6 +211,7 @@ export class OodaDaemon {
     this.engine = new DaemonEngine(() => this.assertAdmission(), cfg, this.db, this.transcripts, this.tools,
       ({ medium, channelId }) => medium === "cli" ? cliWake !== undefined
         : !options.localOnly && !!channelId?.trim() && this.mediums.has(medium), this.policyResolver());
+    this.engine.supportsIdempotentDelivery = id => this.mediums.get(id)?.supportsIdempotentDelivery === true;
     this.engine.onRouteHealthEvent = (event) => this.observeRouteHealth(event);
     const piRunner = new PiRunner(cfg, this.db, this.tools);
     // Compaction or a principal/grant change stripped persisted wake blocks: re-emit them on the next turn.
@@ -228,12 +230,8 @@ export class OodaDaemon {
     const l2 = createEventTools(this.db.dbPath);
     this.closeEventTools = l2.close;
     this.tools.registerMany(l2.tools);
-    this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus, async (medium, target, text, { sessionId, runId }) => {
-      const adapter = this.mediums.get(medium);
-      if (!adapter) return;
-      const intent = { operationId: wakeOperationId(runId), sessionId, runId, medium, target };
-      return this.deliverWithIntent(intent, () => adapter.deliver(target, text, { runId, operationId: intent.operationId }));
-    }, cliWake);
+    this.subagents = new SubagentManager(cfg, this.db, this.engine, this.bus,
+      (_medium, _target, _text, { runId }) => this.deliverOrQueue(wakeOperationId(runId)), cliWake);
     this.tools.registerMany(createSubagentAndSessionTools(this.subagents, this.engine, this.transcripts, cfg));
     piRunner.onModelRequest = (sessionId) => this.subagents.noteModelRequest(sessionId);
     piRunner.completionGate = () => this.capabilities.get(TURN_COMPLETION_GATE_CAPABILITY)?.impl as TurnCompletionGate | undefined;
@@ -416,6 +414,9 @@ export class OodaDaemon {
       unresolvedOrchestrators: this.db.countUnresolvedOrchestrators(),
       toolsRegistered: this.tools.list().length,
       mediums: [...this.mediums.keys()],
+      mediumStates: [...this.mediums.keys()].map((id) => ({
+        id, state: this.mediumState(id), lastError: this.mediumStarts.get(id)?.lastError ?? null,
+      })),
       cronEnabled: cfg.cron.enabled,
       version: getPackageVersion(),
       pid: process.pid,
@@ -450,7 +451,8 @@ export class OodaDaemon {
       pendingTurnRecoveries: recoveries.filter(({ state }) => state !== "needs_review").length,
       turnRecoveriesNeedingReview: recoveries.filter(({ state }) => state === "needs_review").length,
       pendingDeliveries: this.db.countPendingDeliveries(["pending", "delivering"]),
-      // Ambiguous sends on non-idempotent media: never retried (a retry could double-post); reconcile out of band.
+      failedDeliveries: this.db.countPendingDeliveries(["failed"]),
+      // Ambiguous sends on non-idempotent media must be reconciled out of band.
       unknownDeliveries: this.db.countPendingDeliveries(["unknown"]),
       heartbeatStatus: this.cron.heartbeatStatus(),
     };
@@ -482,6 +484,8 @@ export class OodaDaemon {
 
   private backgroundWork() {
     return {
+      backgroundProcesses: this.processes.runningCount,
+      pendingReplies: [...this.mediums.values()].reduce((sum, m) => sum + (m.pendingReplies?.() ?? 0), 0),
       runningChildRuns: this.db.countRunningChildRuns(),
       runningCronRuns: this.cron.runningCount(),
       pendingIngress: this.engine.pendingAdmissions,
@@ -603,7 +607,7 @@ export class OodaDaemon {
     const sessionId = run.sessionId;
     if (turnRunId !== undefined && sessionId && this.transcripts.listOutboundIntents({ runId: turnRunId, sessionId })
       .some((intent) => intent.medium === medium && intent.status === "committed")) {
-      const resolved = await adapter.previewDelivery?.(target, { signal }).catch(() => undefined);
+      const resolved = this.mediumState(medium) === "ready" && await adapter.previewDelivery?.(target, { signal }).catch(() => undefined);
       if ([target, resolved].some((dest) => dest && this.db.hasSurvivingAnswerDelivery(sessionId, turnRunId, medium, dest))) return;
     }
     const source = turnRunId === undefined ? {} : { runId: turnRunId };
@@ -613,7 +617,7 @@ export class OodaDaemon {
       }).sessionId,
       ...source, medium, target,
     };
-    await this.deliverWithIntent(intent, () => adapter.deliver(target, text, { signal, ...source }));
+    await this.deliverOrQueue({ ...intent, payload: { kind: "cron", text }, now: Date.now() }, { signal });
   }
 
   private async deliverWithIntent(intent: OutboundDelivery, send: Send) {
@@ -640,6 +644,7 @@ export class OodaDaemon {
     if (!medium?.trim() || !channelId?.trim() || !text?.trim()) throw new HttpError(400, "medium, channelId and text are required");
     const adapter = this.mediums.get(medium);
     if (!adapter) throw new HttpError(404, `No medium registered: ${medium}`);
+    if (this.mediumState(medium) !== "ready") throw new HttpError(503, `Medium ${medium} is not ready`, { code: "MEDIUM_NOT_READY" });
     // Aborted before dispatch: nothing was sent, so record no intent (an in_flight row would read as unknown forever).
     if (input.signal?.aborted) throw new HttpError(499, "client_disconnected");
     const operationId = input.operationId?.trim() || `cli:deliver:${randomUUID()}`;
@@ -784,6 +789,11 @@ export class OodaDaemon {
       listPendingIngress: (mediumId, opts) => this.db.listPendingIngress(mediumId, opts),
       onEphemeralSessionEnded: (listener) => this.bus.on("session.ephemeralEnded", (event) => listener({ ...event })),
       dispatchTurn: (input) => this.dispatchAcceptedTurn(input),
+      settleReply: (input) => {
+        this.db.settleReply(input, this.cfg.runtime.deliveryRetry);
+        this.scheduleDeliveries();
+      },
+      notifyMediumReady: (id) => this.mediumReady(id),
       isSessionRunning: (id) => engine.isRunning(id),
       steerSession: (id, text) => engine.steer(id, text),
       abortSession: (id) => engine.abort(id),
@@ -1033,8 +1043,8 @@ export class OodaDaemon {
     this.releaseLock = this.db.acquireDaemonLock();
     this.db.migrate();
     validateCronPolicyReferences(this.cfg, this.db.listCronJobs(true));
-    const { interruptedChildren } = this.db.sweepInterruptedOnBoot();
-    this.recoverResilienceOnBoot();
+    const { interruptedChildren } = this.db.sweepInterruptedOnBoot(this.cfg.runtime.interruptedTurns);
+    this.retireUnconfiguredEndpoints(Date.now());
     await this.configurePiSpillCleanup();
     const dir = this.configPath ? path.dirname(this.configPath) : this.cfg.agent.workspace;
     for (const plugin of this.cfg.plugins) {
@@ -1068,18 +1078,16 @@ export class OodaDaemon {
       if (this.cfg.objectives.enabled) this.db.reconcileOnStartup();
       return { apiPort: null, apiSocket: null };
     }
-    for (const medium of this.mediums.values()) {
-      checkStopping();
-      this.startedMedia.add(medium);
-      await medium.start();
-    }
-    checkStopping();
     const bound = await this.api.start();
     checkStopping();
     // Best-effort boot replay so mediums can settle open progress cards left running before a crash/restart.
     for (const child of interruptedChildren) {
       if (!this.cfg.objectives.enabled && this.cfg.subagents.notifyOnRestartInterrupt) this.subagents.notifyInterrupted(child);
-      if (child.cardMessageId) this.bus.emit("child.lifecycle", { type: "ended", child });
+      if (child.cardMessageId && child.medium) {
+        const cards = this.interruptedCards.get(child.medium) ?? [];
+        cards.push(child);
+        this.interruptedCards.set(child.medium, cards);
+      }
     }
     this.cron.start();
     this.observe.start();
@@ -1087,7 +1095,42 @@ export class OodaDaemon {
     this.startResilienceWorkers();
     this.started = true;
     this.watchConfig();
+    for (const medium of this.mediums.values()) void this.startMedium(medium);
     return { apiPort: bound.port, apiSocket: bound.socketPath };
+  }
+
+  private mediumState(id: string) {
+    const start = this.mediumStarts.get(id);
+    if (!start) return "connecting";
+    return this.mediums.get(id)?.readiness?.() ?? start.state;
+  }
+
+  private mediumReady(id: string): void {
+    if (!this.workersRunning || this.mediumState(id) !== "ready") return;
+    const cards = this.interruptedCards.get(id) ?? [];
+    this.interruptedCards.delete(id);
+    for (const child of cards) this.bus.emit("child.lifecycle", { type: "ended", child });
+    this.scheduleDeliveries();
+  }
+
+  private async startMedium(medium: OodaMedium, round = 0): Promise<void> {
+    if (!this.workersRunning) return;
+    const { id } = medium;
+    this.startedMedia.add(medium);
+    this.mediumStarts.set(id, { state: "connecting", lastError: this.mediumStarts.get(id)?.lastError ?? null });
+    try {
+      await medium.start();
+    } catch (err) {
+      if (!this.workersRunning) return;
+      const lastError = errorMessage(err);
+      console.warn(`[medium start:${id}]`, lastError);
+      const cancel = startTimer(transportRetryDelayMs(round, this.cfg.runtime.mediumStart), () => void this.startMedium(medium, round + 1));
+      this.mediumStarts.set(id, { state: "degraded", lastError, cancel });
+      return;
+    }
+    if (!this.workersRunning) return;
+    this.mediumStarts.set(id, { state: "ready", lastError: null });
+    this.mediumReady(id);
   }
 
   stop(): Promise<void> {
@@ -1097,6 +1140,7 @@ export class OodaDaemon {
   private async shutdown(): Promise<void> {
     this.admission = { kind: "stopping" };
     this.stopResilienceWorkers();
+    for (const start of this.mediumStarts.values()) start.cancel?.();
     const observeStopped = this.observe.stop();
     this.cancelLeaseExpiry?.();
     for (const controller of this.activeRpcs.keys()) controller.abort(new DaemonDrainingError());
@@ -1132,19 +1176,6 @@ export class OodaDaemon {
   // ---------------------------------------------------------------------------
   // Resilience: boot recovery, zero-model health alerts, durable turn retry and delivery workers.
   // ---------------------------------------------------------------------------
-
-  /** Boot recovery for state a previous incarnation could not settle. Never runs a model. */
-  private recoverResilienceOnBoot(): void {
-    const now = Date.now();
-    // A replay that was running when the previous daemon stopped is never replayed: its user hears it failed.
-    const interrupted = this.db.recoverTurnRecoveriesOnBoot(now);
-    const deliveries = this.db.recoverPendingDeliveriesOnBoot(now);
-    if (interrupted.length || deliveries) console.warn("[boot recovery]", { interruptedRetries: interrupted.length, deliveries });
-    for (const record of interrupted) {
-      if (parseTurnRecoveryAdmission(record.admission)?.eligible) this.enqueueTurnFailureNotice(record);
-    }
-    this.retireUnconfiguredEndpoints(now);
-  }
 
   /**
    * An `endpoint:*` scope no configured provider routes to any more can never recover: close its incident quietly
@@ -1344,9 +1375,8 @@ export class OodaDaemon {
       const sessionId = this.db.ensureSession({
         sessionKey: "system:health-alerts", lane: "heartbeat", principal: { medium: "heartbeat", chatType: "internal", isBot: true },
       }).sessionId;
-      this.db.enqueuePendingDelivery({ operationId, sessionId, medium: OWNER_DM_DELIVERY, target: { channelId: OWNER_DM_DELIVERY },
+      this.queueNotice({ operationId, sessionId, medium: OWNER_DM_DELIVERY, target: { channelId: OWNER_DM_DELIVERY },
         payload: { kind: "health_alert", text }, now });
-      this.scheduleDeliveries(now);
     } catch (err) {
       console.warn("[owner alert] could not enqueue", { operationId, error: errorMessage(err) });
     }
@@ -1357,7 +1387,9 @@ export class OodaDaemon {
   /** Accepted medium ingress: an outage with a durable retry is a scheduled answer, not a terminal failure. */
   private async dispatchAcceptedTurn(input: DispatchAcceptedTurnInput): Promise<RunnerTurnResult> {
     try {
-      return await this.engine.dispatchTurn(input);
+      const result = await this.engine.dispatchTurn(input);
+      if (result.delivery?.state === "pending") this.scheduleDeliveries();
+      return result;
     } catch (err) {
       const recovery = turnRecoveryFromError(err);
       if (recovery?.state !== "pending") throw err;
@@ -1399,7 +1431,7 @@ export class OodaDaemon {
     this.activeTurnRecoveries++;
     let claimedNothing = true;
     return this.trackWorker(this.engine.processDueTurnRecoveries(now, ({ record, admission, result }) =>
-      this.turnReplyPlan(record, admission.conversationId, { kind: "turn_final", text: result.text }, result.runId))
+      this.db.turnReplyPlan(record, admission.conversationId, { kind: "turn_final", text: result.text, native: admission.native }, result.runId))
       .then((outcomes) => {
         claimedNothing = outcomes.length === 0;
         for (const outcome of outcomes) {
@@ -1415,29 +1447,12 @@ export class OodaDaemon {
       }));
   }
 
-  /**
-   * The conversation-level reply for a durable turn (enqueued even while its medium is not loaded; the delivery
-   * worker sends it once the medium is back), or null when it has no native channel to answer in.
-   */
-  private turnReplyPlan(record: Pick<TurnRecoveryRecord, "eventId" | "sessionId">, conversationId: string | undefined,
-    payload: { kind: string; text: string }, runId?: string | null): EnqueuePendingDeliveryInput | null {
-    const conversation = conversationId ? this.db.getConversation(conversationId) : null;
-    if (!conversation?.nativeChannelId || conversation.medium === "cli") return null;
-    return {
-      operationId: `turn:${record.eventId}:final`, sessionId: record.sessionId, runId: runId ?? null, eventId: record.eventId,
-      medium: conversation.medium,
-      target: { channelId: conversation.nativeChannelId, threadId: conversation.threadId, accountId: conversation.accountId },
-      payload, now: Date.now(),
-    };
-  }
-
   /** A durable retry ended without an answer: a fixed-text `turn:<eventId>:final` notice, so nobody is left waiting. */
   private enqueueTurnFailureNotice({ eventId, sessionId, admission }: { eventId: string; sessionId: string; admission?: unknown }): void {
     try {
       const conversationId = parseTurnRecoveryAdmission(admission)?.conversationId ?? this.db.getSessionById(sessionId)?.conversationId;
-      const plan = this.turnReplyPlan({ eventId, sessionId }, conversationId, { kind: "turn_notice", text: TURN_RETRY_FAILED_NOTICE });
-      if (plan) this.db.enqueuePendingDelivery(plan);
-      this.scheduleDeliveries();
+      const plan = this.db.turnReplyPlan({ eventId, sessionId }, conversationId, { kind: "turn_notice", text: TURN_RETRY_FAILED_NOTICE });
+      if (plan) this.queueNotice(plan);
     } catch (err) {
       console.warn("[turn recovery] could not enqueue failure notice", { eventId, error: errorMessage(err) });
     }
@@ -1446,8 +1461,8 @@ export class OodaDaemon {
   // --- Delivery outbox ---
 
   private scheduleDeliveries(now = Date.now()): void {
-    if (!this.workersRunning) return;
-    const next = this.db.nextPendingDeliveryAt(now);
+    if (!this.workersRunning || this.isQuiesced()) return;
+    const next = this.db.nextPendingDeliveryAt(now, this.deliveryRoutes());
     if (next === null) return;
     this.armAt("deliveryTimer", next, () => void this.processDueDeliveries());
   }
@@ -1456,9 +1471,12 @@ export class OodaDaemon {
   processDueDeliveries(now = Date.now()): Promise<unknown> {
     if (!this.workersRunning || this.isQuiesced()) return Promise.resolve([]);
     let claimed: PendingDeliveryRecord[];
-    try { claimed = this.db.claimDuePendingDeliveries(now); }
+    try { claimed = this.db.claimDuePendingDeliveries(now, 0, this.deliveryRoutes()); }
     catch (err) { console.warn("[delivery] claim failed:", errorMessage(err)); return Promise.resolve([]); }
-    if (!claimed.length) return Promise.resolve([]);
+    if (!claimed.length) {
+      this.scheduleDeliveries();
+      return Promise.resolve([]);
+    }
     this.activeDeliveries++;
     return this.trackWorker(Promise.all(claimed.map((delivery) => this.sendPendingDelivery(delivery)))
       .finally(() => {
@@ -1467,61 +1485,95 @@ export class OodaDaemon {
       }));
   }
 
-  /**
-   * Send one outbox row through `deliverWithIntent`. Definite rejections are safe to retry.
-   * An ambiguous send is retried only on a medium that dedupes by operation ID.
-   */
-  private async sendPendingDelivery(delivery: PendingDeliveryRecord): Promise<void> {
+  private deliveryRoutes() {
+    const ready = new Set([...this.mediums.keys()].filter((id) => this.mediumState(id) === "ready"));
+    return { ready, maxAgeMs: Math.ceil(this.cfg.runtime.deliveryRetry.maxAgeSec * 1000),
+      ownerMedium: ready.size && this.db.hasPendingOwnerDelivery() ? this.findOwnerTarget()?.medium : undefined };
+  }
+
+  private queueNotice(plan: EnqueuePendingDeliveryInput): void {
+    void this.deliverOrQueue(plan, { defer: true }).catch(err => console.warn("[notice]", errorMessage(err)));
+  }
+
+  /** Wake turns already committed their plan in T1. Cron and notifications enter the same outbox here. */
+  private async deliverOrQueue(plan: EnqueuePendingDeliveryInput | string, options: { signal?: AbortSignal; defer?: boolean } = {}):
+    Promise<Awaited<ReturnType<Send>> | "queued" | undefined> {
+    const delivery = typeof plan === "string" ? this.db.getPendingDelivery(plan) : this.db.enqueuePendingDelivery(plan).delivery;
+    if (!delivery) return;
+    if (delivery.state === "delivered") return {};
+    if (delivery.state === "delivering") return "queued";
+    if (delivery.state !== "pending") throw new Error(delivery.lastError ?? delivery.state);
     const { operationId } = delivery;
-    const now = Date.now();
-    const { maxRetries, maxAgeSec } = this.cfg.runtime.turnRetry;
-    const expired = maxAgeSec > 0 && now - delivery.createdAt >= maxAgeSec * 1000;
-    const payload = delivery.payload && typeof delivery.payload === "object" ? delivery.payload as { text?: unknown; kind?: unknown } : {};
+    try {
+      if (options.defer || this.isQuiesced() || this.mediumState(delivery.medium) !== "ready") return "queued";
+      const claimed = this.db.claimPendingDelivery(operationId, Date.now());
+      if (!claimed) return "queued";
+      const result = await this.trackWorker(this.sendPendingDelivery(claimed, options.signal));
+      if (result && "error" in result) {
+        // A durable transport retry owns the announcement. Cron must not also open a failure objective.
+        if (this.db.getPendingDelivery(operationId)?.state === "pending") return "queued";
+        throw result.error;
+      }
+      return result?.receipt;
+    } finally { this.scheduleDeliveries(); }
+  }
+
+  private async sendPendingDelivery(delivery: PendingDeliveryRecord, signal?: AbortSignal) {
+    const { operationId, sessionId, runId } = delivery;
+    const retry = this.cfg.runtime.deliveryRetry;
+    const { maxAttempts, maxAgeSec } = retry;
+    const payload = isRecord(delivery.payload) ? delivery.payload : {};
+    const retract = payload.kind === "turn_retract";
     const text = typeof payload.text === "string" ? payload.text : "";
-    const settle = (state: "failed" | "unknown" | "cancelled" | "delivered", error?: string) =>
-      this.db.settlePendingDelivery(operationId, state, null, { error: error ?? null, now: Date.now() });
-    const retry = (error: string) => {
-      if ((maxRetries > 0 && delivery.attempts > maxRetries) || expired) return settle("failed", error);
-      const delay = turnRetryDelayMs(Math.max(0, delivery.attempts - 1), this.cfg.runtime.turnRetry);
-      return this.db.settlePendingDelivery(operationId, "pending", now + (delay > 0 ? delay : DAEMON_TICK_MS), { error, now });
+    const settle = (state: "failed" | "unknown" | "cancelled" | "delivered", error?: string) => {
+      this.db.settlePendingDelivery(operationId, state, null, { error });
     };
     try {
-      if (!text.trim()) { settle("cancelled", "empty_payload"); return; }
-      if (expired) { settle("failed", "max_age"); return; }
-      let { medium, target } = delivery;
-      // Routed by explicit delivery kind, never by medium name: a plugin medium named `owner-dm` keeps its replies.
-      if (typeof payload.kind === "string" && OWNER_DELIVERY_KINDS.has(payload.kind)) {
-        const owner = this.findOwnerTarget();
-        if (!owner) { retry("owner_unreachable"); return; }
-        ({ medium, target } = owner);
-      }
-      const adapter = this.mediums.get(medium);
-      if (!adapter) { retry("medium_unavailable"); return; }
-      const idempotent = adapter.supportsIdempotentDelivery === true;
+      if (!retract && !text.trim()) return settle("cancelled", "empty_payload");
       const previous = this.db.getOutboundIntent(operationId);
-      if (previous?.status === "committed") { settle("delivered"); return; }
-      // An earlier send may have landed: only a medium that dedupes by operation ID may try again.
-      if (previous && previous.status !== "failed" && !idempotent) { settle("unknown", "outbound_unknown"); return; }
-      const intent = { operationId, sessionId: delivery.sessionId, ...(delivery.runId && { runId: delivery.runId }), medium, target };
-      try {
-        await this.deliverWithIntent(intent, () => adapter.deliver(target, text, { operationId, ...(delivery.runId && { runId: delivery.runId }) }));
-      } catch (err) {
-        const error = errorMessage(err).slice(0, 200);
-        if (!outcomeUnknown(err) && (idempotent || definitelyRejected(err))) { retry(error); return; }
-        settle("unknown", error);
-        console.warn("[delivery] outcome unknown; not retried", { operationId, medium });
-        return;
+      if (previous?.status === "committed") {
+        settle("delivered");
+        return { receipt: {} };
       }
-      settle("delivered");
-    } catch (err) {
-      // Classify on the full message: a long prefix must not push the conflict marker past the stored slice.
-      const message = errorMessage(err);
-      const conflict = OUTBOUND_INTENT_CONFLICT.test(message);
-      const error = message.slice(0, 200);
-      console.warn("[delivery]", { operationId, error });
-      // A conflicting outbound intent is permanent: retrying can never succeed.
-      try { if (conflict) settle("failed", error); else retry(error); }
-      catch { /* best effort; boot recovery requeues */ }
+      // The claim counts this prospective attempt. At the limit the current attempt is still allowed.
+      const expired = maxAgeSec > 0 && Date.now() - delivery.createdAt >= maxAgeSec * 1000;
+      if (expired || (maxAttempts > 0 && delivery.attempts > maxAttempts)) {
+        return settle(this.db.hasDeliveryEffects(operationId) ? "unknown" : "failed", expired ? "max_age" : "max_attempts");
+      }
+      // An ordinary wake can become stale while its medium is offline, after T1 validated the parent.
+      if (payload.kind === "wake_reply") {
+        const session = this.db.getSessionById(sessionId);
+        if (!session || session.status === "archived") {
+          return settle(this.db.hasDeliveryEffects(operationId) ? "unknown" : "cancelled", "stale_session");
+        }
+      }
+      const route = typeof payload.kind === "string" && ownerDeliveryKinds.includes(payload.kind) ? this.findOwnerTarget() : delivery;
+      const adapter = route && this.mediums.get(route.medium);
+      if (!route || !adapter) throw new Error("medium_unavailable");
+      const { medium, target } = route;
+      const idempotent = adapter.supportsIdempotentDelivery === true;
+      if (previous && previous.status !== "failed" && !idempotent) return settle("unknown", "outbound_unknown");
+      this.db.recordOutboundIntent({ operationId, sessionId, runId, medium, target, status: "in_flight" });
+      let receipt;
+      try {
+        receipt = await adapter.deliver(target, text, { operationId, signal, ...(runId && { runId }),
+          ...(payload.native !== undefined && { native: payload.native }), ...(retract && { retract: true }) });
+      } catch (error) {
+        const rejected = definitelyRejected(error);
+        const outcome = !outcomeUnknown(error) && (idempotent || rejected) ? "retry" : "unknown";
+        this.db.settleReply({ operationId, outcome, error: errorMessage(error) }, retry, route, !rejected);
+        return { error };
+      }
+      this.db.settleReply({ operationId, outcome: "delivered", messageId: receipt.messageId, externalId: receipt.externalId }, retry, route);
+      return { receipt };
+    } catch (error) {
+      const message = errorMessage(error);
+      console.warn("[delivery]", { operationId, error: message });
+      try {
+        if (OUTBOUND_INTENT_CONFLICT.test(message)) settle("failed", message);
+        else this.db.settlePendingDelivery(operationId, "pending", Date.now() + transportRetryDelayMs(delivery.attempts - 1, retry), { error: message });
+      } catch { /* Boot reclaims a delivery if SQLite is still unavailable. */ }
+      return { error };
     }
   }
 }

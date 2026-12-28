@@ -185,6 +185,9 @@ export function defaultConfig(): OodaConfig {
       },
       fallbacks: [],
       failover: { cooldownBaseSec: 30, cooldownMaxSec: 300 },
+      deliveryRetry: { baseDelaySec: 2, maxDelaySec: 300, maxAttempts: 0, maxAgeSec: 86400 },
+      interruptedTurns: { enabled: true, maxInterruptClaims: 3, resumeEffectfulPi: true },
+      mediumStart: { baseDelaySec: 1, maxDelaySec: 60 },
       turnRetry: { enabled: true, baseDelaySec: 15, maxDelaySec: 300, maxRetries: 6, maxAgeSec: 1800 },
       healthAlerts: { enabled: true, failureThreshold: 3, notifyRecovery: true },
       claudeCli: {
@@ -593,6 +596,13 @@ const reloadableSchemas = {
     })),
     fallbacks: fallbackTargetsSchema,
     failover: Type.Object({ cooldownBaseSec: seconds, cooldownMaxSec: seconds }, { additionalProperties: false }),
+    deliveryRetry: Type.Object({
+      baseDelaySec: positiveSeconds, maxDelaySec: seconds, maxAttempts: nonnegativeInt, maxAgeSec: seconds,
+    }, { additionalProperties: false }),
+    interruptedTurns: Type.Object({
+      enabled: Type.Boolean(), maxInterruptClaims: nonnegativeInt, resumeEffectfulPi: Type.Boolean(),
+    }, { additionalProperties: false }),
+    mediumStart: Type.Object({ baseDelaySec: positiveSeconds, maxDelaySec: seconds }, { additionalProperties: false }),
     turnRetry: Type.Object({
       enabled: Type.Boolean(), baseDelaySec: seconds, maxDelaySec: seconds, maxRetries: nonnegativeInt, maxAgeSec: seconds,
     }, { additionalProperties: false }),

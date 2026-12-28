@@ -636,6 +636,9 @@ export interface OodaConfig {
     fallbacks: FallbackTarget[];
     failover: FailoverConfig;
     turnRetry: TurnRetryConfig;
+    deliveryRetry: { baseDelaySec: number; maxDelaySec: number; maxAttempts: number; maxAgeSec: number };
+    interruptedTurns: { enabled: boolean; maxInterruptClaims: number; resumeEffectfulPi: boolean };
+    mediumStart: { baseDelaySec: number; maxDelaySec: number };
     healthAlerts: HealthAlertsConfig;
     claudeCli: ClaudeCliConfig;
     codexCli: CodexCliConfig;
