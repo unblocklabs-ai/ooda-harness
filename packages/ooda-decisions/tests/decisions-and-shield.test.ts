@@ -455,7 +455,7 @@ test("shield fails open to the raw output without a spill on errors, timeouts, l
 });
 
 async function registerShield(t: TestContext, stateDir: string, config: OodaDecisionsConfig,
-  warn: (message: string) => void = assert.fail, debug?: OodaPluginApi["host"]["logger"]["debug"]) {
+  warn: (message: string) => void = assert.fail, logs?: Partial<OodaPluginApi["host"]["logger"]>) {
   const server = config.endpoint ? undefined : await mockHttp(t, d1Reply());
   let transform: ToolResultTransform | undefined;
   let ended: ((event: EphemeralSessionEndedEvent) => void | Promise<void>) | undefined;
@@ -463,7 +463,7 @@ async function registerShield(t: TestContext, stateDir: string, config: OodaDeci
   await plugin.register({
     host: {
       pluginConfig: { ...server?.config, ...config }, stateDir,
-      logger: { warn, ...(debug && { debug }) },
+      logger: { warn, ...logs },
       onEphemeralSessionEnded(listener) { ended = listener; return () => { ended = undefined; }; },
     } as OodaPluginApi["host"],
     registerTool() {}, registerMedium() {}, registerRunner() {}, registerWakeContributor() {}, registerObservationSink() {},
@@ -546,7 +546,7 @@ test("escalation renders shield_distill.verbatim only when it is an exact substr
   reply = { ...distilled, verbatim: "" };
   const logged: Record<string, unknown>[] = [];
   const { transform } = await registerShield(t, stateDir, server.config, undefined,
-    (_message: string, fields?: unknown) => { logged.push(fields as Record<string, unknown>); });
+    { info: (_message, fields) => { logged.push(fields!); } });
   await transform({ toolName: "web_fetch", params: {}, ctx: runContext, result: { content: [{ type: "text", text }] } });
   assert.equal(logged.length, 1);
   assert.equal(logged[0].strategy, "escalated");
@@ -566,7 +566,8 @@ const endedEvent = (sessionId: string): EphemeralSessionEndedEvent => ({ session
 
 test("spills are published only after writing, and an ending session cannot return or strand a late pointer", { timeout: 5_000 }, async t => {
   const stateDir = await testDir(t);
-  const { transform, endSession } = await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } });
+  const { transform, endSession } = await registerShield(t, stateDir, { shield: { spillRetentionSec: 0 } },
+    undefined, { warn: (_, meta) => assert.equal(meta?.reason, "spill-failed") });
   const call = spillCall("ending");
   const dir = join(stateDir, "spills", call.ctx.sessionId);
   const opened = Promise.withResolvers<void>();
@@ -809,12 +810,15 @@ test("plugin spills a past-maxInlineChars process output when d1 fails, keeps ra
     return { content: [{ type: "text" as const, text: `[process p1 exit 1]\n${raw}` }], structuredContent: { action, ...details }, details };
   };
   const failing = await mockHttp(t, d1Reply({ fail: "/v1/extractions" }));
-  const { transform } = await registerShield(t, stateDir, { ...failing.config, shield: { maxInlineChars: 20_000 } });
+  const warnings: unknown[] = [];
+  const { transform } = await registerShield(t, stateDir, { ...failing.config, shield: { maxInlineChars: 20_000 } },
+    undefined, { warn: (_, meta) => warnings.push(meta?.reason) });
   const spilled = await transform({ toolName: "process", params: { action: "run", command: "npm test" }, result: processResult("run"), ctx: runContext });
   const excerpt = spilled.structuredContent?.output;
   assert(typeof excerpt === "string" && excerpt.length < 20_000 && excerpt.startsWith(raw.slice(0, 200)) && excerpt.includes(raw.slice(-200)));
   assert.equal(spilled.details?.shieldStrategy, "spill");
   assert.equal(spilled.details?.shieldReason, "error");
+  assert.deepEqual(warnings, ["error"]);
   assert.ok(excerpt.endsWith(`[Full raw output saved to ${spilled.details?.spillPath} (${raw.length} chars)]`));
   assert.equal(textOf(spilled.content[0]), `[process p1 exit 1]\n${excerpt}`);
   assert.equal(await readFile(String(spilled.details?.spillPath), "utf8"), raw);
@@ -1555,4 +1559,18 @@ test("shield escalation receives structured process exit status even when shield
   assert.ok(escalationBody, "escalation endpoint was called");
   assert.match(JSON.stringify(escalationBody), /Result status: exit 1, timed out/u);
   assert.match(transformed.content[0]!.type === "text" ? transformed.content[0]!.text : "", /exit 1 \(timed out\)/u);
+});
+
+test("shield telemetry separates unchanged reads from compression and failures", async t => {
+  const levels: string[] = [];
+  const { transform } = await registerShield(t, await testDir(t), { shield: { thresholdChars: 1000 } }, undefined, {
+    debug: (_, meta) => levels.push("debug:" + meta?.reason),
+    info: (_, meta) => levels.push("info:" + meta?.strategy),
+    warn: (_, meta) => levels.push("warn:" + meta?.reason),
+  });
+  const text = Array.from({ length: 600 }, (_, i) => "row " + i + " some sample data").join("\n");
+  for (const command of ["cat file.ts", "./job"]) {
+    await transform({ toolName: "process", params: { command }, ctx: runContext, result: { content: [{ type: "text", text }] } });
+  }
+  assert.deepEqual(levels, ["debug:read-intent", "info:d1"]);
 });

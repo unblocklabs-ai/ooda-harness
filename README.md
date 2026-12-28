@@ -335,8 +335,29 @@ own tabs. For Linux launcher setup, call the browser package's
 
 The WAL database `ooda.db` is the source of truth for messages, selected
 branches, backend resume handles, and runtime state. Pi writes no live JSONL.
+Keep `blobs/images/` alongside `ooda.db` in the state directory. Use `ooda backup`
+for a portable copy with images included. Backup warns about missing or damaged
+files and records their absence. Replay substitutes a text placeholder for each
+unavailable image. Restore checks the SHA-256 of every included image.
+
 Use `events_list`, `events_search`, `events_read`, and `events_query` for
 transcript inspection; plugins receive a read-only branch and cursor API.
+
+### Logging and retention in `ooda.json`
+
+- `service.logLevel` sets the minimum severity (`debug`, `info`, `warn`, `error`).
+  The default is `info`. Use `debug` for routine wake and completion checks.
+- `signals.skippedCronJobIds` lists jobs that emit `cron.run` on skipped ticks.
+  It defaults to an empty list. Other run outcomes are unaffected.
+- `storage.cronRunsRetentionDays` defaults to 30 days. Skipped runs use
+  `storage.skippedCronRunsRetentionDays` (default 3, or 0 to inherit).
+  Setting general retention to 0 keeps all runs forever unless you explicitly
+  set a positive retention period for skipped runs.
+- `storage.downloadsRetentionDays` expires `web_fetch` downloads after 14 days
+  by default (0 disables expiry). `storage.downloadsMaxBytes` limits their
+  combined size (0 means unlimited). The sweep evicts the oldest files first.
+  `storage.downloadsMinAgeSec` shields recent files from size eviction for
+  3600 seconds by default (0 disables protection).
 
 **Pilot upgrade:** Keep the old database and JSONL files. v2 rejects the
 pilot schema; use a fresh state directory (the example uses `state-v2`).

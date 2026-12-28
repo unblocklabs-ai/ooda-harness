@@ -630,6 +630,7 @@ export function createBuiltinTools(cfg: OodaConfig, processes: ProcessManager, p
           const extension = downloadExtension(mediaType, data, res.url || url);
           const dir = path.resolve(cfg.agent.stateDir, "downloads");
           await fs.promises.mkdir(dir, { recursive: true, mode: 0o700 });
+          if (!(await fs.promises.lstat(dir)).isDirectory()) return failure("Unsafe downloads directory");
           const savedPath = path.join(dir, randomUUID() + extension);
           await writeAtomic(savedPath, data, 0o600, timer.signal);
           const summary = { ...response, binary: true, bytes: data.length, savedPath,

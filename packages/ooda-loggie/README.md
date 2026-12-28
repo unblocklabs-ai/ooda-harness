@@ -6,7 +6,7 @@ The plugin uses `loggie init` credentials from `~/.loggie/config.json`. Set `pro
 
 | Config | Settings |
 | --- | --- |
-| Events | `cursorFile`, `accountId`, `profileId`, `initialCursor` (default `"latest"`), `importOpenClawCursorFile`, `handshakeTimeoutMs`, `heartbeatIntervalMs`, `heartbeatTimeoutMs`, `reconnectMinMs`, `reconnectMaxMs`, `maxPendingMessages`, `maxSocketPayloadBytes` |
+| Events | `cursorFile`, `accountId`, `profileId`, `initialCursor` (default `"latest"`), `importOpenClawCursorFile`, `handshakeTimeoutMs`, `heartbeatIntervalMs`, `heartbeatTimeoutMs`, `reconnectMinMs`, `reconnectMaxMs`, `reconnectWarnEveryAttempts` (repeat outage warnings every 10 attempts by default, 0 disables repeats), `maxPendingMessages`, `maxSocketPayloadBytes` |
 | `meetings` | `enabled`, `lane`, `contextStrategy`, `timeoutMs`, `maxDetailBytes`, `senderVerified` (default `false`) |
 | `controlBundle` | `enabled`, `cacheFile`, `pollIntervalMs`, `timeoutMs`, `publicKeyPem` (inline Ed25519 public key), `requireSignature` |
 | `toolCatalog` | `enabled`, `timeoutMs` |

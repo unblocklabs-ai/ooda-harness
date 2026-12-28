@@ -446,3 +446,49 @@ test("<situation>: an item left out by maxItems is sent once there is room, and 
   f.daemon.observe.watches.unwatch(objectiveId);
   assert.equal(await situation("six"), SITUATION_TOMBSTONE);
 });
+
+test("cron settlement records skips quietly unless the job opts in, and still signals successes and failures", async t => {
+  const { daemon, cfg } = await fixture(t);
+  const job = daemon.cron.upsertJob({ name: "quiet", scheduleKind: "every", scheduleExpr: "1h",
+    payloadKind: "agentTurn", payloadText: "check", triggerScript: "return {fire:false}" });
+  const statuses = () => daemon.db.listSignalsSince(0, { kinds: ["cron.run"] }).map(s => s.payload?.status);
+  assert.equal((await daemon.cron.runNow(job.id)).status, "skipped");
+  assert.deepEqual(statuses(), []);
+  cfg.signals.skippedCronJobIds = [job.id];
+  assert.equal((await daemon.cron.runNow(job.id)).status, "skipped");
+  for (const command of ["true", "false"]) {
+    const commandJob = daemon.cron.upsertJob({ name: command, scheduleKind: "every", scheduleExpr: "1h",
+      payloadKind: "command", payloadText: command });
+    await daemon.cron.runNow(commandJob.id);
+  }
+  assert.deepEqual(statuses(), ["skipped", "ok", "error"]);
+});
+
+test("plugin log levels apply to existing loggers and metadata stays on one line", async t => {
+  const { cfg, harness } = await fixture(t);
+  const output: unknown[][] = [];
+  for (const level of ["debug", "info", "warn", "error"] as const) t.mock.method(console, level, (...args: unknown[]) => output.push(args));
+  const log = harness.api.host.logger;
+  log.debug("quiet");
+  log.info("first\nline", { value: "two\nlines", count: 1n });
+  cfg.service.logLevel = "error";
+  log.warn("quiet");
+  log.error("failure");
+  cfg.service.logLevel = "debug";
+  log.debug("trace");
+  assert.deepEqual(output, [['[signals-e2e] first\\nline {"value":"two\\nlines","count":"1"}'], ["[signals-e2e] failure"], ["[signals-e2e] trace"]]);
+});
+
+test("wake errors retain the original stack and cause in one warning line", async t => {
+  const { daemon, userTurn } = await fixture(t);
+  const failure = new Error("outer\nmessage", { cause: new Error("inner") });
+  daemon.engine.registerWakeContributor({ id: "stack-probe", async contribute() { throw failure; } });
+  const warn = t.mock.method(console, "warn", () => {});
+  await userTurn(owner, "wake");
+  const lines = warn.mock.calls.map(c => String(c.arguments[0])).filter(line => line.includes("stack-probe"));
+  assert.equal(lines.length, 1);
+  assert.doesNotMatch(lines[0], /[\r\n]/);
+  const { error } = JSON.parse(lines[0]);
+  assert.equal(error.stack, failure.stack);
+  assert.equal(error.cause.message, "inner");
+});

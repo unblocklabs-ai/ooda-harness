@@ -17,6 +17,7 @@ import { configurePiCodemodeWorkers, defaultInlineBase64MaxChars, isSharedAudien
 import { isInternalWake } from "../core/engine.ts";
 import { classifyRunnerFailure } from "../core/failover.ts";
 import { errorMessage } from "../core/errors.ts";
+import { logTelemetry } from "../core/logger.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import { presentTool } from "../objectives/tools.ts";
@@ -1008,7 +1009,8 @@ export class PiRunner implements OodaRunner {
       const facts = createFacts(req.runId, this.cfg.subagents.evidence);
       const childrenRunning = () => this.db.listChildRuns(req.sessionId, 0).some(({ status }) => status === "running");
       const onCheck = (entry: CompletionGateLogEntry) => {
-        process.stderr.write(JSON.stringify({ kind: "completion_gate", ts: new Date().toISOString(), runId: req.runId, ...entry }) + "\n");
+        const level = entry.verdict === "bounce" || entry.verdict === "unavailable" ? "warn" : "debug";
+        logTelemetry(this.cfg, level, "completion_gate", { runId: req.runId, ...entry });
       };
       const unsettled = req.lane === "subagent" ? settleChildrenCheck({ config: () => this.cfg.completionGate, lane: req.lane, toolCalls, childrenRunning, onCheck }) : undefined;
       const gate = completionGateRun({ config: () => this.cfg.completionGate, gate: () => this.completionGate?.(), lane: req.lane,

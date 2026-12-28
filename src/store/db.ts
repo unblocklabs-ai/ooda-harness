@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isDeepStrictEqual } from "node:util";
 import { isSilentReply, maskSecretText, type SessionRecord } from "@unblocklabs/ooda-sdk";
 import type {
   CanonicalEvent, InboundAttachment, IngestCommitReceipt, IngestMessageInput, MailboxSteer, PendingIngressDispatch,
@@ -18,6 +19,7 @@ import type {
   ChildRunRecord, ChildRunTelemetry, CronJobRecord, CronObjectiveMode, CronRunRecord, ForkToolSurface, InboxItem, ObjectiveRecord, OodaConfig,
   OrchestratorResolution, RunnerTurnRequest, StorageConfig,
 } from "../types.ts";
+import { hydratePiAssets, prunePiAssets, storePiAssets } from "./pi-assets.ts";
 import * as inbox from "./inbox.ts";
 import * as ledger from "./ledger.ts";
 import * as objectives from "./objectives.ts";
@@ -29,7 +31,7 @@ import {
   childLedgerColumns, cronAuthorityColumns, cronOwnershipColumns, cronOwnershipIndexes, directorAdditiveColumns, directorAdditiveSchema,
   directorDependentIndexes, objectiveAdditiveColumns, objectiveCharterColumns, objectiveCronIndex, objectiveDedupeColumns, objectiveDedupeIndexes, objectiveDependentIndexes,
   objectivesAdditiveSchema, observeAdditiveSchema, outboundIntentIndexes, piEntryBlobColumns, piEntryBlobDependents, piEntryBlobsAdditiveSchema,
-  piEntryIndexColumns, piEntryIndexDependents, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
+  migrateEventsFts, piAssetSchema, piEntryIndexColumns, piEntryIndexDependents, resilienceAdditiveColumns, resilienceAdditiveSchema, schema, sessionColumns,
 } from "./schema.ts";
 
 export { CHILD_RESTART_ERROR } from "./ledger.ts";
@@ -153,7 +155,7 @@ function canonicalSchema() {
     // v0.0.21 objectives, then v0.0.22 resilience: each optional as a whole, never partial.
     const additiveGroups = [group(objectivesAdditiveSchema, objectiveAdditiveColumns), group(resilienceAdditiveSchema, resilienceAdditiveColumns),
       group(observeAdditiveSchema, {}), group(notebookSchema, {}), group(piEntryBlobsAdditiveSchema, piEntryBlobColumns),
-      group("", piEntryIndexColumns), group(directorAdditiveSchema, directorAdditiveColumns),
+      group(piAssetSchema, {}), group("", piEntryIndexColumns), group(directorAdditiveSchema, directorAdditiveColumns),
       group("", objectiveDedupeColumns), group("", objectiveCharterColumns)];
     return requiredSchema = { tables, additiveGroups, triggers };
   } finally { canonical.close(); }
@@ -226,11 +228,15 @@ function piEntryMeta(entry: Record<string, unknown>): Record<string, unknown> {
 }
 
 /** The original entry: an inline row as stored, or a blob body with its stub's id/parentId/timestamp re-attached. */
-function piEntryFromRow(entry: string, body: string | null): unknown {
+function piEntryFromRow(db: DatabaseSync, dbPath: string, entry: string, body: string | null) {
   const row = JSON.parse(entry) as Record<string, unknown>;
   if (body === null) return row;
   const content = JSON.parse(body) as Record<string, unknown>;
-  return { type: content.type, ...piEntryMeta(row), ...content };
+  if (row.messageTimestamp !== undefined && content.message && typeof content.message === "object") {
+    content.message = { ...content.message, timestamp: row.messageTimestamp };
+  }
+  if (row.assets) hydratePiAssets(db, dbPath, content);
+  return { ...piEntryMeta(row), ...content };
 }
 
 function piAncestry(anchor: string): string {
@@ -367,7 +373,7 @@ export class StateDb {
         db.exec("BEGIN IMMEDIATE");
         try {
           for (const row of rows) {
-            inline.run(JSON.stringify(piEntryFromRow(String(row.entry_json), String(row.body_json))), row.session_id, row.entry_id);
+            inline.run(JSON.stringify(piEntryFromRow(db, dbPath, String(row.entry_json), String(row.body_json))), row.session_id, row.entry_id);
           }
           db.exec("COMMIT");
           total += rows.length;
@@ -536,6 +542,10 @@ export class StateDb {
     this.db.exec(piEntryBlobsAdditiveSchema);
     this.addMissingColumns("pi_entries", piEntryBlobColumns.pi_entries);
     this.db.exec(piEntryBlobDependents);
+    this.db.exec(piAssetSchema);
+    if (this.db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'events_fts_content'").get()) {
+      this.db.exec(migrateEventsFts);
+    }
     const piColumns = this.addMissingColumns("pi_entries", piEntryIndexColumns.pi_entries);
     const backfillPiIndex = (where: string) => this.db.exec(`
       UPDATE pi_entries
@@ -963,7 +973,8 @@ export class StateDb {
     const time = this.db.prepare("SELECT MAX(observed_at) AS observed_at FROM events").get();
     const observedAt = Math.max(now, Number(time?.observed_at ?? 0) + 1);
     const visibility = input.visibility ?? {};
-    const searchableText = input.searchableText ?? visibility.display ?? (typeof input.payload.text === "string" ? input.payload.text : "");
+    const searchableText = input.kind === "compaction" ? ""
+      : input.searchableText ?? visibility.display ?? (typeof input.payload.text === "string" ? input.payload.text : "");
     const event: CanonicalEvent = {
       eventId, sessionId, seq, parentEventId, runId: input.runId ?? null, kind: input.kind, role: input.role,
       senderId: input.senderId ?? null, senderName: input.senderName ?? null, trustTier: input.trustTier ?? "internal",
@@ -1062,7 +1073,7 @@ export class StateDb {
       header, activeLeafId, forkBaseLeafId,
       entries: rows.map(({ entry, body, entry_id }) => entry === null
         ? { type: "custom", id: String(entry_id), parentId: null, timestamp: "", customType: "ooda-audit-id" }
-        : piEntryFromRow(String(entry), body === null ? null : String(body))),
+        : piEntryFromRow(this.db, this.dbPath, String(entry), body === null ? null : String(body))),
     };
   }
 
@@ -1095,7 +1106,7 @@ export class StateDb {
         ORDER BY e.entry_seq
       `).all(JSON.stringify(sorted), sessionId);
       return rows.map(({ entry, body }) =>
-        piEntryFromRow(String(entry), body === null ? null : String(body)) as Record<string, unknown>);
+        piEntryFromRow(this.db, this.dbPath, String(entry), body === null ? null : String(body)) as Record<string, unknown>);
     };
 
     const compactionNode = suffix.find((node) => node.entry_type === "compaction");
@@ -1109,7 +1120,7 @@ export class StateDb {
       WHERE e.session_id = ? AND e.entry_id = ?
     `).get(sessionId, compactionNode.id);
     if (!compactionRow) return [];
-    const compactionEntry = piEntryFromRow(
+    const compactionEntry = piEntryFromRow(this.db, this.dbPath,
       String(compactionRow.entry),
       compactionRow.body === null ? null : String(compactionRow.body),
     ) as Record<string, unknown>;
@@ -1185,7 +1196,7 @@ export class StateDb {
       if (row) {
         prefixItems.push({
           seq: Number(row.entry_seq),
-          entry: piEntryFromRow(String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>,
+          entry: piEntryFromRow(this.db, this.dbPath, String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>,
         });
       }
     }
@@ -1223,7 +1234,7 @@ export class StateDb {
         LIMIT 1
       `).get(sessionId, preTailParentId, sessionId, sessionId);
       if (row) {
-        const parsed = piEntryFromRow(String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>;
+        const parsed = piEntryFromRow(this.db, this.dbPath, String(row.entry), row.body === null ? null : String(row.body)) as Record<string, unknown>;
         if (parsed.type === "model_change") {
           prefixItems.push({ seq: Number(row.entry_seq), entry: parsed });
         } else if (parsed.type === "message" && parsed.message && typeof parsed.message === "object") {
@@ -1430,20 +1441,15 @@ export class StateDb {
     const insert = this.db.prepare(`INSERT INTO pi_entries
       (session_id, entry_seq, entry_id, entry_json, blob_hash, parent_entry_id, entry_type)
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, entry_id) DO NOTHING`);
-    const findExisting = this.db.prepare(
-      "SELECT parent_entry_id, entry_type, blob_hash, entry_json FROM pi_entries WHERE session_id = ? AND entry_id = ?",
-    );
-    const assertSameExisting = (entryId: string, parentEntryId: string | null, entryType: string | null, hash: string | null, rawJson: string) => {
-      const existing = findExisting.get(sessionId, entryId);
+    const findExisting = this.db.prepare(`SELECT e.entry_json, pb.body_json FROM pi_entries e ${PI_BLOB_JOIN}
+      WHERE e.session_id = ? AND e.entry_id = ?`);
+    // A retry can cross storage formats. Compare the reconstructed entry, including the nested system timestamp.
+    const assertSameExisting = (entry: { id: string }) => {
+      const existing = findExisting.get(sessionId, entry.id);
       if (!existing) return;
-      const existingParent = textOrNull(existing.parent_entry_id);
-      const existingType = textOrNull(existing.entry_type);
-      const existingHash = textOrNull(existing.blob_hash);
-      const sameBody = hash !== null
-        ? existingHash === hash || (existingHash === null && String(existing.entry_json) === rawJson)
-        : existingHash === null && String(existing.entry_json) === rawJson;
-      if (existingParent !== parentEntryId || existingType !== entryType || !sameBody) {
-        throw new Error(`Pi entry ID collision on ${entryId} in session ${sessionId}`);
+      const stored = piEntryFromRow(this.db, this.dbPath, String(existing.entry_json), textOrNull(existing.body_json));
+      if (!isDeepStrictEqual(stored, JSON.parse(JSON.stringify(entry)))) {
+        throw new Error(`Pi entry ID collision on ${entry.id} in session ${sessionId}`);
       }
     };
     const insertBlob = this.db.prepare("INSERT INTO pi_entry_blobs (sha256, body_json) VALUES (?, ?) ON CONFLICT(sha256) DO NOTHING");
@@ -1451,23 +1457,35 @@ export class StateDb {
       const record = entry as unknown as Record<string, unknown>;
       const parentEntryId = typeof record.parentId === "string" ? record.parentId : null;
       const entryType = typeof record.type === "string" ? record.type : null;
-      const json = JSON.stringify(entry);
-      if (Buffer.byteLength(json) < PI_BLOB_MIN_BYTES) {
+      const { id: _id, parentId: _parentId, timestamp: _timestamp, ...content } = record;
+      const assets = storePiAssets(this.db, this.dbPath, content);
+      const message = content.message;
+      const system = message && typeof message === "object" && "role" in message && message.role === "system";
+      const json = assets.size || system ? undefined : JSON.stringify(entry);
+      if (json && Buffer.byteLength(json) < PI_BLOB_MIN_BYTES) {
         if (insert.run(sessionId, nextSeq, entry.id, json, null, parentEntryId, entryType).changes) nextSeq++;
-        else assertSameExisting(entry.id, parentEntryId, entryType, null, json);
+        else assertSameExisting(entry);
         continue;
       }
       // Fork copies and repeated prompt snapshots share content but not id/parentId/timestamp: hash and store the
       // content once, and keep the per-entry fields in a body-free `custom` stub that ancestry walks still parse.
-      const { id: _id, parentId: _parentId, timestamp: _timestamp, ...content } = record;
+      let messageTimestamp: unknown;
+      if (system && "timestamp" in message) {
+        const { timestamp, ...rest } = message;
+        messageTimestamp = timestamp;
+        content.message = rest;
+      }
       const body = JSON.stringify(content);
       const hash = createHash("sha256").update(body).digest("hex");
-      const stub = JSON.stringify({ type: "custom", ...piEntryMeta(record), customType: "ooda-pi-blob" });
+      const stub = JSON.stringify({ type: "custom", ...piEntryMeta(record), customType: "ooda-pi-blob", messageTimestamp, assets: assets.size || undefined });
       if (!insert.run(sessionId, nextSeq, entry.id, stub, hash, parentEntryId, entryType).changes) {
-        assertSameExisting(entry.id, parentEntryId, entryType, hash, json);
+        assertSameExisting(entry);
         continue;
       }
       insertBlob.run(hash, body);
+      for (const asset of assets) {
+        this.db.prepare("INSERT OR IGNORE INTO pi_blob_assets(blob_hash, asset_hash) VALUES (?, ?)").run(hash, asset);
+      }
       nextSeq++;
     }
   }
@@ -2110,13 +2128,14 @@ export class StateDb {
    */
   pruneStorage(
     cfg: StorageConfig,
-    opts: { now?: number; activeSessionIds?: ReadonlySet<string>; onSessionPruned?: (sessionId: string) => void } = {},
+    opts: { now?: number; activeSessionIds?: ReadonlySet<string>; deferAssetGc?: boolean; onSessionPruned?: (sessionId: string) => void } = {},
   ): { prunedSessions: number; deletedPiEntries: number; deletedEvents: number; deletedCronRuns: number; vacuumedPages: number } {
     const now = opts.now ?? Date.now();
     const ephemeralCutoff = cfg.ephemeralSessionRetentionDays > 0 ? now - cfg.ephemeralSessionRetentionDays * 86_400_000 : -1;
     const interactiveCutoff = cfg.sessionRetentionDays > 0 ? now - cfg.sessionRetentionDays * 86_400_000 : -1;
     const cronCutoff = cfg.cronRunsRetentionDays > 0 ? now - cfg.cronRunsRetentionDays * 86_400_000 : -1;
-    if (ephemeralCutoff < 0 && interactiveCutoff < 0 && cronCutoff < 0) {
+    const skippedCutoff = cfg.skippedCronRunsRetentionDays > 0 ? now - cfg.skippedCronRunsRetentionDays * 86_400_000 : cronCutoff;
+    if (ephemeralCutoff < 0 && interactiveCutoff < 0 && cronCutoff < 0 && skippedCutoff < 0) {
       return { prunedSessions: 0, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0, vacuumedPages: 0 };
     }
     const activeJson = JSON.stringify([...(opts.activeSessionIds ?? [])]);
@@ -2214,21 +2233,29 @@ export class StateDb {
       }
 
       if (cronCutoff >= 0) {
-        deletedCronRuns = Number(
-          this.db.prepare("DELETE FROM cron_runs WHERE status <> 'running' AND COALESCE(ended_at, started_at) < ?")
-            .run(cronCutoff).changes,
-        );
+        deletedCronRuns += Number(this.db.prepare(`DELETE FROM cron_runs WHERE status <> 'running' AND status <> 'skipped'
+          AND COALESCE(ended_at, started_at) < ?`).run(cronCutoff).changes);
         inbox.pruneInbox(this.db, cronCutoff);
+      }
+      if (skippedCutoff >= 0) {
+        deletedCronRuns += Number(this.db.prepare(`DELETE FROM cron_runs WHERE status <> 'running' AND status = 'skipped'
+          AND COALESCE(ended_at, started_at) < ?`).run(skippedCutoff).changes);
       }
       return { prunedSessions, deletedPiEntries, deletedEvents, deletedCronRuns };
     });
 
+    if (!opts.deferAssetGc) this.prunePiAssets();
     let vacuumedPages = 0;
     if (stats.deletedPiEntries > 0 || stats.deletedEvents > 0 || stats.deletedCronRuns > 0) {
       vacuumedPages = this.incrementalVacuum(cfg.incrementalVacuumPages);
       try { this.db.exec("PRAGMA wal_checkpoint(PASSIVE)"); } catch { /* best effort */ }
     }
     return { ...stats, vacuumedPages };
+  }
+
+  /** Once after the final committed chunk, so large sweeps only scan the image directory once. */
+  prunePiAssets(): void {
+    this.write(() => prunePiAssets(this.db, this.dbPath));
   }
 
   /**

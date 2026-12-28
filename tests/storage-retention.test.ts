@@ -1,12 +1,13 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import fs, { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { Principal } from "@unblocklabs/ooda-sdk";
 import { claudeApiFailure } from "../packages/ooda-runner-claude/src/index.ts";
-import { snapshotDatabase } from "../src/cli/snapshots.ts";
+import { restoreSnapshot, snapshotDatabase } from "../src/cli/snapshots.ts";
 import { defaultConfig, loadConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { StateDb } from "../src/store/db.ts";
@@ -18,11 +19,14 @@ const principal: Principal = { medium: "slack", chatType: "direct", userId: "U1"
 function createTempDb() {
   const dir = mkdtempSync(path.join(tmpdir(), "ooda-storage-retention-"));
   const db = new StateDb(path.join(dir, "ooda.db"));
+  let closed = false;
+  const close = () => { if (!closed) db.close(); closed = true; };
   return {
+    close,
     db,
     dir,
     cleanup() {
-      db.close();
+      close();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -147,6 +151,18 @@ test("storage retention config validates partial overrides and unlimited 0 setti
     assert.equal(loaded.config.storage.sessionRetentionDays, 0);
     assert.equal(loaded.config.storage.cronRunsRetentionDays, 30);
     assert.equal(loaded.config.storage.maxSessionsPerSweep, 0);
+    assert.equal(loaded.config.storage.skippedCronRunsRetentionDays, 3);
+    assert.equal(loaded.config.storage.downloadsRetentionDays, 14);
+    assert.equal(loaded.config.storage.downloadsMaxBytes, 0);
+    assert.equal(loaded.config.storage.downloadsMinAgeSec, 3600);
+    const storage = { skippedCronRunsRetentionDays: 0, downloadsRetentionDays: 0, downloadsMaxBytes: 57, downloadsMinAgeSec: 0 };
+    const configured = loadConfig(cfgPath, { authored: JSON.stringify({ storage, service: { logLevel: "warn" } }) }).config;
+    assert.deepEqual(configured.storage, { ...defaultConfig().storage, ...storage });
+    assert.equal(configured.service.logLevel, "warn");
+    for (const key of Object.keys(storage)) {
+      assert.throws(() => loadConfig(cfgPath, { authored: JSON.stringify({ storage: { [key]: -1 } }) }));
+    }
+    assert.throws(() => loadConfig(cfgPath, { authored: '{"service":{"logLevel":"trace"}}' }));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -260,7 +276,7 @@ function seedPiSession(db: StateDb, sessionKey: string, systemPrompt: string, ti
     { type: "message", id: user, parentId: system, timestamp, message: { role: "user", content: "run", timestamp: 0 } },
   ];
   db.journalPiStep(req, "0", { header: { type: "session", id: sessionId }, entries });
-  return { sessionId, entries, leaf: user };
+  return { sessionId, entries, leaf: user, req };
 }
 
 test("Pi entry bodies are stored once: repeated snapshots and fork copies share one blob that retention frees last", () => {
@@ -354,6 +370,8 @@ test("a daemon retention sweep spends incrementalVacuumPages once across all of 
   Object.assign(cfg.storage, { incrementalVacuumPages: 100, maxSessionsPerSweep: 0 });
   const daemon = new OodaDaemon(cfg, { localOnly: true });
   t.after(() => daemon.db.close());
+  daemon.db.migrate();
+  const gc = t.mock.method(daemon.db, "prunePiAssets");
   // Five full 25-session chunks, each able to free 40 pages if its budget allows.
   const budgets: number[] = [];
   t.mock.method(daemon.db, "pruneStorage", ((chunk: typeof cfg.storage) => {
@@ -366,5 +384,334 @@ test("a daemon retention sweep spends incrementalVacuumPages once across all of 
   sweep.pruneStorage(Date.now());
   await Promise.all(sweep.workerTasks);
   sweep.workersRunning = false;
+  assert.equal(gc.mock.callCount(), 1);
   assert.deepEqual(budgets, [100, 60, 20, 0, 0], "100 pages per sweep, not per chunk; a spent budget is off");
+});
+
+test("Pi images survive replay, failed pruning and a standalone backup, then expire at the last reference", (t) => {
+  const { db, dir, cleanup } = createTempDb();
+  t.after(cleanup);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  const images = path.join(dir, "blobs/images");
+  const image = (text: string) => ({ type: "image", mimeType: "image/png", data: Buffer.from(text).toString("base64") });
+  const seed = (key: string) => {
+    const { sessionId, req, leaf, entries } = seedPiSession(db, key, "short");
+    const frames = [
+      { type: "message", id: "a", parentId: leaf, message: { role: "user", content: [image("normalized")] },
+        oodaOriginalImages: [image("original")] },
+      { type: "message", id: "b", parentId: "a", message: { role: "toolResult", content: [image("original")] } },
+    ];
+    db.journalPiStep(req, "0", { header: {}, entries: frames });
+    sql.prepare("UPDATE pi_session_meta SET active_leaf_id = 'b' WHERE session_id = ?").run(sessionId);
+    return { sessionId, entries: [...entries, ...frames] };
+  };
+  const a = seed("cron:a"), b = seed("cron:b");
+  assert.deepEqual(readdirSync(images).map(name => {
+    assert.match(name, /^[a-f0-9]{64}\.png$/);
+    return readFileSync(path.join(images, name), "utf8");
+  }).sort(), ["normalized", "original"]);
+  const bodies = JSON.stringify(sql.prepare("SELECT body_json FROM pi_entry_blobs").all());
+  assert.match(bodies, /image_ref/);
+  assert.ok(!bodies.includes(image("original").data));
+  for (const mode of ["resume", "audit", "resume-full"] as const) assert.deepEqual(db.loadPiSession(a.sessionId, mode)?.entries, a.entries);
+  const backup = snapshotDatabase(db.dbPath, path.join(dir, "standalone.db"));
+  const damaged = new DatabaseSync(snapshotDatabase(db.dbPath, path.join(dir, "bad.db")));
+  damaged.exec("UPDATE pi_assets SET data = x'00' WHERE extension IS NOT NULL");
+  damaged.close();
+  assert.throws(() => restoreSnapshot(path.join(dir, "other.db"), path.join(dir, "bad.db")), /Invalid snapshot image/);
+  const cfg = defaultConfig().storage;
+  sql.prepare("UPDATE sessions SET updated_at = 0 WHERE session_id = ?").run(a.sessionId);
+  assert.equal(db.pruneStorage(cfg).prunedSessions, 1);
+  assert.deepEqual(db.loadPiSession(b.sessionId)?.entries, b.entries);
+  sql.exec("UPDATE sessions SET updated_at = 0; CREATE TRIGGER fail BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'stop retention'); END");
+  assert.throws(() => db.pruneStorage(cfg), /stop retention/);
+  assert.deepEqual(db.loadPiSession(b.sessionId)?.entries, b.entries);
+  sql.exec("DROP TRIGGER fail");
+  assert.equal(db.pruneStorage(cfg).prunedSessions, 1);
+  assert.deepEqual(readdirSync(images), []);
+  const fresh = path.join(dir, "fresh");
+  mkdirSync(fresh);
+  const target = path.join(fresh, "ooda.db");
+  restoreSnapshot(target, backup);
+  const restored = new StateDb(target);
+  assert.deepEqual(restored.loadPiSession(a.sessionId, "resume")?.entries, a.entries);
+  restored.close();
+  assert.equal(StateDb.inlinePiEntryBlobs(target), 4);
+  const legacy = new StateDb(target);
+  try { assert.deepEqual(legacy.loadPiSession(b.sessionId, "resume")?.entries, b.entries); }
+  finally { legacy.close(); }
+  restoreSnapshot(target, backup);
+  const empty = snapshotDatabase(db.dbPath, path.join(dir, "empty.db"));
+  const previous = restoreSnapshot(target, empty)!;
+  const current = new StateDb(target);
+  current.pruneStorage(cfg);
+  current.close();
+  assert.deepEqual(readdirSync(path.join(fresh, "blobs/images")), []);
+  const prior = new StateDb(previous);
+  try { assert.deepEqual(prior.loadPiSession(a.sessionId)?.entries, a.entries); }
+  finally { prior.close(); }
+});
+
+test("nested system timestamps and changing notebook tails round-trip without copying shared text", t => {
+  const { db, cleanup } = createTempDb();
+  t.after(cleanup);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  const { req, leaf, entries, sessionId } = seedPiSession(db, "cron:notes", "short");
+  const objective = "verbatim objective ".repeat(200) + "\ud800";
+  const updates = [0, 1].flatMap(i => [
+    { id: "s" + i, type: "message", parentId: i ? "c0" : leaf, message: { role: "system", timestamp: i, content: "prompt ".repeat(500) } },
+    { id: "c" + i, type: "compaction", parentId: "s" + i, firstKeptEntryId: "s" + i,
+      summary: `Objective (verbatim):\n${objective}\n\n# Shadow Lab Notebook (${i + 1} turns logged prior to compaction)\n\nstep ${i}` },
+  ]);
+  db.journalPiStep(req, "0", { header: {}, entries: updates });
+  sql.prepare("UPDATE pi_session_meta SET active_leaf_id = 'c1' WHERE session_id = ?").run(sessionId);
+  assert.deepEqual(db.loadPiSession(sessionId)?.entries, [...entries, ...updates]);
+  assert.deepEqual(db.loadPiSession(sessionId, "resume")?.entries, [{ ...updates[2], parentId: null }, updates[3]]);
+  assert.equal(sql.prepare("SELECT count(DISTINCT blob_hash) n FROM pi_entries WHERE entry_id IN ('s0','s1')").get()?.n, 1);
+  assert.ok(!sql.prepare("SELECT 1 FROM pi_entry_blobs WHERE instr(body_json, ?)").get("verbatim objective "));
+  assert.equal(sql.prepare("SELECT count(*) n FROM pi_assets WHERE extension IS NULL").get()?.n, 1);
+  db.journalPiStep(req, "0", { header: {}, entries: updates });
+  const changed = { ...updates[0], message: { ...updates[0].message, timestamp: 99 } };
+  assert.throws(() => db.journalPiStep(req, "0", { header: {}, entries: [changed] }), /collision/);
+});
+
+test("existing v1 FTS migrates transactionally and tracks edits, deletes and snapshots", t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-v1-fts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "ooda.db");
+  const raw = new DatabaseSync(file);
+  t.after(() => raw.close());
+  raw.exec(`${schema} PRAGMA user_version = 1;
+    INSERT INTO conversations(conversation_id,medium,chat_type,created_at,updated_at) VALUES('c','cli','internal',1,1);
+    INSERT INTO sessions(session_id,session_key,conversation_id,lane,created_at,updated_at) VALUES('s','test','c','cli',1,1);
+    INSERT INTO events(event_id,session_id,seq,kind,role,trust_tier,visibility_json,payload_json,searchable_text,occurred_at,observed_at)
+    VALUES ('old','s',1,'user','user','internal','{}','{}','running',1,1),
+           ('notes','s',2,'compaction','system','internal','{}','{"text":"dump"}','dump',2,2);`);
+  const matches = (query: string) => raw.prepare("SELECT event_id FROM events_fts WHERE events_fts MATCH ?").all(query).map(r => r.event_id);
+  assert.deepEqual(matches("dump"), ["notes"]);
+  raw.exec("CREATE TRIGGER fail_migration BEFORE UPDATE ON events BEGIN SELECT RAISE(ABORT, 'migration stopped'); END");
+  assert.throws(() => new StateDb(file), /migration stopped/);
+  assert.deepEqual(matches("dump"), ["notes"]);
+  raw.exec("DROP TRIGGER fail_migration");
+  const db = new StateDb(file);
+  db.close();
+  assert.deepEqual(matches("run"), ["old"]);
+  assert.deepEqual(matches("dump"), []);
+  assert.ok(!raw.prepare("SELECT 1 FROM sqlite_schema WHERE name='events_fts_content'").get());
+  raw.exec("UPDATE events SET searchable_text = 'edited' WHERE event_id='old'");
+  assert.deepEqual(matches("run"), []);
+  assert.deepEqual(matches("edit"), ["old"]);
+  raw.exec("DELETE FROM events WHERE event_id='notes'; UPDATE events SET rowid=42 WHERE event_id='old'");
+  const copy = new DatabaseSync(snapshotDatabase(file, path.join(dir, "snapshot.db")));
+  try { copy.exec("INSERT INTO events_fts(events_fts,rank) VALUES('integrity-check',1)"); } finally { copy.close(); }
+  raw.exec("DELETE FROM events WHERE event_id='old'");
+  assert.deepEqual(matches("edit"), []);
+});
+
+test("skipped cron runs have independent retention with zero falling back to general history", t => {
+  const { db, cleanup } = createTempDb();
+  t.after(cleanup);
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  const now = Date.now();
+  const add = (id: string, status: string, days: number) => sql.prepare(
+    "INSERT INTO cron_runs(id,job_id,status,started_at) VALUES (?,'j',?,?)").run(id, status, now - days * DAY_MS);
+  for (const status of ["running", "ok", "error", "skipped"]) add(status, status, 5);
+  add("fresh", "skipped", 1);
+  const cfg = defaultConfig().storage;
+  assert.equal(db.pruneStorage(cfg, { now }).deletedCronRuns, 1);
+  assert.deepEqual(sql.prepare("SELECT id FROM cron_runs ORDER BY id").all().map(r => r.id), ["error","fresh","ok","running"]);
+  add("old", "skipped", 35);
+  const load = (storage: object) => loadConfig(undefined, { authored: JSON.stringify({ storage }) }).config.storage;
+  assert.equal(db.pruneStorage(load({ cronRunsRetentionDays: 0 }), { now }).deletedCronRuns, 0);
+  assert.equal(db.pruneStorage(load({ skippedCronRunsRetentionDays: 0, cronRunsRetentionDays: 0 }), { now }).deletedCronRuns, 0);
+  assert.equal(db.pruneStorage({ ...cfg, skippedCronRunsRetentionDays: 0 }, { now }).deletedCronRuns, 1);
+  assert.equal(db.pruneStorage(load({ cronRunsRetentionDays: 0, skippedCronRunsRetentionDays: 3 }), { now: now + 5 * DAY_MS }).deletedCronRuns, 1);
+});
+
+function imageSession(t: TestContext) {
+  const { dir, db, close, cleanup } = createTempDb();
+  t.after(cleanup);
+  const { sessionId, req, leaf } = seedPiSession(db, "cron:recover", "short");
+  const bytes = Buffer.from("frame");
+  const hash = createHash("sha256").update(bytes).digest("hex");
+  const image = { type: "image", data: bytes.toString("base64"), mimeType: "image/png" };
+  const entry = { type: "message", id: "frame", parentId: leaf, message: { role: "user", content: [image] } };
+  db.journalPiStep(req, "0", { header: {}, entries: [entry] });
+  const sql = new DatabaseSync(db.dbPath);
+  sql.prepare("UPDATE pi_session_meta SET active_leaf_id = ? WHERE session_id = ?").run(entry.id, sessionId);
+  sql.close();
+  const file = path.join(dir, "blobs/images", hash + ".png");
+  const last = (source: StateDb) => source.loadPiSession(sessionId, "resume")?.entries.at(-1);
+  const missing = { ...entry, message: { ...entry.message, content: [{ type: "text", text: `[Image unavailable: ${hash}]` }] } };
+  return { dir, db, close, req, entry, file, hash, last, missing };
+}
+
+for (const damage of ["absent", "corrupt"]) {
+  test(`${damage} external image degrades locally in resume, portable backup and rollback`, t => {
+    const { dir, db, close, file, hash, last, missing } = imageSession(t);
+    const warn = t.mock.method(console, "warn", () => {});
+    if (damage === "absent") rmSync(file);
+    else writeFileSync(file, "wrong");
+    assert.deepEqual(last(db), missing);
+    assert.match(JSON.stringify(warn.mock.calls.map(c => c.arguments)), new RegExp(hash));
+    warn.mock.resetCalls();
+    const backup = snapshotDatabase(db.dbPath, path.join(dir, "backup.db"));
+    assert.match(JSON.stringify(warn.mock.calls.map(c => c.arguments)), new RegExp(hash));
+    const fresh = path.join(dir, "fresh");
+    mkdirSync(fresh);
+    const target = path.join(fresh, "ooda.db");
+    restoreSnapshot(target, backup);
+    const restored = new StateDb(target);
+    try { assert.deepEqual(last(restored), missing); } finally { restored.close(); }
+    close();
+    warn.mock.resetCalls();
+    assert.equal(StateDb.inlinePiEntryBlobs(db.dbPath), 1);
+    assert.match(JSON.stringify(warn.mock.calls.map(c => c.arguments)), new RegExp(hash));
+    const legacy = new StateDb(db.dbPath);
+    try { assert.deepEqual(last(legacy), missing); } finally { legacy.close(); }
+  });
+}
+
+test("restoring over missing images preserves a usable previous copy without extra restore artifacts", t => {
+  const { dir, db, close, file, last, missing } = imageSession(t);
+  const good = new StateDb(path.join(dir, "good.db"));
+  good.ensureSession({ sessionKey: "recovered", principal });
+  good.close();
+  close();
+  rmSync(file);
+  const warn = t.mock.method(console, "warn", () => {});
+  const previous = restoreSnapshot(db.dbPath, good.dbPath)!;
+  assert.deepEqual(readdirSync(dir).filter(name => name.includes("pre-restore")), [path.basename(previous)]);
+  assert.ok(warn.mock.callCount());
+  const prior = new StateDb(previous);
+  try { assert.deepEqual(last(prior), missing); } finally { prior.close(); }
+  const restored = new StateDb(db.dbPath);
+  try { assert.ok(restored.getSessionByKey("recovered")); } finally { restored.close(); }
+});
+
+test("restore continues if packing the previous database fails and cleans partial sidecar copies", t => {
+  const { dir, db, close, last, entry } = imageSession(t);
+  const good = new StateDb(path.join(dir, "good.db"));
+  good.close();
+  close();
+  const prior = new DatabaseSync(db.dbPath);
+  prior.exec("CREATE TRIGGER fail_pack BEFORE UPDATE ON pi_assets BEGIN SELECT RAISE(ABORT, 'pack failed'); END");
+  prior.close();
+  const artifacts = () => readdirSync(dir).filter(name => name.includes("pre-restore") || name.startsWith(".ooda-restore-"));
+  const journal = db.dbPath + "-journal";
+  writeFileSync(journal, "stale");
+  const copy = fs.copyFileSync;
+  const fail = t.mock.method(fs, "copyFileSync", (...args: Parameters<typeof copy>) => {
+    if (args[0] === journal) throw new Error("sidecar failed");
+    copy(...args);
+  });
+  assert.throws(() => restoreSnapshot(db.dbPath, good.dbPath), /sidecar failed/);
+  assert.deepEqual(artifacts(), []);
+  fail.mock.restore();
+  rmSync(journal);
+  const warn = t.mock.method(console, "warn", () => {});
+  const previous = restoreSnapshot(db.dbPath, good.dbPath)!;
+  assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /pack failed/);
+  assert.deepEqual(artifacts(), [path.basename(previous)]);
+  const old = new StateDb(previous);
+  try { assert.deepEqual(last(old), entry); } finally { old.close(); }
+  const restored = new StateDb(db.dbPath);
+  try { assert.equal(last(restored), undefined); } finally { restored.close(); }
+});
+
+test("restore keeps target write errors distinct from corrupt source bytes", t => {
+  const { dir, db } = imageSession(t);
+  const backup = snapshotDatabase(db.dbPath, path.join(dir, "backup.db"));
+  const target = path.join(dir, "target");
+  mkdirSync(target);
+  const rename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (String(to).endsWith(".png")) throw Object.assign(new Error("disk full"), { code: "ENOSPC" });
+    rename(from, to);
+  });
+  assert.throws(() => restoreSnapshot(path.join(target, "ooda.db"), backup), { code: "ENOSPC" });
+  assert.ok(readdirSync(target).every(name => name === "blobs"));
+});
+
+test("a live backup protects its images if the last session expires after VACUUM INTO", t => {
+  const { db, dir, file, last, entry } = imageSession(t);
+  const open = fs.openSync;
+  let swept = false;
+  t.mock.method(fs, "openSync", (...args: Parameters<typeof open>) => {
+    if (!swept && args[0] === file) {
+      swept = true;
+      db.pruneStorage(defaultConfig().storage, { now: Date.now() + 31 * DAY_MS });
+    }
+    return open(...args);
+  });
+  const backup = snapshotDatabase(db.dbPath, path.join(dir, "portable.db"));
+  assert.ok(swept);
+  assert.equal(last(db), undefined);
+  db.prunePiAssets();
+  assert.ok(!fs.existsSync(file));
+  const portable = new StateDb(backup);
+  try { assert.deepEqual(last(portable), entry); } finally { portable.close(); }
+});
+
+test("journal retries preserve untyped entries, foreign image_ref parts and image metadata", t => {
+  const { db, req, entry, hash } = imageSession(t);
+  const legacy = { id: "untyped", data: "x".repeat(2048) };
+  const foreign = { type: "image_ref", sha256: hash, bytes: 5, source: "tool" };
+  const original = { ...entry.message.content[0], bytes: 100, sha256: "source", __oodaImageRef: "plugin", label: "extra" };
+  const mixed = { ...entry, id: "mixed", message: { role: "toolResult", content: [foreign, original] } };
+  const append = (item: { id: string }) => db.journalPiStep(req, "0", { header: {}, entries: [item] });
+  append(legacy);
+  append(legacy);
+  append(mixed);
+  append(mixed);
+  assert.deepEqual(db.loadPiSession(req.sessionId)?.entries.slice(-2), [legacy, mixed]);
+});
+
+test("a sweep isolates filesystem failures and stops cleanup when quiesced between chunks", async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), "ooda-sweep-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const cfg = defaultConfig();
+  Object.assign(cfg.agent, { workspace: dir, stateDir: dir, bootstrapFiles: [] });
+  const daemon = new OodaDaemon(cfg);
+  daemon.db.migrate();
+  t.after(() => daemon.db.close());
+  const sweep = daemon as unknown as { workersRunning: boolean; workerTasks: Set<Promise<unknown>>; pruneStorage(now: number): void };
+  sweep.workersRunning = true;
+  let now = Date.now();
+  const run = async () => {
+    now += (cfg.storage.pruneIntervalSec + 1) * 1000;
+    sweep.pruneStorage(now);
+    await Promise.all(sweep.workerTasks);
+  };
+  const gc = t.mock.method(daemon.db, "prunePiAssets", () => { throw new Error("image GC failed"); });
+  const info = t.mock.method(console, "info", () => {});
+  const warn = t.mock.method(console, "warn", () => {});
+  const download = path.join(dir, "downloads/report.pdf");
+  mkdirSync(path.dirname(download));
+  writeFileSync(download, "expired");
+  fs.utimesSync(download, 1, 1);
+  await run();
+  assert.ok(!fs.existsSync(download));
+  assert.match(String(info.mock.calls.at(-1)?.arguments[0]), /"deletedDownloads":1/);
+  assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /image GC failed/);
+  writeFileSync(download, "paused");
+  fs.utimesSync(download, 1, 1);
+  const read = t.mock.method(fs.promises, "readdir", async () => { throw new Error("download scan failed"); });
+  seedSession(daemon.db, { lane: "cron", sessionKey: "cron:old", eventKey: "expired", ageDays: 31, now });
+  await run();
+  assert.match(String(info.mock.calls.at(-1)?.arguments[0]), /"prunedSessions":1/);
+  assert.match(String(warn.mock.calls.at(-1)?.arguments[0]), /download scan failed/);
+  read.mock.restore();
+  gc.mock.resetCalls();
+  t.mock.method(daemon.db, "pruneStorage", (chunk: typeof cfg.storage) => {
+    assert.equal(daemon.quiesce({ leaseMs: 0, leaseToken: "pause" }).ok, true);
+    return { prunedSessions: chunk.maxSessionsPerSweep, deletedPiEntries: 0, deletedEvents: 0, deletedCronRuns: 0, vacuumedPages: 0 };
+  });
+  await run();
+  assert.equal(gc.mock.callCount(), 0);
+  assert.equal(readFileSync(download, "utf8"), "paused");
+  sweep.workersRunning = false;
 });

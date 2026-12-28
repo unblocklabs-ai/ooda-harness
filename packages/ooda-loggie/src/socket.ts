@@ -9,6 +9,24 @@ import { record, string } from "./state.ts";
 const approvalEvent = "control.action_approval.resolved";
 const bundleEvent = "control.policy_bundle.updated";
 const linearEvents = new Set(["linear.agent.delivery", "linear.agent.control"]);
+type Disconnect = {
+  message: string;
+  ts: string;
+  uptimeMs: number;
+  lastReceiveAgeMs: number | null;
+  closeCode: number | null;
+  error?: string;
+  status?: number;
+};
+
+// Neither remote close reasons nor raw transport errors are safe to log.
+function transportError(error: Error): Pick<Disconnect, "status" | "error"> {
+  const status = /^Unexpected server response: (\d{3})$/u.exec(error.message)?.[1];
+  const code = "code" in error && typeof error.code === "string" ? error.code : "";
+  return status ? { status: Number(status), error: "HTTP" }
+    : { error: /^(E[A-Z_]+|WS_ERR_[A-Z_]+)$/u.test(code) ? code : "transport" };
+}
+
 type Progress = { durable: string; busy: boolean; drain?: () => void };
 
 export interface LoggieEvent {
@@ -94,7 +112,20 @@ export class LoggieSocket {
     const config = this.#config;
     let backoff = config.reconnectMinMs;
     let progress: Progress | undefined;
+    let attempts = 0;
+    let disconnectedAt = 0;
+    let previous = "";
+    const healthy = () => {
+      backoff = config.reconnectMinMs;
+      if (!attempts) return;
+      this.#logger.info("Loggie event socket recovered.", {
+        ts: new Date().toISOString(), attempts, downtimeMs: Date.now() - disconnectedAt,
+      });
+      attempts = 0;
+      previous = "";
+    };
     while (!signal.aborted) {
+      let disconnect: Disconnect;
       try {
         if (!progress) {
           let cursor = await loadCursor(config, this.#client);
@@ -108,18 +139,33 @@ export class LoggieSocket {
           progress = { durable: cursor, busy: false };
         }
         signal.throwIfAborted();
-        await this.#connect(progress, signal, () => { backoff = config.reconnectMinMs; });
+        disconnect = await this.#connect(progress, signal, healthy);
       } catch {
-        if (!signal.aborted) this.#logger.warn("Loggie event cursor could not be loaded or initialized; retrying.");
+        disconnect = {
+          message: progress ? "Loggie event socket initialization failed." : "Loggie event cursor could not be loaded or initialized; retrying.",
+          ts: new Date().toISOString(), uptimeMs: 0, lastReceiveAgeMs: null, closeCode: null, error: progress ? "socket" : "cursor",
+        };
       }
       if (signal.aborted) break;
-      try { await delay(backoff, undefined, { signal }); }
+      if (attempts === 0) disconnectedAt = Date.now();
+      attempts++;
+      const ceiling = Math.min(config.reconnectMaxMs, backoff * 2);
+      const floor = Math.max(config.reconnectMinMs, Math.ceil(ceiling / 2));
+      const reconnectDelayMs = floor + Math.floor(Math.random() * (ceiling - floor + 1));
+      const { message, ...meta } = disconnect;
+      const key = JSON.stringify([message, meta.closeCode, meta.error, meta.status]);
+      const repeat = config.reconnectWarnEveryAttempts;
+      if (key !== previous || (repeat > 0 && attempts % repeat === 0)) {
+        this.#logger.warn(message, { ...meta, attempts, reconnectDelayMs, downtimeMs: Date.now() - disconnectedAt });
+      }
+      previous = key;
+      try { await delay(reconnectDelayMs, undefined, { signal }); }
       catch (error) { if (!signal.aborted) throw error; }
-      backoff = Math.min(config.reconnectMaxMs, backoff * 2);
+      backoff = ceiling;
     }
   }
 
-  async #connect(progress: Progress, signal: AbortSignal, healthy: () => void): Promise<void> {
+  async #connect(progress: Progress, signal: AbortSignal, healthy: () => void): Promise<Disconnect> {
     const config = this.#config;
     const initial = progress.durable;
     const url = new URL("/api/events/socket", this.#client.baseUrl);
@@ -137,20 +183,24 @@ export class LoggieSocket {
     let ping: NodeJS.Timeout | undefined;
     let stale: NodeJS.Timeout | undefined;
     let openedAt = 0;
+    let lastReceive: number | undefined;
+    let reason = "Loggie event socket disconnected; reconnecting.";
+    let failure: Pick<Disconnect, "error" | "status"> = {};
     let received = BigInt(initial);
     const queue: Array<(() => void | Promise<void>) | undefined> = [];
     let queueHead = 0;
-    const stop = (message?: string) => {
+    const stop = (message?: string, error?: Error) => {
       if (stopped) return;
       stopped = true;
-      if (message && !signal.aborted) this.#logger.warn(message);
+      if (message) reason = message;
+      if (error) failure = transportError(error);
       socket.terminate();
     };
     const abort = () => stop();
     const send = (message: { type: "ping" } | { type: "resume"; cursor: string }) => {
       if (stopped) return;
       socket.send(JSON.stringify(message), (error) => {
-        if (error) stop("Loggie event socket send failed; reconnecting.");
+        if (error) stop("Loggie event socket send failed; reconnecting.", error);
       });
     };
     const refresh = () => {
@@ -194,17 +244,18 @@ export class LoggieSocket {
       }
     };
 
-    const closed = new Promise<void>(resolve => socket.once("close", () => {
-      if (!stopped && !signal.aborted) this.#logger.warn("Loggie event socket disconnected; reconnecting.");
+    const closed = new Promise<Disconnect>(resolve => socket.once("close", closeCode => {
+      const now = Date.now();
       stopped = true;
       queue.length = 0;
       queueHead = 0;
       progress.drain = undefined;
       clearTimeout(stale);
       clearInterval(ping);
-      resolve();
+      resolve({ message: reason, ts: new Date(now).toISOString(), closeCode, ...failure,
+        uptimeMs: openedAt ? now - openedAt : 0, lastReceiveAgeMs: lastReceive === undefined ? null : now - lastReceive });
     }));
-    socket.on("error", () => stop("Loggie event socket connection failed; reconnecting."));
+    socket.on("error", error => stop("Loggie event socket connection failed; reconnecting.", error));
     socket.on("open", () => {
       if (stopped) return;
       openedAt = Date.now();
@@ -214,6 +265,7 @@ export class LoggieSocket {
     socket.on("message", data => {
       if (stopped) return;
       try {
+        lastReceive = Date.now();
         const message = record(JSON.parse(data.toString()));
         if (!message) throw new Error("Invalid Loggie message");
         refresh();
@@ -251,7 +303,7 @@ export class LoggieSocket {
           }
           signal.throwIfAborted();
           progress.durable = await advanceCursor(config, this.#client, event.cursor);
-          healthy();
+          if (!stopped) healthy();
         });
       } catch {
         stop("Loggie event socket received an invalid message; reconnecting.");
@@ -260,7 +312,7 @@ export class LoggieSocket {
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
     try {
-      await closed;
+      return await closed;
     } finally {
       signal.removeEventListener("abort", abort);
     }

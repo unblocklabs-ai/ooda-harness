@@ -370,6 +370,8 @@ export interface SignalsConfig {
   enabled: boolean;
   /** Store human message text on `message.received` signals; otherwise they are pointer-only. */
   storeText: boolean;
+  /** Jobs whose routine skips should also produce cron.run signals. */
+  skippedCronJobIds?: string[];
   retentionDays: number; // 0 = keep forever
   maxPayloadBytes: number; // 0 = unlimited
 }
@@ -673,6 +675,7 @@ export interface OodaConfig {
   api: ApiConfig;
   service: {
     label: string;
+    logLevel?: "debug" | "info" | "warn" | "error";
     logMaxBytes: number; // 0 = off
   };
   update: {
@@ -699,6 +702,13 @@ export interface StorageConfig {
   sessionRetentionDays: number;
   /** Days to retain terminal `cron_runs` rows and handled director `inbox` rows; `0` = keep forever. */
   cronRunsRetentionDays: number;
+  /** Skipped runs only. Zero inherits cronRunsRetentionDays. */
+  skippedCronRunsRetentionDays: number;
+  /** Age and total size limits for web_fetch downloads. Zero disables each limit independently. */
+  downloadsRetentionDays: number;
+  downloadsMaxBytes: number;
+  /** Protect recent downloads from size-based eviction. Zero disables the grace period. */
+  downloadsMinAgeSec: number;
   /** Minimum seconds between automatic retention sweeps; `0` = disable automatic sweeping. */
   pruneIntervalSec: number;
   /** Maximum sessions pruned per sweep (`0` = unlimited). */

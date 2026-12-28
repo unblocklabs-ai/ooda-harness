@@ -426,3 +426,51 @@ test("large socket byte limits and replay pages larger than the queue still allo
   await eventually(async () => (await loadCursor(config, client)) === "23");
   assert.deepEqual(handled, ["21", "22", "23"]);
 });
+
+test("reconnect diagnostics coalesce close warnings, omit remote text and recover on durable progress", { timeout: 5000 }, async t => {
+  const server = await fixture(t, (_, res) => res.end());
+  const { config, client } = await server.configure({ initialCursor: "17", reconnectWarnEveryAttempts: 3 });
+  const warnings: Record<string, unknown>[] = [], recoveries: Record<string, unknown>[] = [];
+  const cursors: string[] = [];
+  t.mock.method(Math, "random", () => 0.5);
+  server.wss.on("connection", (ws, req) => {
+    cursors.push(new URL(req.url!, server.baseUrl).searchParams.get("cursor")!);
+    send(ws, { type: "hello" });
+    if (cursors.length <= 4) ws.close(1012, TOKEN);
+    else send(ws, { type: "fixture", cursor: "18" });
+  });
+  const stop = server.run(new LoggieSocket(config, client, {
+    ...logger((message, meta) => warnings.push({ message, ...meta })),
+    info: (message, meta) => recoveries.push({ message, ...meta }),
+  }, async () => {}, () => {}));
+  await eventually(() => recoveries.length > 0);
+  assert.equal(await loadCursor(config, client), "18");
+  await stop();
+  assert.deepEqual(cursors, Array(5).fill("17"));
+  assert.deepEqual(warnings.map(w => w.attempts), [1, 3]);
+  const [log] = warnings;
+  assert.equal(log.closeCode, 1012);
+  assert.equal(log.reconnectDelayMs, 15);
+  assert.equal(new Date(String(log.ts)).toISOString(), log.ts);
+  assert.ok(typeof log.uptimeMs === "number" && log.uptimeMs >= 0);
+  assert.ok(typeof log.lastReceiveAgeMs === "number" && log.lastReceiveAgeMs >= 0);
+  assert.equal(recoveries.length, 1);
+  assert.equal(recoveries[0].attempts, 4);
+  assert.ok(!JSON.stringify([warnings, recoveries]).includes(TOKEN));
+});
+
+test("a rejected WebSocket upgrade reports the HTTP status without credentials", async t => {
+  const server = await fixture(t, (_, res) => res.end());
+  server.wss.shouldHandle = () => false;
+  const { config, client } = await server.configure({ initialCursor: "0" });
+  const warnings: Record<string, unknown>[] = [];
+  const stop = server.run(new LoggieSocket(config, client, logger((message, meta) => warnings.push({ message, ...meta })),
+    async () => {}, () => {}));
+  const first = await eventually(() => warnings[0]);
+  await stop();
+  assert.equal(first.status, 400);
+  assert.equal(first.error, "HTTP");
+  assert.equal(first.uptimeMs, 0);
+  assert.equal(first.lastReceiveAgeMs, null);
+  assert.ok(!JSON.stringify(warnings).includes(TOKEN));
+});

@@ -809,19 +809,19 @@ test("a tool whisperer timeout is logged apart from an empty result", async (t) 
     stderr.mock.resetCalls();
     warn.mock.resetCalls();
     await daemon.engine.runTurn({ sessionKey: `api:${prompt}`, lane: "api", prompt, principal: owner, allowedToolNames: ["slack_search"] });
-    const outcomes = stderr.mock.calls.map(({ arguments: [line] }) => String(line)).filter((line) => line.includes('"wake_contributor"'))
+    const outcomes = [...stderr.mock.calls, ...warn.mock.calls].map(({ arguments: [line] }) => String(line)).filter((line) => line.includes('"wake_contributor"'))
       .map((line) => JSON.parse(line) as { contributorId: string; outcome: string }).filter(({ contributorId }) => contributorId === "ooda-tool-whisperer");
     return { outcome: outcomes[0]?.outcome, warnings: warn.mock.calls.map(({ arguments: args }) => args.map(String).join(" ")).join("\n") };
   };
 
   const empty = await run("nothing relevant");
-  assert.equal(empty.outcome, "empty");
+  assert.equal(empty.outcome, undefined);
   assert.doesNotMatch(empty.warnings, /timed out/);
 
   scorerImpl = () => new Promise(() => {});
   const timedOut = await run("too slow");
   assert.equal(timedOut.outcome, "timeout");
-  assert.match(timedOut.warnings, /\[wake:ooda-tool-whisperer\].*Tool whisperer timed out/);
+  assert.match(timedOut.warnings, /ooda-tool-whisperer.*Tool whisperer timed out/);
 
   // The decisions plugin's own `toolWhisperer.timeoutMs` fires first: still a timeout, not an empty result.
   const hostTimeoutMs = cfg.runtime.toolWhisperer.timeoutMs;
@@ -840,6 +840,7 @@ test("a tool whisperer timeout is logged apart from an empty result", async (t) 
 
   // A fallback still contributes; the timeout behind it is not lost.
   cfg.runtime.toolWhisperer.fallback = "bm25";
+  cfg.service.logLevel = "debug";
   const fallback = await run("search the messages");
   assert.equal(fallback.outcome, "contributed");
   assert.match(fallback.warnings, /\[tool-whisperer\] scorer timed out; using bm25/);

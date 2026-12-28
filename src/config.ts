@@ -271,7 +271,7 @@ export function defaultConfig(): OodaConfig {
       socketPath: "~/.ooda/ooda.sock",
       token: "${OODA_API_TOKEN}",
     },
-    service: { label: "ai.unblocklabs.ooda-harness", logMaxBytes: 10_485_760 },
+    service: { label: "ai.unblocklabs.ooda-harness", logLevel: "info", logMaxBytes: 10_485_760 },
     update: { healthTimeoutSec: 90, keepReleases: 3 },
     objectives: {
       enabled: true,
@@ -291,6 +291,10 @@ export function defaultConfig(): OodaConfig {
       ephemeralSessionRetentionDays: 14,
       sessionRetentionDays: 0,
       cronRunsRetentionDays: 30,
+      skippedCronRunsRetentionDays: 3,
+      downloadsRetentionDays: 14,
+      downloadsMaxBytes: 0,
+      downloadsMinAgeSec: 3600,
       pruneIntervalSec: 3600,
       maxSessionsPerSweep: 200,
       toolResultEventMaxChars: 4000,
@@ -632,7 +636,8 @@ const reloadableSchemas = {
   }),
   api: Type.Object({ enabled: Type.Boolean(), host: nonempty,
     port: Type.Integer({ minimum: -1, maximum: 65535 }), socketPath: nullableString, token: Type.String(), policyName: Type.Optional(nonempty) }),
-  service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt }),
+  service: Type.Object({ label: nonempty, logMaxBytes: nonnegativeInt,
+    logLevel: Type.Optional(literals(["debug", "info", "warn", "error"])) }),
   update: Type.Object({ healthTimeoutSec: seconds, keepReleases: nonnegativeInt, keepDbBackups: Type.Optional(nonnegativeInt) }),
   cron: Type.Object({ enabled: Type.Boolean(), pollIntervalMs: Type.Integer({ minimum: 1, maximum: MAX_TIMER_MS }),
     triggerTimeoutSec: seconds, commandMaxOutputChars: nonnegativeInt, scratchMaxAgeSec: seconds, scratchMaxBytes: nonnegativeInt,
@@ -664,7 +669,7 @@ const reloadableSchemas = {
       minCheckInSec: seconds, charterContextTurns: nonnegativeInt, charterShortRequestChars: nonnegativeInt,
     }),
   }),
-  signals: Type.Object({ enabled: Type.Boolean(), storeText: Type.Boolean(),
+  signals: Type.Object({ enabled: Type.Boolean(), storeText: Type.Boolean(), skippedCronJobIds: Type.Optional(Type.Array(nonempty)),
     retentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }), maxPayloadBytes: nonnegativeInt }),
   watches: Type.Object({ enabled: Type.Boolean(), maxPerObjective: nonnegativeInt, defaultTtlSec: seconds }),
   sensors: Type.Object({ enabled: Type.Boolean(), defaultIntervalSec: positiveSeconds, defaultMaxBackoffSec: seconds,
@@ -682,6 +687,10 @@ const reloadableSchemas = {
     ephemeralSessionRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
     sessionRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
     cronRunsRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    skippedCronRunsRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    downloadsRetentionDays: Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 86_400_000 }),
+    downloadsMaxBytes: nonnegativeInt,
+    downloadsMinAgeSec: seconds,
     pruneIntervalSec: seconds,
     maxSessionsPerSweep: nonnegativeInt,
     toolResultEventMaxChars: nonnegativeInt,
@@ -870,6 +879,10 @@ export function loadConfig(explicitPath?: string, { required = false, authored }
   const merged = deepMerge(base, parsed);
   const cfg = interpolateEnv(merged) as OodaConfig;
   applyEnv(cfg);
+  // Preserve existing keep-forever configurations unless skipped history has its own explicit policy.
+  if (cfg.storage?.cronRunsRetentionDays === 0 && isPlainObject(parsed.storage) && !Object.hasOwn(parsed.storage, "skippedCronRunsRetentionDays")) {
+    cfg.storage.skippedCronRunsRetentionDays = 0;
+  }
   // Unless authored, the first-token limit never undercuts a longer or unlimited idle timeout.
   if (!(runtime && Object.hasOwn(runtime, "streamFirstTokenTimeoutSec")) && process.env.OODA_STREAM_FIRST_TOKEN_TIMEOUT_SEC === undefined) {
     const { streamIdleTimeoutSec: idle, streamFirstTokenTimeoutSec: floor } = cfg.runtime;

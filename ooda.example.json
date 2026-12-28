@@ -47,7 +47,15 @@
     "fleetCacheTtlMs": 300000,
     "fleetErrorBackoffMs": 30000
   },
-  "service": { "label": "ai.unblocklabs.ooda-harness", "logMaxBytes": 10485760 },
+  "service": { "label": "ai.unblocklabs.ooda-harness", "logLevel": "info", "logMaxBytes": 10485760 },
+  "signals": { "skippedCronJobIds": [] },
+  "storage": {
+    "cronRunsRetentionDays": 30,
+    "skippedCronRunsRetentionDays": 3,
+    "downloadsRetentionDays": 14,
+    "downloadsMaxBytes": 0,
+    "downloadsMinAgeSec": 3600
+  },
   "update": { "healthTimeoutSec": 90, "keepReleases": 3 },
   "cron": { "commandMaxOutputChars": 0, "heartbeat": { "skipUnchanged": true } },
   "subagents": {

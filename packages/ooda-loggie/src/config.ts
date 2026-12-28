@@ -80,6 +80,7 @@ export function parseConfig(raw: Record<string, unknown>, home = homedir()) {
     importOpenClawCursorFile: path(raw, "importOpenClawCursorFile"),
     initialCursor,
     reconnectMinMs, reconnectMaxMs, heartbeatIntervalMs, heartbeatTimeoutMs,
+    reconnectWarnEveryAttempts: number(raw, "reconnectWarnEveryAttempts", 10, 0),
     handshakeTimeoutMs: ms(raw, "handshakeTimeoutMs", timeoutMs),
     // ws coerces this limit to a signed 32-bit integer.
     maxSocketPayloadBytes: Math.min(number(raw, "maxSocketPayloadBytes", 2 * 1024 * 1024, 0), MAX_TIMER_MS),

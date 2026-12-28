@@ -631,7 +631,10 @@ test("denied ingress cannot write into an existing shared session before dispatc
 test("standalone ask answers inline by default and, with cliOrchestration, stays alive through its child completion reply", { timeout: 12_000 }, async (t) => {
   const { cfg, configPath } = await fixture(t);
   const input = [cliEntry, "--config", configPath, "ask", "Delegate this standalone check", "--new"];
-  assert.equal((await exec(process.execPath, input)).stdout, "Verified the receipt inline.\n");
+  const inline = await exec(process.execPath, input);
+  assert.equal(inline.stdout, "Verified the receipt inline.\n");
+  assert.doesNotMatch(inline.stderr, /wake_contributor/);
+  cfg.service.logLevel = "debug";
   cfg.subagents.cliOrchestration = true;
   await writeFile(configPath, JSON.stringify(cfg));
   const { stdout, stderr } = await exec(process.execPath, input);
@@ -757,7 +760,7 @@ test("config helpers preserve env precedence, report typos in known sections, an
   await writeFile(configPath, JSON.stringify(raw));
   const { config } = loadConfig(configPath, { required: true });
   assert.equal(config.runtime.streamIdleTimeoutSec, 0);
-  assert.deepEqual(config.service, { label: "ai.unblocklabs.ooda-harness", logMaxBytes: 0 });
+  assert.deepEqual(config.service, { label: "ai.unblocklabs.ooda-harness", logLevel: "info", logMaxBytes: 0 });
   assert.deepEqual(config.update, { keepReleases: 0, healthTimeoutSec: 0 });
   const plugin = config.plugins[0].config;
   assert.deepEqual(plugin, { BotToken: "from-shell", appToken: "", headers: { authorization: "quoted # password" } });

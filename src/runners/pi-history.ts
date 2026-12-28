@@ -1668,7 +1668,7 @@ export function mapPiEntryToCanonicalEvents(
   const changed = { runId: req.runId, occurredAt: Date.parse(entry.timestamp), idempotencyKey: key };
   if (entry.type === "compaction") {
     return [{ ...changed, kind: "compaction", role: "system", trustTier: "internal",
-      visibility: { isSynthetic: true }, payload: { text: entry.summary, entry } }];
+      visibility: { isSynthetic: true }, searchableText: "", payload: { piEntryId: entry.id } }];
   }
   if (entry.type !== "message") return [];
   const { message } = entry;

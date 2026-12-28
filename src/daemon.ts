@@ -9,7 +9,7 @@ import {
   type TurnCompletionGate,
 } from "@unblocklabs/ooda-sdk";
 import type {
-  AttentionGateCapability, MediumDeliveryTarget, OodaHostContext, Principal, OodaLogger, OodaMedium, OodaPluginApi, OodaService,
+  AttentionGateCapability, MediumDeliveryTarget, OodaHostContext, Principal, OodaMedium, OodaPluginApi, OodaService,
   ToolRelevanceScorer,
 } from "@unblocklabs/ooda-sdk";
 import { HttpError, LocalApiServer, type DeliverMessageInput } from "./api/server.ts";
@@ -19,6 +19,8 @@ import { loadAuthoritySnapshot } from "./control-bundle.ts";
 import { OodaEngine, parseTurnRecoveryAdmission, turnRecoveryFromError, turnRetryDelayMs, type RouteHealthEvent } from "./core/engine.ts";
 import { errorMessage } from "./core/errors.ts";
 import { configuredEndpointScopes } from "./core/failover.ts";
+import { createLogger } from "./core/logger.ts";
+import { pruneDownloads } from "./store/downloads.ts";
 import { HarnessEventBus } from "./core/events.ts";
 import { isDuration, startTimer } from "./core/timer.ts";
 import { CronScheduler, DaemonDrainingError } from "./cron/scheduler.ts";
@@ -733,12 +735,7 @@ export class OodaDaemon {
       if (map.has(item.id)) throw new Error(`Duplicate plugin registration: ${item.id}`);
       map.set(item.id, item);
     };
-    const logger: OodaLogger = {
-      debug: (msg, meta) => (this.options.localOnly ? console.error : console.debug)(`[${plugin.id}] ${msg}`, meta ?? ""),
-      info: (msg, meta) => (this.options.localOnly ? console.error : console.info)(`[${plugin.id}] ${msg}`, meta ?? ""),
-      warn: (msg, meta) => console.warn(`[${plugin.id}] ${msg}`, meta ?? ""),
-      error: (msg, meta) => console.error(`[${plugin.id}] ${msg}`, meta ?? ""),
-    };
+    const logger = createLogger(cfg, plugin.id, this.options.localOnly);
     const addReload = (listener: Reload) => {
       const handlers = this.reloadHandlers.get(plugin.id) ?? new Set<Reload>();
       handlers.add(listener);
@@ -1210,6 +1207,7 @@ export class OodaDaemon {
     const CHUNK_SIZE = 25;
     const vacuumBudget = this.cfg.storage.incrementalVacuumPages;
     void this.trackWorker((async () => {
+      const logger = createLogger(this.cfg, "storage", this.options.localOnly);
       let totalPruned = 0;
       let totalPiEntries = 0;
       let totalEvents = 0;
@@ -1225,13 +1223,14 @@ export class OodaDaemon {
           const chunkCfg = {
             ...this.cfg.storage,
             maxSessionsPerSweep: batchLimit,
+            skippedCronRunsRetentionDays: firstChunk ? this.cfg.storage.skippedCronRunsRetentionDays : 0,
             cronRunsRetentionDays: firstChunk ? this.cfg.storage.cronRunsRetentionDays : 0,
             // One page budget per sweep, not per chunk; a spent budget is 0 (off) for the remaining chunks.
             incrementalVacuumPages: Math.max(0, vacuumBudget - totalVacuumedPages),
           };
           firstChunk = false;
           const result = this.db.pruneStorage(chunkCfg, {
-            now,
+            now, deferAssetGc: true,
             activeSessionIds,
             onSessionPruned: (sid) => this.forgetSessionCaches(sid),
           });
@@ -1243,14 +1242,21 @@ export class OodaDaemon {
           if (result.prunedSessions < batchLimit) break;
           await new Promise<void>((resolve) => setImmediate(resolve));
         }
-        if (totalPruned > 0 || totalCronRuns > 0) {
-          console.info("[storage] retention sweep completed:", {
+        let deletedDownloads = 0;
+        if (this.workersRunning && !this.isQuiesced()) {
+          try { this.db.prunePiAssets(); }
+          catch (error) { logger.warn("Pi asset cleanup failed", { error }); }
+          try { deletedDownloads = await pruneDownloads(this.cfg.agent.stateDir, this.cfg.storage, now); }
+          catch (error) { logger.warn("download cleanup failed", { error }); }
+        }
+        if (totalPruned > 0 || totalCronRuns > 0 || deletedDownloads > 0) {
+          logger.info("retention sweep completed", { deletedDownloads,
             prunedSessions: totalPruned, deletedPiEntries: totalPiEntries,
             deletedEvents: totalEvents, deletedCronRuns: totalCronRuns, vacuumedPages: totalVacuumedPages,
           });
         }
       } catch (err) {
-        console.warn("[storage] retention sweep failed:", errorMessage(err));
+        logger.warn("retention sweep failed", { error: errorMessage(err) });
       } finally {
         this.pruningStorage = false;
       }

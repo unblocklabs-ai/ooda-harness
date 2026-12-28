@@ -250,7 +250,7 @@ test("every escalation attempt records how it ended", async t => {
     const logged: Record<string, unknown>[] = [];
     let transform: any;
     await plugin.register({
-      host: { pluginConfig: config, stateDir, logger: { warn: assert.fail, debug: (_: string, meta: Record<string, unknown>) => { logged.push(meta); } } },
+      host: { pluginConfig: config, stateDir, logger: { debug: assert.fail, warn: (_: string, meta: Record<string, unknown>) => { logged.push(meta); } } },
       registerTool() {}, registerService() {}, registerToolResultTransform(fn: unknown) { transform = fn; return () => {}; },
     } as any);
     const result = await transform({ toolName: "process", params: { action: "run", command: "./job" }, ctx: { sessionId: "s" },

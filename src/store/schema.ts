@@ -620,3 +620,42 @@ export const schema = `
   CREATE INDEX IF NOT EXISTS idx_child_runs_child_session ON child_runs(child_session_id);
 
 `;
+
+// A blob owns its assets across all entries and fork copies. Only portable snapshots carry image data.
+export const piAssetSchema = `
+  CREATE TABLE IF NOT EXISTS pi_assets (
+    sha256 TEXT PRIMARY KEY NOT NULL,
+    extension TEXT,
+    data BLOB
+  );
+  CREATE TABLE IF NOT EXISTS pi_blob_assets (
+    blob_hash TEXT NOT NULL REFERENCES pi_entry_blobs(sha256) ON DELETE CASCADE,
+    asset_hash TEXT NOT NULL REFERENCES pi_assets(sha256),
+    PRIMARY KEY (blob_hash, asset_hash)
+  ) WITHOUT ROWID;
+  CREATE INDEX IF NOT EXISTS idx_pi_blob_assets_asset ON pi_blob_assets(asset_hash);
+`;
+
+// The original v1 DDL above is also the compatibility baseline for validating old backups.
+export const migrateEventsFts = `
+  DROP TRIGGER IF EXISTS events_fts_insert;
+  DROP TRIGGER IF EXISTS events_fts_update;
+  DROP TRIGGER IF EXISTS events_fts_delete;
+  DROP TABLE events_fts;
+  UPDATE events SET searchable_text = '' WHERE kind = 'compaction' AND searchable_text <> '';
+  CREATE VIRTUAL TABLE events_fts USING fts5(
+    searchable_text, session_id UNINDEXED, event_id UNINDEXED, seq UNINDEXED,
+    content='events', content_rowid='rowid', tokenize='porter unicode61'
+  );
+  CREATE TRIGGER events_fts_insert AFTER INSERT ON events BEGIN
+    INSERT INTO events_fts(rowid, searchable_text) VALUES (new.rowid, new.searchable_text);
+  END;
+  CREATE TRIGGER events_fts_update AFTER UPDATE OF rowid, searchable_text ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, searchable_text) VALUES ('delete', old.rowid, old.searchable_text);
+    INSERT INTO events_fts(rowid, searchable_text) VALUES (new.rowid, new.searchable_text);
+  END;
+  CREATE TRIGGER events_fts_delete AFTER DELETE ON events BEGIN
+    INSERT INTO events_fts(events_fts, rowid, searchable_text) VALUES ('delete', old.rowid, old.searchable_text);
+  END;
+  INSERT INTO events_fts(events_fts) VALUES ('rebuild');
+`;

@@ -23,6 +23,7 @@ import { AgentCapabilities } from "./capabilities.ts";
 import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, sharedChatContext, styleDirectives } from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
+import { logTelemetry } from "./logger.ts";
 import {
   canFailoverToNextCandidate, classifyRunnerFailure, configuredEndpointScopes, countsAgainstRouteHealth, independentRouteFailureKinds,
   isModelUnavailable, isRetryableTurnFailure, resolveFallbackChain, routeComponent, routeScopeKey, transientFailureKinds,
@@ -244,9 +245,10 @@ function withAuthorityOnly(active: ActiveRun | undefined): RunToolGrant | undefi
   return { ...grant, allowed: new Set([...grant.allowed, ...active.authorityOnly]) };
 }
 
-async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<WakeContribution | null> {
+async function wake(contributor: WakeContributor, ctx: WakeContext, cfg: OodaConfig): Promise<WakeContribution | null> {
   const started = performance.now();
   let outcome = "empty";
+  let error: unknown;
   let chars = 0;
   const deadlineMs = contributor.deadlineMs ?? 1_500;
   const controller = new AbortController();
@@ -280,13 +282,14 @@ async function wake(contributor: WakeContributor, ctx: WakeContext): Promise<Wak
     return result;
   } catch (err) {
     outcome = err instanceof Error && err.name === "TimeoutError" ? "timeout" : "error";
-    console.warn(`[wake:${contributor.id}]`, err);
+    error = err instanceof Error ? err : errorMessage(err);
     return null;
   } finally {
     stopTimeout?.();
     if (cancel) signal.removeEventListener("abort", cancel);
-    process.stderr.write(JSON.stringify({ kind: "wake_contributor", ts: new Date().toISOString(), runId: ctx.runId,
-      contributorId: contributor.id, internalWake: ctx.internalWake, outcome, chars, durationMs: Math.round(performance.now() - started) }) + "\n");
+    const level = error !== undefined || outcome === "deadline" ? "warn" : "debug";
+    logTelemetry(cfg, level, "wake_contributor", { runId: ctx.runId,
+      contributorId: contributor.id, internalWake: ctx.internalWake, outcome, error, chars, durationMs: Math.round(performance.now() - started) });
   }
 }
 
@@ -924,7 +927,7 @@ export class OodaEngine {
       const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
       const wakeContributors = [...this.contributors.values()]
         .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"));
-      const contributorsPromise = Promise.all(wakeContributors.map((item) => wake(item, wakeContext)));
+      const contributorsPromise = Promise.all(wakeContributors.map((item) => wake(item, wakeContext, this.cfg)));
       // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
       const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
         ? Promise.resolve(inherited)

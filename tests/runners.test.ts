@@ -12,7 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import type { TestContext } from "node:test";
 import { AgentSession, DefaultResourceLoader, ModelRegistry, ModelRuntime, SessionManager, SettingsManager,
-  type AgentSessionEvent, type FileEntry } from "@earendil-works/pi-coding-agent";
+  type AgentSessionEvent, type FileEntry, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { ObservationSignal, ObservationSink, OodaHostContext, OodaPluginApi, OodaPluginDefinition, OodaRunner, Principal, RunnerTurnRequest, ToolCallContext, TurnCompletionGate, TurnCompletionGateResult, TurnEvent } from "@unblocklabs/ooda-sdk";
 import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
@@ -2976,7 +2976,7 @@ test("reload applies revocation and new guards to stale Pi declarations, nested 
   assert.equal(empty.text, "No tools");
 });
 
-test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and retains original SQLite bytes", { timeout: 10_000 }, async (t) => {
+test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and retains original bytes through replay", { timeout: 10_000 }, async (t) => {
   const images = await Promise.all([0, 1, 1, 2].map(async shade => {
     const png = await encodePng(Buffer.alloc(1920 * 1080 * 4, Buffer.from([shade, shade, shade, 255])), 1920, 1080);
     return png.toString("base64");
@@ -3005,12 +3005,9 @@ test("Pi sends in-limit read_file PNGs unchanged, suppresses duplicates and reta
       assert.deepEqual(wire[3].slice(0, wire[2].length), wire[2], "new duplicates may not rewrite the transmitted prefix");
     }
     if (maxRetainedImages) assert.match(payload, /Earlier image omitted from context from tool call/);
-    const sql = new DatabaseSync(db.dbPath, { readOnly: true });
-    try {
-      assert.deepEqual(sql.prepare(`SELECT json_extract(entry_json, '$.message.content[1].data') AS data FROM (${piBodies})
-        WHERE session_id = ? AND json_extract(entry_json, '$.message.role') = 'toolResult' ORDER BY entry_seq`)
-        .all(sessionId).map(({ data }) => data), images);
-    } finally { sql.close(); }
+    const history = db.loadPiSession(sessionId, "resume")!.entries as SessionEntry[];
+    assert.deepEqual(history.flatMap(entry => entry.type === "message" && entry.message.role === "toolResult"
+      ? entry.message.content.flatMap(part => part.type === "image" ? [part.data] : []) : []), images);
   });
 });
 
@@ -4560,6 +4557,14 @@ test("Pi commits a shadow notebook through the native compaction hook and keeps 
   const entries = db.loadPiSession(sessionId)!.entries as { type: string; summary?: string; customType?: string }[];
   assert.match(entries.find(e => e.type === "compaction")?.summary ?? "", /Shadow Lab Notebook.*verified old history/s);
   assert.ok(entries.some(e => e.customType === "ooda-compaction-pin"));
+  const sql = new DatabaseSync(db.dbPath, { readOnly: true });
+  try {
+    const row = sql.prepare("SELECT payload_json, searchable_text FROM events WHERE session_id = ? AND kind = 'compaction'").get(sessionId);
+    assert.ok(row);
+    assert.equal(row.searchable_text, "");
+    const compact = db.loadPiSession(sessionId)!.entries.find(e => (e as SessionEntry).type === "compaction") as SessionEntry;
+    assert.deepEqual(JSON.parse(String(row.payload_json)), { piEntryId: compact.id });
+  } finally { sql.close(); }
 });
 
 test("Pi keeps persisted wake context out of compaction summaries", { timeout: 12_000 }, async (t) => {
@@ -5436,6 +5441,7 @@ test("Pi completion gate continues an unfinished turn in the same session with o
     const seen = scriptGate(engine, [gateBounce, gateResult()]);
     await start();
     const events: TurnEvent[] = [];
+    const stderr = t.mock.method(process.stderr, "write", () => true);
     const sessionKey = "pi:completion-gate";
     const result = await engine.runTurn({ sessionKey, principal, lane: "user", prompt: "Look up two values", onEvent: (event) => events.push(event) });
     assert.equal(result.text, "Done and verified.");
@@ -5453,6 +5459,8 @@ test("Pi completion gate continues an unfinished turn in the same session with o
 
     // The bounce is never stripped: the resumed session replays it, and a tool-less follow-up skips the gate.
     assert.equal((await engine.runTurn({ sessionKey, principal, lane: "user", prompt: "Thanks" })).text, "Follow-up answer.");
+    const checks = stderr.mock.calls.map(({ arguments: [line] }) => String(line)).filter(line => line.includes("completion_gate"));
+    assert.deepEqual(checks.map(line => JSON.parse(line).verdict), ["bounce"]);
     assert.match(JSON.stringify(bodies[4]!.input), /\[Completion check\]/);
     assert.equal(seen.length, 2);
   });

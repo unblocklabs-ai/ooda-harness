@@ -5,6 +5,8 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { errorMessage } from "../core/errors.ts";
 import { CURRENT_SCHEMA_VERSION, restoreJournalPath, StateDb } from "../store/db.ts";
+import { inspectReadOnly } from "../store/records.ts";
+import { pinBackupImages, snapshotImages } from "../store/pi-assets.ts";
 import { syncDirectory, writeJsonAtomic } from "./config-file.ts";
 import { CliError, EXIT } from "./errors.ts";
 import { checkBin } from "./host.ts";
@@ -50,11 +52,11 @@ export function assertRestoreSettled(db: string): void {
   }
 }
 
-/** Run under both lifecycle and database restore locks, with no live daemon. */
-export function reconcileRestore(db: string): void {
+/** Run under both lifecycle and database restore locks, with no live daemon. Returns whether cutover was authorized. */
+export function reconcileRestore(db: string): boolean {
   const journal = restoreJournalPath(db);
   const stat = fs.lstatSync(journal, { throwIfNoEntry: false });
-  if (!stat) return;
+  if (!stat) return false;
   if (!stat.isFile()) throw new Error(`Invalid restore journal: ${journal}`);
   const { managedBy, temp, ready } = JSON.parse(fs.readFileSync(journal, "utf8")) as {
     managedBy?: unknown; temp?: unknown; ready?: unknown;
@@ -75,6 +77,28 @@ export function reconcileRestore(db: string): void {
   if (info) fs.rmSync(directory, { recursive: true });
   fs.unlinkSync(journal);
   syncDirectory(path.dirname(db));
+  return ready;
+}
+
+function vacuumInto(source: string, snapshot: string) {
+  const db = new DatabaseSync(source, { readOnly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 5000");
+    // VACUUM INTO writes a pending vacuum mode into the copy only, so `ooda backup` + `ooda restore` converts an older
+    // file. Where SQLite would apply it to the read-only source instead (empty or already-converted files), it refuses
+    // and the copy keeps the source's mode.
+    try { db.exec("PRAGMA auto_vacuum = INCREMENTAL"); } catch { /* keep the source's mode */ }
+    db.prepare("VACUUM INTO ?").run(snapshot);
+  } finally { db.close(); }
+  fs.chmodSync(snapshot, 0o600);
+}
+
+// SQLite exposes extended result codes. Keep filesystem and SQLite I/O, FULL,
+// READONLY and CANTOPEN failures distinct from a malformed source snapshot.
+function isStorageError(err: unknown) {
+  if (!(err instanceof Error)) return false;
+  if ("code" in err && typeof err.code === "string" && /^E[A-Z]+$/.test(err.code)) return true;
+  return "errcode" in err && typeof err.errcode === "number" && [8, 10, 13, 14].includes(err.errcode & 255);
 }
 
 export function restoreSnapshot(db: string, source: string): string | null {
@@ -85,24 +109,45 @@ export function restoreSnapshot(db: string, source: string): string | null {
   const snapshot = path.join(directory, "snapshot.db");
   const decompressed = path.join(directory, "decompressed.db");
   writeJsonAtomic(journal, record);
+  const published: string[] = [];
   let ready = false;
   try {
     fs.mkdirSync(directory, { mode: 0o700 });
     try {
       const compressed = isCompressedSnapshot(source);
       if (compressed) decompressSnapshot(source, decompressed);
-      snapshotDatabase(compressed ? decompressed : source, snapshot);
+      vacuumInto(compressed ? decompressed : source, snapshot);
       validateSnapshot(snapshot);
+      snapshotImages(snapshot, db, "unpack");
     } catch (err) {
-      if (err instanceof CliError) throw err;
+      if (err instanceof CliError || isStorageError(err)) throw err;
       throw new CliError("INVALID_SNAPSHOT", `${source}: ${errorMessage(err)}`, EXIT.ATTENTION);
     }
     const aside = `${db}.pre-restore-${timestamp()}-${randomUUID()}`;
     const existing = ["", ...sidecars].filter((suffix) => fs.lstatSync(db + suffix, { throwIfNoEntry: false }));
+    // Stage the old DB and sidecars under the restore journal so a failed copy is cleaned up.
+    const previous = path.join(directory, "previous.db");
     for (const suffix of existing) {
-      fs.copyFileSync(db + suffix, aside + suffix, fs.constants.COPYFILE_EXCL);
-      const fd = fs.openSync(aside + suffix, "r");
-      try { fs.fchmodSync(fd, 0o600); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.copyFileSync(db + suffix, previous + suffix, fs.constants.COPYFILE_EXCL);
+      fs.chmodSync(previous + suffix, 0o600);
+    }
+    if (existing.includes("")) {
+      try {
+        const images = inspectReadOnly(previous, sql =>
+          sql.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pi_assets'").get() &&
+          sql.prepare("SELECT 1 FROM pi_assets WHERE extension IS NOT NULL LIMIT 1").get());
+        if (images) snapshotImages(previous, db, "pack");
+      } catch (error) {
+        console.warn("[restore] Could not pack previous database images " + JSON.stringify({ error: errorMessage(error) }));
+      }
+    }
+    // SQLite may have checkpointed the copied WAL during packing.
+    for (const suffix of ["", ...sidecars]) {
+      if (!fs.existsSync(previous + suffix)) continue;
+      const fd = fs.openSync(previous + suffix, "r");
+      try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+      fs.linkSync(previous + suffix, aside + suffix);
+      published.push(aside + suffix);
     }
     syncDirectory(directory);
     writeJsonAtomic(journal, { ...record, ready: true });
@@ -110,7 +155,10 @@ export function restoreSnapshot(db: string, source: string): string | null {
     reconcileRestore(db);
     return existing.length ? aside : null;
   } finally {
-    if (!ready) reconcileRestore(db);
+    // A directory fsync may fail after the ready journal was already renamed.
+    if (!ready && !reconcileRestore(db)) {
+      for (const file of published) fs.rmSync(file, { force: true });
+    }
   }
 }
 
@@ -126,16 +174,11 @@ export function snapshotDatabase(source: string, destPath: string, { compress = 
   const snapshot = path.join(temp, "snapshot.db");
   const archive = path.join(temp, "snapshot.db.zst");
   try {
-    const db = new DatabaseSync(source, { readOnly: true });
+    const release = pinBackupImages(source);
     try {
-      db.exec("PRAGMA busy_timeout = 5000");
-      // VACUUM INTO writes a pending vacuum mode into the copy only, so `ooda backup` + `ooda restore` converts an older
-      // file. Where SQLite would apply it to the read-only source instead (empty or already-converted files), it refuses
-      // and the copy keeps the source's mode.
-      try { db.exec("PRAGMA auto_vacuum = INCREMENTAL"); } catch { /* keep the source's mode */ }
-      db.prepare("VACUUM INTO ?").run(snapshot);
-    } finally { db.close(); }
-    fs.chmodSync(snapshot, 0o600);
+      vacuumInto(source, snapshot);
+      snapshotImages(snapshot, source, "pack");
+    } finally { release(); }
     if (zstd) {
       const result = spawnSync(zstd, ["-q", "-o", archive, snapshot], { encoding: "utf8" });
       if (result.error) throw result.error;

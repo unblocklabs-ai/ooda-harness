@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile, unlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile, unlink, symlink, utimes, rename } from "node:fs/promises";
 import { createServer, type IncomingMessage } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1003,6 +1003,7 @@ test("web_fetch saves typed and sniffed binary bodies privately without putting 
   const addr = server.address();
   assert.ok(addr && typeof addr !== "string");
   await daemon.start();
+  const saved: string[] = [];
   for (const [route, body, ext, contentType] of fixtures) {
     const url: string = `http://127.0.0.1:${addr.port}${route}`;
     const result = await daemon.tools.execute("web_fetch", { url, maxChars: 1 }, context("web-download"));
@@ -1018,7 +1019,51 @@ test("web_fetch saves typed and sniffed binary bodies privately without putting 
     assert.deepEqual(JSON.parse(text(result)), result.structuredContent);
     assert.deepEqual(await readFile(savedPath), body);
     assert.equal((await stat(savedPath)).mode & 0o777, 0o600);
+    saved.push(savedPath);
   }
+  const dir = path.dirname(saved[0]);
+  const sweep = daemon as unknown as { workerTasks: Set<Promise<unknown>>; pruneStorage(now: number): void };
+  let now = Date.now();
+  const prune = async () => {
+    now += (cfg.storage.pruneIntervalSec + 1) * 1000;
+    sweep.pruneStorage(now);
+    await Promise.all(sweep.workerTasks);
+  };
+  await mkdir(path.join(dir, "folder"));
+  await symlink(saved[3], path.join(dir, "link"));
+  for (const [i, file] of saved.entries()) {
+    const when = new Date(now - [20, 5, 2, 1][i] * 86400000);
+    await utimes(file, when, when);
+  }
+  const info = t.mock.method(console, "info", () => {});
+  cfg.storage.downloadsRetentionDays = 0;
+  await prune();
+  assert.ok(saved.every(file => existsSync(file)));
+  cfg.storage.downloadsRetentionDays = 14;
+  await prune();
+  assert.deepEqual(saved.map(file => existsSync(file)), [false, true, true, true]);
+  cfg.storage.downloadsMaxBytes = fixtures[3][1].length;
+  await prune();
+  assert.deepEqual(saved.map(file => existsSync(file)), [false, false, false, true]);
+  assert.ok((await readdir(dir)).includes("link"));
+  assert.ok((await stat(path.join(dir, "folder"))).isDirectory());
+  assert.match(JSON.stringify(info.mock.calls.map(call => call.arguments)), /deletedDownloads.*2/);
+  cfg.storage.downloadsMaxBytes = 1;
+  const recent = new Date(now + cfg.storage.pruneIntervalSec * 1000);
+  await utimes(saved[3], recent, recent);
+  await prune();
+  assert.deepEqual(await readFile(saved[3]), fixtures[3][1], "the byte limit spares a new download");
+  cfg.storage.downloadsMinAgeSec = 0;
+  await rename(dir, dir + "-old");
+  await symlink(dir + "-old", dir);
+  await prune();
+  assert.deepEqual(await readFile(saved[3]), fixtures[3][1]);
+  await unlink(dir);
+  await rename(dir + "-old", dir);
+  const newest = new Date(now + cfg.storage.pruneIntervalSec * 1000);
+  await utimes(saved[3], newest, newest);
+  await prune();
+  assert.ok(!existsSync(saved[3]), "zero grace allows immediate byte-limit eviction");
 });
 
 test("compiled MCP plugin infers stdio, filters paginated discovery by raw tool name, and stops its child", async (t) => {
@@ -1340,7 +1385,9 @@ test("compiled OTLP observer exports correlated, content-free traces, metrics, a
   assert.equal(aborted.log.severityText, "WARN");
   assert.equal(aborted.summary.status, "aborted");
   const failure = warn.mock.calls.find(({ arguments: [message] }) => String(message).includes("OTLP export failed"));
-  assert.deepEqual(failure?.arguments[1], { failedExports: 1, droppedSpans: 6, error: "HTTP 503" });
+  assert.ok(failure);
+  assert.deepEqual(JSON.parse(String(failure.arguments[0]).split("OTLP export failed ")[1]),
+    { failedExports: 1, droppedSpans: 6, error: "HTTP 503" });
 });
 
 test("OTLP periodically exports cumulative metrics while active or dirty and stays quiet when unchanged", async (t) => {
@@ -1527,5 +1574,6 @@ test("OTLP reports partial collector rejections without replaying accepted telem
   const losses = {
     partialExports: 3, droppedSpans: 1, droppedLogs: 1, rejectedDataPoints: 1,
   };
-  assert.deepEqual(partial.map(call => call.arguments[1]), [losses, losses], "shutdown bypasses the warning cooldown exactly once");
+  assert.deepEqual(partial.map(call => JSON.parse(String(call.arguments[0]).split("OTLP partial success ")[1])),
+    [losses, losses], "shutdown bypasses the warning cooldown exactly once");
 });

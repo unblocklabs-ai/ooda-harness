@@ -99,6 +99,7 @@ export class ObserveRuntime {
   }
 
   emitCronRun(job: Pick<CronJobRecord, "id" | "creatorPrincipal">, run: Readonly<CronRunRecord>): SignalRecord | null {
+    if (run.status === "skipped" && !this.cfg.signals.skippedCronJobIds?.includes(job.id)) return null;
     const creator = job.creatorPrincipal?.principal;
     const keys = creator && creator.medium !== "cli" ? resolveLivePrincipalIdentity(this.cfg, live(this.options.identities), creator).keys : [];
     return this.signals.emitHarness(cronRunSignal(job, run, keys[0] ?? null));

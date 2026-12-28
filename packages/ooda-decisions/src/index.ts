@@ -467,7 +467,9 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
       }, canPublish, threshold);
       payloads.set(text, shielded);
       if (shielded.strategy !== "passthrough") firstShielded ??= shielded;
-      if (shielded.reason || shielded.strategy !== "passthrough") logger?.debug?.("ooda-decisions shield", {
+      const failed = shielded.escalationError || ["timeout", "error", "spill-failed"].includes(shielded.reason ?? "");
+      const level = failed ? "warn" : shielded.strategy === "passthrough" ? "debug" : "info";
+      if (shielded.reason || shielded.strategy !== "passthrough") logger?.[level]?.("ooda-decisions shield", {
         toolName, strategy: shielded.strategy, reason: shielded.reason, chars: text.length, shieldedChars: shielded.text.length,
         ...(shielded.adequacy !== undefined && { adequacy: shielded.adequacy }),
         ...(shielded.escalatedModel && { escalatedModel: shielded.escalatedModel }),
