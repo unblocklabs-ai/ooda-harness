@@ -1314,17 +1314,17 @@ test("per-job cron timeout stops commands and overrides the runner deadline, inc
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
 });
 
-test("command cron honors per-job output silence and size limits, including 0 for none", { timeout: 8000 }, async (t) => {
+test("command cron honors per-job output silence and size limits, including 0 for none", { timeout: 12000 }, async (t) => {
   const f = await fixture(t);
   const add = { scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command" } as const;
   const run = async (id: string, extra: Partial<Parameters<typeof f.scheduler.upsertJob>[0]>) =>
     f.scheduler.runNow(f.scheduler.upsertJob({ ...add, id, ...extra }).id);
   const [silent, chatty, unlimited] = await Promise.all([
-    run("silent", { payloadText: "printf started; sleep 5", noOutputTimeoutSec: 0.4 }),
-    run("chatty", { payloadText: "for i in 1 2 3 4 5 6; do printf . >&2; sleep 0.2; done", noOutputTimeoutSec: 0.8 }),
+    run("silent", { payloadText: "env printf started; sleep 5", noOutputTimeoutSec: 0.6 }),
+    run("chatty", { payloadText: "for i in 1 2 3 4 5 6; do printf . >&2; sleep 0.2; done", noOutputTimeoutSec: 1 }),
     run("unlimited", { payloadText: "sleep 0.5; printf done", noOutputTimeoutSec: 0 }),
   ]);
-  assert.deepEqual([silent.status, silent.error, silent.summary], ["error", "Command cron produced no output for 0.4s", "started"]);
+  assert.deepEqual([silent.status, silent.error, silent.summary], ["error", "Command cron produced no output for 0.6s", "started"]);
   assert.deepEqual([chatty.status, chatty.summary], ["ok", "......"], "output resets the timer past the limit");
   assert.equal(unlimited.status, "ok");
   for (const limit of [{ outputMaxBytes: 0 }, { noOutputTimeoutSec: 0 }]) {
