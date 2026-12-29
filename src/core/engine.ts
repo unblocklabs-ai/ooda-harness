@@ -13,7 +13,7 @@ import { projectToolCall } from "../store/turn-events.ts";
 import { orchestratorLifecycleTools, orchestratorTools } from "../subagents/tool-names.ts";
 import { childCeiling, childProfileCeiling, isLeafWorker, uniqueAuthorities, workerSpawnTools } from "../subagents/tool-authority.ts";
 import { loadIdentities, rawPrincipal } from "../identities.ts";
-import { intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
+import { hostedVideoTool, intersectSet, ToolPolicyResolver, type ToolAuthority } from "../tool-policy.ts";
 import type { ActionObservation, RunToolGrant, ToolEffectFence, ToolRegistry } from "../tools/registry.ts";
 import { matchesJobScope } from "../tools/scope.ts";
 import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
@@ -32,6 +32,7 @@ import { clampRetryAfterMs, turnRetryDelayMs } from "../store/resilience.ts";
 import { markEffectBarrierTripped } from "./outage.ts";
 import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
+import { videoDestination } from "./video-destination.ts";
 import { isDuration, startTimer } from "./timer.ts";
 
 type AssembledPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
@@ -60,6 +61,8 @@ export interface TurnRecoveryAdmission {
   fallbacks: FallbackTarget[];
   /** Tool ceiling at admission; a replay intersects it with live policy. */
   allowedToolNames: string[];
+  /** Credential-free endpoint scope of the primary permitted to receive this ingress's MP4s. */
+  videoScope?: string;
   native?: Record<string, unknown>;
   thinkingLevel?: ThinkingLevel;
   contextStrategy?: ContextStrategy;
@@ -164,6 +167,7 @@ type TurnOverrides = {
   durableRetry?: boolean;
   /** Internal: this execution is a durable retry claimed from `turn_recovery`. */
   recovery?: boolean;
+  videoScope?: string;
   completion?: TurnCommitRequest["completion"];
 };
 export type DispatchTurnInput = Omit<IngestMessageInput, "eventKey"> &
@@ -835,12 +839,20 @@ export class OodaEngine {
       const availability = { agentId, sessionId, sessionKey, conversationId, lane, principal, ...(jobId !== undefined && { jobId }) };
       const inapplicable = new Set(availableToolNames.filter((name) => !this.tools.isApplicable(name, availability)));
       const allowedToolNames = grantedToolNames.filter((name) => !inapplicable.has(name));
+      const guardNames = [...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? []];
+      // The hosted capability has no local pre-tool hook. Fail closed for guards and name collisions.
+      // A queued replay must not follow a provider name reconfigured to point at a different endpoint.
+      const primary = chain[0];
+      const videoScope = lane === "user" && humanAuthored && primary.runner === "pi"
+        && ingress.visibility.attachments?.some((item) => item.mimeType?.split(";", 1)[0].trim().toLowerCase() === "video/mp4")
+        && current.allowed.has(hostedVideoTool) && eligible(hostedVideoTool) && !guardNames.includes(hostedVideoTool)
+        && !this.tools.toolProvenance(hostedVideoTool)
+        ? videoDestination(cfg.runtime.providers[primary.provider], primary.provider, primary.model) : undefined;
+      if (videoScope && (!input.recovery || input.videoScope === videoScope)) allowedToolNames.push(hostedVideoTool);
       const authorityOnly = scoped ? availableToolNames.filter((name) => eligible(name)
         && ((laneGatedTools.has(name) && !laneAllowsTool(name)) || (inapplicable.has(name) && laneAllowsTool(name)))) : [];
       const allowed = new Set(allowedToolNames);
-      const effective: RunToolGrant = { ...current, allowed, guarded: intersectSet([
-        ...current.guarded, ...input.guardToolNames ?? [], ...persisted.guardToolNames ?? [], ...profile.guard ?? [],
-      ], allowed) };
+      const effective: RunToolGrant = { ...current, allowed, guarded: intersectSet(guardNames, allowed) };
       // A leaf worker's spawn tools are withheld for efficiency, not authority (dispatch still refuses them), so they
       // never disqualify a runner that cannot hide tools.
       // Inapplicable tools are withheld for the same reason.
@@ -1083,8 +1095,10 @@ export class OodaEngine {
             agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
             prompt: input.parentMailbox?.appendToPrompt(taskPrompt) ?? taskPrompt,
             parentMailbox: input.parentMailbox, images: input.images, principal: { ...active.context.principal },
-            ...(runner.id === "pi" && lane === "user" && humanAuthored && ingress.visibility.attachments?.length
-              && { inboundAttachments: ingress.visibility.attachments }),
+            // Pin to the admitted primary, not the first healthy route: recovery reuses this same chain.
+            ...(videoScope && allowed.has(hostedVideoTool) && target.runner === "pi"
+              && videoDestination(this.cfg.runtime.providers[target.provider], target.provider, target.model) === videoScope
+              && { videoScope, inboundAttachments: ingress.visibility.attachments }),
             ...(internalWake && { internalWake }),
             ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
             provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? laneThinkingLevel(cfg.runtime, lane),
@@ -1243,7 +1257,7 @@ export class OodaEngine {
         const recovery = retryEligible && retryFailure && canReplay()
           ? this.enqueueTurnRecovery({ eventId: ingress.eventId, sessionId, failure: retryFailure,
             admission: input.recovery ? undefined : this.recoveryAdmission(input, { sessionId, sessionKey, conversationId, lane,
-              principal: storedPrincipal, chain, allowedToolNames }) })
+              principal: storedPrincipal, chain, allowedToolNames, videoScope }) })
           : null;
         if (recovery?.state !== "pending") {
           try { deferredCommit?.(); } catch (err) { console.warn("[turn failed] could not commit failed attempt", { sessionId, error: errorMessage(err) }); }
@@ -1423,7 +1437,7 @@ export class OodaEngine {
 
   /** What a durable retry replays: the same route chain and tool ceiling the turn was admitted with. */
   private recoveryAdmission(input: DispatchAcceptedTurnInput & TurnOverrides, turn: Pick<TurnRecoveryAdmission,
-    "sessionId" | "sessionKey" | "conversationId" | "lane" | "principal" | "allowedToolNames"> & { chain: FallbackTarget[] }): TurnRecoveryAdmission {
+    "sessionId" | "sessionKey" | "conversationId" | "lane" | "principal" | "allowedToolNames" | "videoScope"> & { chain: FallbackTarget[] }): TurnRecoveryAdmission {
     const [primary, ...fallbacks] = turn.chain;
     return {
       v: 1, eligible: true, sessionId: turn.sessionId, sessionKey: turn.sessionKey, conversationId: turn.conversationId, lane: turn.lane,
@@ -1431,6 +1445,7 @@ export class OodaEngine {
       principal: turn.principal, ...(input.originPrincipal && { originPrincipal: input.originPrincipal }),
       runner: primary.runner, ...(primary.runner === "pi" && { provider: primary.provider }),
       ...(primary.model !== undefined && { model: primary.model }), fallbacks, allowedToolNames: [...turn.allowedToolNames],
+      ...(turn.videoScope && { videoScope: turn.videoScope }),
       ...(input.thinkingLevel !== undefined && { thinkingLevel: input.thinkingLevel }),
       ...(input.contextStrategy !== undefined && { contextStrategy: input.contextStrategy }),
       ...(input.timeoutSec !== undefined && { timeoutSec: input.timeoutSec }),
@@ -1510,7 +1525,7 @@ export class OodaEngine {
           fallbacks: admission.fallbacks, explicitPin: true, allowedToolNames: admission.allowedToolNames,
           thinkingLevel: admission.thinkingLevel, contextStrategy: admission.contextStrategy, timeoutSec: admission.timeoutSec,
           policyName: admission.policyName, originPrincipal: admission.originPrincipal, maxIsOwner: admission.maxIsOwner,
-          durableRetry: true, recovery: true,
+          durableRetry: true, recovery: true, videoScope: admission.videoScope,
           completion: {
             recoveryEventId: eventId,
             plan: (result) => {

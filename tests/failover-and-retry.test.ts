@@ -459,6 +459,74 @@ test("the effect fence blocks replay after a mutating tool but lets read-only wo
   assert.equal(backup.requests.length, 1);
 });
 
+for (const change of ["path", "OpenAI-Project", "OpenAI-Organization", "X-Gateway-Tenant", "same tenant", "model"]) {
+  test(`hosted MP4 uploads stay on the admitted route through failover and retry (${change})`, async (t) => {
+    const model = "gpt-6.3-astra";
+    const snapshot = "gpt-6.3-astra-2026-12-01";
+    const headers = { "OpenAI-Project": "project-A", "OpenAI-Organization": "org-A", "X-Gateway-Tenant": "tenant-A" };
+    let recovered = false;
+    const uploads: string[] = [];
+    const endpoint = (name: string) => responsesServer<ProviderRequest & { model: string }>(t, (body) => {
+      if (change === "model") return body.model === model
+        ? { error: { status: 404, body: { error: { code: "model_not_found", message: "no such model" } } } } : "snapshot answer";
+      return name === "backup" && recovered ? "local note only" : poolDown;
+    }, {
+      async handleRequest(req, res) {
+        if (!req.url?.includes("/files")) return false;
+        req.resume();
+        if (req.method === "POST") uploads.push(name);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id: "file-test" }));
+        return true;
+      },
+    });
+    const primary = await endpoint("primary");
+    const backup = await endpoint("backup");
+    const { cfg, engine, start, db } = await fixture(t, (cfg) => {
+      cfg.runtime.model = model;
+      for (const [name, { baseUrl }] of Object.entries({ primary, backup })) {
+        cfg.runtime.providers[name] = { baseUrl, api: "openai-responses", models: [{ id: model }, { id: snapshot }], headers, videoRead: "server" };
+      }
+      cfg.runtime.fallbacks = [change === "model" ? { runner: "pi", provider: "primary", model: snapshot } : { runner: "pi", provider: "backup", model }];
+    });
+    await start();
+    const localPath = join(cfg.agent.workspace, "clip.mp4");
+    await writeFile(localPath, Buffer.from("000000186674797069736f6d0000000069736f6d6d703431", "hex"));
+    const input = { sessionKey: "video:failover", principal: human, lane: "user" as const, prompt: `Watch [Attached file: ${localPath}]` };
+    const { sessionId, eventId } = engine.commitIngress({ ...input, eventKey: "video", attachments: [{ localPath, mimeType: "video/mp4" }] });
+    const turn = engine.dispatchTurn({ ...input, sessionId, ingressEventId: eventId });
+    if (change === "model") {
+      assert.equal((await turn).text, "snapshot answer");
+      assert.deepEqual(primary.requests.map(({ model }) => model), [model, snapshot]);
+      assert.deepEqual(uploads, ["primary"]);
+      assert.doesNotMatch(JSON.stringify(primary.requests[1]), /input_video_reference|file-test|video_read/);
+      return;
+    }
+    const failure = await turn
+      .then(() => undefined, (error: unknown) => error);
+    const retry = turnRecoveryFromError(failure);
+    assert.ok(retry?.nextAt);
+    assert.deepEqual(uploads, ["primary"]);
+    assert.doesNotMatch(JSON.stringify(db.getTurnRecovery(retry.eventId)), /project-A|org-A|tenant-A/);
+    const route = cfg.runtime.providers.primary;
+    const changed: Partial<typeof route> = change === "path" ? { baseUrl: `${primary.baseUrl}/other-tenant` }
+      : change === "same tenant" ? { headers: { "x-gateway-tenant": "tenant-A", "openai-organization": "org-A", "openai-project": "project-A" } }
+      : { headers: { ...headers, [change]: "B" } };
+    cfg.runtime.providers = { ...cfg.runtime.providers, primary: { ...route, ...changed } };
+    recovered = true;
+    const [outcome] = await engine.processDueTurnRecoveries(retry.nextAt + 1);
+    assert.equal(outcome.result?.text, "local note only");
+    assert.equal(primary.requests.length, 2);
+    assert.equal(backup.requests.length, 2);
+    const same = change === "same tenant";
+    assert.deepEqual(uploads, same ? ["primary", "primary"] : ["primary"]);
+    for (const request of same ? backup.requests : [...backup.requests, primary.requests[1]]) {
+      assert.match(JSON.stringify(request.input), /Attached file:/);
+      assert.doesNotMatch(JSON.stringify(request), /input_video_reference|file-test|video_read/);
+    }
+  });
+}
+
 test("durable turn retry waits out a pool outage, skips request-shaped failures, and answers once on recovery", { timeout: 30_000 }, async (t) => {
   let down = true;
   let malformed = false;

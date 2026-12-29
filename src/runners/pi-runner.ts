@@ -15,7 +15,9 @@ import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, defaultInlineBase64MaxChars, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
+import { hostedVideoTool } from "../tool-policy.ts";
 import { classifyRunnerFailure } from "../core/failover.ts";
+import { trackPending } from "../core/queue.ts";
 import { errorMessage } from "../core/errors.ts";
 import { logTelemetry } from "../core/logger.ts";
 import { isSilentReply } from "../core/sentinels.ts";
@@ -339,6 +341,8 @@ export class PiRunner implements OodaRunner {
     commitsOwnTranscript: true, detectsSilentReply: true,
   };
   private readonly active = new Map<string, ActiveTurn>();
+  private readonly videoCleanups = new Set<Promise<void>>();
+  private readonly cleanupAbort = new AbortController();
   private readonly codemodeScopes = new Map<string, { active: number; waiting: Set<() => void> }>();
   private runtime?: SharedRuntime;
   /** Every runtime not yet disposed: the current one, and replaced ones still in use. */
@@ -550,9 +554,11 @@ export class PiRunner implements OodaRunner {
       }
       const workspace = agent.workspace;
       const agentDir = join(agent.stateDir, "pi");
-      video = createHostedVideoRead(settings.providers[provider], model, req.inboundAttachments, signal, () => {
-        req.onEvent?.({ type: "status", text: "Native video reading unavailable; continuing with the local attachment." });
-      });
+      if (req.videoScope && req.allowedToolNames?.includes(hostedVideoTool)) {
+        video = createHostedVideoRead(settings.providers[provider], model, req.inboundAttachments, req.videoScope, signal,
+          () => this.tools.runAllows(req.runId, hostedVideoTool, { unguardedOnly: true }),
+          () => req.onEvent?.({ type: "status", text: "Native video reading unavailable; continuing with the local attachment." }));
+      }
       // Cache-warmer requests must never trigger uploads or replay turn-local video references.
       const settingsManager = SettingsManager.inMemory(piSessionSettings(video ? { ...settings, cacheWarming: "off" } : settings, model.contextWindow));
       const codemode = { ...settings.codemode, ...req.codemodeOverride };
@@ -700,6 +706,7 @@ export class PiRunner implements OodaRunner {
       let promptEntryId: string | undefined;
       // Identifies the turn's own prompt in cloned context projections, even after a stall retry rebuilt them.
       let promptAnchor: { timestamp: number; text: string } | undefined;
+      let videoAnchor: typeof promptAnchor;
       const persistWakeContext = !!context && !situated && replayWakeContext;
       const maxToolErrorChars = settings.maxToolErrorChars;
       let assistantEntryId: string | undefined;
@@ -855,14 +862,19 @@ export class PiRunner implements OodaRunner {
             settingsManager.getCacheWarmingMode() === "off" ? 0 : (getPromptCacheTtlMs(model, undefined) ?? 0) / 1000);
           const now = Date.now();
           const warmedAt = lastCacheWarmAt(sessionManager.getBranch());
-          const projected = projectImages(pruneColdToolResults(messages.flatMap((message) => {
+          const prunedMessages = pruneColdToolResults(messages.flatMap((message) => {
             if (message.role === "custom" && message.customType === STALL_RETRY &&
               !(message as { details?: { deliver?: boolean } }).details?.deliver) return [];
             if (isWakeContext(message) && (!replayWakeContext || wakePrincipalKey((message as { details?: unknown }).details) !== principalKey)) {
               return [];
             }
             return [collapseToolErrors(message, maxToolErrorChars) ?? message];
-          }), pruning && { ...pruning, cacheTtlSec }, pruned, now, warmedAt), {
+          }), pruning && { ...pruning, cacheTtlSec }, pruned, now, warmedAt);
+          // Eviction can replace images with text. Match before projection and keep the original position across steers.
+          const anchor = promptAnchor;
+          const promptIndex = (video || context) && anchor ? prunedMessages.findIndex((message) => message.role === "user" &&
+            message.timestamp === anchor.timestamp && messageText(message.content) === anchor.text) : -1;
+          const projected = projectImages(prunedMessages, {
             maxRetainedImages: settings.maxRetainedImages, maxWarmImages: settings.maxWarmImages, cacheTtlSec,
           }, evicted, now, warmedAt);
           if (!pruned.size) this.prunedToolResults.delete(req.sessionId);
@@ -870,13 +882,11 @@ export class PiRunner implements OodaRunner {
           // Nothing ephemeral rides at the tail: subagent updates arrive as persisted steers, so every request is a
           // pure append to the cached prefix.
           this.noteModelRequest(req.sessionId);
+          const initial = projected[promptIndex];
+          videoAnchor = video && initial?.role === "user"
+            ? { timestamp: initial.timestamp, text: messageText(initial.content) } : undefined;
           if (!context) return { messages: projected };
-          // Anchor to this turn's initial prompt: a mid-turn steer must never move the context block
-          // (and with it every cached token after the prompt).
-          const anchor = promptAnchor;
-          let prompt = anchor ? projected.findIndex((message) => message.role === "user" && message.timestamp === anchor.timestamp &&
-            messageText(message.content) === anchor.text) : -1;
-          if (prompt < 0) prompt = projected.findLastIndex(({ role }) => role === "user");
+          const prompt = promptIndex >= 0 ? promptIndex : projected.findLastIndex(({ role }) => role === "user");
           const afterPrompt = prompt + 1;
           const next = projected[afterPrompt];
           if (next?.role === "custom" && next.customType === WAKE_CONTEXT) return { messages: projected }; // Already persisted.
@@ -1123,7 +1133,7 @@ export class PiRunner implements OodaRunner {
       // A fresh watchdog for another model run on the attached session (e.g. a completion-gate bounce).
       let rearmIdle = () => {};
       const attach = (modelSession: AgentSession): void => {
-        if (video) modelSession.agent.streamFunction = video.wrap(modelSession.agent.streamFunction, () => promptAnchor);
+        if (video) modelSession.agent.streamFunction = video.wrap(modelSession.agent.streamFunction, () => videoAnchor);
         const prepareRequest = modelSession.agent.prepareRequest;
         modelSession.agent.prepareRequest = (request, runSignal) => {
           flushJournal(false); // A subsequent request means a previously held reply was intermediate.
@@ -1531,8 +1541,11 @@ export class PiRunner implements OodaRunner {
       try {
         if (session) await closeSession(session);
       } finally {
-        try { await Promise.all([runtime.settleCredentialWrites(), video?.close()]); }
-        finally { this.releaseRuntime(shared); }
+        try {
+          // Files deletion is best effort and must not consume the answer deadline.
+          if (video) trackPending(this.videoCleanups, video.close(this.cleanupAbort.signal));
+          await runtime.settleCredentialWrites();
+        } finally { this.releaseRuntime(shared); }
       }
     }
   }
@@ -1570,6 +1583,11 @@ export class PiRunner implements OodaRunner {
     const turns = [...this.active.values()];
     for (const turn of turns) turn.controller.abort();
     await Promise.allSettled(turns.map((turn) => turn.done));
+    if (this.videoCleanups.size) {
+      // Even a provider with deleteTimeoutMs=0 must not hold shutdown open indefinitely.
+      const timer = setTimeout(() => this.cleanupAbort.abort(), 2500);
+      try { await Promise.allSettled(this.videoCleanups); } finally { clearTimeout(timer); }
+    }
     await Promise.all([...this.runtimes].map((shared) => this.disposeRuntime(shared)));
   }
 }

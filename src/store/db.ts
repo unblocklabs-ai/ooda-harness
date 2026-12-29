@@ -295,6 +295,7 @@ export type TurnCommitRequest = RunnerTurnRequest & {
   };
   /** Structured media owned by this ingress, never paths supplied by prompt text or another turn. */
   inboundAttachments?: CanonicalEvent["visibility"]["attachments"];
+  videoScope?: string;
   /** Mouth's own turn (or a worker forked from it): it delegates coding, so its prompt omits file-edit guidance. */
   mouth?: true;
   internalWake?: WakeContext["internalWake"];
