@@ -58,7 +58,9 @@ function execStartReply(command: SupervisorReply["execStart"]) {
   assert.ok(command, "ExecStart queried only for a loaded unit");
   return { code: 0, stderr: "", stdout: JSON.stringify({ type: "a(sasasttttuii)", data: [[...command, [], 0, 0, 0, 0, 0, 0, 0]] }) };
 }
-function loadedUnit(file: string, config = spec.configPath, pid = 4321, dropIn = "", node = spec.nodePath):
+// stop() checks the real OS after the scripted systemctl reply. This exceeds Linux and macOS PID ranges.
+const exitedPid = 2_147_483_647;
+function loadedUnit(file: string, config = spec.configPath, pid = exitedPid, dropIn = "", node = spec.nodePath):
   Required<Pick<SupervisorReply, "stdout" | "execStart">> {
   const args = [node, spec.entryPath, "--config", config];
   return { stdout: `LoadState=loaded\nActiveState=${pid ? "active" : "inactive"}\nMainPID=${pid}\nFragmentPath=${file}\n` +
@@ -322,7 +324,7 @@ test("systemd lifecycle reloads units and warns when lingering is disabled", asy
   assert.equal(receipt.started, true);
   assert.match(receipt.lingerWarning ?? "", /loginctl enable-linger/);
   assert.deepEqual(await svc.status(), {
-    platform: "linux", installed: true, owned: true, loaded: true, running: true, pid: 4321, lingerEnabled: false,
+    platform: "linux", installed: true, owned: true, loaded: true, running: true, pid: exitedPid, lingerEnabled: false,
     unitPath,
   });
   assert.equal((await svc.install()).started, true);
