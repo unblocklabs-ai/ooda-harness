@@ -404,11 +404,11 @@ test("owner, thread, iMessage and session targets map onto OODA delivery; a past
   assert.deepEqual(route("thread"), ["announce", "slack", "C0CCLRA569G", "1797632526.632759"]);
   assert.deepEqual(route("chat"), ["announce", "imessage", "chat_id:42", null]);
   assert.deepEqual(route("prefixed"), ["announce", "imessage", "chat_id:7", null]);
-  assert.deepEqual([jobs.main.sessionTarget, jobs.side.sessionTarget], ["main", "isolated"]);
+  assert.deepEqual([jobs.main.sessionTarget, jobs.side.sessionTarget], ["main", "cron:openclaw:thread:9:main"], "a named session keeps its history");
   assert.deepEqual([jobs.past.enabled, jobs.past.scheduleKind], [false, "at"]);
   const notes = (id: string) => out.cronAudit.find((job: { id: string }) => job.id === id).notes.join("\n");
   assert.match(notes("owner"), /owner delivery routed to ownerDelivery \(slack D0OWNER\)/);
-  assert.match(notes("side"), /sessionTarget "session:agent:main:thread:9" became isolated/);
+  assert.match(notes("side"), /sessionTarget "session:agent:main:thread:9" became cron:openclaw:thread:9:main/);
   assert.equal(notes("past"), "past-due one-shot at schedule imported disabled to prevent immediate misfire");
 });
 
@@ -434,7 +434,7 @@ const bareOwnerConfig = { identities: { owner: ["U1"] }, cron: { enabled: false,
   plugins: [{ id: "ooda-slack", package: "@fixture/ooda-slack", enabled: false, config: { appToken: "${MIGRATE_SET_SECRET}" } }] };
 
 test("--apply writes scoped access, canonical owners and channel settings from openclaw.json, never its tokens", (t) => {
-  const { configPath, run, tree } = home(t, { jobs: [agentJob("one")],
+  const { configPath, dbPath, run, tree } = home(t, { jobs: [agentJob("one", { delivery: { mode: "announce", channel: "last", target: "owner" } })],
     config: bareOwnerConfig, openclawConfig: slackOpenClaw });
   const before = [fs.readFileSync(configPath, "utf8"), tree()];
   const dry = run("migrate", "openclaw", "--slack-workspace", "T1").out;
@@ -452,6 +452,10 @@ test("--apply writes scoped access, canonical owners and channel settings from o
   assert.deepEqual([written.plugins[0].config.appToken, written.plugins[0].config.botToken, written.plugins[0].config.allowFrom],
     ["${MIGRATE_SET_SECRET}", "${SLACK_BOT_TOKEN}", ["U1", "U5"]]);
   assert.equal(written.api.token, "${MIGRATE_SET_SECRET}", "authored expressions stay verbatim");
+  // No ownerDelivery anywhere: the one verified owner's own handle becomes it, so an owner-bound job is not switched off.
+  assert.deepEqual(written.ownerDelivery, { medium: "slack", channelId: "U1" });
+  const [job] = readCronJobs(dbPath);
+  assert.deepEqual([job.deliveryMode, job.deliveryMedium, job.deliveryChannel], ["announce", "slack", "U1"]);
   assert.deepEqual(effectiveTools(run, "one").includes("process"), true, "an imported job keeps its tools under the new toolAccess");
   assert.deepEqual(run("migrate", "openclaw").out.configMigration.changes, {}, "a second run has nothing left to change");
 });
@@ -485,4 +489,48 @@ test("a generated toolAccess names existing jobs it would disarm, and --update-e
     assert.deepEqual(effectiveTools(run, job.id), [], job.id);
   }
   assert.equal(check(out, "legacy-cron-tools")?.status, "warn");
+});
+
+test("script jobs, output limits and Slack-bound sessions survive; what cannot map is a named warning", (t) => {
+  const script = (id: string, source: string, extra: Job = {}) => agentJob(id, { payload: { kind: "script", script: source, timeoutSeconds: 0 }, ...extra });
+  const thread = "session:agent:main:slack:channel:c0ck792lfgv:thread:1796762061.340989";
+  const quiet = { delivery: { mode: "announce", channel: "last" } };
+  const { dbPath, run, writeJobs } = home(t, { config: { ownerDelivery: { medium: "slack", channelId: "D0OWNER" } }, jobs: [
+    script("one-command", 'await tools.exec({ command: "printf \\"hi\\"" });'),
+    script("logic", "const r = await tools.exec({ command: 'date' });\nreturn json(r);"),
+    script("dynamic", 'await tools.exec({ command: `echo ${name}` });'),
+    script("unreachable", "return\nawait tools.exec({ command: 'date' })"),
+    script("literal", "const out = await tools.exec({ command: 'date' }); return out;"),
+    agentJob("heartbeat-main"),
+    agentJob("limits", { payload: { kind: "command", argv: ["date"], noOutputTimeoutSeconds: 90, outputMaxBytes: 0 } }),
+    agentJob("bound", { sessionTarget: thread, ...quiet }), agentJob("dm", { sessionTarget: "session:agent:main:slack:direct:u1" }),
+    agentJob("hook", { delivery: { mode: "webhook", to: "https://example.com" } }),
+  ] });
+  const { out, code } = run("migrate", "openclaw", "--apply", "--owner-user", "U1");
+  assert.equal(code, 4, "manual review is required even though other jobs import");
+  assert.deepEqual(out.applied.failed, []);
+  const jobs = Object.fromEntries(readCronJobs(dbPath).map((job) => [job.id, job]));
+  assert.deepEqual([jobs["one-command"].payloadKind, jobs["one-command"].payloadText, jobs["one-command"].timeoutSec], ["command", 'printf "hi"', 0]);
+  assert.equal(jobs.literal.payloadText, "date");
+  assert.equal(out.configMigration.changes["cron.heartbeat.enabled"], false);
+  for (const id of ["logic", "dynamic", "unreachable"]) {
+    assert.equal(jobs[id], undefined, id);
+    assert.match(out.applied.skipped.find((job: Job) => job.id === id).reason, /manual review/i);
+  }
+  assert.deepEqual([jobs.limits.noOutputTimeoutSec, jobs.limits.outputMaxBytes], [90, 0], "0 stays an explicit no-limit");
+  const { bound, dm } = jobs;
+  assert.equal(bound.sessionTarget, "slack:channel:C0CK792LFGV:thread:1796762061.340989");
+  assert.deepEqual([bound.deliveryMedium, bound.deliveryChannel, bound.deliveryThreadTs], ["slack", "C0CK792LFGV", "1796762061.340989"]);
+  assert.deepEqual([bound.creatorPrincipal?.principal.channelId, bound.creatorPrincipal?.principal.threadId, bound.creatorPrincipal?.principal.chatType],
+    ["C0CK792LFGV", "1796762061.340989", "channel"]);
+  assert.equal(dm.sessionTarget, "isolated");
+  const targets = check(out, "cron-targets")!;
+  assert.equal(targets.status, "warn");
+  assert.match(targets.detail, /job dm \(dm\): sessionTarget "session:agent:main:slack:direct:u1": runs isolated/);
+  assert.match(targets.detail, /job hook \(hook\): delivery\.mode "webhook": .*delivery is off/);
+  assert.doesNotMatch(targets.detail, /job bound/);
+  writeJobs([agentJob("dm", { sessionTarget: thread, ...quiet })]);
+  const update = run("migrate", "openclaw", "--apply", "--update-existing", "--owner-user", "U1");
+  assert.match(update.out.applied.skipped[0].reason, /stored creator context/);
+  assert.equal(readCronJobs(dbPath).find(({ id }) => id === "dm")?.sessionTarget, "isolated");
 });

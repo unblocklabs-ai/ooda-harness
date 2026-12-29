@@ -303,6 +303,7 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 
 - **Legacy calls.** Cron jobs, and scripts they reference, that still call the `openclaw` CLI, read `OPENCLAW_*` or point into `~/.openclaw`.
 - **Settings.** Planned changes, retained values and settings with no OODA equivalent.
+- **Unmapped targets.** The `cron-targets` check names each session or delivery target that needs a fallback.
 - **Incompatible triggers.** Trigger scripts written in OpenClaw's dialect (`tools.*`, `json(...)`, no `return { fire }`). These block that job's import.
 - **Environment variables.** Authored `${VAR}`s that are unset, noting which ones exist in the OpenClaw `.env`. Only names are printed, never values. It also flags dead `runtime.fallbacks` routes.
 - **Owner and creators.** Whether `ownerDelivery` is set and a verified owner principal exists, and any cron job without a verified `creatorPrincipal`.
@@ -310,7 +311,7 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 `--apply` first refuses (exit 5) while a daemon holds the lock. It backs up the authored config before writing settings and preserves every `${VAR}` expression.
 
 - With `--owner-medium` and `--owner-channel`, it writes `ownerDelivery` into `ooda.json`.
-- It imports `cron/jobs.json`, stamping the verified owner as each job's creator. Job IDs that already exist are skipped unless you pass `--update-existing`.
+- It imports `state/openclaw.sqlite` cron jobs (falling back to `cron/jobs.json`), stamping the verified owner as each job's creator. Job IDs that already exist are skipped unless you pass `--update-existing`.
 - With `--update-existing`, it also backfills a creator on existing OODA jobs that have none.
 
 `--owner-user` (and the `--owner-*` flags generally) only chooses among owners already configured in `identities.owner`, the `_owner` person or `permissions.admin`. If no owner verifies, `--apply` stops with `OWNER_UNVERIFIED` and changes nothing.
@@ -321,10 +322,16 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 
 - Explicit OpenClaw owners join the admins. Missing and wildcard cron grants narrow to owners and admins even in fill mode. Restricted command users alone can manage their own jobs without shell access or global management.
 - Without authored tool access, owners and admins get full access. Members lose shell and file tools. Channel tool lists become surface ceilings. Review legacy jobs and assign a policy explicitly before enabling their tools.
-- Slack and iMessage settings include allowlists, mention rules and channel models. Missing Slack tokens become environment references. Mention-only bot rules become false with a warning. iMessage falls back to the agent name for mentions.
+- Slack and iMessage settings include allowlists, mention rules and channel models. Missing Slack tokens become environment references. Mention-only bot rules become false with a warning unless the channel already requires everyone to mention the agent. iMessage falls back to the agent name for mentions.
 - Memory session corpora default to channels and groups. Recall defaults to audience unless a single medium allows just one private user. An explicit scope wins. Use `--session-recall all|audience|thread` to override it.
 
-Delivery targets such as `channel:C…` and `slack:…` are reduced to bare IDs. A `last` channel uses `--owner-medium`, or Slack for Slack-style IDs when a Slack plugin is enabled.
+#### Cron jobs
+
+- **Delivery.** Targets such as `channel:C…` and `slack:…` are reduced to bare IDs. For a `last` channel, Slack-style IDs go to Slack when a Slack plugin is enabled. Other unprefixed IDs use the owner’s medium. An owner target goes to `ownerDelivery`. A job with no target announces in its own Slack conversation, else to `ownerDelivery`. If that is unset, the verified owner's own Slack or iMessage handle is used and written as `ownerDelivery`.
+- **Sessions.** Slack channel and thread sessions keep their conversation when the owner is on Slack. Named sessions become durable cron sessions. DM sessions run isolated.
+- **Scripts.** A `script` payload that runs one literal command becomes a command job. Other scripts are skipped for manual review and make the report exit with code 4.
+- **Heartbeat.** An enabled `heartbeat-main` import disables the built-in heartbeat unless explicitly configured or settings migration is off.
+- **Past-due one-shots** are imported disabled, so they never fire on cutover.
 
 ## Plugins
 
