@@ -1,6 +1,6 @@
 {
   "name": "@unblocklabs/ooda-runner-agy",
-  "version": "0.5.4",
+  "version": "0.5.5",
   "type": "module",
   "exports": {
     ".": "./dist/index.js",
@@ -18,7 +18,7 @@
     "node": ">=22.19.0"
   },
   "dependencies": {
-    "@unblocklabs/ooda-sdk": "0.5.4"
+    "@unblocklabs/ooda-sdk": "0.5.5"
   },
   "license": "MIT",
   "publishConfig": {
