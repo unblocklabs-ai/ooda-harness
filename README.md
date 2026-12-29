@@ -298,20 +298,30 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 
 ### Migrating from OpenClaw
 
-`ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `envAudit`) and exits 4 when any check fails. It reports:
+`ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `configMigration`, `envAudit`) and exits 4 when any check fails. It reports:
 
 - **Legacy calls.** Cron jobs, and scripts they reference, that still call the `openclaw` CLI, read `OPENCLAW_*` or point into `~/.openclaw`.
+- **Settings.** Planned changes, retained values and settings with no OODA equivalent.
 - **Incompatible triggers.** Trigger scripts written in OpenClaw's dialect (`tools.*`, `json(...)`, no `return { fire }`). These block that job's import.
 - **Environment variables.** Authored `${VAR}`s that are unset, noting which ones exist in the OpenClaw `.env`. Only names are printed, never values. It also flags dead `runtime.fallbacks` routes.
 - **Owner and creators.** Whether `ownerDelivery` is set and a verified owner principal exists, and any cron job without a verified `creatorPrincipal`.
 
-`--apply` first refuses (exit 5) while a daemon holds the lock. It then does three things:
+`--apply` first refuses (exit 5) while a daemon holds the lock. It backs up the authored config before writing settings and preserves every `${VAR}` expression.
 
-- With `--owner-medium` and `--owner-channel`, it writes `ownerDelivery` into `ooda.json` and keeps a backup. Every `${VAR}` expression is kept as written.
+- With `--owner-medium` and `--owner-channel`, it writes `ownerDelivery` into `ooda.json`.
 - It imports `cron/jobs.json`, stamping the verified owner as each job's creator. Job IDs that already exist are skipped unless you pass `--update-existing`.
 - With `--update-existing`, it also backfills a creator on existing OODA jobs that have none.
 
 `--owner-user` (and the `--owner-*` flags generally) only chooses among owners already configured in `identities.owner`, the `_owner` person or `permissions.admin`. If no owner verifies, `--apply` stops with `OWNER_UNVERIFIED` and changes nothing.
+
+#### Settings from `openclaw.json`
+
+`--config-mode fill` (default) keeps authored values and lists conflicts under `kept`. `replace` uses OpenClaw values. `off` skips settings except bare owner normalization. Pass `--slack-workspace T…` when no single workspace can be inferred. Without a workspace, bare Slack owners move to `permissions.admin`.
+
+- Explicit OpenClaw owners join the admins. Missing and wildcard cron grants narrow to owners and admins even in fill mode. Restricted command users alone can manage their own jobs without shell access or global management.
+- Without authored tool access, owners and admins get full access. Members lose shell and file tools. Channel tool lists become surface ceilings. Review legacy jobs and assign a policy explicitly before enabling their tools.
+- Slack and iMessage settings include allowlists, mention rules and channel models. Missing Slack tokens become environment references. Mention-only bot rules become false with a warning. iMessage falls back to the agent name for mentions.
+- Memory session corpora default to channels and groups. Recall defaults to audience unless a single medium allows just one private user. An explicit scope wins. Use `--session-recall all|audience|thread` to override it.
 
 Delivery targets such as `channel:C…` and `slack:…` are reduced to bare IDs. A `last` channel uses `--owner-medium`, or Slack for Slack-style IDs when a Slack plugin is enabled.
 

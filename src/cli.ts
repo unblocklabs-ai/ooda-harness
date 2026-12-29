@@ -59,7 +59,8 @@ function help(json: boolean): void {
   backup [dest] | restore <file>
   migrate openclaw [--from <dir>] [--apply] [--update-existing]
     [--owner-medium <m> --owner-channel <id>] [--owner-user <id>] [--owner-account <id>]
-                                     Audit an OpenClaw install (default ~/.openclaw, never modified); --apply imports its cron jobs
+    [--config-mode fill|replace|off] [--slack-workspace <T...>] [--session-recall all|audience|thread]
+                                     Audit an OpenClaw install (default ~/.openclaw, never modified); --apply imports its settings and cron jobs
   chat|ask|agent [options] <prompt>
     --message <prompt> (alias --prompt), --thinking <level>, --user <id>
     --session <key> or --new, --runner <id>, --model <id>, --timeout <sec> (0 = unlimited)

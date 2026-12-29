@@ -19,7 +19,7 @@ function clampGuarded(grant: Pick<RunToolGrant, "allowed" | "guarded">): void {
 
 const builtinPolicies: Record<"full" | "none", ToolPolicyConfig> = { full: { allow: ["*"] }, none: { allow: [] } };
 const wildcardAllow: readonly string[] = ["*"];
-const hostReach = new Set(["process", "read_file", "write_file", "edit_file"]);
+export const hostReach: ReadonlySet<string> = new Set(["process", "read_file", "write_file", "edit_file"]);
 const toolName = /^[A-Za-z0-9_-]{1,64}$/;
 const namespace = /^[A-Za-z0-9_-]+__\*$/;
 const provenance = /^(plugin|mcp):([A-Za-z0-9_.-]+)$/;

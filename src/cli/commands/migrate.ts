@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { isDeepStrictEqual, parseEnv } from "node:util";
-import { expandHome, findOwnerDirectConversation, isVerifiedOwner, stateDbPath, thinkingLevels } from "../../config.ts";
+import { expandHome, findOwnerDirectConversation, isVerifiedOwner, redactConfig, stateDbPath, thinkingLevels } from "../../config.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { PidLockBusyError } from "../../core/pid-lock.ts";
 import { readCronJobs } from "../../cron/read.ts";
@@ -14,11 +14,12 @@ import { inspectReadOnly, listVerifiedDirectConversations } from "../../store/re
 import type { ToolAuthority } from "../../tool-policy.ts";
 import type { CronJob, OodaConfig, Principal, ToolPolicyConfig } from "../../types.ts";
 import { authoredObject, backupAuthored, loadCliAuthority, loadCliConfig, readAuthored, replaceAuthored, validateAuthored } from "../authored.ts";
-import { fallbackRoutesCheck, ownerDeliveryCheck, runnerBinaries, type Check } from "../checks.ts";
-import { parseArgs, printJson, usage, type CommandContext } from "../context.ts";
+import { fallbackRoutesCheck, imessageMentionCheck, ownerDeliveryCheck, runnerBinaries, wildcardAuthorityCheck, type Check } from "../checks.ts";
+import { cliChoice, parseArgs, printJson, usage, type CommandContext } from "../context.ts";
 import { CliError, EXIT } from "../errors.ts";
+import { configModes, findSlackWorkspace, obj, planOpenClawConfig, readOpenClawConfig, recallScopes, str, type Raw } from "../openclaw-config.ts";
+import { inspectToolCatalog } from "../tool-catalog.ts";
 
-type Raw = Record<string, unknown>;
 type JobInput = Parameters<CronScheduler["upsertJob"]>[0];
 /** A legacy reference: where it is (line is 1-based) and the matched command, variable or path, never the line around it. */
 type Ref = { where: string; line: number; match: string };
@@ -30,9 +31,8 @@ type Audit = {
 };
 
 const USAGE = "Usage: ooda migrate openclaw [--from <dir>] [--apply] [--update-existing] " +
-  "[--owner-medium <medium> --owner-channel <channelId>] [--owner-user <userId>] [--owner-account <accountId>]";
-const obj = (value: unknown): Raw => value && typeof value === "object" && !Array.isArray(value) ? value as Raw : {};
-const str = (value: unknown) => typeof value === "string" && value.trim() ? value : undefined;
+  "[--owner-medium <medium> --owner-channel <channelId>] [--owner-user <userId>] [--owner-account <accountId>] " +
+  "[--config-mode fill|replace|off] [--slack-workspace <workspaceId>] [--session-recall all|audience|thread]";
 const scriptRef = /[^\s'"`;|&()<>=]+\.(?:sh|bash|zsh|mjs|cjs|js|ts|py)\b/g;
 const shellQuote = (arg: string) => /^[\w@%+=:,./-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", `'\\''`)}'`;
 /** OpenClaw built-in tool names with an OODA equivalent; every other name is kept verbatim. */
@@ -266,14 +266,14 @@ function mapOpenClawJob(job: Raw, config: OodaConfig, owner: OodaConfig["ownerDe
 }
 
 /** Pick the owner among configured owners/admins; flags only select, and a principal counts only if isVerifiedOwner accepts it. */
-function resolveOwner(config: OodaConfig, identities: IdentitySnapshot, target: OodaConfig["ownerDelivery"], slackEnabled: boolean, user?: string): Owner {
+function resolveOwner(config: OodaConfig, identities: IdentitySnapshot, target: OodaConfig["ownerDelivery"], slackEnabled: boolean, user?: string, workspace?: string): Owner {
   const handle = (value: string) => { try { return normalizeIdentityHandle(value); } catch { return undefined; } };
   const medium = target?.medium;
   const configured = [...identities.people._owner?.handles ?? [], ...config.permissions.admin.map(handle)].filter((value): value is string => !!value);
   // permissions.admin matches a bare Slack user ID on any workspace, but a creator needs one: borrow the only configured
   // Slack workspace. isVerifiedOwner still decides.
   const bare = medium === "slack" || (!medium && slackEnabled) ? config.permissions.admin.map((value) => value.trim()).filter((value) => /^U[A-Z0-9]+$/.test(value)) : [];
-  const workspaces = [...new Set(configured.filter((value) => value.startsWith("slack:")).map((value) => value.split(":")[1]))];
+  const workspaces = workspace ? [workspace] : [...new Set(configured.filter((value) => value.startsWith("slack:")).map((value) => value.split(":")[1]))];
   const expanded = workspaces.length === 1 ? bare.map((id) => `slack:${workspaces[0]}:${id}`) : [];
   const known = [...new Set([...configured, ...expanded])].filter((value) => !medium || value.startsWith(`${medium}:`));
   let handles = known;
@@ -287,7 +287,7 @@ function resolveOwner(config: OodaConfig, identities: IdentitySnapshot, target: 
     return { verified: false, detail: handles.length ? `Several owner identities ${where} (${handles.join(", ")}); pass --owner-user`
       : `No owner identity ${user ? `matching --owner-user ${user}` : where} in identities.owner, the _owner person or permissions.admin` +
         (bare.length && !expanded.length ? `; permissions.admin lists bare Slack user ID(s) ${bare.join(", ")} without a single configured ` +
-          "Slack workspace: pass --owner-user slack:<workspaceId>:<userId>" : "") };
+          "Slack workspace: pass --owner-user slack:<workspaceId>:<userId> or --slack-workspace <workspaceId>" : "") };
   }
   const principal: Principal = { ...principalFromHandle(handles[0]),
     ...target && { channelId: target.channelId, ...target.accountId && { accountId: target.accountId } } };
@@ -311,7 +311,8 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   if (sub !== "openclaw") throw usage(USAGE);
   const string = { type: "string" } as const;
   const { values } = parseArgs({ args, options: { from: string, apply: { type: "boolean" }, "update-existing": { type: "boolean" },
-    "owner-medium": string, "owner-channel": string, "owner-user": string, "owner-account": string } });
+    "owner-medium": string, "owner-channel": string, "owner-user": string, "owner-account": string,
+    "config-mode": string, "slack-workspace": string, "session-recall": string } });
   const [flagMedium, flagChannel, flagAccount] = [values["owner-medium"], values["owner-channel"], values["owner-account"]];
   if (!flagMedium !== !flagChannel || (flagAccount && !flagMedium)) {
     throw usage("--owner-medium and --owner-channel go together (and --owner-account needs both)");
@@ -319,16 +320,36 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   const apply = values.apply === true;
   const updateExisting = values["update-existing"] === true;
   const openclawDir = path.resolve(expandHome(values.from ?? "~/.openclaw"));
-  const local = loadCliConfig(configPath).config;
+  const mode = cliChoice("config-mode", values["config-mode"], configModes) ?? "fill";
+  const sessionRecall = cliChoice("session-recall", values["session-recall"], recallScopes);
+  const flagWorkspace = values["slack-workspace"] ?? /^slack:([^:]+):[^:]+$/.exec(values["owner-user"] ?? "")?.[1];
+  if (flagWorkspace !== undefined && !/^[TE][A-Z0-9]+$/.test(flagWorkspace)) throw usage(`Not a Slack workspace ID: ${flagWorkspace}`);
+
+  // OpenClaw's own settings become edits to the authored ooda.json; everything below audits the config they produce.
+  const authoredText = readAuthored(configPath);
+  const authoredBefore = authoredObject(configPath, authoredText);
+  const { config: openclawConfig, check: openclawConfigCheck } = readOpenClawConfig(openclawDir);
+  const { jobs: openclawJobs, check: jobsCheck } = readOpenClawJobs(openclawDir);
+  const workspace = flagWorkspace ?? findSlackWorkspace(authoredBefore, openclawConfig);
+  const planWith = (planMode: typeof mode, runtime?: OodaConfig["runtime"], coreTools: ReadonlySet<string> = new Set()) =>
+    planOpenClawConfig(authoredBefore, openclawConfig, { mode: planMode, workspace, sessionRecall, coreTools,
+      mapModel: (ref, notes) => runtime ? mapModel(runtime, ref, notes) : ref, mapTool: (name) => openclawTools.get(name) ?? name });
+  const load = (raw: Raw) => loadCliConfig(configPath, { authored: JSON.stringify(raw) }).config;
+  // Owner handles alone first: a bare Slack ID in identities.owner would not load.
+  const base = load(planWith("off").raw);
+  const coreTools = openclawConfig && mode !== "off" ? (await inspectToolCatalog(base, true)).tools : [];
+  const plan = planWith(mode, base.runtime, new Set(coreTools.map(({ name }) => name)));
+  const planned = Object.keys(plan.changes).length > 0;
+  const authored = plan.raw;
+  const local = load(authored);
   const { config, identities } = loadCliAuthority(local, configPath);
   const enabledPlugins = config.plugins.filter((plugin) => plugin.enabled !== false);
   const slackEnabled = enabledPlugins.some(({ id, package: pkg }) => /slack/i.test(`${id} ${pkg}`));
   const flagTarget = flagMedium && flagChannel ? { medium: flagMedium, channelId: flagChannel, ...flagAccount && { accountId: flagAccount } } : undefined;
   const target = flagTarget ?? config.ownerDelivery;
-  const checks: Check[] = [];
-
+  const owner = resolveOwner(config, identities, target, slackEnabled, values["owner-user"], workspace);
+  const checks: Check[] = openclawConfigCheck ? [openclawConfigCheck] : [];
   // OpenClaw jobs (read-only) and existing OODA jobs (read-only; a missing database is never created).
-  const { jobs: openclawJobs, check: jobsCheck } = readOpenClawJobs(openclawDir);
   checks.push(jobsCheck);
   const dbPath = stateDbPath(config);
   let oodaJobs: CronJob[] = [];
@@ -336,7 +357,6 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   catch (err) { checks.push({ id: "ooda-cron", status: "fail", detail: `${dbPath}: ${errorMessage(err)}` }); }
   const oodaIds = new Set(oodaJobs.map(({ id }) => id));
 
-  const owner = resolveOwner(config, identities, target, slackEnabled, values["owner-user"]);
   // A toolsAllow reuses a configured policy with exactly that allowlist, else a name derived from it, so jobs share one.
   const generatedToolPolicies: Record<string, ToolPolicyConfig> = {};
   const policyFor = (allow: string[], blocking: string[]) => {
@@ -383,8 +403,6 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   const label = (audit: Audit) => `${audit.source} job ${audit.id} (${audit.name})`;
 
   // (a) legacy OpenClaw CLI / env / path references, including authored ooda.json placeholders.
-  const authoredText = readAuthored(configPath);
-  const authored = authoredObject(configPath, authoredText);
   const env = placeholders(authored, "", new Map());
   checks.push(listCheck("legacy-openclaw-refs", [
     ...cronAudit.flatMap((audit) => audit.legacyRefs.map(({ where, line, match }) => `${label(audit)}: ${where}:${line}: ${match}`)),
@@ -399,6 +417,18 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   const unmapped = cronAudit.flatMap((audit) => audit.blocking.filter((issue) => !dialect(issue)).map((issue) => `${label(audit)}: ${issue}`));
   const notes = cronAudit.flatMap((audit) => audit.notes.map((note) => `${label(audit)}: ${note}`));
   checks.push(listCheck("job-mapping", [...unmapped, ...notes], unmapped.length ? "fail" : "warn", "Every OpenClaw job maps cleanly"));
+  if (openclawConfig && mode !== "off") {
+    checks.push(listCheck("config-mapping", [...plan.warnings,
+      ...plan.kept.map((where) => `${where} differs from OpenClaw; ooda.json kept (--config-mode replace takes OpenClaw's value)`)],
+    "warn", `${Object.keys(plan.changes).length} setting(s) carried over`));
+    for (const check of [wildcardAuthorityCheck(config), imessageMentionCheck(config)]) if (check) checks.push(check);
+  }
+  // toolAccess leaves a job without a captured tool cap with no tools at all.
+  const uncapped = (job: CronJob) => job.toolCap === undefined && job.policyName === undefined;
+  const adopt = config.toolAccess !== undefined ? oodaJobs.filter(uncapped) : [];
+  if (adopt.length) checks.push({ id: "legacy-cron-tools", status: "warn",
+    detail: `toolAccess leaves ${adopt.length} existing OODA job(s) without tools: ${adopt.map(({ id, name }) => `${id} (${name})`).join(", ")}`,
+    fix: "Review each job before assigning tools with ooda cron update <id> --policy <name>" });
   // (c) authored ${VAR}s (names only, never values) and dead fallback routes.
   let openclawEnv: Set<string>;
   try { openclawEnv = new Set(Object.keys(parseEnv(fs.readFileSync(path.join(openclawDir, ".env"), "utf8")))); }
@@ -420,7 +450,7 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   checks.push(ownerDeliveryCheck(target, ownerDm, undefined));
   // Every --apply mutation (ownerDelivery, imports, backfills) needs a verified owner. Importable jobs count even when they
   // already exist: the authoritative existence check happens under the lock.
-  const needOwner = flagTarget !== undefined || updateExisting || cronAudit.some((audit) => audit.source === "openclaw" && audit.importable);
+  const needOwner = flagTarget !== undefined || updateExisting || planned || cronAudit.some((audit) => audit.source === "openclaw" && audit.importable);
   checks.push({ id: "owner-principal", status: owner.verified ? "pass" : needOwner ? "fail" : "warn", detail: owner.detail,
     ...!owner.verified && { fix: "Add the owner handle to identities.owner, then pass --owner-medium/--owner-channel (and --owner-user to choose)" } });
   checks.push(listCheck("cron-creator", cronAudit.filter((audit) => audit.creator === "missing" || audit.creator === "unverified")
@@ -430,7 +460,8 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   const report = (applied?: unknown) => {
     const ok = !checks.some(({ status }) => status === "fail");
     printJson({ ok, mode: apply ? "apply" : "dry-run", openclawDir, configPath, checks,
-      cronAudit: cronAudit.map(({ input: _input, ...audit }) => audit), generatedToolPolicies, envAudit, ...(applied !== undefined && { applied }) });
+      cronAudit: cronAudit.map(({ input: _input, ...audit }) => audit),
+      configMigration: redactConfig({ mode, changes: plan.changes, kept: plan.kept, unplaced: plan.unplaced }), generatedToolPolicies, envAudit, ...(applied !== undefined && { applied }) });
     return ok ? EXIT.OK : EXIT.ATTENTION;
   };
   if (!apply) return report();
@@ -460,14 +491,15 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
       throw new CliError("DAEMON_RUNNING", `A live daemon (pid ${err.pid}) holds ${err.lockPath}; run ooda stop before --apply`, EXIT.BUSY,
         { pid: err.pid, lockPath: err.lockPath });
     }
-    const applied = { ownerDelivery: "unchanged" as "unchanged" | "stamped", toolPolicies: [] as string[], configBackup: null as string | null,
+    const applied = { ownerDelivery: "unchanged" as "unchanged" | "stamped", config: [] as string[], toolPolicies: [] as string[], configBackup: null as string | null,
       imported: [] as string[], updated: [] as string[], backfilled: [] as string[],
       skipped: [] as { id: string; reason: string }[], failed: [] as { id: string; reason: string }[] };
     // Only policies an upsert below will use; the existence check re-reads under the lock.
     const policies = Object.entries(generatedToolPolicies).filter(([name]) => openclaw.some(({ id, importable, input }) =>
       importable && input?.policyName === name && (updateExisting || daemon.cron.getJob(id) === null)));
-    const stamp = flagTarget !== undefined && !isDeepStrictEqual(authored.ownerDelivery, flagTarget);
-    if (stamp || policies.length) {
+    const destination = flagTarget;
+    const stamp = destination !== undefined && !isDeepStrictEqual(authored.ownerDelivery, destination);
+    if (stamp || policies.length || planned) {
       const { Releases } = await import("../releases.ts");
       const releases = new Releases(configPath);
       await releases.locked(async () => {
@@ -475,8 +507,9 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
         if (pendingTransaction || pendingStop) throw new CliError("UPDATE_RECOVERY_REQUIRED", "An update is mid-flight; run ooda update status first", EXIT.ATTENTION);
         // Edit the authored JSON, not the loaded config, so every ${VAR} expression is written back verbatim.
         const before = readAuthored(configPath);
-        const raw = authoredObject(configPath, before);
-        if (stamp) raw.ownerDelivery = flagTarget;
+        if (planned && before !== authoredText) throw new CliError("CONFIG_CHANGED", `${configPath} changed during migration; rerun`, EXIT.BUSY);
+        const raw = planned ? structuredClone(authored) : authoredObject(configPath, before);
+        if (stamp) raw.ownerDelivery = destination;
         const current = obj(raw.toolPolicies);
         const changed = policies.filter(([name, policy]) => Object.hasOwn(current, name) && !isDeepStrictEqual(current[name], policy)).map(([name]) => name);
         if (changed.length) throw new CliError("TOOL_POLICY_CONFLICT", `${configPath} changed tool policy ${changed.join(", ")} during migration; rerun`, EXIT.ATTENTION);
@@ -486,6 +519,7 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
         applied.configBackup = backupAuthored(configPath, before, (file) => releases.recordBackup(file));
         replaceAuthored(configPath, before, next);
         if (stamp) applied.ownerDelivery = "stamped";
+        applied.config = Object.keys(plan.changes);
         applied.toolPolicies = policies.map(([name]) => name);
       });
     }
@@ -493,8 +527,13 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
     for (const audit of openclaw) {
       if (!audit.importable) { applied.skipped.push({ id: audit.id, reason: audit.blocking.join("; ") }); continue; }
       // Re-read under the lock: the pre-lock snapshot is advisory.
-      const exists = daemon.cron.getJob(audit.id) !== null;
+      const previous = daemon.cron.getJob(audit.id);
+      const exists = previous !== null;
       if (exists && !updateExisting) { applied.skipped.push({ id: audit.id, reason: "exists" }); continue; }
+      if (previous && config.toolAccess && uncapped(previous) && audit.input?.policyName) {
+        applied.skipped.push({ id: audit.id, reason: "assign a policy explicitly before importing toolsAllow onto a legacy job" });
+        continue;
+      }
       try {
         // Under a tool policy, capture the owner's authority (under the job's own policy, else the default cron policy, as a
         // CLI add --policy would) so the scheduler's operator capture cannot replace it.

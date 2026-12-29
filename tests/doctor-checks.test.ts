@@ -224,3 +224,36 @@ test("doctor checks the agy binary, its fallback route, and `agy login --status`
   check = await doctor({ fallbacks: [{ runner: "agy-cli" }] }, []);
   assert.equal(check("runtime-fallbacks")?.detail, "runtime.fallbacks[0] (agy-cli): runner plugin ooda-runner-agy is not enabled, so failover skips it");
 });
+
+test("doctor warns about wildcard authority, unreachable owner crons and iMessage groups nobody can wake", async (t) => {
+  const { dir } = await home(t);
+  const configPath = join(dir, "ooda.json");
+  const checks = async (extra: Record<string, unknown>) => {
+    await writeFile(configPath, JSON.stringify({ agent: { workspace: dir, stateDir: dir }, api: { socketPath: join(dir, "ooda.sock") }, ...extra }));
+    const report = await doctorReport(configPath, true);
+    return (id: string) => report.checks.find((check) => check.id === id);
+  };
+  const imsg = (config: Record<string, unknown>) => [{ id: "ooda-imsg", package: "@unblocklabs/ooda-imsg", config }];
+  const cron = (who: string[]) => ({ allowFrom: who, allowCommandPayload: who, manageAll: who });
+  const db = new StateDb(join(dir, "ooda.db"));
+  const job = { name: "Digest", enabled: true, scheduleKind: "every", scheduleExpr: "1h", timezone: "UTC", payloadKind: "agentTurn", payloadText: "x", model: null, thinking: null, runner: null, ownerPluginId: null,
+    lastStatus: null, lastError: null, deliveryChannel: null,
+    sessionTarget: "isolated", deliveryMode: "announce", deliveryMedium: null, deliveryThreadTs: null, createdBy: null, lastRunAt: null, createdAt: 1, updatedAt: 1, nextRunAt: null } as const;
+  db.upsertCronJob({ ...job, id: "lost", deliveryChannel: "owner" });
+  db.upsertCronJob({ ...job, id: "off", enabled: false, deliveryChannel: "owner" });
+  db.upsertCronJob({ ...job, id: "fine", deliveryMedium: "slack", deliveryChannel: "C1" });
+  db.close();
+
+  let check = await checks({ permissions: { cron: cron(["*"]) }, plugins: imsg({ mentionPatterns: [] }) });
+  assert.equal(check("wildcard-authority")?.status, "warn");
+  assert.match(check("wildcard-authority")!.detail, /allowFrom, permissions\.cron\.allowCommandPayload, permissions\.cron\.manageAll allow "\*"[\s\S]*toolAccess is not set/);
+  assert.equal(check("imessage-mentions")?.status, "warn");
+  assert.match(check("cron-owner-delivery")!.detail, /ownerDelivery is not set: cron job lost \(Digest\)$/);
+
+  const access = (policy: string) => ({ permissions: { cron: cron(["U1"]) }, toolPolicies: { member: { allow: ["*"], deny: ["process"] } },
+    toolAccess: [{ who: ["U1"], policy: "full" }, { who: ["*"], policy }] });
+  check = await checks({ ...access("member"), plugins: imsg({ mentionPatterns: ["vera"] }) });
+  assert.deepEqual([check("wildcard-authority")?.status, check("imessage-mentions")?.status], ["pass", "pass"]);
+  check = await checks({ ...access("full"), plugins: imsg({ requireMention: false }) });
+  assert.deepEqual([check("wildcard-authority")?.status, check("imessage-mentions")?.status], ["warn", "pass"]);
+});

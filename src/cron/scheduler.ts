@@ -268,7 +268,7 @@ export class CronScheduler {
   captureAuthority(job: CronJobInstance | null, authority: ToolAuthority, grant: RunToolGrant,
     policyName?: string | null, constraints: ToolAuthority[] = []) {
     // An edit is not an adoption. Leave the cap unset so a later explicit assignment can adopt the job.
-    if (job && !job.creatorPrincipal && policyName == null) return;
+    if (job && policyName == null && (!job.creatorPrincipal || (job.toolCap === undefined && job.policyName === undefined))) return;
     const assigned = keep(policyName, job?.policyName) ?? undefined;
     const creator = job?.creatorPrincipal ?? { ...authority, principal: rawPrincipal(authority.principal),
       ...(constraints.length > 0 && { constraints: constraints.map((item) => ({ ...item, principal: rawPrincipal(item.principal) })) }) };

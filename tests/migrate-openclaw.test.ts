@@ -28,7 +28,7 @@ const DEFAULT_JOBS: Job[] = [
     payload: { kind: "command", argv: ["bash", "-lc", "echo it's ok"] }, delivery: { mode: "none" }, state: {} },
 ];
 
-function home(t: TestContext, { jobs = DEFAULT_JOBS, config = {} }: { jobs?: Job[]; config?: Record<string, unknown> } = {}) {
+function home(t: TestContext, { jobs = DEFAULT_JOBS, config = {}, openclawConfig }: { jobs?: Job[]; config?: Job; openclawConfig?: Job } = {}) {
   const root = fs.mkdtempSync("/tmp/ooda-migrate-test-");
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const configPath = path.join(root, "ooda.json");
@@ -49,6 +49,7 @@ function home(t: TestContext, { jobs = DEFAULT_JOBS, config = {} }: { jobs?: Job
   fs.mkdirSync(path.join(openclaw, "scripts"));
   fs.writeFileSync(path.join(openclaw, ".env"), "MIGRATE_MISSING_KEY=sk-oc-SECRET\n");
   fs.writeFileSync(path.join(openclaw, "scripts", "report.sh"), "#!/bin/sh\nopenclaw message send --token super-secret-value \"$(date)\"\n");
+  if (openclawConfig) fs.writeFileSync(path.join(openclaw, "openclaw.json"), JSON.stringify(openclawConfig));
   const writeJobs = (list: Job[]) => fs.writeFileSync(path.join(openclaw, "cron", "jobs.json"), JSON.stringify({ version: 1, jobs: list }, null, 2));
   writeJobs(jobs);
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config") };
@@ -424,4 +425,64 @@ test("a bare Slack admin ID resolves only with a known workspace, and stays owne
   assert.deepEqual(check(out, "owner-principal"), { id: "owner-principal", status: "pass", detail: "Verified owner slack:T1:U09FU0EL0JD (slack D0OWNER)" });
   assert.deepEqual(readCronJobs(dbPath).map(({ creatorPrincipal }) => [creatorPrincipal?.principal.workspaceId, creatorPrincipal?.principal.userId]), [["T1", "U09FU0EL0JD"]]);
   assert.equal(check(run("migrate", "openclaw", ...bareOwner, "--owner-user", "UNOTADMIN").out, "owner-principal")?.status, "fail");
+});
+
+const slackOpenClaw = { commands: { ownerAllowFrom: ["U1"] },
+  channels: { slack: { enabled: true, botToken: "sk-oc-SECRET", appToken: { source: "env", id: "OC_APP_TOKEN" }, dmPolicy: "allowlist", allowFrom: ["U1", "U5"] } } };
+const bareOwnerConfig = { identities: { owner: ["U1"] }, cron: { enabled: false, heartbeat: { enabled: false } },
+  permissions: { cron: { allowFrom: ["*"], allowCommandPayload: ["*"], manageAll: ["*"] } },
+  plugins: [{ id: "ooda-slack", package: "@fixture/ooda-slack", enabled: false, config: { appToken: "${MIGRATE_SET_SECRET}" } }] };
+
+test("--apply writes scoped access, canonical owners and channel settings from openclaw.json, never its tokens", (t) => {
+  const { configPath, run, tree } = home(t, { jobs: [agentJob("one")],
+    config: bareOwnerConfig, openclawConfig: slackOpenClaw });
+  const before = [fs.readFileSync(configPath, "utf8"), tree()];
+  const dry = run("migrate", "openclaw", "--slack-workspace", "T1").out;
+  assert.deepEqual([fs.readFileSync(configPath, "utf8"), tree()], before, "a dry run writes nothing");
+  assert.equal(check(dry, "wildcard-authority")?.status, "pass");
+  const { code, out } = run("migrate", "openclaw", "--slack-workspace", "T1", "--apply");
+  assert.equal(code, 0, JSON.stringify(out.checks));
+  assert.deepEqual([...out.applied.config].sort(), Object.keys(dry.configMigration.changes).sort());
+  assert.equal(fs.readFileSync(out.applied.configBackup, "utf8"), before[0]);
+  const written = JSON.parse(fs.readFileSync(configPath, "utf8"));
+  const me = "slack:T1:U1";
+  assert.deepEqual(written.identities.owner, [me]);
+  assert.deepEqual(written.permissions, { admin: [me], cron: { allowFrom: [me], allowCommandPayload: [me], manageAll: [me] } });
+  assert.deepEqual(written.toolAccess, [{ who: [me], policy: "full" }, { who: ["*"], policy: "openclaw-member" }]);
+  assert.deepEqual([written.plugins[0].config.appToken, written.plugins[0].config.botToken, written.plugins[0].config.allowFrom],
+    ["${MIGRATE_SET_SECRET}", "${SLACK_BOT_TOKEN}", ["U1", "U5"]]);
+  assert.equal(written.api.token, "${MIGRATE_SET_SECRET}", "authored expressions stay verbatim");
+  assert.deepEqual(effectiveTools(run, "one").includes("process"), true, "an imported job keeps its tools under the new toolAccess");
+  assert.deepEqual(run("migrate", "openclaw").out.configMigration.changes, {}, "a second run has nothing left to change");
+});
+
+test("--config-mode off only repairs bare owners; an unknown workspace moves them to permissions.admin", (t) => {
+  const { run } = home(t, { jobs: [], config: bareOwnerConfig, openclawConfig: slackOpenClaw });
+  assert.deepEqual(run("migrate", "openclaw", "--config-mode", "off", "--slack-workspace", "T1").out.configMigration.changes, { "identities.owner": ["slack:T1:U1"] });
+  const unknown = run("migrate", "openclaw", "--config-mode", "off", "--owner-medium", "slack", "--owner-channel", "D0OWNER").out;
+  assert.deepEqual(unknown.configMigration.changes, { "identities.owner": [], "permissions.admin": ["U1"] });
+  assert.match(check(unknown, "owner-principal")!.detail, /--slack-workspace/);
+  assert.equal(run("migrate", "openclaw", "--config-mode", "maybe").code, 2);
+  assert.equal(run("migrate", "openclaw", "--slack-workspace", "acme").code, 2);
+});
+
+test("an unreadable openclaw.json fails the preflight without quoting it", (t) => {
+  const { openclaw, run } = home(t, { jobs: [] });
+  fs.writeFileSync(path.join(openclaw, "openclaw.json"), '{"botToken": "sk-oc-SECRET" oops');
+  assert.equal(check(run("migrate", "openclaw").out, "openclaw-config")?.status, "fail");
+});
+
+test("a generated toolAccess names existing jobs it would disarm, and --update-existing never adopts them", (t) => {
+  const { dbPath, run, writeJobs } = home(t, { jobs: [agentJob("both"), agentJob("ooda-only")], openclawConfig: slackOpenClaw });
+  assert.equal(run("migrate", "openclaw", "--config-mode", "off", "--apply", ...owner).out.applied.imported.length, 2);
+  assert.ok(readCronJobs(dbPath).every(({ toolCap, policyName }) => toolCap === undefined && policyName === undefined));
+  writeJobs([agentJob("both")]);
+  assert.match(check(run("migrate", "openclaw", ...owner).out, "legacy-cron-tools")!.detail, /2 existing OODA job\(s\) without tools: .*ooda-only/);
+  const { out } = run("migrate", "openclaw", "--apply", "--update-existing", ...owner);
+  assert.deepEqual(out.applied.updated, ["both"]);
+  for (const job of readCronJobs(dbPath)) {
+    assert.equal(job.policyName, undefined, job.id);
+    assert.deepEqual(effectiveTools(run, job.id), [], job.id);
+  }
+  assert.equal(check(out, "legacy-cron-tools")?.status, "warn");
 });

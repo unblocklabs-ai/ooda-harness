@@ -10,7 +10,7 @@ import { inspectPlugin } from "../plugins/loader.ts";
 import { CURRENT_SCHEMA_VERSION, StateDb } from "../store/db.ts";
 import { inspectReadOnly, listVerifiedDirectConversations } from "../store/records.ts";
 import type { IdentitySnapshot } from "../identities.ts";
-import type { OodaConfig, PluginConfig } from "../types.ts";
+import type { CronJob, OodaConfig, PluginConfig } from "../types.ts";
 import { ToolPolicyResolver } from "../tool-policy.ts";
 import { checkBin, daemonStatus, serviceFor, type DaemonStatus } from "./host.ts";
 import { nodeVersionOk, unitNodePath } from "./service.ts";
@@ -62,6 +62,53 @@ export function ownerDeliveryCheck(target: OodaConfig["ownerDelivery"], ownerDm:
   return { id, status: "warn", fix, detail: ownerDm === null
     ? "No ownerDelivery target and no verified owner DM: health alerts and owner notices fail with owner_unreachable"
     : "No ownerDelivery target, and the owner DM could not be checked: the state DB is missing or unreadable" };
+}
+
+/** Who may use everything: wildcard cron grants, and external senders with no tool policy in front of them. */
+export function wildcardAuthorityCheck(config: OodaConfig): Check {
+  const { cron, admin } = config.permissions;
+  const open = (["allowFrom", "allowCommandPayload", "manageAll"] as const).filter((key) => cron[key].some((rule) => rule.trim() === "*"));
+  const exposed = config.toolAccess ? config.toolAccess.filter(({ who, policy }) => (who === undefined || who.includes("*")) && (policy === "full"
+    || config.toolPolicies?.[policy]?.allow.includes("*") && !config.toolPolicies[policy].deny?.includes("process"))).map(({ policy }) => policy) : undefined;
+  const issues = [
+    open.length ? `permissions.cron.${open.join(", permissions.cron.")} allow "*": any admitted sender can ${open.includes("allowCommandPayload")
+      ? "schedule shell commands" : "manage cron jobs"}` : "",
+    exposed === undefined ? "toolAccess is not set: any admitted sender gets every tool, including shell and files"
+      : exposed.length ? `toolAccess gives "*" the policy ${exposed.join(", ")}, which includes process` : "",
+  ].filter(Boolean);
+  return { id: "wildcard-authority", status: issues.length ? "warn" : "pass", detail: issues.length ? issues.join("\n") : "Cron and tool authority are scoped",
+    ...issues.length && { fix: `${admin.length || config.identities?.owner?.length ? "" : "Set permissions.admin or identities.owner, then "}list owners in permissions.cron.* and give "*" a restricted policy in toolAccess` } };
+}
+
+/** iMessage has no native mentions: a group that requires one but has no pattern to match drops every message. */
+export function imessageMentionCheck(config: OodaConfig): Check | undefined {
+  const plugin = config.plugins.find(({ id, package: pkg, enabled }) => enabled !== false && (id === "ooda-imsg" || pkg.endsWith("/ooda-imsg")));
+  if (!plugin) return undefined;
+  const { groupPolicy, requireMention, mentionPatterns, chats } = plugin.config ?? {};
+  const rules = Object.entries((chats ?? {}) as Record<string, { enabled?: boolean; requireMention?: boolean } | null>);
+  const fallback = rules.find(([key]) => key === "*")?.[1]?.requireMention ?? requireMention ?? true;
+  const required = fallback !== false || rules.some(([, rule]) => rule?.enabled !== false && rule?.requireMention === true);
+  const id = "imessage-mentions";
+  if (groupPolicy === "disabled" || !required) return { id, status: "pass", detail: "No iMessage group needs a mention" };
+  return Array.isArray(mentionPatterns) && mentionPatterns.some((item) => typeof item === "string" && item.trim())
+    ? { id, status: "pass", detail: `${mentionPatterns.length} iMessage mention pattern(s)` }
+    : { id, status: "warn", detail: "iMessage groups require a mention but mentionPatterns is empty: every group message is dropped silently",
+      fix: `Set mentionPatterns (for example ["${config.agent.name.toLowerCase()}"]) or requireMention: false in the ${plugin.id} plugin config` };
+}
+
+/** Enabled jobs (and the heartbeat) that announce to the owner or to nowhere, so nobody receives them. */
+export function cronOwnerDeliveryCheck(config: OodaConfig, jobs: CronJob[]): Check {
+  const id = "cron-owner-delivery";
+  const { enabled, targetChannel } = config.cron.heartbeat;
+  const lost = [
+    ...jobs.filter((job) => job.enabled && job.deliveryMode === "announce" && (!job.deliveryChannel?.trim() || job.deliveryChannel === "owner"))
+      .map((job) => `cron job ${job.id} (${job.name})`),
+    ...enabled && targetChannel === "owner" ? ["cron.heartbeat"] : [],
+  ];
+  if (!lost.length) return { id, status: "pass", detail: "Every announcing cron job names a destination" };
+  const owner = config.ownerDelivery;
+  return { id, status: "warn", detail: `Announces to the owner without a destination${owner ? "" : ", and ownerDelivery is not set"}: ${lost.join(", ")}`,
+    fix: `${owner ? "" : "Set ownerDelivery, then "}run ooda cron update <id> --medium ${owner?.medium ?? "<medium>"} --channel ${owner?.channelId ?? "<owner DM>"}` };
 }
 
 export function daemonHealthCheck(live: DaemonStatus): Check {
@@ -234,6 +281,9 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       checks.push({ id: "heartbeat-target", status: "warn",
         detail: "cron.heartbeat.targetMedium is required when cron.heartbeat.targetChannel is set; heartbeat announcements fail until it is" });
     }
+    checks.push(wildcardAuthorityCheck(config));
+    const mentions = imessageMentionCheck(config);
+    if (mentions) checks.push(mentions);
     const fallbackCheck = await fallbackRoutesCheck(config, plugins, preflight ? null : binaries);
     if (fallbackCheck) checks.push(fallbackCheck);
     const failures: string[] = [];
@@ -259,8 +309,11 @@ export async function doctorReport(configPath: string, preflight: boolean, { aut
       checks.push({ id: dbCheck, status: "fail", detail: `${dbPath}: ${errorMessage(err)}` });
     }
     if (inspectCronPolicies) {
-      try { validateCronPolicyReferences(config, readCronJobs(dbPath, { inspect: true })); }
-      catch (err) { checks.push({ id: "cron-tool-policy", status: "fail", detail: errorMessage(err) }); }
+      try {
+        const jobs = readCronJobs(dbPath, { inspect: true });
+        checks.push(cronOwnerDeliveryCheck(config, jobs));
+        validateCronPolicyReferences(config, jobs);
+      } catch (err) { checks.push({ id: "cron-tool-policy", status: "fail", detail: errorMessage(err) }); }
     }
     // Health alerts and owner notices go to a registered `ownerDelivery` medium, else to a verified owner DM.
     let ownerDm: string | null | undefined; // undefined: the state DB is missing or unreadable
