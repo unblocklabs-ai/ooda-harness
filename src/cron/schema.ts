@@ -45,6 +45,10 @@ export const cronJobFields = Type.Partial(Type.Object({
     { description: "Defaults to fail_closed for commands and fail_open for agent turns." }),
   timeoutSec: Type.Union([Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 }), Type.Null()],
     { description: "Timeout in seconds; 0 = unlimited, null = default." }),
+  noOutputTimeoutSec: Type.Union([Type.Number({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER / 1000 }), Type.Null()],
+    { description: "Command jobs: stop after this many seconds without output; 0 or null = no limit." }),
+  outputMaxBytes: Type.Union([Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER }), Type.Null()],
+    { description: "Command jobs: trailing output bytes to keep; 0 = unlimited, null = default." }),
   sessionTarget: text,
   deliveryMode: literals(cronDeliveryModes),
   objectiveMode: Type.Enum(cronObjectiveModes, {

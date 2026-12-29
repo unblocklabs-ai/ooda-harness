@@ -2192,11 +2192,14 @@ test("cron test uses Unix IPC to preview a destination without model, delivery o
   assert.equal(saved.model, "fixture");
   assert.equal(saved.thinking, "low");
 
-  await cli("cron", "update", job.id, "--trigger", "return { fire: false }", "--timeout-sec", "6", "--thread-id", "cli-thread");
+  await cli("cron", "update", job.id, "--trigger", "return { fire: false }", "--timeout-sec", "6", "--thread-id", "cli-thread",
+    "--payload-kind", "command", "--no-output-timeout", "1.5", "--output-max-bytes", "0");
   const unchanged = await cli("cron", "update", job.id, "--name", "Renamed");
   assert.equal(unchanged.triggerScript, "return { fire: false }");
   assert.equal(unchanged.timeoutSec, 6);
-  saved = await cli("cron", "update", job.id, "--trigger", "null", "--timeout-sec", "0");
+  assert.deepEqual([unchanged.noOutputTimeoutSec, unchanged.outputMaxBytes], [1.5, 0]);
+  saved = await cli("cron", "update", job.id, "--trigger", "null", "--timeout-sec", "0", "--no-output-timeout", "null", "--output-max-bytes", "null");
+  assert.deepEqual([saved.noOutputTimeoutSec, saved.outputMaxBytes], [undefined, undefined]);
   assert.equal(saved.triggerScript, null);
   assert.equal(saved.timeoutSec, 0);
   assert.equal(saved.deliveryThreadId, "cli-thread");

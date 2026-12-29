@@ -19,7 +19,7 @@ import type { StateDb } from "../store/db.ts";
 import { rawAuthority, resolveRunCaller, uniqueAuthorities } from "../subagents/tool-authority.ts";
 import { intersectSet, requireToolPolicy, type ToolAuthority } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
-import { deadline, runShell } from "../tools/shell.ts";
+import { deadline, idleDeadline, runShell, tailBytes } from "../tools/shell.ts";
 import { cronDeliveryModes, cronObjectiveModes, cronPayloadKinds, cronScheduleKinds, cronTriggerErrorModes,
   type CronJob, type CronRunRecord, type OodaConfig, type Principal } from "../types.ts";
 import { capCronPolicy, cronPolicyInput, HEARTBEAT_CRON_ID, heartbeatInstructions, type CronJobInstance, type CronRunScope } from "./read.ts";
@@ -385,6 +385,8 @@ export class CronScheduler {
     if (skipIfScratchEmpty && (payloadKind !== "agentTurn" || scheduleKind === "at")) {
       throw new Error("skipIfScratchEmpty requires a recurring agentTurn");
     }
+    const noOutputTimeoutSec = keep(input.noOutputTimeoutSec, previous?.noOutputTimeoutSec ?? null);
+    const outputMaxBytes = keep(input.outputMaxBytes, previous?.outputMaxBytes ?? null);
     const triggerOnError = input.triggerOnError ?? previous?.triggerOnError;
     const objectiveMode = input.objectiveMode ?? previous?.objectiveMode;
     const policyName = keep(input.policyName, previous?.policyName) ?? undefined;
@@ -405,6 +407,8 @@ export class CronScheduler {
       ...(objectiveMode !== undefined && { objectiveMode }),
       triggerState: keep(input.triggerState, previous?.triggerState ?? null),
       timeoutSec: keep(input.timeoutSec, previous?.timeoutSec ?? null),
+      ...(noOutputTimeoutSec !== null && { noOutputTimeoutSec }),
+      ...(outputMaxBytes !== null && { outputMaxBytes }),
       sessionTarget: input.sessionTarget ?? previous?.sessionTarget ?? "isolated",
       deliveryMode: input.deliveryMode ?? previous?.deliveryMode ?? "none",
       deliveryChannel, deliveryMedium,
@@ -440,6 +444,8 @@ export class CronScheduler {
     if (job.timeoutSec != null && !isDuration(job.timeoutSec, 1000)) {
       throw new Error("Invalid cron timeoutSec");
     }
+    if (noOutputTimeoutSec !== null && !isDuration(noOutputTimeoutSec, 1000)) throw new Error("Invalid cron noOutputTimeoutSec");
+    if (outputMaxBytes !== null && !(Number.isSafeInteger(outputMaxBytes) && outputMaxBytes >= 0)) throw new Error("Invalid cron outputMaxBytes");
     if ((job.payloadKind === "command" || job.triggerScript != null) && (!previous || input.payloadKind !== undefined ||
       input.payloadText !== undefined || input.triggerScript !== undefined || input.policyName !== undefined)) {
       this.assertProcess(job, this.jobPolicy(job));
@@ -698,20 +704,27 @@ export class CronScheduler {
           run.summary = "Explicitly empty scratch; no pending notices";
         } else if (job.payloadKind === "command") {
           const timer = deadline(job.timeoutSec ?? 0, "Command cron", this.shutdown.signal);
+          let idle: ReturnType<typeof idleDeadline> | undefined;
           try {
-            const maxOutputChars = this.cfg.cron.commandMaxOutputChars;
-            const { stdout, stderr, output: combined, exitCode, signal } = await this.dispatchProcess(job, run.id, { command: job.payloadText },
-              () => runShell(job.payloadText, this.cfg.agent.workspace, timer.signal, { maxOutputChars, killGraceMs: this.cfg.tools.killGraceMs, envStrip: this.cfg.tools.childEnvStrip }),
-              caller, timer.signal, (current) => { objectivePolicy = current; });
+            // A character is at least one byte, so retaining that many characters never loses a byte the job's own cap keeps.
+            const maxOutputChars = job.outputMaxBytes ?? this.cfg.cron.commandMaxOutputChars;
+            const result = await this.dispatchProcess(job, run.id, { command: job.payloadText }, () => {
+              const watch = idle = idleDeadline(job.noOutputTimeoutSec ?? 0, "Command cron", timer.signal);
+              return runShell(job.payloadText, this.cfg.agent.workspace, watch.signal, { maxOutputChars, onOutput: watch.touch,
+                killGraceMs: this.cfg.tools.killGraceMs, envStrip: this.cfg.tools.childEnvStrip });
+            }, caller, timer.signal, (current) => { objectivePolicy = current; });
+            const { exitCode, signal } = result;
+            const [stdout, stderr, combined] = [result.stdout, result.stderr, result.output].map((text) => tailBytes(text, job.outputMaxBytes ?? 0));
             this.shutdown.signal.throwIfAborted();
             run.command = { stdout, stderr, exitCode, signal };
             output = maxOutputChars ? combined.trimEnd() : [stdout, stderr].filter(Boolean).map((part) => part.trimEnd()).join("\n");
             run.summary = output || null;
-            if (timer.timedOut()) commandError = (timer.signal.reason as Error).message;
+            if (idle?.signal.aborted) commandError = errorMessage(idle.signal.reason);
             else if (exitCode !== 0) {
               commandError = signal ? `Command terminated by ${signal}` : `Command exited with code ${exitCode}`;
             }
           } finally {
+            idle?.clear();
             timer.clear();
           }
         } else {

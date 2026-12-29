@@ -32,6 +32,7 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
       delivery: string, medium: string, channel: string, "thread-id": string, "thread-ts": string, thinking: string,
     "skip-if-scratch-empty": string,
     trigger: string, "trigger-script": string, "trigger-on-error": string, timeout: string, "timeout-sec": string,
+    "no-output-timeout": string, "output-max-bytes": string,
     timezone: string, "session-target": string, runner: string, provider: string, model: string, fallbacks: string, policy: string,
     enabled: { type: "boolean" }, disabled: { type: "boolean" },
   } }) : undefined;
@@ -71,6 +72,8 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
   const timeout = values?.["timeout-sec"] ?? values?.timeout;
   const timeoutSec = timeout === "null" ? null : seconds(timeout, "--timeout must be non-negative seconds, or null (0 = unlimited)");
   const nullable = (value: string | undefined) => value === "null" ? null : value;
+  const nullableLimit = (value: string | undefined, parse: (raw: string) => number | undefined) =>
+    value === undefined ? undefined : value === "null" ? null : parse(value);
   const job: CronJobPatch | undefined = values ? parseCronJobPatch({
     id: jobId, name: values.name, scheduleKind: cliChoice("kind", values.kind, cronScheduleKinds), scheduleExpr: values.expr,
     payloadKind: cliChoice("payload-kind", values["payload-kind"], cronPayloadKinds), payloadText: values.payload,
@@ -81,6 +84,9 @@ export async function cron(args: string[], { configPath: configPathArg }: Comman
     trigger: nullable(values.trigger), triggerScript: nullable(values["trigger-script"]),
     triggerOnError: cliChoice("trigger-on-error", values["trigger-on-error"], cronTriggerErrorModes),
     timeoutSec,
+    noOutputTimeoutSec: nullableLimit(values["no-output-timeout"],
+      (raw) => seconds(raw, "--no-output-timeout must be non-negative seconds, or null (0 = no limit)")),
+    outputMaxBytes: nullableLimit(values["output-max-bytes"], (raw) => count(raw, 0)),
     enabled: values.disabled ? false : values.enabled, timezone: values.timezone, sessionTarget: values["session-target"],
     runner: nullable(values.runner), provider: nullable(values.provider), model: nullable(values.model),
     fallbacks: parseFallbacks(values.fallbacks),

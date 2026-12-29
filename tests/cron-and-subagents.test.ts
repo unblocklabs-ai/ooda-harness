@@ -1314,6 +1314,29 @@ test("per-job cron timeout stops commands and overrides the runner deadline, inc
   assert.equal((await f.scheduler.runNow(job.id)).status, "ok");
 });
 
+test("command cron honors per-job output silence and size limits, including 0 for none", { timeout: 8000 }, async (t) => {
+  const f = await fixture(t);
+  const add = { scheduleKind: "every", scheduleExpr: "1h", payloadKind: "command" } as const;
+  const run = async (id: string, extra: Partial<Parameters<typeof f.scheduler.upsertJob>[0]>) =>
+    f.scheduler.runNow(f.scheduler.upsertJob({ ...add, id, ...extra }).id);
+  const [silent, chatty, unlimited] = await Promise.all([
+    run("silent", { payloadText: "printf started; sleep 5", noOutputTimeoutSec: 0.4 }),
+    run("chatty", { payloadText: "for i in 1 2 3 4 5 6; do printf . >&2; sleep 0.2; done", noOutputTimeoutSec: 0.8 }),
+    run("unlimited", { payloadText: "sleep 0.5; printf done", noOutputTimeoutSec: 0 }),
+  ]);
+  assert.deepEqual([silent.status, silent.error, silent.summary], ["error", "Command cron produced no output for 0.4s", "started"]);
+  assert.deepEqual([chatty.status, chatty.summary], ["ok", "......"], "output resets the timer past the limit");
+  assert.equal(unlimited.status, "ok");
+
+  f.cfg.cron.commandMaxOutputChars = 4;
+  const bytes = { payloadText: "printf 'abcdé\\303\\251'" };
+  assert.equal((await run("bytes", { ...bytes, outputMaxBytes: 3 })).command?.stdout, "é", "bytes, never half a character");
+  assert.equal((await run("bytes", { outputMaxBytes: 0 })).command?.stdout, "abcdéé", "0 beats the global cap");
+  assert.equal((await run("bytes", { outputMaxBytes: null })).command?.stdout, "cdéé", "null inherits it again");
+  assert.throws(() => f.scheduler.upsertJob({ id: "bytes", outputMaxBytes: -1 }), /Invalid cron outputMaxBytes/);
+  assert.throws(() => f.scheduler.upsertJob({ id: "bytes", noOutputTimeoutSec: -1 }), /Invalid cron noOutputTimeoutSec/);
+});
+
 test("opening a v2 database twice preserves cron rows and adds nullable trigger, timeout and thinking fields", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "ooda-cron-migration-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -1323,7 +1346,7 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger,
   try {
     old.exec("PRAGMA user_version = 0"); // The legacy cron schema predates versioned migrations.
     const columns = old.prepare("PRAGMA table_info(cron_jobs)").all();
-    for (const name of ["trigger_script", "trigger_state_json", "timeout_sec", "thinking"]) {
+    for (const name of ["trigger_script", "trigger_state_json", "timeout_sec", "thinking", "no_output_timeout_sec", "output_max_bytes"]) {
       if (columns.some((column) => column.name === name)) old.exec(`ALTER TABLE cron_jobs DROP COLUMN ${name}`);
     }
     old.exec(`INSERT INTO cron_jobs (id, name, enabled, schedule_kind, schedule_expr, timezone,
@@ -1343,7 +1366,8 @@ test("opening a v2 database twice preserves cron rows and adds nullable trigger,
       assert.deepEqual(job.triggerState, i === 0 ? null : { count: 4 });
       assert.equal(job.timeoutSec, i === 0 ? null : 0);
       assert.equal(job.thinking, i === 0 ? null : "max");
-      if (i === 0) upgraded.upsertCronJob({ ...job, triggerState: { count: 4 }, timeoutSec: 0, thinking: "max" });
+      assert.deepEqual([job.noOutputTimeoutSec, job.outputMaxBytes], i === 0 ? [undefined, undefined] : [30, 0]);
+      if (i === 0) upgraded.upsertCronJob({ ...job, triggerState: { count: 4 }, timeoutSec: 0, thinking: "max", noOutputTimeoutSec: 30, outputMaxBytes: 0 });
     } finally {
       upgraded.close();
     }

@@ -67,6 +67,7 @@ function help(json: boolean): void {
   cron list|runs|add|update|run|test
     cron runs [jobId] [--limit <N>] (0 = unlimited, default 50)
     --timeout-sec <seconds|null>, --trigger <script|null>, --thread-id <id>, --thinking <level|null>
+    --no-output-timeout <seconds|null>, --output-max-bytes <n|null> (command jobs; 0 = no limit)
   objectives list [--all] [--limit <N>] | show <id> | sweep
   objectives close <id> [--status achieved|cancelled|parked] [--note <text>]
   message send --medium <id> --target <channelId> [--thread <id>] [--account <id>] [--operation-id <id>]

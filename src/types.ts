@@ -778,6 +778,10 @@ export interface CronJobSpec {
   triggerOnError?: CronTriggerErrorMode;
   triggerState?: Record<string, unknown> | null;
   timeoutSec?: number | null; // 0 = unlimited.
+  /** Command payloads only: stop a command that prints nothing for this long. 0 or absent = no limit. */
+  noOutputTimeoutSec?: number | null;
+  /** Command payloads only: keep this many trailing output bytes. 0 = unlimited; absent uses `cron.commandMaxOutputChars`. */
+  outputMaxBytes?: number | null;
   sessionTarget?: string;
   deliveryMode?: CronDeliveryMode;
   deliveryMedium?: string | null;

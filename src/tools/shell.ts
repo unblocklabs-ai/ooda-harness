@@ -33,6 +33,36 @@ export function deadline(seconds: number, label: string, ...parents: AbortSignal
   };
 }
 
+/** Aborts once `seconds` pass without a `touch()`; 0 = no limit. */
+export function idleDeadline(seconds: number, label: string, parent: AbortSignal) {
+  const idle = new AbortController();
+  let last = performance.now();
+  let stop: (() => void) | undefined;
+  const arm = (ms: number) => {
+    stop = startTimer(ms, () => {
+      const left = seconds * 1000 - (performance.now() - last);
+      if (left > 0) arm(left);
+      else idle.abort(new Error(`${label} produced no output for ${seconds}s`));
+    });
+  };
+  if (seconds > 0) arm(seconds * 1000);
+  return {
+    signal: AbortSignal.any([parent, idle.signal]),
+    touch: () => { last = performance.now(); },
+    clear: () => stop?.(),
+  };
+}
+
+/** The last `maxBytes` UTF-8 bytes of `text`, starting on a character boundary; 0 keeps all of it. */
+export function tailBytes(text: string, maxBytes: number): string {
+  if (!maxBytes) return text;
+  const bytes = Buffer.from(text);
+  if (bytes.length <= maxBytes) return text;
+  let start = bytes.length - maxBytes;
+  while ((bytes[start] & 0xc0) === 0x80) start++;
+  return bytes.toString("utf8", start);
+}
+
 /**
  * Default `tools.childEnvStrip`: harness and d1 credentials a child shell rarely needs (`env` inside `process` would
  * print them into the transcript). A node whose shelled-out `codex` CLI authenticates with one opts out via config.
@@ -225,8 +255,8 @@ export function sliceProcessOutput(text: string, maxChars: number): { output: st
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { maxOutputChars, killGraceMs, spill, envStrip, input, captureStreams = true }:
-    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string; captureStreams?: boolean },
+  { maxOutputChars, killGraceMs, spill, envStrip, input, captureStreams = true, onOutput }:
+    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string; captureStreams?: boolean; onOutput?: () => void },
 ) {
   signal.throwIfAborted();
   if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
@@ -249,6 +279,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     const stderrBuf = captureStreams ? new TailBuffer() : undefined;
     const tail: ProcessOutput = { output: "", droppedChars: 0 };
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      onOutput?.();
       if (stdoutBuf) {
         stdoutBuf.append(chunk);
         if (maxOutputChars > 0) stdoutBuf.trimTo(maxOutputChars);
@@ -256,6 +287,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
       appendProcessOutput(tail, chunk, maxOutputChars, spill);
     });
     child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
+      onOutput?.();
       if (stderrBuf) {
         stderrBuf.append(chunk);
         if (maxOutputChars > 0) stderrBuf.trimTo(maxOutputChars);

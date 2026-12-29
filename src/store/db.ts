@@ -508,7 +508,8 @@ export class StateDb {
     for (const [table, column] of Object.entries(cronOwnershipColumns)) {
       this.addMissingColumns(table, [[column, "TEXT"]]);
     }
-    this.addMissingColumns("cron_jobs", [["skip_if_scratch_empty", "INTEGER"], ["failure_notified", "INTEGER NOT NULL DEFAULT 0"]]);
+    this.addMissingColumns("cron_jobs", [["skip_if_scratch_empty", "INTEGER"], ["failure_notified", "INTEGER NOT NULL DEFAULT 0"],
+      ["no_output_timeout_sec", "REAL"], ["output_max_bytes", "INTEGER"]]);
     this.addMissingColumns("cron_jobs", cronAuthorityColumns.map((name) => [name, "TEXT"]));
     // Older run rows have no provable owner, even when their timestamp overlaps a current job.
     this.db.exec("UPDATE cron_jobs SET instance_id = lower(hex(randomblob(16))) WHERE instance_id IS NULL");
@@ -1910,6 +1911,8 @@ export class StateDb {
       trigger_on_error: job.triggerOnError ?? null,
       trigger_state_json: job.triggerState == null ? null : JSON.stringify(job.triggerState),
       timeout_sec: job.timeoutSec ?? null,
+      no_output_timeout_sec: job.noOutputTimeoutSec ?? null,
+      output_max_bytes: job.outputMaxBytes ?? null,
       thinking: job.thinking,
       objective_mode: job.objectiveMode ?? null,
       provider: job.provider ?? null,
@@ -1955,6 +1958,8 @@ export class StateDb {
           trigger_on_error = excluded.trigger_on_error,
           trigger_state_json = excluded.trigger_state_json,
           timeout_sec = excluded.timeout_sec,
+          no_output_timeout_sec = excluded.no_output_timeout_sec,
+          output_max_bytes = excluded.output_max_bytes,
           thinking = excluded.thinking,
           objective_mode = excluded.objective_mode,
           provider = excluded.provider,
