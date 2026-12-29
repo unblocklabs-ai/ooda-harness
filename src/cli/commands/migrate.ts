@@ -286,9 +286,11 @@ function mapOpenClawJob(job: Raw, config: OodaConfig, owner: OodaConfig["ownerDe
   } else blocking.push(`unsupported payload ${JSON.stringify(payload.kind ?? null)} or empty text/argv`);
   for (const [key, field] of [["noOutputTimeoutSeconds", "noOutputTimeoutSec"], ["outputMaxBytes", "outputMaxBytes"]] as const) {
     const value = payload[key];
-    if (value === undefined) continue;
+    if (value == null || (payload.kind === "script" && input.payloadKind !== "command")) continue;
     if (input.payloadKind !== "command") blocking.push(`payload.${key} requires a command payload`);
-    else if (!isDuration(value, field === "noOutputTimeoutSec" ? 1000 : 1) || !Number.isInteger(value)) {
+    else if (field === "noOutputTimeoutSec" && !isDuration(value, 1000)) {
+      blocking.push(`payload.${key} must be a non-negative number within range`);
+    } else if (field === "outputMaxBytes" && (!isDuration(value) || !Number.isInteger(value))) {
       blocking.push(`payload.${key} must be a non-negative integer within range`);
     } else input[field] = value;
   }
@@ -422,7 +424,7 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   let oodaJobs: CronJob[] = [];
   try { oodaJobs = readCronJobs(dbPath, { inspect: true }); }
   catch (err) { checks.push({ id: "ooda-cron", status: "fail", detail: `${dbPath}: ${errorMessage(err)}` }); }
-  const oodaIds = new Set(oodaJobs.map(({ id }) => id));
+  const oodaById = new Map(oodaJobs.map((job) => [job.id, job]));
 
   // A toolsAllow reuses a configured policy with exactly that allowlist, else a name derived from it, so jobs share one.
   const generatedToolPolicies: Record<string, ToolPolicyConfig> = {};
@@ -454,7 +456,7 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
         if (typeof text === "string") scan(text, where, legacyRefs);
       }
       const id = String(job.id ?? "(no id)");
-      return { id, name: String(input.name ?? id), source: "openclaw", importable: !blocking.length, exists: oodaIds.has(id),
+      return { id, name: String(input.name ?? id), source: "openclaw", importable: !blocking.length, exists: oodaById.has(id),
         blocking, notes, unmapped, legacyRefs, creator: owner.verified ? "will-stamp" : "missing", input, route };
     }),
     ...oodaJobs.map((job): Audit => {
@@ -469,14 +471,15 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   ];
   const label = (audit: Audit) => `${audit.source} job ${audit.id} (${audit.name})`;
 
-  // A disabled, blocked or skipped source job must not turn off the built-in heartbeat.
+  // On reruns without updates, the stored job determines whether the heartbeat runs.
+  const storedHeartbeat = (job?: CronJob) => job?.name === "heartbeat-main" && job.enabled;
   const heartbeat = obj(obj(authored.cron).heartbeat);
   const disableHeartbeat = mode !== "off" && heartbeat.enabled === undefined;
   const planned = Object.keys(plan.changes).length > 0;
   if (!apply && disableHeartbeat && cronAudit.some((job) => job.source === "openclaw" && job.name === "heartbeat-main"
-    && job.importable && job.input?.enabled && (!job.exists || updateExisting))) {
+    && job.importable && (job.exists && !updateExisting ? storedHeartbeat(oodaById.get(job.id)) : job.input?.enabled))) {
     plan.changes["cron.heartbeat.enabled"] = false;
-    plan.warnings.push("cron.heartbeat will turn off if heartbeat-main imports successfully");
+    plan.warnings.push("cron.heartbeat will turn off if heartbeat-main is enabled after migration");
   }
 
   // (a) legacy OpenClaw CLI / env / path references, including authored ooda.json placeholders.
@@ -618,7 +621,11 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
       // Re-read under the lock: the pre-lock snapshot is advisory.
       const previous = daemon.cron.getJob(audit.id);
       const exists = previous !== null;
-      if (exists && !updateExisting) { applied.skipped.push({ id: audit.id, reason: "exists" }); continue; }
+      if (exists && !updateExisting) {
+        if (audit.name === "heartbeat-main" && storedHeartbeat(previous)) heartbeatImported = true;
+        applied.skipped.push({ id: audit.id, reason: "exists" });
+        continue;
+      }
       // Updates cannot change a stored creator. Never bind a private creator to a shared Slack session.
       const origin = previous?.creatorPrincipal?.principal;
       if (origin && audit.route && (origin.medium !== "slack" || origin.chatType !== "channel"

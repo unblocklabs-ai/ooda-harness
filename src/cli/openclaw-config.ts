@@ -156,15 +156,19 @@ function planAccess(plan: ConfigPlan, openclaw: Raw, { workspace, mode, coreTool
     if (api.policyName === undefined) set(api, "policyName", "full", "api.policyName");
   }
   // OpenClaw's per-channel tool lists cap everyone in that channel, as a surface ceiling does.
+  const seenChannels = new Set<string>();
   const ceilings = Object.entries(obj(slack.channels)).flatMap(([channel, value]) => {
     const tools = obj(obj(value).tools);
     if (!tools.allow && !tools.deny) return [];
     const id = channel.toUpperCase();
-    // Uppercasing a channel name like "general" alone would make it look like a group ID.
-    if (id !== "*" && (!/^[CG][A-Z0-9]+$/.test(id) || (channel !== id && !/\d/.test(id)))) {
+    if (/^[cg][a-z]+$/.test(channel)) {
+      warnings.push(`channels.slack.channels.${channel}.tools: ambiguous channel name or ID, applying ceiling to ${id}`);
+    } else if (id !== "*" && (!/^[CG][A-Z0-9]+$/.test(id) || (channel !== id && !/\d/.test(id)))) {
       warnings.push(`channels.slack.channels.${channel}.tools: skipped ceiling, expected a Slack channel ID or *`);
       return [];
     }
+    if (seenChannels.has(id)) return [];
+    seenChannels.add(id);
     const names = (value: unknown) => (list(value) ?? []).map(mapTool);
     const valid = (name: string) => name === "*" || /^[A-Za-z0-9_-]{1,64}$/.test(name);
     const allow = tools.allow ? names(tools.allow) : ["*"];

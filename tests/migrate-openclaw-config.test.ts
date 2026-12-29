@@ -117,17 +117,19 @@ test("fill keeps authored values and lists them, replace takes OpenClaw's, and a
   assert.equal(plan(openclaw, { plugins: [] }).unplaced["ooda-slack"].requireMention, true);
 });
 
-test("Slack ceilings skip names and normalize channel IDs", () => {
+test("Slack ceilings warn on ambiguous IDs and deduplicate normalized IDs", () => {
   const rule = { tools: { deny: ["exec"] } };
   const { raw, warnings } = plan({ commands: { ownerAllowFrom: ["U1"] },
-    ...slack({ channels: { "#general": rule, general: rule, c12: rule, GAB: rule, "*": rule } }) });
+    ...slack({ channels: { "#general": rule, general: rule, "c-team": rule, cabcdefghij: rule, c12: rule, C12: rule, GAB: rule, "*": rule } }) });
   assert.deepEqual(raw.surfaceCeilings, [
+    { where: ["slack:channel:GENERAL"], policy: "openclaw-GENERAL" },
+    { where: ["slack:channel:CABCDEFGHIJ"], policy: "openclaw-CABCDEFGHIJ" },
     { where: ["slack:channel:C12"], policy: "openclaw-C12" },
     { where: ["slack:channel:GAB"], policy: "openclaw-GAB" },
     { where: ["slack:channel:*"], policy: "openclaw-all-channels" },
   ]);
-  for (const name of ["#general", "general"]) assert.ok(warnings.some((warning) => warning.includes(`channels.${name}.tools: skipped`)));
-  assert.doesNotMatch(JSON.stringify(raw.toolPolicies), /general/i);
+  for (const name of ["#general", "c-team"]) assert.ok(warnings.some((warning) => warning.includes(`channels.${name}.tools: skipped`)));
+  for (const name of ["general", "cabcdefghij"]) assert.ok(warnings.some((warning) => warning.includes(`channels.${name}.tools: ambiguous`)));
 });
 
 test("unplaced memory retains suggested recall without claiming an edit", () => {
