@@ -495,13 +495,16 @@ test("script jobs, output limits and Slack-bound sessions survive; what cannot m
   const script = (id: string, source: string, extra: Job = {}) => agentJob(id, { payload: { kind: "script", script: source, timeoutSeconds: 0 }, ...extra });
   const thread = "session:agent:main:slack:channel:c0ck792lfgv:thread:1796762061.340989";
   const quiet = { delivery: { mode: "announce", channel: "last" } };
-  const { dbPath, run, writeJobs } = home(t, { config: { ownerDelivery: { medium: "slack", channelId: "D0OWNER" } }, jobs: [
+  const { dbPath, configPath, run, writeJobs } = home(t, { config: { ownerDelivery: { medium: "slack", channelId: "D0OWNER" } }, jobs: [
     script("one-command", 'await tools.exec({ command: "printf \\"hi\\"" });'),
     script("logic", "const r = await tools.exec({ command: 'date' });\nreturn json(r);"),
     script("dynamic", 'await tools.exec({ command: `echo ${name}` });'),
     script("unreachable", "return\nawait tools.exec({ command: 'date' })"),
     script("literal", "const out = await tools.exec({ command: 'date' }); return out;"),
     agentJob("heartbeat-main"),
+    agentJob("invalid", { payload: { kind: "command", argv: ["date"], noOutputTimeoutSeconds: -1, outputMaxBytes: 0.5 } }),
+    agentJob("fraction", { payload: { kind: "command", argv: ["date"], noOutputTimeoutSeconds: 1.5, outputMaxBytes: -1 } }),
+    agentJob("agent-limits", { payload: { kind: "agentTurn", message: "hi", noOutputTimeoutSeconds: 0, outputMaxBytes: 0 } }),
     agentJob("limits", { payload: { kind: "command", argv: ["date"], noOutputTimeoutSeconds: 90, outputMaxBytes: 0 } }),
     agentJob("bound", { sessionTarget: thread, ...quiet }), agentJob("dm", { sessionTarget: "session:agent:main:slack:direct:u1" }),
     agentJob("hook", { delivery: { mode: "webhook", to: "https://example.com" } }),
@@ -517,10 +520,15 @@ test("script jobs, output limits and Slack-bound sessions survive; what cannot m
     assert.equal(jobs[id], undefined, id);
     assert.match(out.applied.skipped.find((job: Job) => job.id === id).reason, /manual review/i);
   }
+  assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).cron.heartbeat.enabled, false);
+  for (const id of ["invalid", "fraction", "agent-limits"]) {
+    assert.equal(jobs[id], undefined);
+    assert.match(out.applied.skipped.find((job: Job) => job.id === id).reason, /noOutputTimeoutSeconds.*outputMaxBytes/);
+  }
   assert.deepEqual([jobs.limits.noOutputTimeoutSec, jobs.limits.outputMaxBytes], [90, 0], "0 stays an explicit no-limit");
   const { bound, dm } = jobs;
   assert.equal(bound.sessionTarget, "slack:channel:C0CK792LFGV:thread:1796762061.340989");
-  assert.deepEqual([bound.deliveryMedium, bound.deliveryChannel, bound.deliveryThreadTs], ["slack", "C0CK792LFGV", "1796762061.340989"]);
+  assert.deepEqual([bound.deliveryMedium, bound.deliveryChannel, bound.deliveryThreadTs], ["slack", "D0OWNER", null], "Slack is disabled, so announce to the owner");
   assert.deepEqual([bound.creatorPrincipal?.principal.channelId, bound.creatorPrincipal?.principal.threadId, bound.creatorPrincipal?.principal.chatType],
     ["C0CK792LFGV", "1796762061.340989", "channel"]);
   assert.equal(dm.sessionTarget, "isolated");
@@ -533,4 +541,14 @@ test("script jobs, output limits and Slack-bound sessions survive; what cannot m
   const update = run("migrate", "openclaw", "--apply", "--update-existing", "--owner-user", "U1");
   assert.match(update.out.applied.skipped[0].reason, /stored creator context/);
   assert.equal(readCronJobs(dbPath).find(({ id }) => id === "dm")?.sessionTarget, "isolated");
+});
+
+test("a skipped heartbeat-main update leaves the built-in heartbeat alone", (t) => {
+  const { run, writeJobs, configPath } = home(t, { jobs: [agentJob("existing")] });
+  assert.deepEqual(run("migrate", "openclaw", "--apply", ...owner).out.applied.imported, ["existing"]);
+  writeJobs([agentJob("existing", { name: "heartbeat-main", sessionTarget: "agent:main:slack:channel:C42" })]);
+  const { out } = run("migrate", "openclaw", "--apply", "--update-existing", ...owner);
+  assert.match(out.applied.skipped[0].reason, /stored creator context/);
+  assert.equal(out.configMigration.changes["cron.heartbeat.enabled"], undefined);
+  assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).cron.heartbeat?.enabled, undefined);
 });

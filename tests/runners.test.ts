@@ -1958,6 +1958,7 @@ type VideoWire = {
 
 // One boolean per Responses request: whether we expect a hosted reference and tool on the wire.
 const videoCases = [
+  { mode: "wake-dm", native: [true] },
   { mode: "hosted", native: [true, true] },
   { mode: "eviction", native: [true, true] },
   { mode: "unsupported", native: [true, false], fallback: true,
@@ -2065,7 +2066,12 @@ for (const { mode, native: expected, fallback, failedUpload, policy, rejection, 
     const input = { sessionKey: `pi-video-${mode}`, lane: "user" as const,
       principal: { ...principal, medium: "slack", chatType: "direct" as const },
       prompt: `What changed? [Attached file: ${localPath}]` };
+    if (mode === "wake-dm") {
+      cfg.runtime.persistWakeContext = true;
+      engine.registerWakeContributor({ id: "wake", async contribute({ prompt }) { return { contextBlocks: [`WAKE<${prompt}>`] }; } });
+    }
     await start();
+    if (mode === "wake-dm") await engine.runTurn({ ...input, prompt: "Before video" });
     const png = mixedMedia ? await Promise.all((mode === "eviction" ? [0, 255] : [0]).map(async (red) => ({
       mimeType: "image/png", data: (await encodePng(Buffer.from([red, 0, 0, 255]), 1, 1)).toString("base64"),
     }))) : undefined;
@@ -2104,6 +2110,16 @@ for (const { mode, native: expected, fallback, failedUpload, policy, rejection, 
       assert.equal(form.get("expires_after[anchor]"), mode === "no-expiry" ? null : "created_at");
       assert.equal(form.get("expires_after[seconds]"), mode === "no-expiry" ? null : "3600");
       assert.deepEqual(Buffer.from(await (form.get("file") as File).arrayBuffer()), videoBytes);
+    }
+    if (mode === "wake-dm") {
+      await engine.runTurn({ ...input, prompt: "After video" });
+      assert.deepEqual(endpoint.requests.map((request) => request.tools?.some(({ type }) => type === "video_read")), [false, true, false]);
+      for (const request of endpoint.requests.slice(1)) {
+        const wire = JSON.stringify(request.input);
+        assert.equal(wire.split("WAKE<Before video>").length, 2);
+        assert.equal(wire.split("WAKE<What changed?").length, 2);
+      }
+      return;
     }
     assert.equal(responses, expected.length);
     assert.equal(statuses.filter((status) => status.startsWith("Native video reading unavailable")).length, fallback ? 1 : 0);

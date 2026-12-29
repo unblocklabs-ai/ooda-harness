@@ -216,7 +216,8 @@ export function isProviderProgress(data: unknown): boolean {
  */
 export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[], objectiveScope?: string): string {
   const { medium, accountId, workspaceId, userId, chatType, trustTier, senderVerified, personId } = principal;
-  const grant = allowedToolNames ? [...new Set(allowedToolNames)].sort() : null;
+  // Hosted video is attachment-scoped. Its presence can change every turn in the same private session.
+  const grant = allowedToolNames ? [...new Set(allowedToolNames)].filter((name) => name !== hostedVideoTool).sort() : null;
   // Contributors gate on group membership, sender verification, person identity, and objective visibility policy too.
   const groups = [...new Set(principal.groups ?? [])].sort();
   return createHash("sha256").update(JSON.stringify([medium, accountId ?? null, workspaceId ?? null, userId ?? null, chatType,

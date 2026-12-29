@@ -444,6 +444,9 @@ export class CronScheduler {
     if (job.timeoutSec != null && !isDuration(job.timeoutSec, 1000)) {
       throw new Error("Invalid cron timeoutSec");
     }
+    if (job.payloadKind !== "command" && (noOutputTimeoutSec !== null || outputMaxBytes !== null)) {
+      throw new Error("noOutputTimeoutSec and outputMaxBytes require a command payload");
+    }
     if (noOutputTimeoutSec !== null && !isDuration(noOutputTimeoutSec, 1000)) throw new Error("Invalid cron noOutputTimeoutSec");
     if (outputMaxBytes !== null && !(Number.isSafeInteger(outputMaxBytes) && outputMaxBytes >= 0)) throw new Error("Invalid cron outputMaxBytes");
     if ((job.payloadKind === "command" || job.triggerScript != null) && (!previous || input.payloadKind !== undefined ||
@@ -710,7 +713,7 @@ export class CronScheduler {
             const maxOutputChars = job.outputMaxBytes ?? this.cfg.cron.commandMaxOutputChars;
             const result = await this.dispatchProcess(job, run.id, { command: job.payloadText }, () => {
               const watch = idle = idleDeadline(job.noOutputTimeoutSec ?? 0, "Command cron", timer.signal);
-              return runShell(job.payloadText, this.cfg.agent.workspace, watch.signal, { maxOutputChars, onOutput: watch.touch,
+              return runShell(job.payloadText, this.cfg.agent.workspace, watch.signal, { maxOutputChars, onOutput: watch.touch, onClose: watch.clear,
                 killGraceMs: this.cfg.tools.killGraceMs, envStrip: this.cfg.tools.childEnvStrip });
             }, caller, timer.signal, (current) => { objectivePolicy = current; });
             const { exitCode, signal } = result;

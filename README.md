@@ -265,6 +265,8 @@ Set `api.policyName` to assign tools to API turns. It defaults to `full` without
 
 Use `ooda identity list`, `ooda identity resolve <handle> [--unverified]`, `ooda tools --handle <handle>` and `ooda doctor` to check access. Guards call registered pre-tool hooks, such as the optional OODA Decisions plugin. Granting `process`, `write_file`, or `edit_file` may confer daemon-level host access even when guarded. Restrictions on tools do not limit automatic memory recall or narrow the data visible through allowed read tools.
 
+The `video_read` tool-policy selector controls hosted MP4 reading on eligible Pi turns. Set `videoRead` to `"server"` on the provider and include `video_read` in any explicit allowlist. Denying or guarding it prevents hosted video uploads.
+
 Health alerts, owner notices and owner-routed objective replies go to the owner's newest verified DM. Set `ownerDelivery` to name the destination explicitly (for example on a freshly migrated node that nobody has DMed yet); it wins over DM discovery, including for objective replies that began in the owner's DM, and reloads live. If its medium is not registered, the daemon warns and uses the verified DM. `ooda doctor` warns when neither exists or when a running daemon has not registered the medium.
 
 ```json

@@ -1327,6 +1327,14 @@ test("command cron honors per-job output silence and size limits, including 0 fo
   assert.deepEqual([silent.status, silent.error, silent.summary], ["error", "Command cron produced no output for 0.4s", "started"]);
   assert.deepEqual([chatty.status, chatty.summary], ["ok", "......"], "output resets the timer past the limit");
   assert.equal(unlimited.status, "ok");
+  for (const limit of [{ outputMaxBytes: 0 }, { noOutputTimeoutSec: 0 }]) {
+    assert.throws(() => f.scheduler.upsertJob({ ...add, payloadKind: "agentTurn", payloadText: "hi", ...limit }), /require a command payload/);
+  }
+  if (process.platform !== "win32") {
+    f.cfg.tools.killGraceMs = 800;
+    const cleaned = await run("cleanup", { payloadText: "sleep 5 >/dev/null 2>&1 & printf done", noOutputTimeoutSec: 0.4 });
+    assert.deepEqual([cleaned.status, cleaned.summary], ["ok", "done"]);
+  }
 
   f.cfg.cron.commandMaxOutputChars = 4;
   const bytes = { payloadText: "printf 'abcdé\\303\\251'" };

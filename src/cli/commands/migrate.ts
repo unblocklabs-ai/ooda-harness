@@ -6,6 +6,7 @@ import { isDeepStrictEqual, parseEnv } from "node:util";
 import { expandHome, findOwnerDirectConversation, isVerifiedOwner, redactConfig, stateDbPath, thinkingLevels } from "../../config.ts";
 import { errorMessage } from "../../core/errors.ts";
 import { PidLockBusyError } from "../../core/pid-lock.ts";
+import { isDuration } from "../../core/timer.ts";
 import { readCronJobs } from "../../cron/read.ts";
 import type { CronScheduler } from "../../cron/scheduler.ts";
 import { validateTriggerScript } from "../../cron/trigger.ts";
@@ -283,9 +284,13 @@ function mapOpenClawJob(job: Raw, config: OodaConfig, owner: OodaConfig["ownerDe
     }
     if (payload.toolBudget !== undefined) notes.push(`payload.toolBudget dropped (${JSON.stringify(payload.toolBudget)}); OODA has no per-job tool-call cap`);
   } else blocking.push(`unsupported payload ${JSON.stringify(payload.kind ?? null)} or empty text/argv`);
-  if (input.payloadKind === "command") {
-    if (typeof payload.noOutputTimeoutSeconds === "number") input.noOutputTimeoutSec = payload.noOutputTimeoutSeconds;
-    if (typeof payload.outputMaxBytes === "number") input.outputMaxBytes = payload.outputMaxBytes;
+  for (const [key, field] of [["noOutputTimeoutSeconds", "noOutputTimeoutSec"], ["outputMaxBytes", "outputMaxBytes"]] as const) {
+    const value = payload[key];
+    if (value === undefined) continue;
+    if (input.payloadKind !== "command") blocking.push(`payload.${key} requires a command payload`);
+    else if (!isDuration(value, field === "noOutputTimeoutSec" ? 1000 : 1) || !Number.isInteger(value)) {
+      blocking.push(`payload.${key} must be a non-negative integer within range`);
+    } else input[field] = value;
   }
   if (typeof payload.timeoutSeconds === "number" && payload.timeoutSeconds >= 0) input.timeoutSec = payload.timeoutSeconds;
   // An explicit allowlist narrows the job (`[]` denies every tool); the caller pins it with an OODA tool policy.
@@ -315,10 +320,11 @@ function mapOpenClawJob(job: Raw, config: OodaConfig, owner: OodaConfig["ownerDe
   }
   if (job.failureAlert) notes.push("failureAlert dropped (OODA uses its own failure notifications)");
   if (job.deleteAfterRun) notes.push("deleteAfterRun dropped (OODA keeps spent one-shot jobs)");
-  Object.assign(input, mapDelivery(obj(job.delivery), owner, slackEnabled, slack, notes, unmapped),
+  const route = sessionTarget.startsWith("slack:") ? slack : undefined;
+  Object.assign(input, mapDelivery(obj(job.delivery), owner, slackEnabled, slackEnabled ? route : undefined, notes, unmapped),
     { id: str(job.id), name: str(job.name) ?? str(job.displayName) ?? str(job.id), enabled: job.enabled !== false && !pastDue, sessionTarget });
   if (!input.id) blocking.push("job has no id");
-  return { input: input as JobInput, blocking, notes, unmapped, toolsAllow, route: sessionTarget.startsWith("slack:") ? slack : undefined };
+  return { input: input as JobInput, blocking, notes, unmapped, toolsAllow, route };
 }
 
 /** Pick the owner among configured owners/admins; flags only select, and a principal counts only if isVerifiedOwner accepts it. */
@@ -465,14 +471,13 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
 
   // A disabled, blocked or skipped source job must not turn off the built-in heartbeat.
   const heartbeat = obj(obj(authored.cron).heartbeat);
-  const importsHeartbeat = cronAudit.some((job) => job.source === "openclaw" && job.name === "heartbeat-main"
-    && job.importable && job.input?.enabled && (!job.exists || updateExisting || oodaJobs.some((old) => old.id === job.id && old.enabled && old.name === job.name)));
-  if (mode !== "off" && importsHeartbeat && heartbeat.enabled === undefined) {
-    authored.cron = { ...obj(authored.cron), heartbeat: { ...heartbeat, enabled: false } };
-    plan.changes["cron.heartbeat.enabled"] = false;
-    plan.warnings.push("cron.heartbeat turned off because heartbeat-main supplies the heartbeat");
-  }
+  const disableHeartbeat = mode !== "off" && heartbeat.enabled === undefined;
   const planned = Object.keys(plan.changes).length > 0;
+  if (!apply && disableHeartbeat && cronAudit.some((job) => job.source === "openclaw" && job.name === "heartbeat-main"
+    && job.importable && job.input?.enabled && (!job.exists || updateExisting))) {
+    plan.changes["cron.heartbeat.enabled"] = false;
+    plan.warnings.push("cron.heartbeat will turn off if heartbeat-main imports successfully");
+  }
 
   // (a) legacy OpenClaw CLI / env / path references, including authored ooda.json placeholders.
   const env = placeholders(authored, "", new Map());
@@ -573,7 +578,9 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
       importable && input?.policyName === name && (updateExisting || daemon.cron.getJob(id) === null)));
     const destination = flagTarget ?? derived;
     const stamp = destination !== undefined && !isDeepStrictEqual(authored.ownerDelivery, destination);
-    if (stamp || policies.length || planned) {
+    let expectedConfig = authoredText;
+    const raw = planned ? authored : authoredBefore;
+    const persistConfig = async () => {
       const { Releases } = await import("../releases.ts");
       const releases = new Releases(configPath);
       await releases.locked(async () => {
@@ -581,22 +588,26 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
         if (pendingTransaction || pendingStop) throw new CliError("UPDATE_RECOVERY_REQUIRED", "An update is mid-flight; run ooda update status first", EXIT.ATTENTION);
         // Edit the authored JSON, not the loaded config, so every ${VAR} expression is written back verbatim.
         const before = readAuthored(configPath);
-        if (planned && before !== authoredText) throw new CliError("CONFIG_CHANGED", `${configPath} changed during migration; rerun`, EXIT.BUSY);
-        const raw = planned ? structuredClone(authored) : authoredObject(configPath, before);
-        if (stamp) raw.ownerDelivery = destination;
-        const current = obj(raw.toolPolicies);
-        const changed = policies.filter(([name, policy]) => Object.hasOwn(current, name) && !isDeepStrictEqual(current[name], policy)).map(([name]) => name);
-        if (changed.length) throw new CliError("TOOL_POLICY_CONFLICT", `${configPath} changed tool policy ${changed.join(", ")} during migration; rerun`, EXIT.ATTENTION);
-        if (policies.length) raw.toolPolicies = { ...current, ...Object.fromEntries(policies) };
+        if (before !== expectedConfig) throw new CliError("CONFIG_CHANGED", `${configPath} changed during migration; rerun`, EXIT.BUSY);
         const next = JSON.stringify(raw, null, 2) + "\n";
         validateAuthored(configPath, next);
-        applied.configBackup = backupAuthored(configPath, before, (file) => releases.recordBackup(file));
+        applied.configBackup ??= backupAuthored(configPath, before, (file) => releases.recordBackup(file));
         replaceAuthored(configPath, before, next);
-        if (stamp) applied.ownerDelivery = "stamped";
-        applied.config = Object.keys(plan.changes);
-        applied.toolPolicies = policies.map(([name]) => name);
+        expectedConfig = next;
       });
+    };
+    if (stamp || policies.length || planned) {
+      if (stamp) raw.ownerDelivery = destination;
+      const current = obj(raw.toolPolicies);
+      const changed = policies.filter(([name, policy]) => Object.hasOwn(current, name) && !isDeepStrictEqual(current[name], policy)).map(([name]) => name);
+      if (changed.length) throw new CliError("TOOL_POLICY_CONFLICT", `${configPath} changed tool policy ${changed.join(", ")} during migration; rerun`, EXIT.ATTENTION);
+      if (policies.length) raw.toolPolicies = { ...current, ...Object.fromEntries(policies) };
+      await persistConfig();
+      if (stamp) applied.ownerDelivery = "stamped";
+      applied.config = Object.keys(plan.changes);
+      applied.toolPolicies = policies.map(([name]) => name);
     }
+    let heartbeatImported = false;
     const ownerCreator: ToolAuthority | undefined = owner.principal && { principal: owner.principal, lane: "user" };
     const slackAccount = str(enabledPlugins.find(({ id }) => id === "ooda-slack")?.config?.accountId) ?? "default";
     for (const audit of openclaw) {
@@ -629,7 +640,14 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
         const patch = exists && audit.input!.triggerScript ? { ...audit.input!, triggerState: undefined } : audit.input!;
         daemon.cron.upsertJob({ ...patch, createdBy: "openclaw-migrate", creatorPrincipal: creator, ...security });
         (exists ? applied.updated : applied.imported).push(audit.id);
+        if (audit.name === "heartbeat-main" && patch.enabled) heartbeatImported = true;
       } catch (err) { applied.failed.push({ id: audit.id, reason: errorMessage(err) }); }
+    }
+    if (disableHeartbeat && heartbeatImported) {
+      raw.cron = { ...obj(raw.cron), heartbeat: { ...heartbeat, enabled: false } };
+      await persistConfig();
+      plan.changes["cron.heartbeat.enabled"] = false;
+      applied.config.push("cron.heartbeat.enabled");
     }
     if (updateExisting) {
       for (const job of daemon.cron.listJobs().filter(({ creatorPrincipal }) => !creatorPrincipal)) {

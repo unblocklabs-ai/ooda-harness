@@ -255,8 +255,8 @@ export function sliceProcessOutput(text: string, maxChars: number): { output: st
 }
 
 export function runShell(command: string, cwd: string, signal: AbortSignal,
-  { maxOutputChars, killGraceMs, spill, envStrip, input, captureStreams = true, onOutput }:
-    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string; captureStreams?: boolean; onOutput?: () => void },
+  { maxOutputChars, killGraceMs, spill, envStrip, input, captureStreams = true, onOutput, onClose }:
+    { maxOutputChars: number; killGraceMs: number; spill?: () => string; envStrip?: readonly string[]; input?: string; captureStreams?: boolean; onOutput?: () => void; onClose?: () => void },
 ) {
   signal.throwIfAborted();
   if (!fs.existsSync(cwd)) return Promise.reject(new Error(`Working directory does not exist: ${cwd}`));
@@ -304,6 +304,7 @@ export function runShell(command: string, cwd: string, signal: AbortSignal,
     child.once("close", (exitCode, childSignal) => {
       signal.removeEventListener("abort", abort);
       closeProcessOutput(tail);
+      onClose?.();
       // Clean up descendants that redirected their pipes and outlived the shell.
       void (termination ??= terminateProcessGroup(child, killGraceMs, true)).then(
         () => resolve({ stdout: stdoutBuf?.toString() ?? "", stderr: stderrBuf?.toString() ?? "", output: tail.output, truncated: tail.droppedChars > 0,

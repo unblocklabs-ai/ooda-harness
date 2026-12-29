@@ -159,6 +159,12 @@ function planAccess(plan: ConfigPlan, openclaw: Raw, { workspace, mode, coreTool
   const ceilings = Object.entries(obj(slack.channels)).flatMap(([channel, value]) => {
     const tools = obj(obj(value).tools);
     if (!tools.allow && !tools.deny) return [];
+    const id = channel.toUpperCase();
+    // Uppercasing a channel name like "general" alone would make it look like a group ID.
+    if (id !== "*" && (!/^[CG][A-Z0-9]+$/.test(id) || (channel !== id && !/\d/.test(id)))) {
+      warnings.push(`channels.slack.channels.${channel}.tools: skipped ceiling, expected a Slack channel ID or *`);
+      return [];
+    }
     const names = (value: unknown) => (list(value) ?? []).map(mapTool);
     const valid = (name: string) => name === "*" || /^[A-Za-z0-9_-]{1,64}$/.test(name);
     const allow = tools.allow ? names(tools.allow) : ["*"];
@@ -166,9 +172,9 @@ function planAccess(plan: ConfigPlan, openclaw: Raw, { workspace, mode, coreTool
     const deny = names(tools.deny).filter((name) => coreTools.has(name));
     const dropped = [...allow.filter((name) => !valid(name)), ...names(tools.deny).filter((name) => !deny.includes(name))];
     if (dropped.length) warnings.push(`channels.slack.channels.${channel}.tools: no OODA selector for ${dropped.join(", ")}`);
-    const policy = `openclaw-${channel === "*" ? "all-channels" : channel}`;
+    const policy = `openclaw-${id === "*" ? "all-channels" : id}`;
     if (!Object.hasOwn(policies, policy)) set(policies, policy, { allow: allow.filter(valid), ...deny.length && { deny } }, `toolPolicies.${policy}`);
-    return [{ where: [`slack:channel:${channel}`], policy }];
+    return [{ where: [`slack:channel:${id}`], policy }];
   });
   if (ceilings.length && raw.surfaceCeilings === undefined) raw.surfaceCeilings = changes.surfaceCeilings = ceilings;
   if (!Object.keys(policies).length) delete raw.toolPolicies;
@@ -320,12 +326,16 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
 
   const memory = obj(obj(obj(openclaw.plugins).entries)["unblock-memory"]);
   if (Object.keys(memory).length && memory.enabled !== false) {
-    const target = place("unblock-memory", mapMemory(obj(memory.config))) ?? plan.unplaced["unblock-memory"];
+    const placed = place("unblock-memory", mapMemory(obj(memory.config)));
+    const target = placed ?? plan.unplaced["unblock-memory"];
     const scope = options.sessionRecall ?? (isSolo(channels) ? "all" : "audience");
     const current = target.sessionRecall;
     if (obj(current).scope === undefined || options.sessionRecall) {
       const next = { ...obj(current), scope };
-      if (!isDeepStrictEqual(current, next)) target.sessionRecall = changes["plugins.unblock-memory.config.sessionRecall"] = next;
+      if (!isDeepStrictEqual(current, next)) {
+        target.sessionRecall = next;
+        if (placed) changes["plugins.unblock-memory.config.sessionRecall"] = next;
+      }
     } else if (scope !== "all" && (obj(current).scope ?? "all") === "all") {
       warnings.push('unblock-memory sessionRecall.scope "all" kept on a node several people can reach: one person\'s DMs can surface for another; pass --session-recall audience to narrow it');
     }

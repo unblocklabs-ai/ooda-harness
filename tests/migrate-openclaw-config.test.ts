@@ -116,3 +116,22 @@ test("fill keeps authored values and lists them, replace takes OpenClaw's, and a
   assert.deepEqual(raw, withPlugin("ooda-slack", { requireMention: false }), "the authored object is never modified");
   assert.equal(plan(openclaw, { plugins: [] }).unplaced["ooda-slack"].requireMention, true);
 });
+
+test("Slack ceilings skip names and normalize channel IDs", () => {
+  const rule = { tools: { deny: ["exec"] } };
+  const { raw, warnings } = plan({ commands: { ownerAllowFrom: ["U1"] },
+    ...slack({ channels: { "#general": rule, general: rule, c12: rule, GAB: rule, "*": rule } }) });
+  assert.deepEqual(raw.surfaceCeilings, [
+    { where: ["slack:channel:C12"], policy: "openclaw-C12" },
+    { where: ["slack:channel:GAB"], policy: "openclaw-GAB" },
+    { where: ["slack:channel:*"], policy: "openclaw-all-channels" },
+  ]);
+  for (const name of ["#general", "general"]) assert.ok(warnings.some((warning) => warning.includes(`channels.${name}.tools: skipped`)));
+  assert.doesNotMatch(JSON.stringify(raw.toolPolicies), /general/i);
+});
+
+test("unplaced memory retains suggested recall without claiming an edit", () => {
+  const result = plan({ plugins: { entries: { "unblock-memory": { enabled: true } } } }, { plugins: [] });
+  assert.deepEqual(result.unplaced["unblock-memory"].sessionRecall, { scope: "audience" });
+  assert.equal(Object.hasOwn(result.changes, "plugins.unblock-memory.config.sessionRecall"), false);
+});
