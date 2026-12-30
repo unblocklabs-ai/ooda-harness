@@ -564,6 +564,8 @@ for await (const line of input) {
     const prompt = text.slice(context.length);
     if (prompt === 'stop') {
       stream({ type: 'text_delta', text: 'waiting' });
+      // Stay open until SIGINT/SIGTERM arrives; otherwise child.stdin.end() exits the loop before the signal handler runs.
+      await new Promise(() => {});
     } else if (resumed) {
       assert.equal(prompt, 'next');
       assistant([{ type: 'text', text: 'resumed' }]);
