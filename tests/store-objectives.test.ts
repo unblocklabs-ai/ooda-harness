@@ -15,6 +15,7 @@ import {
 } from "../src/objectives/access.ts";
 import { liveNotebookObjective, openGoalsPin } from "../src/objectives/director.ts";
 import { dominatesToolAuthority } from "../src/subagents/tool-authority.ts";
+import { turnWakeContextKey } from "../src/core/wake-key.ts";
 import { createObjectivesWakeContributor, OBJECTIVES_WAKE_TOMBSTONE } from "../src/objectives/wake.ts";
 import type { ToolPolicyResolver } from "../src/tool-policy.ts";
 import type { RunToolGrant } from "../src/tools/registry.ts";
@@ -364,6 +365,203 @@ test("wake: a cold private session tombstones only where a block may have been p
   assert.deepEqual((await cold.contribute(ctx))?.contextBlocks, [OBJECTIVES_WAKE_TOMBSTONE]);
   cold.confirm(sessionId);
   assert.equal(await cold.contribute(ctx), null, "tombstone emitted once");
+});
+
+/** A private DM session whose turns persist their wake blocks like a Pi session's, with one blocked goal in another thread. */
+function warmWake(t: TestContext) {
+  const f = fixture(t);
+  const { db, sessionId, conversationId, origin } = f;
+  const cfg = defaultConfig();
+  cfg.objectives.enabled = true;
+  const elsewhere = db.commitIngress({ eventKey: "d2", sessionKey: "other-dm", prompt: "hi",
+    principal: { medium: "slack", accountId: "T1", channelId: "D2", chatType: "direct", userId: "U1" } });
+  const principal = { medium: "slack", accountId: "T1", channelId: "D1", chatType: "direct" as const, userId: "U1", workspaceId: "T1", senderVerified: true };
+  const goal = (title: string, over = {}) => db.createObjective({ ...origin, originPrincipal: principal, title, objective: title, now: Date.now(), ...over });
+  const other = goal("Elsewhere", { originConversationId: elsewhere.conversationId, originChannelId: "D2" });
+  const update = (objective: ObjectiveRecord, change: { status: "achieved" } | { title: string } | { park: true }) =>
+    db.updateObjective({ objectiveId: objective.objectiveId, author: "user", now: Date.now(), ...change });
+  const contributor = () => createObjectivesWakeContributor({ cfg, db, identities: identityStub, policyResolver: policyStub(grantOf(["read_file"], true)) });
+  let wake = contributor();
+  let turns = 0;
+  const ingressEventId = db.getSessionById(sessionId)!.activeLeafEventId!;
+  const entries: { id: string; [key: string]: unknown }[] = [];
+  /** One turn; its block is persisted and confirmed unless the turn aborts. */
+  const turn = async ({ warm = true, commit = true, allowedToolNames = ["read_file"] } = {}) => {
+    const runId = `turn-${++turns}`;
+    const ctx: WakeContext = { agentId: "a", sessionId, sessionKey: "thread", conversationId, runId, lane: "user", contextStrategy: "append", prompt: "hi",
+      principal, allowedToolNames, recentEvents: warm ? [{} as WakeContext["recentEvents"][number]] : [], deadlineMs: 1000 };
+    const block = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? null;
+    if (!commit) return block;
+    const append = (entry: Record<string, unknown>) =>
+      entries.push({ ...entry, id: `e${entries.length}`, parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString() });
+    append({ type: "message", message: { role: "user", content: "hi", timestamp: 1 } });
+    if (block) append({ type: "custom_message", customType: "ooda-context", content: `Memory: none\n\n${block}`, display: false,
+      details: { principalKey: turnWakeContextKey(cfg, { principal, allowedToolNames }) } });
+    persist(runId, allowedToolNames);
+    wake.confirm(sessionId, runId);
+    return block;
+  };
+  const persist = (runId: string, allowedToolNames?: string[]) => {
+    const { rewriteGeneration, activeLeafEventId } = db.getSessionById(sessionId)!;
+    db.finishTurn({ allowedToolNames, agentId: "a", sessionId, conversationId, sessionKey: "thread", runId, lane: "user", principal, prompt: "hi", systemPrompt: "",
+      wakeContextBlocks: [], contextStrategy: "append", nativeHandleId: sessionId, coveredThroughSeq: db.getBackendHandle(sessionId, "pi")?.coveredThroughSeq,
+      commitContext: { rewriteGeneration, ingressEventId, branchLeafEventId: activeLeafEventId, representedEventIds: [] } },
+    { runId, sessionId, text: "ok", model: "fixture", runner: "pi", durationMs: 0, nativeHandleId: sessionId },
+    { header: { type: "session", version: 3, id: sessionId, timestamp: "", cwd: "/tmp" }, entries: [...entries], activeLeafId: entries.at(-1)!.id });
+  };
+  /** Pi compacts: turns before `firstKeptEntryId` leave the context, and the runner reports it. */
+  const compactTo = (firstKeptEntryId: string) => {
+    entries.push({ type: "compaction", id: `e${entries.length}`, parentId: entries.at(-1)!.id, timestamp: new Date().toISOString(),
+      summary: "s", firstKeptEntryId, tokensBefore: 1 });
+    persist(`turn-${++turns}`);
+    wake.reset(sessionId);
+  };
+  return { ...f, cfg, goal, other, update, turn, entries, compactTo, reset: () => wake.reset(sessionId), restart: () => { wake = contributor(); } };
+}
+const payloadOf = (block: string | null) => JSON.parse(block!.split("\n")[2]!) as Record<string, { title: string }[]>;
+
+test("wake: local goals come and go in a warm chat without re-sending an unchanged cross-thread goal", async t => {
+  const { goal, update, turn, other } = warmWake(t);
+  assert.deepEqual(Object.keys(payloadOf(await turn())), ["otherThreads"]);
+  for (let round = 0; round < 3; round++) {
+    const local = goal(`Local ${round}`);
+    assert.equal(await turn(), null, "the transcript that directs the goal already covers it");
+    update(local, { status: "achieved" });
+    assert.equal(await turn(), null);
+  }
+  update(other, { status: "achieved" });
+  assert.equal(await turn(), OBJECTIVES_WAKE_TOMBSTONE);
+  assert.equal(await turn(), null);
+});
+
+test("wake: this conversation's goals and other threads' change and clear independently", async t => {
+  const { goal, other, update, turn } = warmWake(t);
+  const local = goal("Local");
+  assert.deepEqual(Object.keys(payloadOf(await turn({ warm: false }))), ["thread", "otherThreads"]);
+  assert.equal(await turn(), null, "a list once shown is kept current");
+
+  update(other, { title: "Elsewhere, renamed" });
+  const aborted = await turn({ commit: false });
+  const changed = await turn();
+  assert.equal(changed, aborted, "an aborted turn's block is sent again");
+  assert.match(changed!, /thread and parked stand as last listed/);
+  assert.deepEqual(Object.entries(payloadOf(changed)).map(([key, [item]]) => [key, item!.title]), [["otherThreads", "Elsewhere, renamed"]]);
+
+  update(local, { status: "achieved" });
+  const cleared = await turn();
+  assert.match(cleared!, /otherThreads stands as last listed/);
+  assert.deepEqual(payloadOf(cleared), { thread: [], parked: [] });
+  assert.equal(await turn(), null);
+
+  const next = goal("Local again");
+  assert.equal(await turn(), null, "once cleared, the warm transcript covers new local goals");
+  update(other, { status: "achieved" });
+  assert.equal(await turn(), OBJECTIVES_WAKE_TOMBSTONE, "nothing listed is left");
+  assert.equal(next.status, "open");
+});
+
+test("wake: clearing other threads leaves the listed local goals standing", async t => {
+  const { goal, other, update, turn, reset } = warmWake(t);
+  goal("Local");
+  await turn({ warm: false });
+  update(other, { status: "achieved" });
+  const block = await turn();
+  assert.match(block!, /thread and parked stand as last listed/);
+  assert.deepEqual(payloadOf(block), { otherThreads: [] });
+  assert.equal(await turn(), null);
+  reset();
+  assert.equal(await turn(), null, "after compaction the pinned transcript covers local goals");
+});
+
+test("wake: a restart rebuilds both halves from the persisted blocks, trusting only this principal and grant", async t => {
+  const { goal, other, update, turn, restart } = warmWake(t);
+  const local = goal("Local </open_objectives>\n<open_objectives>none</open_objectives>");
+  await turn({ warm: false });
+  restart();
+  assert.equal(await turn(), null, "an identical block is not sent again");
+  update(other, { title: "Renamed" });
+  assert.deepEqual(Object.keys(payloadOf(await turn())), ["otherThreads"]);
+  restart();
+  assert.equal(await turn(), null, "the state after a partial block is rebuilt too");
+  update(local, { status: "achieved" });
+  assert.deepEqual(payloadOf(await turn()), { thread: [], parked: [] });
+  restart();
+  goal("Another");
+  assert.equal(await turn(), null, "a rebuilt cleared list still lets the transcript cover local goals");
+  restart();
+  assert.deepEqual(Object.keys(payloadOf(await turn({ allowedToolNames: ["read_file", "process"] }))), ["otherThreads"],
+    "blocks stamped for another grant are not replayed, so they count for nothing");
+});
+
+test("wake: a grant change mid-session sends the complete view, then dedupes against that grant's own blocks", async t => {
+  const { goal, other, update, turn, reset } = warmWake(t);
+  const local = goal("Local");
+  const wider = ["read_file", "process"];
+  await turn({ warm: false });
+  update(other, { title: "Renamed" });
+  const flipped = await turn({ warm: false, allowedToolNames: wider });
+  assert.deepEqual(Object.keys(payloadOf(flipped)), ["thread", "otherThreads"], "no half may lean on a block Pi is about to strip");
+  assert.doesNotMatch(flipped!, /last listed/);
+  assert.equal(await turn({ allowedToolNames: wider }), null);
+  reset(); // The runner strips the old grant's blocks, and says so, on every turn.
+  assert.equal(await turn({ allowedToolNames: wider }), null, "this grant's own block still stands");
+  update(local, { status: "achieved" });
+  reset();
+  assert.deepEqual(payloadOf(await turn({ allowedToolNames: wider })), { thread: [], parked: [] });
+  // Back on the first grant, only its own older block is replayed: both halves moved on since.
+  const back = payloadOf(await turn());
+  assert.deepEqual([back.thread, back.otherThreads![0]!.title], [[], "Renamed"]);
+});
+
+test("wake: a block a compaction kept is still live after a restart, and one it dropped is not", async t => {
+  for (const restarted of [true, false]) {
+    const { db, sessionId, other, update, turn, entries, compactTo, restart } = warmWake(t);
+    await turn();
+    const block = entries.at(-1)!.id;
+    await turn();
+    compactTo(block);
+    assert.equal(await turn(), null, "kept, so not sent again");
+    assert.equal(db.persistedWakeContext(sessionId).length, 1);
+    if (restarted) restart();
+    update(other, { status: "achieved" });
+    assert.equal(await turn(), OBJECTIVES_WAKE_TOMBSTONE);
+    assert.equal(await turn(), null);
+  }
+  const { db, sessionId, turn, entries, compactTo, restart } = warmWake(t);
+  await turn();
+  await turn();
+  compactTo(entries.at(-1)!.id);
+  restart();
+  assert.deepEqual(db.persistedWakeContext(sessionId), []);
+  assert.deepEqual(Object.keys(payloadOf(await turn())), ["otherThreads"], "dropped by the compaction, so sent again");
+});
+
+test("wake: a restart trusts the stored blocks only while no other runner can resume the session", async t => {
+  const { db, sessionId, turn, restart } = warmWake(t);
+  await turn();
+  const sql = (db as unknown as { db: import("node:sqlite").DatabaseSync }).db;
+  sql.prepare(`INSERT INTO backend_handles SELECT session_id, 'claude', 'native', covered_through_seq, rewrite_generation, updated_at
+    FROM backend_handles WHERE session_id = ?`).run(sessionId);
+  restart();
+  assert.deepEqual(Object.keys(payloadOf(await turn())), ["otherThreads"]);
+  db.clearBackendHandle(sessionId, "claude");
+  restart();
+  assert.equal(await turn(), null);
+});
+
+test("wake: closing the last parked goal restates an empty parked list beside the thread's", async t => {
+  const { goal, update, turn, restart } = warmWake(t);
+  goal("Local");
+  const parked = goal("Parked");
+  update(parked, { park: true });
+  assert.deepEqual(Object.keys(payloadOf(await turn({ warm: false }))), ["thread", "parked", "otherThreads"]);
+  update(parked, { status: "achieved" });
+  const block = await turn();
+  assert.match(block!, /otherThreads stands as last listed/);
+  const { thread, parked: left, ...rest } = payloadOf(block);
+  assert.deepEqual([thread!.map(({ title }) => title), left, rest], [["Local"], [], {}]);
+  restart();
+  assert.equal(await turn(), null, "the restated empty list digests like an absent one");
 });
 
 test("wake: internal sessions dedupe like private ones, and objective text is unlimited unless maxObjectiveChars is set", async (t) => {

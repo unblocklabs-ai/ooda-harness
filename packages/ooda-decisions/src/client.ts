@@ -30,5 +30,6 @@ export function scopedDecisionClient(config: DecisionModelConfig, signal: AbortS
  */
 export async function extractExcerpts(client: DecisionClient, text: string, instructions: string, signal: AbortSignal, max = 0) {
   const { answers } = await client.extract(text, { excerpts: listField({ items: "text", instructions, ...(max ? { max } : {}) }) }, { signal });
-  return reconcileSpans(text, answers.excerpts.spans, answers.excerpts.value);
+  const { spans, value } = answers.excerpts;
+  return { spans: reconcileSpans(text, spans, value), returned: Math.max(spans?.length ?? 0, value?.length ?? 0) };
 }

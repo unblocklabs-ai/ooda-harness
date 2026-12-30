@@ -569,6 +569,7 @@ const reloadableSchemas = {
         maxVisibleChars: Type.Optional(nonnegativeInt),
         maxOutputTokens: Type.Optional(nonnegativeInt),
         maxRollupOutputTokens: Type.Optional(nonnegativeInt),
+        maxCompactionTokens: Type.Optional(nonnegativeInt),
         requestTimeoutMs: Type.Optional(nonnegativeInt),
         rollupTimeoutMs: Type.Optional(nonnegativeInt),
         rollupRetryBaseMs: Type.Optional(nonnegativeInt),

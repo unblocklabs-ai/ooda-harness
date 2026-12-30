@@ -56,8 +56,13 @@ export interface ShadowNotebookConfig {
   maxVisibleChars?: number;
   maxOutputTokens?: number;
   maxRollupOutputTokens?: number;
+  /**
+   * Estimated size from which a compaction folds the whole notebook up to its cut into one digest first (0 = unlimited).
+   * Default: twice maxRollupOutputTokens, at least 6000; unlimited when maxRollupOutputTokens is 0.
+   */
+  maxCompactionTokens?: number;
   requestTimeoutMs?: number; // Per turn entry (default 120000); 0 = unlimited
-  rollupTimeoutMs?: number; // Per digest rollup (default 180000); 0 = unlimited
+  rollupTimeoutMs?: number; // Per digest rollup, and all folding one compaction waits for (default 180000); 0 = unlimited
   rollupRetryBaseMs?: number; // First backoff after a failed rollup, doubling (default 60000); 0 = no backoff
   rollupRetryMaxMs?: number; // Backoff ceiling (default 1800000); 0 = uncapped
   catchupTimeoutMs?: number; // How long compaction waits for missing entries (default 45000); 0 = unlimited

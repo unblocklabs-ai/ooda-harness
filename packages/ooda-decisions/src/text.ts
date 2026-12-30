@@ -30,8 +30,8 @@ export function spanLines(starts: number[], length: number, spans: readonly Span
     .map(([start, end]) => [lineAt(starts, start), lineAt(starts, end - 1)]);
 }
 
-/** Expands line ranges by ± `contextLines`, merges overlaps, and renders verbatim `[lines X-Y]` slices of `text`. */
-export function renderLines(text: string, starts: number[], ranges: readonly LineRange[], contextLines: number): string {
+/** The verbatim slices of `text` that line ranges cover once expanded by ± `contextLines` and merged where they touch. */
+function lineSlices(text: string, starts: number[], ranges: readonly LineRange[], contextLines: number) {
   const sorted = ranges
     .map(([first, last]) => [Math.max(0, first - contextLines), Math.min(starts.length - 1, last + contextLines)] as LineRange)
     .sort((a, b) => a[0] - b[0]);
@@ -41,9 +41,23 @@ export function renderLines(text: string, starts: number[], ranges: readonly Lin
     if (previous && previous[1] + 1 >= first) previous[1] = Math.max(previous[1], last);
     else merged.push([first, last]);
   }
-  return merged.map(([first, last]) =>
-    `[lines ${first + 1}-${last + 1}]\n${text.slice(starts[first], starts[last + 1] ?? text.length).replace(/(?:\r\n|\n|\r)$/u, "")}`,
-  ).join("\n…\n");
+  return merged.map(([first, last]) => ({
+    first, last, slice: text.slice(starts[first], starts[last + 1] ?? text.length).replace(/(?:\r\n|\n|\r)$/u, ""),
+  }));
+}
+
+/** Expands line ranges by ± `contextLines`, merges overlaps, and renders verbatim `[lines X-Y]` slices of `text`. */
+export function renderLines(text: string, starts: number[], ranges: readonly LineRange[], contextLines: number): string {
+  return lineSlices(text, starts, ranges, contextLines)
+    .map(({ first, last, slice }) => `[lines ${first + 1}-${last + 1}]\n${slice}`).join("\n…\n");
+}
+
+/**
+ * Source characters `renderLines` quotes for these ranges, without its headers and separators: adding ranges can merge
+ * those away, but never shrinks this, so it is a lower bound for any preview that includes the ranges.
+ */
+export function coveredChars(text: string, starts: number[], ranges: readonly LineRange[], contextLines: number): number {
+  return lineSlices(text, starts, ranges, contextLines).reduce((sum, { slice }) => sum + slice.length, 0);
 }
 
 /** Renders `[start, end)` spans of `text` as whole lines ± `contextLines`. */

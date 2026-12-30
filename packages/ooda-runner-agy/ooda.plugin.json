@@ -1,7 +1,7 @@
 {
   "id": "ooda-runner-agy",
   "name": "OODA Antigravity runner",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "sdkApiVersion": 1,
   "entry": "./dist/index.js"
 }

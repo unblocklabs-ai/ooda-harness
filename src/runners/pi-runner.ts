@@ -6,15 +6,15 @@ import { getPromptCacheTtlMs, InMemoryCredentialStore } from "@earendil-works/pi
 import type { CredentialStore, ImageContent, ThinkingLevelMap } from "@earendil-works/pi-ai";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { OodaRunnerError, startTimer, typedRunnerFailure } from "@unblocklabs/ooda-sdk";
-import type { MailboxSteer, OodaRunner, Principal, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
+import type { MailboxSteer, OodaRunner, RunnerFailureStage, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ToolCallContext, ToolExecutionResult, TurnCompletionGate, TurnLane, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 import { Type } from "typebox";
-import { createHash } from "node:crypto";
 import { chmodSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { configurePiCodemodeWorkers, defaultInlineBase64MaxChars, isSharedAudience } from "../config.ts";
 import { isInternalWake } from "../core/engine.ts";
+import { turnWakeContextKey } from "../core/wake-key.ts";
 import { hostedVideoTool } from "../tool-policy.ts";
 import { classifyRunnerFailure } from "../core/failover.ts";
 import { trackPending } from "../core/queue.ts";
@@ -210,19 +210,7 @@ export function isProviderProgress(data: unknown): boolean {
     .test(data.type);
 }
 
-/**
- * Identifies who may see a persisted wake context: the audience (including group membership,
- * sender verification, and person identity) and the tool grant it was retrieved under. A different principal, or a narrower grant, never replays it.
- */
-export function wakeContextPrincipalKey(principal: Principal, allowedToolNames?: readonly string[], objectiveScope?: string): string {
-  const { medium, accountId, workspaceId, userId, chatType, trustTier, senderVerified, personId } = principal;
-  // Hosted video is attachment-scoped. Its presence can change every turn in the same private session.
-  const grant = allowedToolNames ? [...new Set(allowedToolNames)].filter((name) => name !== hostedVideoTool).sort() : null;
-  // Contributors gate on group membership, sender verification, person identity, and objective visibility policy too.
-  const groups = [...new Set(principal.groups ?? [])].sort();
-  return createHash("sha256").update(JSON.stringify([medium, accountId ?? null, workspaceId ?? null, userId ?? null, chatType,
-    trustTier ?? null, grant, groups, senderVerified ?? null, personId ?? null, objectiveScope ?? null])).digest("hex");
-}
+export { wakeContextPrincipalKey } from "../core/wake-key.ts";
 
 function isWakeContext(message: AgentMessage): boolean {
   return message.role === "custom" && message.customType === WAKE_CONTEXT;
@@ -640,8 +628,7 @@ export class PiRunner implements OodaRunner {
       // byte-identical. Shared audiences never persist it: one member's retrieval is not another's history.
       // A context stamped for another principal or tool grant (or not stamped at all) is never replayed.
       const sharedAudience = isSharedAudience(req.principal.chatType);
-      const objectiveScope = this.cfg.objectives.enabled ? `on:${this.cfg.objectives.wake.crossThreadScope}` : "disabled";
-      const principalKey = wakeContextPrincipalKey(req.principal, req.allowedToolNames, objectiveScope);
+      const principalKey = turnWakeContextKey(this.cfg, req);
       const replayWakeContext = settings.persistWakeContext && !sharedAudience;
       const keepWakeContext = resume && replayWakeContext;
       let strippedWakeContext = false;
@@ -774,7 +761,7 @@ export class PiRunner implements OodaRunner {
         const liveObjective = () => this.notebookObjective?.(req.sessionId, req.conversationId);
         const startedNotebook = this.db.notebookMeta(req.sessionId) !== undefined;
         const notebook: NotebookSession | undefined = !situated && compaction?.strategy === "shadow-notebook" ? {
-          sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, compaction,
+          sessionId: req.sessionId, lane: req.lane, codemodeEnabled: !!codemodeFactory, compaction, forked: forkRoot !== req.sessionId,
           // A later prompt ("yeah, send it") is a steer, not the objective: only a live goal replaces a recorded one.
           get turnObjective() { return liveObjective() ?? (startedNotebook ? undefined : turnObjective); },
           complete: async (context, options) => {
@@ -808,6 +795,8 @@ export class PiRunner implements OodaRunner {
               this.notebooks.schedule(notebook, sessionManager.getBranch(), session?.getContextUsage()?.tokens ?? 0);
             } catch { console.warn("[shadow-notebook] could not read branch", req.sessionId); }
           };
+          // A fork may inherit a long branch nobody logged: start on it now, not once its first turn ends.
+          if (notebook.forked) pi.on("agent_start", schedule);
           pi.on("turn_end", schedule);
           pi.on("agent_end", schedule);
         }

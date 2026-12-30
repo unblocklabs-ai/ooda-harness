@@ -51,6 +51,8 @@ export interface NotebookSession {
   sessionId: string;
   lane: TurnLane;
   codemodeEnabled: boolean;
+  /** Its branch began as another session's: turns inherited without notebook entries are logged at once. */
+  forked?: boolean;
   /** The authoritative current objective. Absent: keep the recorded one (else the branch's first user message). */
   turnObjective?: string;
   compaction?: CompactionConfig;
@@ -130,7 +132,17 @@ interface Worker {
   controller: AbortController;
   progress: EventEmitter;
   pending?: Job;
+  error?: unknown;
 }
+
+/** Default: room for a full digest plus as much again of unfolded turns. An unlimited digest is not second-guessed. */
+function maxCompactionTokens(cfg: ShadowNotebookConfig) {
+  const digest = cfg.maxRollupOutputTokens ?? 3500;
+  return cfg.maxCompactionTokens ?? (digest && Math.max(digest * 2, 6000));
+}
+
+const estimateTokens = (text: string) => Math.ceil(text.length / 4);
+const brief = (error: unknown) => maskSecretText(String(error)).slice(0, 300);
 
 function eligible(session: NotebookSession, tokens: number) {
   if (session.compaction?.strategy !== "shadow-notebook") return;
@@ -162,8 +174,8 @@ function render(meta: NotebookMeta, fullEntries: NotebookEntry[], cutoffCount = 
 export class ShadowNotebookManager {
   private readonly db: StateDb;
   private readonly workers = new Map<string, Worker>();
-  /** Digest compression runs beside the scribe, one per session: it never holds up turn entries or compaction. */
-  private readonly rollups = new Map<string, AbortController>();
+  /** Digest compression runs beside the scribe, one per session. It never holds up turn entries; only an oversized compaction awaits it. */
+  private readonly rollups = new Map<string, { controller: AbortController; done: Promise<unknown> }>();
   private readonly rollupBackoff = new Map<string, { failures: number; until: number }>();
   private stopped = false;
 
@@ -172,7 +184,7 @@ export class ShadowNotebookManager {
   abortSession(id: string) {
     this.workers.get(id)?.controller.abort();
     this.workers.delete(id);
-    this.rollups.get(id)?.abort();
+    this.rollups.get(id)?.controller.abort();
     this.rollups.delete(id);
     this.rollupBackoff.delete(id);
   }
@@ -184,9 +196,12 @@ export class ShadowNotebookManager {
 
   schedule(session: NotebookSession, entries: SessionEntry[], tokens: number) {
     try {
-      const cfg = eligible(session, tokens);
-      if (!cfg || this.stopped) return;
+      if (this.stopped) return;
+      const cfg = eligible(session, session.forked ? Infinity : tokens);
+      if (!cfg) return;
       const job = { session, cfg, ...extract(entries, session.turnObjective) };
+      // A fork that inherited more turns than a digest keeps verbatim would be far behind if it waited for minSessionTokens.
+      if (tokens < (cfg.minSessionTokens ?? 12000) && job.turns.length <= (cfg.keepRecentTurns ?? 20)) return;
       if (job.turns.length) this.enqueue(job);
     } catch { console.warn("[shadow-notebook] could not schedule", session.sessionId); }
   }
@@ -208,7 +223,8 @@ export class ShadowNotebookManager {
           await this.write(next, worker);
         }
       } catch (error) {
-        if (!worker.controller.signal.aborted) console.warn("[shadow-notebook] scribe failed", id, "phase=turn", maskSecretText(String(error)).slice(0, 300));
+        worker.error = error;
+        if (!worker.controller.signal.aborted) console.warn("[shadow-notebook] scribe failed", id, "phase=turn", brief(error));
       } finally {
         if (this.workers.get(id) === worker) this.workers.delete(id);
         worker.progress.emit("change");
@@ -225,7 +241,7 @@ export class ShadowNotebookManager {
     this.db.saveNotebookMeta(id, meta);
   }
 
-  private async ask({ session, cfg }: Job, meta: NotebookMeta, signal: AbortSignal, systemPrompt: string, text: string, limit: number, timeoutMs: number) {
+  private async ask({ session, cfg }: Job, meta: NotebookMeta, signal: AbortSignal, systemPrompt: string, text: string, limit: number, timeoutMs: number, keepPartial: boolean) {
     signal.throwIfAborted();
     const id = session.sessionId;
     const reasoning = cfg.reasoningEffort ?? "low";
@@ -236,7 +252,7 @@ export class ShadowNotebookManager {
       ...(reasoning !== "none" && { reasoning }) });
     signal.throwIfAborted();
     const output = maskSecretText(body(reply.content)).trim();
-    if (reply.stopReason === "length" && output) {
+    if (reply.stopReason === "length" && output && keepPartial) {
       console.warn("[shadow-notebook] response hit maxTokens; keeping partial output", id);
       return output;
     }
@@ -269,14 +285,14 @@ export class ShadowNotebookManager {
     for (let i = entries.length; i < turns.length; i++) {
       const turn = turns[i];
       const text = await this.ask(job, meta, signal, SYSTEM_PROMPT, `# Shadow Lab Notebook\n${render(meta, entries)}\n\n${observation(turn, i + 1, cfg)}`,
-        cfg.maxOutputTokens ?? 1600, cfg.requestTimeoutMs ?? 120_000);
+        cfg.maxOutputTokens ?? 1600, cfg.requestTimeoutMs ?? 120_000, true);
       signal.throwIfAborted();
       const entry = { entry_id: turn.id, entry_seq: turn.seq, turn_no: i + 1, entry_text: text, tokens: Math.ceil(text.length / 4) };
       this.db.saveNotebookEntry(id, entry);
       entries.push(entry);
       worker.progress.emit("change", entry.entry_id);
     }
-    void this.rollup(job).catch((error) => console.warn("[shadow-notebook] rollup failed", id, maskSecretText(String(error)).slice(0, 300)));
+    void this.rollup(job).catch((error) => console.warn("[shadow-notebook] rollup failed", id, brief(error)));
   }
 
   /** Folds aged turns into the digest once enough new turn text has accumulated since the last fold. */
@@ -292,19 +308,8 @@ export class ShadowNotebookManager {
     const unfolded = entries.slice(meta.digest_through_turn, fold).reduce((sum, e) => sum + e.tokens, 0);
     if (unfolded <= threshold) return;
     const controller = new AbortController();
-    this.rollups.set(id, controller);
     try {
-      const limit = cfg.maxRollupOutputTokens ?? 3500;
-      const digest = await this.ask(job, meta, controller.signal, rollupPrompt(limit),
-        `# Older Notebook Entries To Fold (through Turn ${fold})\n\n${render(meta, entries.slice(0, fold))}`, limit, cfg.rollupTimeoutMs ?? 180_000);
-      const last = entries[fold - 1];
-      const current = this.db.notebookMeta(id);
-      const stored = this.db.notebookEntries(id)[fold - 1];
-      // The branch may have been replaced meanwhile: never attach a digest to turns it did not read.
-      if (current && stored?.entry_id === last.entry_id && current.digest_through_turn === meta.digest_through_turn) {
-        this.db.saveNotebookMeta(id, { ...current, digest_text: digest, digest_tokens: Math.ceil(digest.length / 4),
-          digest_through_seq: last.entry_seq, digest_through_turn: fold });
-      }
+      await this.fold(job, meta, entries.slice(0, fold), controller);
       this.rollupBackoff.delete(id);
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -314,9 +319,72 @@ export class ShadowNotebookManager {
       const retryInMs = cap > 0 ? Math.min(delay, cap) : delay;
       this.rollupBackoff.set(id, { failures, until: Date.now() + retryInMs });
       console.warn("[shadow-notebook] scribe failed", id, "phase=rollup", `failures=${failures} retryInMs=${retryInMs}`,
-        maskSecretText(String(error)).slice(0, 300));
-    } finally {
-      if (this.rollups.get(id) === controller) this.rollups.delete(id);
+        brief(error));
+    }
+  }
+
+  /** Folds `entries`, a prefix of the notebook, into one digest and stores it. One fold runs per session at a time. */
+  private async fold(job: Job, meta: NotebookMeta, entries: NotebookEntry[], controller: AbortController, compaction?: AbortSignal) {
+    const { session: { sessionId: id }, cfg } = job;
+    const limit = cfg.maxRollupOutputTokens ?? 3500;
+    const before = render(meta, entries);
+    const signal = compaction ? AbortSignal.any([controller.signal, compaction]) : controller.signal;
+    // A digest replaces the turns it read, and a compaction may adopt it: a truncated one would lose facts for good.
+    const request = this.ask(job, meta, signal, rollupPrompt(limit),
+      `# Older Notebook Entries To Fold (through Turn ${entries.length})\n\n${before}`, limit, cfg.rollupTimeoutMs ?? 180_000, false);
+    const flight = { controller, done: request.then((digest) => {
+      if (compaction && digest.length >= before.length) throw new Error("the fold did not shrink the notebook");
+      const last = entries[entries.length - 1];
+      const current = this.db.notebookMeta(id);
+      const stored = this.db.notebookEntries(id)[entries.length - 1];
+      // The branch may have been replaced meanwhile: never attach a digest to turns it did not read.
+      if (current && stored?.entry_id === last.entry_id && current.digest_through_turn === meta.digest_through_turn) {
+        this.db.saveNotebookMeta(id, { ...current, digest_text: digest, digest_tokens: estimateTokens(digest),
+          digest_through_seq: last.entry_seq, digest_through_turn: entries.length });
+      }
+      return digest;
+    }).finally(() => { if (this.rollups.get(id) === flight) this.rollups.delete(id); }) };
+    this.rollups.set(id, flight);
+    return flight.done;
+  }
+
+  /**
+   * The notebook a compaction hands over for its first `cutoff` turns. Past maxCompactionTokens it waits for a rollup in
+   * flight, then folds everything up to the cut itself, within one rollupTimeoutMs. If that fails the notebook stays whole.
+   */
+  private async compactionNotebook(job: Job, entries: NotebookEntry[], cutoff: number, signal: AbortSignal) {
+    const { session: { sessionId: id }, cfg } = job;
+    const max = maxCompactionTokens(cfg);
+    const read = () => {
+      const meta = this.db.notebookMeta(id);
+      if (!meta) throw new Error("missing coverage");
+      return { meta, notebook: render(meta, entries, cutoff) };
+    };
+    let { meta, notebook } = read();
+    const oversized = () => max > 0 && estimateTokens(notebook) > max;
+    if (!oversized()) return notebook;
+    const timeout = cfg.rollupTimeoutMs ?? 180_000;
+    const budget = timeout > 0 ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : signal;
+    try {
+      for (let running = this.rollups.get(id); running; running = this.rollups.get(id)) {
+        budget.throwIfAborted();
+        const stop = new AbortController();
+        // The rollup reports its own failure; whatever it left behind is read next.
+        await Promise.race([running.done.catch(() => {}), once(budget, "abort", { signal: stop.signal }).catch(() => {})])
+          .finally(() => stop.abort());
+        budget.throwIfAborted();
+        if (this.stopped || running.controller.signal.aborted) return notebook;
+        ({ meta, notebook } = read());
+      }
+      // A digest that already reaches the cut is newer than, or the same as, anything this fold could produce.
+      if (!oversized() || meta.digest_through_turn >= cutoff) return notebook;
+      const digest = await this.fold(job, meta, entries.slice(0, cutoff), new AbortController(), budget);
+      this.rollupBackoff.delete(id);
+      return digest;
+    } catch (error) {
+      signal.throwIfAborted();
+      console.warn("[shadow-notebook] scribe failed", id, "phase=compaction-fold", `tokens=${estimateTokens(notebook)} max=${max}`, brief(error));
+      return notebook;
     }
   }
 
@@ -328,6 +396,10 @@ export class ShadowNotebookManager {
     const cfg = eligible(session, tokensBefore);
     if (!cfg || this.stopped) return;
     const id = session.sessionId;
+    const startedAt = performance.now();
+    let requiredTurn = 0;
+    let coveredTurn = 0;
+    let wait: { signal: AbortSignal; deadline?: AbortSignal; worker: Worker } | undefined;
     try {
       signal.throwIfAborted();
       const cut = branchEntries.findIndex(e => e.id === firstKeptEntryId);
@@ -336,31 +408,45 @@ export class ShadowNotebookManager {
       const job = { session, cfg, ...extract(branchEntries, session.turnObjective) };
       const turns = job.turns.filter(t => t.seq <= cut);
       if (!turns.length) throw new Error("empty prefix");
+      requiredTurn = turns.length;
       const covered = () => {
         const entries = this.db.notebookEntries(id);
-        if (turns.every((t, i) => matches(entries[i], t, i))) return entries;
+        const missing = turns.findIndex((t, i) => !matches(entries[i], t, i));
+        coveredTurn = missing < 0 ? turns.length : missing;
+        if (missing < 0) return entries;
       };
       let entries = covered();
       if (!entries) {
         const worker = this.enqueue(job);
         const timeout = cfg.catchupTimeoutMs ?? 45_000;
-        const wait = AbortSignal.any([signal, worker.controller.signal, ...(timeout ? [AbortSignal.timeout(timeout)] : [])]);
-        // Coverage alone unblocks the cutover: a digest rollup still in flight is never waited for.
+        const deadline = timeout ? AbortSignal.timeout(timeout) : undefined;
+        wait = { worker, deadline, signal: AbortSignal.any([signal, worker.controller.signal, ...(deadline ? [deadline] : [])]) };
         while (!entries && this.workers.get(id) === worker) {
-          await once(worker.progress, "change", { signal: wait });
+          await once(worker.progress, "change", { signal: wait.signal });
           entries = covered();
         }
+        // The catch-up is over: its deadline must not name what happens during the fold.
+        if (entries) wait = undefined;
       }
       signal.throwIfAborted();
       const meta = this.db.notebookMeta(id);
-      if (!entries || !meta) throw new Error("missing coverage");
+      if (!entries || !meta) throw new Error("missing coverage", { cause: wait?.worker.error });
       this.refreshObjective(id, meta, session);
-      const notebook = render(meta, entries, turns.length);
+      const notebook = await this.compactionNotebook(job, entries, turns.length, signal);
+      signal.throwIfAborted();
       if (!notebook.trim()) throw new Error("empty notebook");
       const summary = `Objective (verbatim):\n${meta.objective}\n\n# Shadow Lab Notebook (${turns.length} turns logged prior to compaction)\n\n${notebook}`;
       return { compaction: { summary, firstKeptEntryId, tokensBefore } };
     } catch (error) {
-      console.warn("[shadow-notebook] using Pi compaction", id, maskSecretText(String(error)).slice(0, 120));
+      // Whichever signal ended the wait first names the cause; a worker that gave up on its own stopped too.
+      const first = wait?.signal.aborted ? wait.signal.reason as unknown : undefined;
+      const cause = first !== undefined && first === wait?.deadline?.reason ? "catchup_timeout"
+        : signal.aborted && (first === undefined || first === signal.reason) ? "turn_aborted"
+        : first !== undefined || (wait && coveredTurn < requiredTurn) ? "worker_stopped" : "error";
+      const inner = error instanceof Error ? error.cause : undefined;
+      console.warn("[shadow-notebook] using Pi compaction", id, `cause=${cause} requiredTurn=${requiredTurn} coveredTurn=${coveredTurn}`,
+        `elapsedMs=${Math.round(performance.now() - startedAt)} rollupInFlight=${this.rollups.has(id)}`,
+        brief(error), ...(inner === undefined ? [] : [`error.cause=${brief(inner)}`]));
       return undefined;
     }
   }

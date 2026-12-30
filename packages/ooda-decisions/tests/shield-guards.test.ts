@@ -379,3 +379,120 @@ test("the escalation request bounds its answer and never asks for whole files or
   assert.equal(sent[0].max_output_tokens, 1_234);
   assert.match(JSON.stringify(sent[0]), /never copy whole files, diffs, or search listings/u);
 });
+
+/** A runner that counts its calls and would pass every output it is asked about. */
+function counting() {
+  const calls = { extract: 0, adequacy: 0, reasons: [] as string[] };
+  return { calls, runner: {
+    async extract() { calls.extract++; return [[0, 5]] as const; },
+    async adequacy() { calls.adequacy++; return 0.9; },
+    async escalate(_, { reason }) { calls.reasons.push(reason); return { text: "distilled", model: "terra" }; },
+  } satisfies ShieldRunner };
+}
+const rowsOf = (count: number, row = "row") => Array.from({ length: count }, (_, i) => `${row} ${i}: ${"r".repeat(50)}`).join("\n");
+
+test("anchors that alone reach maxExtractedRatio skip d1; just under it, or with the ratio off, d1 still runs", async t => {
+  const { calls, runner } = counting();
+  const { run } = await harness(t, runner);
+  const noisy = rowsOf(400, "warning: row");
+  const out = await run({ text: noisy, hint: "./job" });
+  assert.deepEqual([out.strategy, out.reason, out.preflightSkipped], ["escalated", "max-ratio", true]);
+  assert.deepEqual(calls, { extract: 0, adequacy: 0, reasons: ["max-ratio"] });
+  assert.equal(out.mandatoryChars, noisy.length);
+  assert.equal(await readFile(out.spillPath!, "utf8"), noisy);
+  assert.equal((await run({ text: noisy, hint: "./job" }, { maxExtractedRatio: 0 })).strategy, "d1");
+  assert.equal(calls.extract, 1);
+
+  // Every 9th line anchors 7 of each 9: under 0.85, so only extraction can tell.
+  const sparse = Array.from({ length: 450 }, (_, i) => `${i % 9 ? "row" : "error"} ${i}: ${"r".repeat(50)}`).join("\n");
+  const near = await run({ text: sparse, hint: "./job" });
+  assert.deepEqual([near.strategy, near.preflightSkipped, calls.extract], ["d1", undefined, 2]);
+  assert.ok(near.mandatoryChars! > sparse.length * 0.75 && near.mandatoryChars! < near.text.length);
+});
+
+test("anchors that cannot fit next to the text in one d1 request skip extraction for escalation", async t => {
+  const { calls, runner } = counting();
+  const { run } = await harness(t, runner);
+  const text = Array.from({ length: 900 }, (_, i) => `${i < 450 ? "error" : "row"} ${i}: ${"r".repeat(50)}`).join("\n");
+  assert.ok(text.length < 70_000);
+  const out = await run({ text, hint: "./job" }, { d1MaxInputChars: 70_000 });
+  assert.deepEqual([out.strategy, out.reason, out.preflightSkipped], ["escalated", "d1-input-limit", true]);
+  assert.deepEqual(calls, { extract: 0, adequacy: 0, reasons: ["d1-input-limit"] });
+  assert.equal((await run({ text, hint: "./job" }, { d1MaxInputChars: 0 })).strategy, "d1");
+  assert.equal(calls.extract, 1);
+});
+
+test("directEscalateTools skips d1 for its tools from directEscalateMinChars on, after the local fast paths", async t => {
+  const { calls, runner } = counting();
+  const { run } = await harness(t, runner);
+  const config = { directEscalateTools: ["codemode"] };
+  const outcome = async (input: Partial<ShieldInput> & { text: string }, overrides: Partial<OutputShieldConfig> = config) => {
+    Object.assign(calls, { extract: 0, adequacy: 0, reasons: [] });
+    const out = await run({ toolName: "codemode", hint: "text(await tools.process({ command: './job' }))", ...input }, overrides);
+    return [out.strategy, out.reason, calls.extract + calls.adequacy, calls.reasons.length];
+  };
+  const large = rowsOf(400);
+  const small = rowsOf(230);
+  assert.ok(large.length > 16_000 && small.length > 12_000 && small.length < 16_000);
+  assert.deepEqual(await outcome({ text: large }), ["escalated", "direct-escalate", 0, 1]);
+  assert.match((await run({ text: large, toolName: "codemode" }, config)).text, /escalated to terra directly\]$/u);
+  assert.deepEqual(await outcome({ text: small }), ["d1", undefined, 2, 0], "defaults to escalateMinChars");
+  assert.deepEqual(await outcome({ text: small }, { ...config, directEscalateMinChars: 0 }), ["escalated", "direct-escalate", 0, 1]);
+  assert.deepEqual(await outcome({ text: large, toolName: "process", hint: "./job" }), ["d1", undefined, 2, 0]);
+  assert.deepEqual(await outcome({ text: large }, {}), ["d1", undefined, 2, 0], "opt-in");
+  assert.deepEqual(await outcome({ text: large, hint: "text(await tools.read_file({ path }))" }), ["passthrough", "read-intent", 0, 0]);
+  assert.deepEqual(await outcome({ text: listing(6, 80), hint: `text(await tools.process({ command: "rg -n error src" }))` }), ["spill", "search-listing", 0, 0]);
+
+  // Fail open: raw below fallbackSpillChars, a local excerpt from it on; without a reader LLM, d1 as before.
+  Object.assign(calls, { extract: 0, adequacy: 0 });
+  const { stateDir, run: offline } = await harness(t, { ...runner, async escalate() { throw new Error("offline"); } });
+  for (const [fallbackSpillChars, strategy] of [[48_000, "passthrough"], [20_000, "spill"]] as const) {
+    const out = await offline({ text: large, toolName: "codemode" }, { ...config, fallbackSpillChars });
+    assert.deepEqual([out.strategy, out.reason, calls.extract], [strategy, "direct-escalate", 0]);
+  }
+  const { escalate: _, ...d1Only } = runner;
+  assert.equal((await shieldToolOutput({ stateDir, sessionId: "s", toolName: "codemode", text: large }, config, d1Only)).strategy, "d1");
+});
+
+test("telemetry separates the two d1 calls and counts returned and located spans, on the result and the log line", async t => {
+  const text = rowsOf(400);
+  const { run } = await harness(t, {
+    async extract() { await delay(30); return { spans: [[0, 5], [70, 75], [-1, 4]], returned: 5 }; },
+    async adequacy() { await delay(60); return 0.9; },
+  });
+  const out = await run({ text, hint: "./job" }, { anchorTailLines: 1, contextLines: 0 });
+  assert.deepEqual([out.strategy, out.returnedSpans, out.reconciledSpans, out.preflightSkipped], ["d1", 5, 2, undefined]);
+  assert.equal(out.mandatoryChars, text.length - text.lastIndexOf("\n") - 1, "only the tail line is mandatory");
+  assert.ok(out.extractDurationMs! >= 25 && out.adequacyDurationMs! >= 55 && out.durationMs! >= out.extractDurationMs! + out.adequacyDurationMs! - 2);
+
+  const stalled = await harness(t, { extract: (_text, _context, signal) => new Promise((_, reject) => { signal.addEventListener("abort", () => reject(signal.reason)); }) });
+  const timedOut = await stalled.run({ text, hint: "./job" }, { timeoutMs: 40 });
+  assert.equal(timedOut.reason, "timeout");
+  assert.ok(timedOut.extractDurationMs! >= 35);
+  assert.equal(timedOut.adequacyDurationMs, undefined);
+
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { model } = JSON.parse(body);
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ model, answers: req.url!.endsWith("/extractions")
+      ? { excerpts: { type: "list", value: ["row 1:", "never printed"], spans: [[0, 6], [0, 13]], confidences: [0.9, 0.9] } }
+      : { adequate: { type: "noul", noul: 0.9 } } }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const { port } = server.address() as { port: number };
+  const logged: Record<string, unknown>[] = [];
+  let transform: any;
+  await plugin.register({
+    host: { pluginConfig: { endpoint: `http://127.0.0.1:${port}/v1/decisions`, apiKey: "k" }, stateDir: stalled.stateDir,
+      logger: { warn: assert.fail, info: (_: string, meta: Record<string, unknown>) => { logged.push(meta); } } },
+    registerTool() {}, registerService() {}, registerToolResultTransform(fn: unknown) { transform = fn; return () => {}; },
+  } as any);
+  await transform({ toolName: "process", params: { action: "run", command: "./job" }, ctx: { sessionId: "s" }, result: { content: [{ type: "text", text }] } });
+  const { returnedSpans, reconciledSpans, mandatoryChars, extractDurationMs, adequacyDurationMs } = logged[0]!;
+  assert.deepEqual([returnedSpans, reconciledSpans], [2, 1], "a passage that is not in the output is not located");
+  for (const value of [mandatoryChars, extractDurationMs, adequacyDurationMs]) assert.equal(typeof value, "number");
+  assert.doesNotMatch(JSON.stringify(logged), /rrrr|never printed/);
+});

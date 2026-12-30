@@ -1123,15 +1123,22 @@ export class StateDb {
     } : null;
   }
 
+  /** Whether a runner other than `backend` holds a native handle on this session's current branch. */
+  hasOtherBackendHandle(sessionId: string, backend: string): boolean {
+    return this.db.prepare(`SELECT 1 FROM backend_handles h JOIN sessions s USING (session_id)
+      WHERE h.session_id = ? AND h.backend <> ? AND h.native_handle_id IS NOT NULL AND h.rewrite_generation = s.rewrite_generation`)
+      .get(sessionId, backend) !== undefined;
+  }
+
   clearBackendHandle(sessionId: string, backend: string): void {
     this.updateBackendHandle(sessionId, backend, null);
   }
 
   /**
    * Wake context blocks a resumed session still replays, oldest first: those on its active branch since the last
-   * compaction, stamped for the same principal and grant as the newest one.
+   * compaction or kept by it (from its `firstKeptEntryId` on), stamped `principalKey` (default: the newest block's stamp, i.e. its principal and grant).
    */
-  persistedWakeContext(sessionId: string): string[] {
+  persistedWakeContext(sessionId: string, principalKey?: string): string[] {
     const rows = this.db.prepare(`WITH RECURSIVE tail(id, parent_id, entry_type, entry_seq) AS (
         SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM pi_session_meta m
           JOIN pi_entries e ON e.session_id = m.session_id AND e.entry_id = m.active_leaf_id WHERE m.session_id = :sessionId
@@ -1139,15 +1146,31 @@ export class StateDb {
         SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM tail t
           CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = :sessionId AND e.entry_id = t.parent_id
           WHERE t.parent_id IS NOT NULL AND COALESCE(t.entry_type, '') <> 'compaction'
+      ), cut(parent_id, first_kept) AS (
+        SELECT t.parent_id, json_extract(${PI_ENTRY_BODY}, '$.firstKeptEntryId') FROM tail t
+          JOIN pi_entries e ON e.session_id = :sessionId AND e.entry_seq = t.entry_seq ${PI_BLOB_JOIN}
+          WHERE t.entry_type = 'compaction'
+      ), kept(id, parent_id, entry_type, entry_seq) AS (
+        SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM cut
+          CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = :sessionId AND e.entry_id = cut.parent_id
+          WHERE cut.first_kept IS NOT NULL
+        UNION
+        SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM kept k CROSS JOIN cut
+          CROSS JOIN pi_entries e INDEXED BY idx_pi_entries_parent ON e.session_id = :sessionId AND e.entry_id = k.parent_id
+          WHERE k.parent_id IS NOT NULL AND k.id <> cut.first_kept
+      ), replayed AS (
+        SELECT * FROM tail
+        UNION ALL
+        SELECT * FROM kept WHERE EXISTS (SELECT 1 FROM kept k JOIN cut ON k.id = cut.first_kept)
       ), wake AS (
-        SELECT t.entry_seq, ${PI_ENTRY_BODY} AS body FROM tail t
+        SELECT t.entry_seq, ${PI_ENTRY_BODY} AS body FROM replayed t
           JOIN pi_entries e ON e.session_id = :sessionId AND e.entry_seq = t.entry_seq ${PI_BLOB_JOIN}
           WHERE t.entry_type = 'custom_message' AND json_extract(${PI_ENTRY_BODY}, '$.customType') = 'ooda-context'
       )
       SELECT json_extract(body, '$.content') AS content, json_extract(body, '$.details.principalKey') AS key FROM wake ORDER BY entry_seq`)
       .all({ sessionId });
-    const newest = rows.at(-1)?.key;
-    return rows.flatMap(({ content, key }) => key === newest && typeof content === "string" ? [content] : []);
+    const wanted = principalKey ?? rows.at(-1)?.key;
+    return rows.flatMap(({ content, key }) => key === wanted && typeof content === "string" ? [content] : []);
   }
 
   loadPiSession(sessionId: string, mode: "audit" | "resume" | "resume-full" | "ids" | "fork-base" = "audit") {

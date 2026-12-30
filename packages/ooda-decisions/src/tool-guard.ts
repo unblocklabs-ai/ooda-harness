@@ -68,7 +68,7 @@ export function createToolGuard(
 
   /** Verbatim risky spans ± context, merged; `undefined` when there are none. Bounded by `maxPreviewChars`. */
   async function riskyExcerpts(text: string, parent: AbortSignal): Promise<string | undefined> {
-    const spans = await withTimeoutSignal(options.extractTimeoutMs, parent,
+    const { spans } = await withTimeoutSignal(options.extractTimeoutMs, parent,
       () => new DOMException("Guard extraction timed out", "TimeoutError"), signal => {
         const extractor = scopedDecisionClient(extractionConfig, signal);
         if (!extractor.config.extractionsEndpoint) throw new Error("no extractions endpoint");

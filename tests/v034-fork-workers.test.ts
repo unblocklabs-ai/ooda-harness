@@ -25,7 +25,13 @@ const isWorkerFork = (body: Body) => body.input.some((item) => item.role === "us
 const outputsSincePrompt = (input: Item[], prompt: string) =>
   input.slice(input.findIndex((item) => item.role === "user" && text(item) === prompt) + 1).filter(({ type }) => type === "function_call_output");
 
-async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply, configure?: (cfg: ReturnType<typeof defaultConfig>) => void,
+const lookup: Parameters<OodaDaemon["tools"]["register"]>[0] = {
+  name: "lookup", label: "Lookup", description: "Read a repo fact", readOnly: true,
+  parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
+  async execute(args) { return { content: [{ type: "text", text: `fact:${String(args.key)}` }] }; },
+};
+
+async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply | Promise<ResponsesReply>, configure?: (cfg: ReturnType<typeof defaultConfig>) => void,
   onCliWake?: () => void) {
   const dir = await mkdtemp(join(tmpdir(), "ooda-v034-"));
   const cfg = defaultConfig();
@@ -48,11 +54,7 @@ async function forkDaemon(t: TestContext, reply: (body: Body) => ResponsesReply,
   t.after(async () => {
     try { await daemon.stop(); } finally { await rm(dir, { recursive: true, force: true }); }
   });
-  daemon.tools.register({
-    name: "lookup", label: "Lookup", description: "Read a repo fact", readOnly: true,
-    parameters: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
-    async execute(args) { return { content: [{ type: "text", text: `fact:${String(args.key)}` }] }; },
-  });
+  daemon.tools.register(lookup);
   await daemon.start();
   return { wire, engine: daemon.engine, subagents: daemon.subagents, daemon };
 }
@@ -231,4 +233,69 @@ test("a worker keeps its parent's exact objectives schema: Mouth's full one, an 
   assert.match(schemas[0], /"finish"/);
   assert.match(schemas[1], /Only the main session can change a goal/);
   assert.doesNotMatch(schemas[1], /"finish"/);
+});
+
+test("a forked worker's scribe starts on the turns it inherited before its own first turn ends", { timeout: 20_000 }, async (t) => {
+  const isScribe = (body: Body) => JSON.stringify(body.input).includes("Raw Observation");
+  let release = () => {};
+  const scribed = new Promise<void>((resolve) => { release = resolve; });
+  let scribedFirst = false;
+  const { engine, subagents, daemon } = await forkDaemon(t, async (body) => {
+    if (isScribe(body)) { release(); return "### Turn - logged"; }
+    if (isWorkerFork(body)) {
+      // The worker's first reply waits for the scribe, so a scribe that waited for the reply would never start.
+      scribedFirst = await Promise.race([scribed.then(() => true), new Promise<boolean>((resolve) => { setTimeout(resolve, 5_000, false).unref(); })]);
+      return "worker done";
+    }
+    if (!body.input.some((item) => text(item) === "Split it")) return "ok";
+    return outputsSincePrompt(body.input, "Split it").length ? "Parent done"
+      : { call: { name: "subagents", args: { action: "spawn", task: "Slice", fork: true, wakeOnComplete: false } } };
+  }, (cfg) => {
+    // The parent's own lane has no notebook, so the fork inherits an unlogged branch.
+    Object.assign(cfg.runtime.compaction!, { strategy: "shadow-notebook",
+      shadowNotebook: { model: "fixture-worker", requireCodemode: false, lanes: ["subagent"], minSessionTokens: 1_000_000, keepRecentTurns: 2 } });
+  });
+  const run = (prompt: string) => engine.runTurn({ sessionKey: "v034-scribe", principal, prompt });
+  for (const prompt of ["one", "two", "three"]) await run(prompt);
+  const { sessionId } = await run("Split it");
+  await subagents.settleSession(sessionId);
+  const [child] = subagents.list(sessionId);
+  assert.equal(child!.telemetry?.forked, true);
+  assert.equal(child!.resultText, "worker done");
+  assert.equal(scribedFirst, true);
+  assert.equal(daemon.db.notebookMeta(sessionId), undefined);
+  assert.ok(daemon.db.notebookEntries(child!.childSessionId).length >= 1);
+});
+
+test("a restarted daemon recognizes the objective block its Pi transcript still replays", { timeout: 20_000 }, async (t) => {
+  let cfg: ReturnType<typeof defaultConfig>;
+  const { wire, engine, daemon } = await forkDaemon(t, () => "ok", (c) => { cfg = c; c.objectives.enabled = true; c.runtime.persistWakeContext = true; });
+  const run = (on: typeof engine, prompt: string) => on.runTurn({ sessionKey: "v034-restart", principal, prompt });
+  const blocks = () => wire.at(-1)!.body.input.filter((item) => /<open_objectives>[^]*"otherThreads":\[/.test(text(item))).length;
+  const elsewhere = daemon.db.commitIngress({ eventKey: "x", sessionKey: "elsewhere", prompt: "hi", principal: { ...principal, channelId: "other" } });
+  daemon.db.createObjective({ title: "Elsewhere", objective: "Blocked elsewhere", originConversationId: elsewhere.conversationId,
+    originPrincipal: principal, originMedium: "cli", originAccountId: null, originChannelId: null, originThreadId: null,
+    originChatType: "direct", authorityCeiling: { toolCap: ["read_file"], spawnerLane: "user" }, now: Date.now() });
+  await run(engine, "one");
+  assert.equal(blocks(), 1);
+  await run(engine, "two");
+  assert.equal(blocks(), 1, "replayed, not sent twice");
+  await daemon.stop();
+
+  const restart = async (register: boolean) => {
+    const next = new OodaDaemon(cfg!, { localOnly: true, configPath: join(cfg!.agent.workspace, "ooda.json") });
+    t.after(() => next.stop());
+    if (register) next.tools.register(lookup);
+    await next.start();
+    return next;
+  };
+  const same = await restart(true);
+  const { sessionId } = await run(same.engine, "three");
+  assert.equal(blocks(), 1, "a restart does not send it again");
+  assert.equal(same.db.persistedWakeContext(sessionId).length, 1);
+  await same.stop();
+
+  // Without `lookup` the grant differs: the runner drops the old block, so this very turn needs it again.
+  await run((await restart(false)).engine, "four");
+  assert.equal(blocks(), 1);
 });

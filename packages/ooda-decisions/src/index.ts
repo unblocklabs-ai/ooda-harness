@@ -398,7 +398,7 @@ function createShieldRunner(shield: OutputShieldConfig, { decisionConfig, extrac
             const content = mask(text);
             const ask = (jsonSchema?: EscalationJsonSchema) => client.escalate({
               content,
-              context: `Tool: ${toolName}\n${resultStatus ? `Result status: ${resultStatus}\n` : ""}Call/Goal:\n${mask(request)}\nEscalation trigger: d1 ${reason}`,
+              context: `Tool: ${toolName}\n${resultStatus ? `Result status: ${resultStatus}\n` : ""}Call/Goal:\n${mask(request)}\nEscalation trigger: ${reason === "direct-escalate" ? reason : `d1 ${reason}`}`,
               instructions: distillInstructions,
               ...(jsonSchema && { jsonSchema }),
             }, { signal: escSignal, timeoutMs: 0 });
@@ -478,6 +478,8 @@ function shieldTransform(stateDir: string, config: OutputShieldConfig, applyShie
         ...(shielded.escalationOutcome && { escalationOutcome: shielded.escalationOutcome }),
         ...(shielded.escalationError && { escalationError: shielded.escalationError }),
         ...(shielded.giantLines && { giantLines: shielded.giantLines }),
+        ...Object.fromEntries((["extractDurationMs", "adequacyDurationMs", "returnedSpans", "reconciledSpans", "mandatoryChars", "preflightSkipped"] as const)
+          .flatMap(key => shielded[key] === undefined ? [] : [[key, shielded[key]]])),
       });
       return shielded;
     };

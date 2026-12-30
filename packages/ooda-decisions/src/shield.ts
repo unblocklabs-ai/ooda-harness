@@ -7,7 +7,7 @@ import { z } from "zod";
 import { codemodeIntent, intent, isRawFileRead, isStandaloneLoad, merge, READ_TOOLS, shellIntent, type CallIntent } from "./command-intent.js";
 import { capGiantLines } from "./line-guard.js";
 import { previewSearchListing } from "./search-listing.js";
-import { boundHeadTail, lineStarts, renderLines, spanLines, stripAnsi } from "./text.js";
+import { boundHeadTail, coveredChars, lineStarts, renderLines, spanLines, stripAnsi, type LineRange, type Span } from "./text.js";
 
 export { stripAnsi };
 
@@ -44,7 +44,7 @@ export interface ShieldResult {
   escalatedModel?: string;
   /**
    * Why an eligible output was not extracted by d1 (e.g. `timeout`, `low-adequacy`, `spill-failed`), or which local
-   * preview replaced it (`giant-line`, `search-listing`).
+   * preview replaced it (`giant-line`, `search-listing`), or `direct-escalate` when its tool skips d1.
    */
   reason?: string;
   /** Lines shortened to `maxLineChars`. */
@@ -57,6 +57,17 @@ export interface ShieldResult {
   escalationOutcome?: EscalationOutcome;
   /** What went wrong, e.g. `HTTP 503`; absent when the outcome is `ok`. */
   escalationError?: string;
+  /** Wall time of the d1 extraction call, including one that failed or timed out. Absent when it was not made. */
+  extractDurationMs?: number;
+  /** Wall time of the d1 adequacy call, including one that failed or timed out. Absent when it was not made. */
+  adequacyDurationMs?: number;
+  /** Passages extraction returned, and how many of them were located in the output. */
+  returnedSpans?: number;
+  reconciledSpans?: number;
+  /** Output chars the preview must quote whatever extraction returns: anchors, tail, and their context lines. */
+  mandatoryChars?: number;
+  /** Set when no extraction could have passed `maxExtractedRatio` or fit `d1MaxInputChars`, so d1 was never called. */
+  preflightSkipped?: boolean;
 }
 
 export interface ShieldRequest {
@@ -67,15 +78,15 @@ export interface ShieldRequest {
   resultStatus?: string;
 }
 
-export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error" | "d1-input-limit";
+export type ShieldEscalationReason = "low-adequacy" | "max-ratio" | "no-preview" | "timeout" | "error" | "d1-input-limit" | "direct-escalate";
 
 /**
  * The remote calls. Any rejection fails open (or escalates / spills per config). Every text a runner receives is
  * already secret-masked with same-length `*`, so offsets into it address the local output exactly.
  */
 export interface ShieldRunner {
-  /** Call 1 (`/v1/extractions`): verbatim `[start, end)` offsets into `text`. */
-  extract(text: string, context: ShieldRequest, signal: AbortSignal): Promise<readonly (readonly [number, number])[]>;
+  /** Call 1 (`/v1/extractions`): verbatim `[start, end)` offsets into `text`, optionally with how many passages d1 returned. */
+  extract(text: string, context: ShieldRequest, signal: AbortSignal): Promise<readonly Span[] | { spans: readonly Span[]; returned: number }>;
   /** Call 2 (`/v1/decisions` noul): probability that `extracted` suffices for `request`. */
   adequacy(text: string, context: ShieldRequest & { extracted: string }, signal: AbortSignal): Promise<number>;
   /** Optional Tier 2 fallback reader LLM (e.g. `gpt-6-luna` via `@unblocklabs/decisions` `client.escalate`). */
@@ -142,6 +153,13 @@ const shieldOptions = z.object({
    * open. `0` = no floor.
    */
   escalateMinChars: count.default(16_000),
+  /**
+   * Tools whose output goes straight to the reader LLM, without d1 calls, when one is configured. Unlike `bypassTools`,
+   * they stay shielded: reads, code-search listings, and local excerpts are handled first, and a failure falls back as usual.
+   */
+  directEscalateTools: z.array(z.string().min(1)).default([]),
+  /** From this size `directEscalateTools` skip d1; smaller output takes the d1 path. Defaults to `escalateMinChars`; `0` = any shielded output. */
+  directEscalateMinChars: count.optional(),
   /** From this size a rejected code-search listing gets a local preview instead. Defaults to `thresholdChars`; `0` = no floor. */
   searchListingMinChars: count.optional(),
   /** Which d1 rejection/failure reasons trigger optional LLM escalation when `runner.escalate` is configured. */
@@ -521,7 +539,7 @@ function stripInlineBase64DataUris(text: string): string {
   return changed ? out + text.slice(cursor) : text;
 }
 
-const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview", "d1-input-limit"]);
+const FALLBACK_SPILL_REASONS: ReadonlySet<string> = new Set(["low-adequacy", "max-ratio", "no-preview", "d1-input-limit", "direct-escalate"]);
 
 /** Classifies a failed `runner.escalate` call. Decision errors are matched by shape: a host may bundle its own SDK copy. */
 function escalationFailure(error: unknown, signal: AbortSignal | undefined): Pick<ShieldResult, "escalationOutcome" | "escalationError"> {
@@ -536,7 +554,8 @@ function escalationFailure(error: unknown, signal: AbortSignal | undefined): Pic
 
 /**
  * Cut giant lines; skip deliberate reads; mask secrets; extract verbatim spans plus error/tail anchors; then gate on adequacy and spill
- * only when every step passes. When d1 rejects or fails on a non-read output past `escalateMinChars`, optionally escalates
+ * only when every step passes. d1 is skipped when the anchors and tail alone already fail a gate, and for
+ * `directEscalateTools`. When d1 rejects or fails on a non-read output past `escalateMinChars`, optionally escalates
  * via `runner.escalate` (always spilling full raw output to disk first), then falls back to `fallbackSpillChars` for
  * a d1 rejection or a timed-out escalation (keeping d1 `timeout`/`error` fail-open when escalation is unavailable).
  */
@@ -549,7 +568,8 @@ export async function shieldResolvedOutput(input: ShieldInput, config: OutputShi
   return { ...result, durationMs: Math.round(performance.now() - startedAt), ...timing };
 }
 
-type ShieldTiming = Pick<ShieldResult, "escalatedDurationMs" | "escalationOutcome" | "escalationError" | "giantLines">;
+type ShieldTiming = Pick<ShieldResult, "escalatedDurationMs" | "escalationOutcome" | "escalationError" | "giantLines" | "extractDurationMs"
+  | "adequacyDurationMs" | "returnedSpans" | "reconciledSpans" | "mandatoryChars" | "preflightSkipped">;
 
 async function runShield(input: ShieldInput, config: OutputShieldConfig, timing: ShieldTiming, runner?: ShieldRunner,
   canPublish?: () => boolean, precomputedThreshold?: number): Promise<ShieldResult> {
@@ -621,8 +641,12 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
   const masked = maskSecretText(text);
   const request = shieldRequest(input, config);
   const tryEscalate = async (reason: ShieldEscalationReason, adequacy?: number): Promise<ShieldResult | undefined> => {
-    if (!runner.escalate || input.signal?.aborted || !config.escalateOn.includes(reason === "d1-input-limit" ? "error" : reason)) return undefined;
-    if (config.escalateMinChars > 0 && raw.length <= config.escalateMinChars) return undefined;
+    if (!runner.escalate || input.signal?.aborted) return undefined;
+    // `directEscalateTools` and its own floor already admitted a direct escalation.
+    if (reason !== "direct-escalate") {
+      if (!config.escalateOn.includes(reason === "d1-input-limit" ? "error" : reason)) return undefined;
+      if (config.escalateMinChars > 0 && raw.length <= config.escalateMinChars) return undefined;
+    }
     const startedAt = performance.now();
     try {
       const escalated = await runner.escalate(masked, {
@@ -643,7 +667,7 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
       }
       timing.escalationOutcome = "ok";
       return {
-        text: `${summary}\n\n[Full raw output saved to ${spillPath} (${total} chars) — escalated to ${escalated.model} after d1 ${reason}]`,
+        text: `${summary}\n\n[Full raw output saved to ${spillPath} (${total} chars) — escalated to ${escalated.model} ${reason === "direct-escalate" ? "directly" : `after d1 ${reason}`}]`,
         strategy: "escalated",
         spillPath,
         escalatedModel: escalated.model,
@@ -664,27 +688,51 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
     if (!preview || (config.maxExtractedRatio > 0 && preview.length >= raw.length * config.maxExtractedRatio) || !await save()) return;
     return { text: `${preview}\n\n[Full raw output saved to ${spillPath} (${total} chars)]`, strategy: "spill", spillPath, reason: "search-listing" };
   };
-  const exceedsD1 = (extracted = "") =>
-    config.d1MaxInputChars > 0 && masked.length + extracted.length + request.length > config.d1MaxInputChars;
+  const exceedsD1 = (extractedChars: number) =>
+    config.d1MaxInputChars > 0 && masked.length + extractedChars + request.length > config.d1MaxInputChars;
+  /** Records a d1 call's wall time under `key`; `stopClock` closes one that a timeout abandoned. */
+  let stopClock: (() => void) | undefined;
+  const timed = async <T>(key: "extractDurationMs" | "adequacyDurationMs", call: () => Promise<T>): Promise<T> => {
+    const startedAt = performance.now();
+    const stop = stopClock = () => { timing[key] ??= Math.round(performance.now() - startedAt); };
+    try { return await call(); } finally { stop(); }
+  };
   let timedOut = false;
   try {
-    const gated = exceedsD1() ? { reason: "d1-input-limit" as const, adequacy: undefined } : await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
+    if (runner.escalate && config.directEscalateTools.includes(toolName) && raw.length >= (config.directEscalateMinChars ?? config.escalateMinChars)) {
+      return await trySearchListing() ?? await tryEscalate("direct-escalate")
+        ?? await passthrough("direct-escalate", shouldFallbackSpill("direct-escalate"));
+    }
+    // Lines every preview keeps, whatever extraction returns.
+    const mandatory: LineRange[] = [];
+    // Never let extraction drop a `[process … exit N]` status header.
+    if (/^\[(?:process|exit) /u.test(text)) mandatory.push([0, 0]);
+    const anchor = compiledShield(config).anchorRe;
+    if (anchor) for (let line = 0; line < starts.length; line++) {
+      if (anchor.test(masked.slice(starts[line], starts[line + 1] ?? masked.length).replace(/(?:\r\n|\n|\r)$/u, ""))) mandatory.push([line, line]);
+    }
+    if (config.anchorTailLines) mandatory.push([Math.max(0, starts.length - config.anchorTailLines), starts.length - 1]);
+    const mandatoryChars = timing.mandatoryChars = coveredChars(text, starts, mandatory, contextLines);
+    // Any preview is at least this long: when that already fails a gate below, d1 cannot help.
+    const impossible = exceedsD1(0) ? "d1-input-limit" as const
+      : config.maxExtractedRatio > 0 && mandatoryChars >= source.length * config.maxExtractedRatio ? "max-ratio" as const
+      : exceedsD1(mandatoryChars) ? "d1-input-limit" as const : undefined;
+    if (impossible) timing.preflightSkipped = true;
+    const gated = impossible ? { reason: impossible, adequacy: undefined } : await withTimeoutSignal(config.timeoutMs || runner.timeoutMs || 0, input.signal,
       () => { timedOut = true; return new DOMException("Shield timed out", "TimeoutError"); },
       async (signal): Promise<{ preview: string; adequacy: number } | { reason: ShieldEscalationReason; adequacy?: number }> => {
-        const ranges = spanLines(starts, text.length, await runner.extract(masked, { toolName, request }, signal));
-        // Never let extraction drop a `[process … exit N]` status header.
-        if (/^\[(?:process|exit) /u.test(text)) ranges.push([0, 0]);
-        const anchor = compiledShield(config).anchorRe;
-        if (anchor) for (let line = 0; line < starts.length; line++) {
-          if (anchor.test(masked.slice(starts[line], starts[line + 1] ?? masked.length).replace(/(?:\r\n|\n|\r)$/u, ""))) ranges.push([line, line]);
-        }
-        if (config.anchorTailLines) ranges.push([Math.max(0, starts.length - config.anchorTailLines), starts.length - 1]);
+        const extraction = await timed("extractDurationMs", () => runner.extract(masked, { toolName, request }, signal));
+        const { spans, returned } = "spans" in extraction ? extraction : { spans: extraction, returned: extraction.length };
+        const located = spanLines(starts, text.length, spans);
+        timing.returnedSpans = returned;
+        timing.reconciledSpans = located.length;
+        const ranges = [...located, ...mandatory];
         const preview = renderLines(text, starts, ranges, contextLines);
         if (!preview) return { reason: "no-preview" };
         if (config.maxExtractedRatio > 0 && preview.length >= source.length * config.maxExtractedRatio) return { reason: "max-ratio" };
         const extracted = renderLines(masked, starts, ranges, contextLines);
-        if (exceedsD1(extracted)) return { reason: "d1-input-limit" };
-        const adequacy = await runner.adequacy(masked, { toolName, request, extracted }, signal);
+        if (exceedsD1(extracted.length)) return { reason: "d1-input-limit" };
+        const adequacy = await timed("adequacyDurationMs", () => runner.adequacy(masked, { toolName, request, extracted }, signal));
         return adequacy >= config.minAdequacy ? { preview, adequacy } : { reason: "low-adequacy", adequacy };
       });
     if (!("preview" in gated)) {
@@ -699,6 +747,7 @@ async function runShield(input: ShieldInput, config: OutputShieldConfig, timing:
       strategy: "d1", spillPath, adequacy,
     };
   } catch {
+    stopClock?.();
     if (input.signal?.aborted) return passthrough("aborted");
     const failReason: ShieldEscalationReason = timedOut ? "timeout" : "error";
     const escalated = await tryEscalate(failReason);

@@ -8,6 +8,7 @@ import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { SessionManager, type FileEntry, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ShadowNotebookManager, type NotebookSession } from "../src/runners/shadow-notebook.ts";
 import { StateDb } from "../src/store/db.ts";
+import type { ShadowNotebookConfig } from "../src/types.ts";
 
 function assistant(text: string): AssistantMessage {
   return { role: "assistant", content: [{ type: "text", text }], api: "openai-responses", provider: "test",
@@ -305,4 +306,216 @@ test("an amended objective reaches the scribe and the summary without discarding
   assert.equal(keys.size, 1);
   session.turnObjective = " ";
   assert.match((await compact(branch(3)))!.compaction.summary, /Ship v2/, "a blank objective never erases the recorded one");
+});
+
+/** The deadlines under test are unref'd: hold the event loop open for them. */
+const holdOpen = (t: TestContext) => {
+  const timer = setTimeout(() => assert.fail("deadline ignored"), 10_000);
+  t.after(() => clearTimeout(timer));
+};
+const isFold = (messages: unknown) => JSON.stringify(messages).includes("Older Notebook Entries");
+
+test("an oversized notebook is folded once through the exact cut; 0 or a fitting one is handed over as is", async t => {
+  const { manager, session, compact, db } = fixture(t);
+  const cfg = session.compaction!.shadowNotebook = { maxCompactionTokens: 0, maxRollupOutputTokens: 700 } as ShadowNotebookConfig;
+  const folds: { input: string; maxTokens?: number }[] = [];
+  session.complete = async ({ messages }, { maxTokens }) => {
+    if (!isFold(messages)) return assistant(`${JSON.stringify(messages).match(/New Turn \d+/g)!.at(-1)} ${"r".repeat(400)}`);
+    folds.push({ input: JSON.stringify(messages), maxTokens });
+    return assistant("folded digest");
+  };
+  manager.schedule(session, branch(6), 12000);
+  await tick();
+  const whole = (await compact(branch(6), "a5"))!.compaction.summary;
+  assert.match(whole, /New Turn 1 .*New Turn 4 /s);
+  Object.assign(cfg, { maxCompactionTokens: 5000 });
+  assert.equal((await compact(branch(6), "a5"))!.compaction.summary, whole);
+  assert.equal(folds.length, 0);
+
+  Object.assign(cfg, { maxCompactionTokens: 100 });
+  const { summary, firstKeptEntryId } = (await compact(branch(6), "a5"))!.compaction;
+  assert.equal(firstKeptEntryId, "a5");
+  assert.match(summary, /^Objective \(verbatim\):\nobjective\n.*4 turns logged.*folded digest$/s);
+  assert.equal(folds.length, 1);
+  assert.equal(folds[0]!.maxTokens, 700);
+  assert.match(folds[0]!.input, /through Turn 4\).*New Turn 4 /s);
+  assert.doesNotMatch(folds[0]!.input, /New Turn 5 /, "nothing past the cut is folded into the summary");
+  assert.equal(db.notebookMeta(session.sessionId)!.digest_through_turn, 4);
+  assert.equal(db.notebookEntries(session.sessionId).length, 6, "every turn's entry stays on disk");
+});
+
+test("without maxCompactionTokens the budget is twice maxRollupOutputTokens, at least 6000, and off with an unlimited digest", async t => {
+  const { manager, session, compact } = fixture(t);
+  let folds = 0;
+  session.complete = async ({ messages }) => {
+    if (!isFold(messages)) return assistant("r".repeat(13_000)); // 3250 tokens
+    folds++;
+    return assistant("digest");
+  };
+  const foldsAt = async (turns: number, cfg: ShadowNotebookConfig) => {
+    manager.abortSession(session.sessionId);
+    folds = 0;
+    session.compaction!.shadowNotebook = { rollupThresholdTokens: 0, ...cfg };
+    await compact(branch(turns));
+    return folds;
+  };
+  assert.equal(await foldsAt(2, { maxRollupOutputTokens: 0 }), 0);
+  assert.equal(await foldsAt(2, {}), 0, "6500 fits 2 x 3500");
+  assert.equal(await foldsAt(2, { maxRollupOutputTokens: 100 }), 1, "6500 is over the 6000 minimum");
+});
+
+test("a compaction fold that fails, is cut off, or does not shrink hands over the whole notebook", async t => {
+  holdOpen(t);
+  const { manager, session, compact, db } = fixture(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  session.compaction!.shadowNotebook = { maxCompactionTokens: 10, rollupTimeoutMs: 30 };
+  let fold: NotebookSession["complete"] = async () => { throw new Error("offline"); };
+  session.complete = async (context, options) => isFold(context.messages) ? fold(context, options) : assistant("finding ".repeat(20));
+  manager.schedule(session, branch(3), 12000);
+  await tick();
+  const failures: [NotebookSession["complete"], RegExp][] = [
+    [fold, /offline/],
+    [async () => ({ ...assistant("half a dig"), stopReason: "length" }), /incomplete response \(length\)/],
+    [async () => assistant("d".repeat(5_000)), /did not shrink/],
+    [(_, { signal }) => new Promise((_, reject) => { signal!.addEventListener("abort", () => reject(signal!.reason)); }), /timeout/i],
+  ];
+  for (const [reply, reason] of failures) {
+    fold = reply;
+    const { summary } = (await compact(branch(3)))!.compaction;
+    assert.equal(summary.split("finding").length - 1, 60, "no turn is dropped");
+    assert.match(String(warn.mock.calls.at(-1)!.arguments.join(" ")), new RegExp(`phase=compaction-fold .*${reason.source}`, "i"));
+  }
+  assert.equal(db.notebookMeta(session.sessionId)!.digest_through_turn, 0);
+  // The user's abort is not a failed fold: it ends the compaction.
+  const controller = new AbortController();
+  Object.assign(session.compaction!.shadowNotebook!, { rollupTimeoutMs: 0 });
+  const pending = compact(branch(3), "keep", controller.signal);
+  await tick();
+  controller.abort();
+  assert.equal(await pending, undefined);
+});
+
+test("compaction waits for a rollup in flight and never replaces its newer digest with an older cut", async t => {
+  const { manager, session, compact, db } = fixture(t);
+  session.compaction!.shadowNotebook = { rollupThresholdTokens: 1, keepRecentTurns: 1, maxCompactionTokens: 50 };
+  let finish = (_: AssistantMessage) => {};
+  let folds = 0;
+  session.complete = async ({ messages }) => {
+    if (!isFold(messages)) return assistant("r".repeat(120)); // 30 tokens
+    folds++;
+    return new Promise(resolve => { finish = resolve; });
+  };
+  manager.schedule(session, branch(5), 12000);
+  await tick();
+  assert.equal(folds, 1, "turns 1-4 are being folded");
+  const pending = compact(branch(5), "a4");
+  await tick();
+  finish(assistant("background digest"));
+  assert.match((await pending)!.compaction.summary, /background digest/);
+  assert.equal(folds, 1);
+
+  // Its digest alone is over budget, but it reaches past the cut: keep it.
+  session.compaction!.shadowNotebook.maxCompactionTokens = 1;
+  assert.match((await compact(branch(5), "a3"))!.compaction.summary, /background digest/);
+  assert.equal(folds, 1);
+  const { digest_text, digest_through_turn } = db.notebookMeta(session.sessionId)!;
+  assert.deepEqual([digest_text, digest_through_turn], ["background digest", 4]);
+});
+
+test("a truncated background rollup is never stored or adopted: the waiting compaction folds for itself", async t => {
+  const { manager, session, compact, db } = fixture(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  session.compaction!.shadowNotebook = { rollupThresholdTokens: 1, keepRecentTurns: 1, maxCompactionTokens: 50 };
+  let finish = (_: AssistantMessage) => {};
+  let folds = 0;
+  session.complete = async ({ messages }) => {
+    if (!isFold(messages)) return assistant("r".repeat(120));
+    return ++folds === 1 ? new Promise(resolve => { finish = resolve; }) : assistant("complete digest");
+  };
+  manager.schedule(session, branch(5), 12000);
+  await tick();
+  const pending = compact(branch(5), "a5");
+  await tick();
+  finish({ ...assistant("half a dig"), stopReason: "length" });
+  const { summary } = (await pending)!.compaction;
+  assert.match(summary, /complete digest$/);
+  assert.doesNotMatch(summary, /half a dig/);
+  assert.equal(db.notebookMeta(session.sessionId)!.digest_text, "complete digest");
+  assert.match(warn.mock.calls.map(({ arguments: args }) => args.join(" ")).join("\n"), /phase=rollup .*incomplete response \(length\)/);
+});
+
+test("an abort during the fold is logged as such, even once the finished catch-up's deadline has passed", async t => {
+  holdOpen(t);
+  const { session, compact } = fixture(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  session.compaction!.shadowNotebook = { catchupTimeoutMs: 200, maxCompactionTokens: 10, rollupThresholdTokens: 0 };
+  let folding = () => {};
+  const started = new Promise<void>(resolve => { folding = resolve; });
+  session.complete = async ({ messages }, { signal }) => {
+    if (!isFold(messages)) return assistant("finding ".repeat(20));
+    folding();
+    return new Promise((_, reject) => { signal!.addEventListener("abort", () => reject(signal!.reason)); });
+  };
+  const controller = new AbortController();
+  const pending = compact(branch(2), "keep", controller.signal);
+  await started;
+  await new Promise(resolve => { setTimeout(resolve, 300); });
+  controller.abort();
+  assert.equal(await pending, undefined);
+  assert.match(warn.mock.calls.at(-1)!.arguments.join(" "), /using Pi compaction .*cause=turn_aborted requiredTurn=2 coveredTurn=2 /);
+});
+
+test("a fork with a long unlogged branch is scribed at once, resuming after the entries it already has", async t => {
+  const { manager, session, calls, db } = fixture(t);
+  const cfg = session.compaction!.shadowNotebook = { keepRecentTurns: 3 } as ShadowNotebookConfig;
+  manager.schedule(session, branch(5), 100);
+  await tick();
+  assert.equal(calls.length, 0, "an ordinary session waits for minSessionTokens");
+  session.forked = true;
+  manager.schedule(session, branch(3), 100);
+  await tick();
+  assert.equal(calls.length, 0, "so does a fork of a short branch");
+  manager.schedule(session, branch(5), 100);
+  await tick();
+  assert.equal(calls.length, 5);
+  manager.schedule(session, branch(6), 100);
+  await tick();
+  assert.equal(calls.length, 6, "logged turns are not scribed again");
+  assert.equal(db.notebookEntries(session.sessionId).length, 6);
+  cfg.lanes = ["cron"];
+  manager.schedule(session, branch(7), 100);
+  await tick();
+  assert.equal(calls.length, 6, "a fork is still subject to lanes and codemode");
+});
+
+test("a catch-up that falls back to Pi logs what ended it and how far the scribe got", async t => {
+  holdOpen(t);
+  const { manager, session, compact } = fixture(t);
+  const warn = t.mock.method(console, "warn", () => {});
+  const fallback = () => warn.mock.calls.map(({ arguments: args }) => args.join(" ")).findLast(line => line.includes("using Pi compaction"))!;
+  let calls = 0;
+  session.complete = async (_, { signal }) => ++calls === 1 ? assistant("logged")
+    : new Promise((_, reject) => { signal!.addEventListener("abort", () => reject(signal!.reason)); });
+  const cfg = session.compaction!.shadowNotebook = { catchupTimeoutMs: 20 } as ShadowNotebookConfig;
+  assert.equal(await compact(branch(3)), undefined);
+  assert.match(fallback(), /cause=catchup_timeout requiredTurn=3 coveredTurn=1 elapsedMs=\d+ rollupInFlight=false .*error\.cause=TimeoutError/);
+  assert.ok(Number(/elapsedMs=(\d+)/.exec(fallback())![1]) >= 15);
+
+  cfg.catchupTimeoutMs = 0;
+  const controller = new AbortController();
+  const aborted = compact(branch(3), "keep", controller.signal);
+  controller.abort();
+  assert.equal(await aborted, undefined);
+  assert.match(fallback(), /cause=turn_aborted requiredTurn=3 coveredTurn=1 /);
+
+  const stopped = compact(branch(3));
+  manager.abortSession(session.sessionId);
+  assert.equal(await stopped, undefined);
+  assert.match(fallback(), /cause=worker_stopped requiredTurn=3 coveredTurn=1 /);
+
+  session.complete = async () => { throw new Error("provider offline"); };
+  assert.equal(await compact(branch(3)), undefined);
+  assert.match(fallback(), /cause=worker_stopped .*missing coverage error\.cause=Error: provider offline/);
+  assert.equal(await compact(branch(3), "gone"), undefined);
+  assert.match(fallback(), /cause=error .*invalid or split cut/);
 });

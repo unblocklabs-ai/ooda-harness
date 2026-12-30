@@ -184,7 +184,8 @@ async function checkSpill(result: ShieldResult, raw: string) {
 }
 
 /** Drops `durationMs` after checking it was measured, so the rest of a result compares exactly. */
-function untimed({ durationMs, ...rest }: ShieldResult) {
+function untimed({ durationMs, extractDurationMs, adequacyDurationMs, returnedSpans, reconciledSpans, mandatoryChars, preflightSkipped,
+  ...rest }: ShieldResult) {
   assert.ok(Number.isInteger(durationMs) && durationMs! >= 0, `durationMs is ${durationMs}`);
   return rest;
 }
