@@ -13,6 +13,7 @@ import { defaultConfig, isAdminPrincipal } from "../config.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { errorMessage } from "../core/errors.ts";
 import { PidLockBusyError, publishDaemonLock, readLiveLockPid, removeDaemonLock } from "../core/pid-lock.ts";
+import type { PromptSnapshot } from "../core/prompt.ts";
 import { rawPrincipal } from "../identities.ts";
 import { HEARTBEAT_CRON_ID, queryCronRuns, readCronJob, type CronJobInstance, type CronRunScope } from "../cron/read.ts";
 import type {
@@ -214,8 +215,7 @@ export interface PiSessionDelta {
   forkRecoveryFloor?: { messages?: number; tools?: number };
 }
 
-type PiForkPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
-type PiFork = { /** What the fork itself works on, recorded in its cloned notebook. */ objective?: string; leafId: string; prompt?: PiForkPrompt; tools?: ForkToolSurface };
+type PiFork = { /** What the fork itself works on, recorded in its cloned notebook. */ objective?: string; leafId: string; prompt?: PromptSnapshot; tools?: ForkToolSurface };
 
 /** Entries at least this large store their body once in `pi_entry_blobs`; smaller rows cost less inline than a blob row. */
 const PI_BLOB_MIN_BYTES = 1024;
@@ -1469,10 +1469,17 @@ export class StateDb {
     return current;
   }
 
-  getPiForkPrompt(sessionId: string): PiForkPrompt | undefined {
+  getPiForkPrompt(sessionId: string): PromptSnapshot | undefined {
     const row = this.db.prepare("SELECT json_extract(header_json, '$.oodaForkPrompt') AS prompt FROM pi_session_meta WHERE session_id = ?")
       .get(sessionId);
-    return typeof row?.prompt === "string" ? JSON.parse(row.prompt) as PiForkPrompt : undefined;
+    if (typeof row?.prompt !== "string") return undefined;
+    const parsed = JSON.parse(row.prompt) as PromptSnapshot & { text?: string; additions?: readonly string[] };
+    if (typeof parsed.prefix === "string") return parsed;
+    // Upgrade legacy fork rows persisted before PromptSnapshot separated prefix from overlays.
+    if (typeof parsed.text === "string") {
+      return { prefix: parsed.text, bootstrapPaths: parsed.bootstrapPaths, staticAdditions: parsed.additions };
+    }
+    return undefined;
   }
 
   /** A forked worker's re-declared parent tool surface (see `ForkToolSurface`), kept for its resumed turns. */
