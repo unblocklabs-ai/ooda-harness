@@ -7,8 +7,8 @@ import { live, type Live } from "../objectives/access.ts";
 import type { StateDb } from "../store/db.ts";
 import { HARNESS_AUTHOR } from "../store/objectives.ts";
 import type { ObjectiveRecord, OodaConfig } from "../types.ts";
-import { canAudienceRead, isGateCandidate, viewerForObjective } from "./access.ts";
-import { REDACTED_WATCH_NOTE, SIGNAL_PAGE, WATCH_CONSUMER } from "./watches.ts";
+import { isGateCandidate, turnViewForObjective } from "./access.ts";
+import { SIGNAL_PAGE, WATCH_CONSUMER } from "./watches.ts";
 
 // Tier 2: signals no watch claimed (still `pending`, `gate` not `skip`, not self-caused unless `force`) are offered,
 // with ACL-verified candidates, to `ooda.attentionGate.v1`. No gate, an error, a timeout, an abstention, an invalid
@@ -133,12 +133,14 @@ export class AttentionGate {
       const target = candidates.find(({ objectiveId }) => objectiveId === decision!.objectiveId);
       if (!target) return this.settle(signal, "noted", { ...meta, reason: "unknown_candidate" });
       const now = Date.now();
-      const same = canAudienceRead(viewerForObjective(cfg, live(this.options.identities), target), signal.audience);
+      if (!turnViewForObjective(cfg, live(this.options.identities), target).canSee(signal.audience)) {
+        return this.settle(signal, "noted", { ...meta, reason: "audience_mismatch" });
+      }
       try {
         this.options.db.updateObjective({
           objectiveId: target.objectiveId, now, author: HARNESS_AUTHOR, noteKind: "signal_wake", nextCheckAt: now,
-          note: same ? `Attention gate: ${signal.kind}${signal.key ? ` (${signal.key})` : ""}${reason ? `: ${reason}` : ""}` : REDACTED_WATCH_NOTE,
-          noteDetail: same ? { signalSeq: signal.seq, kind: signal.kind, key: signal.key, confidence } : { signalSeq: signal.seq, redacted: true },
+          note: `Attention gate: ${signal.kind}${signal.key ? ` (${signal.key})` : ""}${reason ? `: ${reason}` : ""}`,
+          noteDetail: { signalSeq: signal.seq, kind: signal.kind, key: signal.key, confidence },
         });
       } catch (err) {
         return this.settle(signal, "noted", { ...meta, reason: `wake_failed: ${errorMessage(err)}` });

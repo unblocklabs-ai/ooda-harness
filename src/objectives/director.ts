@@ -13,7 +13,8 @@ import { ceilingKey, nothingToDecide, principalKey, type ReplyRoute } from "../s
 import { childCeiling } from "../subagents/tool-authority.ts";
 import type { SubagentManager } from "../subagents/manager.ts";
 import type { ChildRunRecord, InboxItem, ObjectiveAuthorityCeiling, ObjectiveRecord, OodaConfig, Principal } from "../types.ts";
-import { filterNotesForAudience } from "./access.ts";
+import { audienceForDestination, resolveTurnView } from "../core/visibility.ts";
+import { filterNotesForView } from "./access.ts";
 import { iso } from "./wake.ts";
 
 // Mouth directs every goal from a durable inbox: news about a goal becomes one Mouth turn, and Mouth decides what it calls
@@ -316,6 +317,16 @@ export class ObjectiveDirector {
     const { items, goals, runs } = turn;
     const now = Date.now();
     const audience = this.deps.db.getConversation(items[0].conversationId);
+    const identities = this.deps.engine.identitiesSnapshot();
+    const view = resolveTurnView({
+      cfg: this.deps.cfg, identities, db: this.deps.db,
+      principal: { medium: audience?.medium ?? "cron", chatType: audience?.chatType ?? (internalOnly ? "internal" : "channel") },
+      lane: "user", conversation: audience,
+      extraReaders: !internalOnly && audience?.nativeChannelId
+        ? [audienceForDestination(this.deps.cfg, identities, this.deps.db, {
+          medium: audience.medium, accountId: audience.accountId, channelId: audience.nativeChannelId, threadId: audience.threadId,
+        })] : undefined,
+    });
     let supervising = false;
     let running = false;
     let idle = false;
@@ -334,11 +345,11 @@ export class ObjectiveDirector {
           : kind === "watch_fired" || kind === "cron_result" ? undefined : payload.reason;
         return [`${directorEvents[kind]}${reason ? `: ${String(reason)}` : ""} (${iso(dueAt)})`];
       });
-      const live = this.deps.db.listObjectiveRuns(goal.objectiveId).filter(({ status }) => status === "running")
+      const liveRuns = this.deps.db.listObjectiveRuns(goal.objectiveId).filter(({ status }) => status === "running")
         .map((run) => ({ run, conversationId: this.deps.db.getSessionById(run.parentSessionId)?.conversationId ?? null }));
-      // A pass started in someone's DM reports nothing but its existence elsewhere.
-      const shown = new Set(filterNotesForAudience(this.deps.db, live, audience?.chatType, items[0].conversationId));
-      if (!live.length) idle = true;
+      // In strict mode, a pass started in someone's DM reports nothing but its existence elsewhere.
+      const shown = new Set(filterNotesForView(this.deps.db, liveRuns, view, items[0].conversationId));
+      if (!liveRuns.length) idle = true;
       else {
         if (mine.some(isSupervision)) supervising = true;
         if (!mine.every(isSupervision)) running = true;
@@ -347,7 +358,7 @@ export class ObjectiveDirector {
       const facts = JSON.stringify({ objectiveId: goal.objectiveId, title: goal.title, objective: goal.objective, status: goal.status,
         now: iso(now), continueUntilRemainingMin: remaining(goal.continueUntil), deadlineRemainingMin: remaining(goal.deadlineAt),
         pass: goal.iterationCount + 1, continueUntil: iso(goal.continueUntil) ?? undefined, deadline: iso(goal.deadlineAt) ?? undefined,
-        ...(group ? { parallelAssignments: group } : {}), ...(live.length && { stillRunning: live.map((entry) =>
+        ...(group ? { parallelAssignments: group } : {}), ...(liveRuns.length && { stillRunning: liveRuns.map((entry) =>
           shown.has(entry) ? this.deps.subagents.dashboard(entry.run, now) : { runId: entry.run.runId }) }) });
       return [
         `## Goal ${goal.objectiveId}\n${facts}`,

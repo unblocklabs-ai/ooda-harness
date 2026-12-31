@@ -1,6 +1,6 @@
 import type { CanonicalEvent } from "@unblocklabs/ooda-sdk";
 import { Type, type Static, type TObject } from "typebox";
-import { defaultHistoryMaxEntryChars, isSharedAudience, literals, thinkingLevelSchema } from "../config.ts";
+import { defaultHistoryMaxEntryChars, literals, thinkingLevelSchema } from "../config.ts";
 import { TurnNotAdmittedError, type OodaEngine } from "../core/engine.ts";
 import { internalIdentityMedia } from "../identities.ts";
 import type { OodaTranscriptReader } from "../store/transcript-reader.ts";
@@ -494,14 +494,6 @@ export function createSubagentAndSessionTools(
       if (!prompt?.trim()) return fail("text is required");
       if (session.status === "archived") return fail("Target session is archived");
       const child = session.parentSessionId ? db.getChildRunBySession(session.sessionId) : null;
-      if (child?.telemetry?.forked) {
-        const audience = db.getConversation(session.conversationId);
-        const senderAudience = db.getConversation(ctx.conversationId);
-        if (!isSharedAudience(audience?.chatType)
-          && [ctx.principal.chatType, ctx.originPrincipal?.chatType, senderAudience?.chatType].some(isSharedAudience)) {
-          return fail("A shared sender cannot access a private fork");
-        }
-      }
       // A finished subagent has no one left to read the prompt; queuing it would only revive a dead worker.
       if (child && child.status !== "running") {
         return fail(`Subagent run already ${child.status === "completed" ? "completed" : `ended (${child.status})`}; it cannot receive new prompts`);

@@ -19,8 +19,8 @@ import {
   type OodaConfig,
 } from "../types.ts";
 import {
-  belongsToJob, callerAuthoritySnapshot, canControlObjective, canDiscloseObjectiveToCaller, canReadConversation, canReadObjective,
-  captureAuthorityCeiling, createObjectiveReader, filterNotesForAudience, filterTrustedNotes, live, objectiveCallerFromContext,
+  belongsToJob, callerAuthoritySnapshot, canControlObjective, canReadConversation, canReadObjective, canSeeObjective,
+  captureAuthorityCeiling, createObjectiveReader, filterNotesForView, filterTrustedNotes, live, objectiveCallerFromContext,
   objectiveCeilingAuthority, OPERATOR_CLI_AUTHOR, type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "./access.ts";
 import { iso } from "./wake.ts";
@@ -229,7 +229,7 @@ function authorLabel(caller: ObjectiveCaller, childRunId: string | undefined): s
 function visibleNotes<T extends Pick<ObjectiveNoteRecord, "conversationId">>(caller: ObjectiveCaller, objective: ObjectiveRecord, notes: readonly T[]) {
   const readable = notes.filter(({ conversationId }) => conversationId === null || conversationId === objective.originConversationId
     || canReadConversation(caller, conversationId));
-  return filterNotesForAudience(caller.db, readable, caller.chatType, objective.originConversationId);
+  return filterNotesForView(caller.db, readable, caller.view, objective.originConversationId);
 }
 
 export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
@@ -239,12 +239,11 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
   const isOwnGoal = (caller: ObjectiveCaller, { objectiveId }: ObjectiveRecord) => caller.lane === "subagent" && !!caller.sessionId
     && db.getChildRunBySession(caller.sessionId)?.objectiveId === objectiveId;
 
-  /** An exact lookup (by ID or dedupe key), so an owner may reach harness-internal goals from a shared channel. */
   function readable(caller: ObjectiveCaller, objective: ObjectiveRecord | null): objective is ObjectiveRecord {
     if (!objective || !canReadObjective(caller, objective)) return false;
     if (isOwnGoal(caller, objective)) return true;
     const linked = db.listObjectiveConversations(objective.objectiveId).some(({ conversationId }) => conversationId === caller.conversationId);
-    return canDiscloseObjectiveToCaller(caller, objective, { linked, explicit: true });
+    return canSeeObjective(caller, objective, { linked });
   }
 
   /** Active objective already tracking this `dedupeKey`, if the caller may see and control it. A cron run joins only its own job's (even across isolated runs with distinct conversations). */
@@ -284,8 +283,7 @@ export function createObjectiveTools(deps: ObjectiveToolDeps): HarnessTool[] {
       || objective.originConversationId === ctx.conversationId || linkedObjectiveIds?.has(objective.objectiveId)
       || belongsToJob(objective, caller.cronJob);
     const visible = all.filter((objective) => inDefaultScope(objective) && canRead(objective)
-      && (isOwnGoal(caller, objective) || canDiscloseObjectiveToCaller(caller, objective,
-        { linked: linkedObjectiveIds?.has(objective.objectiveId), explicit: input.scope === "all" })));
+      && (isOwnGoal(caller, objective) || canSeeObjective(caller, objective, { linked: linkedObjectiveIds?.has(objective.objectiveId) })));
     const limit = input.limit ?? 0;
     const page = limit > 0 ? visible.slice(0, limit) : visible;
     return result({ objectives: page.map(objectiveView), total: visible.length });

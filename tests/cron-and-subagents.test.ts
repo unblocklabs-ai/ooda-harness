@@ -940,7 +940,7 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
   assert.equal(f.requests[0].sessionKey, `cron:${job.id}:${running.id}`);
   assert.equal(f.requests[0].model, "release-model");
   assert.equal(f.requests[0].thinkingLevel, "xhigh");
-  assert.equal(f.requests[0].principal.chatType, "channel");
+  assert.equal(f.requests[0].principal.chatType, "internal");
   pending.release();
   await nextTick();
   assert.equal(f.scheduler.getJob(job.id)?.enabled, true);
@@ -958,6 +958,7 @@ test("cron resolves wall time and durations; an overlapping poll never repeats a
 
 test("cron wake honors the claim's creator, execution venue and exact announcement, even across an edit", async t => {
   const f = await fixture(t);
+  f.cfg.permissions.audienceIsolation = "strict";
   const identities = loadIdentities(f.cfg);
   const deps = { db: f.db, cfg: f.cfg, identities, runAuthority: f.engine,
     policyResolver: new ToolPolicyResolver(f.cfg, identities, () => f.registry.catalog()) };
@@ -1730,7 +1731,7 @@ test("child tools queue at capacity, forward progress, steer active runs and per
   await nextTick();
   assert.deepEqual(f.requests.map((req) => req.prompt), ["hold"]);
   assert.equal(f.requests[0].model, "child-model");
-  assert.equal(f.requests[0].principal.chatType, "channel");
+  assert.equal(f.requests[0].principal.chatType, "internal");
   assert.equal(f.requests[0].thinkingLevel, "low");
   assert.deepEqual(progress.map((event) => event.toolName ?? event.statusText), ["read", "working"]);
   const list = await f.call("subagents", { action: "list" });
@@ -1788,6 +1789,7 @@ test("subagents get only bootstrap files that opt into their lane", async (t) =>
 
 test("subagent profiles load their own workspace bootstrapFiles and reject path traversal", { timeout: 5000 }, async (t) => {
   const f = await fixture(t);
+  f.cfg.permissions.audienceIsolation = "strict";
   f.cfg.subagents.profiles = {
     orchestrator: { bootstrapFiles: ["ORCHESTRATOR.md", { path: "PRIVATE.md", privateOnly: true }] },
     worker: { bootstrapFiles: ["SUBAGENTS.md"] },
@@ -1926,6 +1928,7 @@ test("session tools read the canonical branch, find old messages, and queue foll
 
 test("sessions_send preserves managed overrides and the target audience for bootstrap", async (t) => {
   const f = await fixture(t);
+  f.cfg.permissions.audienceIsolation = "strict";
   await writeFile(join(f.cfg.agent.workspace, "PRIVATE.md"), "Private follow-up marker");
   f.cfg.subagents.profiles.restricted = { runner: "fixture", model: "restricted-model", systemPrompt: "Read-only follow-up policy",
     provider: "profile-provider", thinkingLevel: "low", bootstrapFiles: [{ path: "PRIVATE.md", privateOnly: true }],

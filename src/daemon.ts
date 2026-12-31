@@ -32,7 +32,6 @@ import {
   canControlObjective, createObjectivesOperatorApi, createObjectivesWakeContributor,
   createObjectiveTools, objectiveCallerFromContext,
   type ObjectiveRuntimeDeps,
-  type ObjectivesWakeContributor,
 } from "./objectives/index.ts";
 import { liveNotebookObjective, ObjectiveDirector, openGoalsPin } from "./objectives/director.ts";
 import { loadPlugin, type PluginSkillDir } from "./plugins/loader.ts";
@@ -49,7 +48,7 @@ import { createBuiltinTools, ProcessManager } from "./tools/builtins.ts";
 import { createEventTools } from "./tools/event-tools.ts";
 import { ToolPolicyResolver } from "./tool-policy.ts";
 import { ToolRegistry } from "./tools/registry.ts";
-import { createToolWhisperer, type ToolWhispererWakeContributor } from "./tools/whisperer.ts";
+import { createToolWhisperer } from "./tools/whisperer.ts";
 import type { ChildRunRecord, CronJobRecord, CronRunRecord, OodaConfig, PluginConfig, TurnResult } from "./types.ts";
 import type { DispatchAcceptedTurnInput, RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 
@@ -130,8 +129,6 @@ export class OodaDaemon {
   readonly engine: OodaEngine;
   readonly subagents: SubagentManager;
   readonly director: ObjectiveDirector;
-  private readonly objectivesWake: ObjectivesWakeContributor;
-  private readonly toolWhisperer: ToolWhispererWakeContributor;
   private warnedOwnerDeliveryMedium?: string;
   readonly observe: ObserveRuntime;
   readonly cron: CronScheduler;
@@ -214,10 +211,9 @@ export class OodaDaemon {
     this.engine.supportsIdempotentDelivery = id => this.mediums.get(id)?.supportsIdempotentDelivery === true;
     this.engine.onRouteHealthEvent = (event) => this.observeRouteHealth(event);
     const piRunner = new PiRunner(cfg, this.db, this.tools);
-    // Compaction or a principal/grant change stripped persisted wake blocks: re-emit them on the next turn.
+    // Compaction or a principal/grant change stripped persisted wake blocks: notify external SDK contributors.
     piRunner.onWakeContextReset = (sessionId) => {
       this.engine.resetWakeContributors(sessionId);
-      this.objectivesWake.reset(sessionId);
     };
     // A compacted prefix is rebuilt anyway: let the next turn re-read the static prompt too.
     piRunner.onCompaction = (sessionId) => this.engine.forgetPromptSnapshot(sessionId);
@@ -256,8 +252,7 @@ export class OodaDaemon {
       policyResolver: () => this.policyResolver(),
       runAuthority: this.engine,
     };
-    this.objectivesWake = createObjectivesWakeContributor(objectiveDeps);
-    this.engine.registerWakeContributor(this.objectivesWake);
+    this.engine.registerWakeContributor(createObjectivesWakeContributor(objectiveDeps));
     this.observe = new ObserveRuntime({
       db: this.db, bus: this.bus, cfg: () => this.cfg, identities: () => this.identities, objectiveDeps,
       wakeObjectives: () => this.director.drain(),
@@ -265,26 +260,15 @@ export class OodaDaemon {
       escalate: (operationId, text) => this.enqueueOwnerAlert(operationId, text, Date.now()),
     });
     this.engine.registerWakeContributor(this.observe.situation);
-    this.toolWhisperer = createToolWhisperer({
+    this.engine.registerWakeContributor(createToolWhisperer({
       cfg: () => this.cfg,
       tools: this.tools,
       getScorer: () => this.toolScorers.values().next().value,
       getRunCodemode: (runId) => this.engine.getRunCodemode(runId),
       getRunRunner: (runId) => this.engine.getRunRunner(runId),
       getRunDeclaredTools: (runId) => this.engine.getRunDeclaredTools(runId),
-      persistedBlocks: (sessionId) => this.db.persistedWakeContext(sessionId),
-    });
-    this.engine.registerWakeContributor(this.toolWhisperer);
-    // Wake dedupe trusts only what a committed turn persisted; an aborted turn re-emits next time.
-    this.engine.onTurnCommitted = (sessionId, runId) => {
-      this.objectivesWake.confirm(sessionId, runId);
-      this.observe.situation.confirm(sessionId, runId);
-      this.toolWhisperer.confirm(sessionId, runId);
-    };
+    }));
     this.bus.on("session.ephemeralEnded", ({ sessionId }) => {
-      this.objectivesWake.forget(sessionId);
-      this.observe.situation.forget(sessionId);
-      this.toolWhisperer.forget(sessionId);
       this.forgetSessionCaches(sessionId);
     });
     this.tools.registerMany(createObjectiveTools({

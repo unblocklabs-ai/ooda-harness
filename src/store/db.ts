@@ -1139,9 +1139,11 @@ export class StateDb {
 
   /**
    * Wake context blocks a resumed session still replays, oldest first: those on its active branch since the last
-   * compaction or kept by it (from its `firstKeptEntryId` on), stamped `principalKey` (default: the newest block's stamp, i.e. its principal and grant).
+   * compaction or kept by it (from its `firstKeptEntryId` on), strictly matching `principalKey`.
+   * Callers must supply the turn's resolved replay key — never falls back to another speaker's blocks.
    */
-  persistedWakeContext(sessionId: string, principalKey?: string): string[] {
+  persistedWakeContext(sessionId: string, principalKey: string): string[] {
+    if (!principalKey) return [];
     const rows = this.db.prepare(`WITH RECURSIVE tail(id, parent_id, entry_type, entry_seq) AS (
         SELECT e.entry_id, e.parent_entry_id, e.entry_type, e.entry_seq FROM pi_session_meta m
           JOIN pi_entries e ON e.session_id = m.session_id AND e.entry_id = m.active_leaf_id WHERE m.session_id = :sessionId
@@ -1172,8 +1174,7 @@ export class StateDb {
       )
       SELECT json_extract(body, '$.content') AS content, json_extract(body, '$.details.principalKey') AS key FROM wake ORDER BY entry_seq`)
       .all({ sessionId });
-    const wanted = principalKey ?? rows.at(-1)?.key;
-    return rows.flatMap(({ content, key }) => key === wanted && typeof content === "string" ? [content] : []);
+    return rows.flatMap(({ content, key }) => key === principalKey && typeof content === "string" ? [content] : []);
   }
 
   loadPiSession(sessionId: string, mode: "audit" | "resume" | "resume-full" | "ids" | "fork-base" = "audit") {

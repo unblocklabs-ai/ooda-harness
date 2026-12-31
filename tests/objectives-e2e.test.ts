@@ -15,6 +15,7 @@ import { StateDb } from "../src/store/db.ts";
 import { schema } from "../src/store/schema.ts";
 import type { ObjectiveRecord, OodaConfig } from "../src/types.ts";
 import { waitForChild } from "./helpers/subagents.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
 
 // Release-gate end-to-end proofs for the v0.0.21 objective tracker (spec §9). Every test drives a real
 // OodaDaemon (engine, SubagentManager, ObjectiveDirector, CronScheduler, LocalApiServer, StateDb) through a
@@ -457,13 +458,31 @@ test("cron failures reach the creator once per incident, including fail-open tri
 });
 
 test("gate 4: the wake contributor skips warm chat and never leaks a private DM objective", async (t) => {
-  const { harness, userTurn, toolAs, createObjective } = await fixture(t);
+  const { baseUrl, requests } = await responsesServer<{ input: Array<{ role?: string; content?: unknown }> }>(t, () => "ack");
+  const { daemon, userTurn } = await fixture(t, {
+    configure: (cfg) => {
+      cfg.permissions.audienceIsolation = "strict";
+      Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off" });
+      cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+    },
+  });
+  const wireTexts = (req: { input: Array<{ role?: string; content?: unknown }> }) =>
+    req.input.flatMap((item) => typeof item.content === "string" ? [item.content]
+      : Array.isArray(item.content) ? item.content.flatMap((part) => typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : []) : []);
   const objectiveBlocks = async (principal: Principal, prompt: string) => {
+    const before = requests.length;
     await userTurn(principal, prompt);
-    const turn = harness.turns.findLast((captured) => captured.prompt === prompt)!;
-    return turn.wakeContextBlocks.filter((block) => block.includes("<open_objectives>"));
+    const sent = requests.slice(before).flatMap(wireTexts);
+    return sent.flatMap((text) => text.match(/<open_objectives>[\s\S]*?<\/open_objectives>/g) ?? []);
   };
-  const id = await createObjective(owner, "PRIVATE_TITLE wire the deposit", "PRIVATE_GOAL wire the house deposit");
+  await userTurn(owner, "seed owner DM");
+  const ownerConv = daemon.db.getSessionByKey(`${MEDIUM}:${owner.channelId}`)!.conversationId;
+  const id = daemon.db.createObjective({
+    title: "PRIVATE_TITLE wire the deposit", objective: "PRIVATE_GOAL wire the house deposit",
+    originConversationId: ownerConv, originMedium: MEDIUM, originAccountId: null, originChannelId: owner.channelId ?? null,
+    originThreadId: null, originChatType: "direct", originPrincipal: owner,
+    authorityCeiling: { toolCap: ["objectives"], spawnerLane: "user" }, now: Date.now(),
+  }).objectiveId;
 
   const first = await objectiveBlocks(owner, "turn 1");
   assert.deepEqual(first, []);
@@ -478,9 +497,11 @@ test("gate 4: the wake contributor skips warm chat and never leaks a private DM 
   assert.deepEqual(payload.otherThreads.map(({ id: otherId }: { id: string }) => otherId), [id]);
   assert.equal(payload.thread, undefined);
 
-  detailsOf(await toolAs(owner, "objectives", { action: "finish", objectiveId: id, summary: "Done" }));
-  assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after close"), ["<open_objectives>none</open_objectives>"]);
-  assert.deepEqual(await objectiveBlocks(ownerSecondDm, "after tombstone"), []);
+  daemon.db.updateObjective({ objectiveId: id, status: "achieved", author: "user:owner", note: "Done", now: Date.now() });
+  const afterClose = await objectiveBlocks(ownerSecondDm, "after close");
+  assert.equal(afterClose.at(-1), "<open_objectives>none</open_objectives>");
+  const afterTombstone = await objectiveBlocks(ownerSecondDm, "after tombstone");
+  assert.equal(afterTombstone.length, afterClose.length, "tombstone is not re-emitted");
   assert.deepEqual(await objectiveBlocks(owner, "turn 3"), []);
   assert.deepEqual(await objectiveBlocks(owner, "turn 4"), [], "warm chat stays quiet");
 });
@@ -547,7 +568,9 @@ test("a revoked goal stays pending without a model turn until the original grant
 });
 
 test("gate 4: the operator HTTP API lists, reads, sweeps, and closes objectives over the private socket", async (t) => {
-  const { bound, daemon, harness, createObjective, objective, due } = await fixture(t);
+  const { bound, daemon, harness, createObjective, objective, due } = await fixture(t, {
+    configure: (cfg) => { cfg.permissions.audienceIsolation = "strict"; },
+  });
   const socket = bound.apiSocket!;
   assert.ok(socket);
   const keep = await createObjective(owner, "Keep me open");
@@ -839,7 +862,9 @@ test("finished tool calls are observed while the turn still runs, each parent be
 });
 
 test("a scheduled run's goals carry its job, dedupe by key, and stay visible to its next run without exposing the creator's DM", async t => {
-  const { daemon, harness, toolAs, createObjective } = await fixture(t);
+  const { daemon, harness, toolAs, createObjective } = await fixture(t, {
+    configure: (cfg) => { cfg.permissions.audienceIsolation = "strict"; },
+  });
   await createObjective(owner, "Owner DM goal");
   const add = async (name: string) => detailsOf<{ job: { id: string } }>(await toolAs(owner, "cron", { action: "add", name, scheduleKind: "every", scheduleExpr: "1h",
     payloadKind: "agentTurn", payloadText: name, sessionTarget: "isolated", deliveryMode: "announce", deliveryMedium: MEDIUM, deliveryChannel: "C-shared" })).job.id;
@@ -869,7 +894,9 @@ test("a scheduled run's goals carry its job, dedupe by key, and stay visible to 
 });
 
 test("a dedupe key never joins two jobs or two conversations, and an announced job still sees its own goal", async t => {
-  const { daemon, harness, toolAs } = await fixture(t);
+  const { daemon, harness, toolAs } = await fixture(t, {
+    configure: (cfg) => { cfg.permissions.audienceIsolation = "strict"; },
+  });
   const create = { action: "create", title: "Chat goal", objective: "From chat", dedupeKey: "INC-9" };
   await toolAs(owner, "objectives", create);
   const second = detailsOf<{ reused?: boolean }>(await toolAs(ownerSecondDm, "objectives", create));

@@ -50,7 +50,7 @@ test("init-config writes schema-valid fleet presets", async (t) => {
   const cases = [
     {
       name: "autonomous-ops",
-      recall: { scope: "audience", scopeByChatType: { direct: "all", internal: "all", channel: "audience" } },
+      recall: { scope: "all" },
       slack: undefined,
     },
     { name: "solo-ea", recall: { scope: "all" }, slack: { dmPolicy: "allowlist", groupPolicy: "disabled" } },
@@ -1657,7 +1657,7 @@ test("SDK host binds delegated tool authority to the exact committed ingress and
     context: {
       agentId: cfg.agent.id, sessionId: first.sessionId, sessionKey, conversationId: first.conversationId,
       runId: result.runId, lane: "user", principal: { ...admin, trustTier: "trusted_operator" },
-      workspace: cfg.agent.workspace, objective: "probe", toolCallId: "host-call-42", hasSignal: true,
+      workspace: cfg.agent.workspace, isPrivateAudience: false, objective: "probe", toolCallId: "host-call-42", hasSignal: true,
     },
     recent: [], configExposed: false, dbPathExposed: true, executableListed: false,
   });

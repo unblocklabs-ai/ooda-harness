@@ -1,7 +1,7 @@
 import { renderDeclarations } from "@earendil-works/pi-codemode/declarations";
 import { raceAbort, withTimeoutSignal } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEvent, OodaTool, ToolRelevanceCandidate, ToolRelevanceInput, ToolRelevanceScorer, WakeContribution, WakeContributor } from "@unblocklabs/ooda-sdk";
-import { directToolNames, isSharedAudience } from "../config.ts";
+import { directToolNames } from "../config.ts";
 import { redundantCronAliases } from "../cron/tools.ts";
 import { lifecycleAliases, redundantLifecycleAliases } from "../subagents/tool-names.ts";
 import { inlinedCodemodeTools, pinnedToolNames } from "../runners/pi-history.ts";
@@ -19,13 +19,6 @@ export interface ToolWhispererDeps {
   getRunRunner: (runId: string) => string | undefined;
   /** The parent's tools a forked run lists in codemode instead of its own; absent = the run lists what it may call. */
   getRunDeclaredTools?: (runId: string) => readonly string[] | undefined;
-  /** Wake blocks the session's transcript still replays, so a restarted daemon does not whisper the same tools again. */
-  persistedBlocks?: (sessionId: string) => readonly string[];
-}
-
-export interface ToolWhispererWakeContributor extends WakeContributor {
-  confirm(sessionId: string, runId?: string): void;
-  forget(sessionId: string): void;
 }
 
 const noopExecute = () => undefined;
@@ -184,34 +177,10 @@ function promptHintsOtherHiddenCandidate(
   return false;
 }
 
-export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeContributor {
-  const committed = new Map<string, Set<string>>();
-  const pending = new Map<string, { runId: string; names: string[] }>();
-  const known = (sessionId: string): Set<string> => {
-    let names = committed.get(sessionId);
-    if (!names) committed.set(sessionId, names = whisperedTools(deps.persistedBlocks?.(sessionId) ?? []));
-    return names;
-  };
-
+export function createToolWhisperer(deps: ToolWhispererDeps): WakeContributor {
   return {
     id: TOOL_WHISPERER_WAKE_ID,
     deadlineMs: 0,
-    confirm(sessionId: string, runId?: string): void {
-      const entry = pending.get(sessionId);
-      if (!entry || (runId !== undefined && entry.runId !== runId)) return;
-      pending.delete(sessionId);
-      const seen = known(sessionId);
-      for (const name of entry.names) seen.add(declaredName(name));
-    },
-    /** The blocks are no longer replayed, whatever the stored transcript still holds: whisper from scratch. */
-    onWakeContextReset(sessionId: string): void {
-      pending.delete(sessionId);
-      committed.set(sessionId, new Set());
-    },
-    forget(sessionId: string): void {
-      pending.delete(sessionId);
-      committed.delete(sessionId);
-    },
     async contribute(ctx): Promise<WakeContribution | null> {
       try {
         const cfg = deps.cfg();
@@ -262,8 +231,7 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         }
         if (!candidates.length) return null;
 
-        const replayed = ctx.contextStrategy === "append" && cfg.runtime.persistWakeContext && !isSharedAudience(ctx.principal.chatType);
-        const alreadyEmitted = replayed ? known(ctx.sessionId) : undefined;
+        const alreadyEmitted = ctx.wakeReplay?.kind === "resume" ? whisperedTools(ctx.wakeReplay.blocks) : undefined;
         if (alreadyEmitted?.size && candidates.every((candidate) => alreadyEmitted.has(declaredName(candidate.name)))) return null;
 
         const namedHidden = new Set<string>();
@@ -369,7 +337,6 @@ export function createToolWhisperer(deps: ToolWhispererDeps): ToolWhispererWakeC
         const fresh = alreadyEmitted ? selected.filter((name) => !alreadyEmitted.has(declaredName(name))) : selected;
         if (!fresh.length) return null;
 
-        if (replayed) pending.set(ctx.sessionId, { runId: ctx.runId, names: fresh });
         const declarations = renderDeclarations({
           tools: fresh.map((name) => {
             const tool = hiddenByName.get(name)!;

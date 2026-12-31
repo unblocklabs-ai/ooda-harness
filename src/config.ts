@@ -86,9 +86,9 @@ function deepMerge<T>(base: T, override: unknown): T {
 export function applyConfigPreset(example: unknown, preset: ConfigPreset): unknown {
   // Keep the example's portable paths, environment placeholders, and bundled plugins.
   if (!isPlainObject(example) || !Array.isArray(example.plugins)) throw new Error("Invalid ooda.example.json");
-  const sessionRecall = preset === "autonomous-ops"
-    ? { scope: "audience", scopeByChatType: { direct: "all", internal: "all", channel: "audience" } }
-    : { scope: preset === "solo-ea" ? "all" : "audience" };
+  const sessionRecall = preset === "autonomous-ops" || preset === "solo-ea"
+    ? { scope: "all" }
+    : { scope: "audience" };
   const plugins: OodaConfig["plugins"] = [
     { id: "unblock-memory", package: "@unblocklabs/unblock-memory", config: { sessionRecall } },
   ];
@@ -226,6 +226,7 @@ export function defaultConfig(): OodaConfig {
     permissions: {
       mode: "autonomous",
       autoApproveRunnerPrompts: true,
+      audienceIsolation: "off",
       deny: [],
       cron: {
         allowFrom: ["*"],
@@ -656,7 +657,9 @@ const reloadableSchemas = {
     config: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
   })),
   permissions: Type.Object({
-    mode: Type.Literal("autonomous"), autoApproveRunnerPrompts: Type.Boolean(), deny: strings,
+    mode: Type.Literal("autonomous"), autoApproveRunnerPrompts: Type.Boolean(),
+    audienceIsolation: Type.Optional(literals(["off", "strict"])),
+    deny: strings,
     cron: Type.Object({ allowFrom: strings, allowCommandPayload: strings, manageAll: strings }),
     admin: strings,
   }),
@@ -1084,7 +1087,7 @@ export function matchesPrincipalList(list: string[], principal: Principal,
       kind !== "identity" && (kind === "surface" || canMatchIdentity) && principal.channelId &&
       (rule === principal.channelId ||
         rule === `${principal.medium}:channel:${principal.channelId}` ||
-        rule === `${principal.medium}:channel:*`)
+        (principal.chatType !== "direct" && rule === `${principal.medium}:channel:*`))
     ) {
       return true;
     }

@@ -112,16 +112,16 @@ export class SensorRunner {
     if (this.started) this.wake();
   }
 
-  /** A watch's demand-driven sensor: one row per distinct spec, alive only while an active watch references it. */
-  attach(raw: unknown, allowCode: boolean): { sensorId: string; key: string } {
+  /** A watch's demand-driven sensor: one physical id/key per (spec, audience), alive only while an active watch references it. */
+  attach(raw: unknown, allowCode: boolean, audience: SignalAudience = { scope: "owner" }): { sensorId: string; key: string; displayKey: string } {
     if (!this.cfg.sensors.enabled) throw new SignalInputError("Sensors are disabled");
     const spec = validateSensorSpec(raw, allowCode);
-    const key = sensorKey(spec);
-    const sensorId = `watch:${sha(canonicalJson(spec))}`;
-    this.options.db.upsertSensorState({ ...this.definition(spec), sensorId, key, origin: "watch", demand: "on_watch", spec: { ...spec },
-      audience: { scope: "owner" } });
-    this.options.db.touchSensors([], [sensorId]);
-    return { sensorId, key };
+    const displayKey = sensorKey(spec);
+    const id = `watch:${sha(canonicalJson({ spec, audience }))}`;
+    this.options.db.upsertSensorState({ ...this.definition(spec), sensorId: id, key: id, origin: "watch", demand: "on_watch", spec: { ...spec },
+      audience });
+    this.options.db.touchSensors([], [id]);
+    return { sensorId: id, key: id, displayKey };
   }
 
   private definition(spec: { intervalSec?: number; maxBackoffSec?: number; timeoutMs?: number }) {
@@ -238,13 +238,15 @@ export class SensorRunner {
 
   private observe(sensor: SensorStateRecord, result: OodaSensorProbeResult, prev: WorldStateRecord | null) {
     const audience: SignalAudience = sensor.audience;
+    const label = sensor.origin === "watch" && sensor.spec
+      ? sensorKey(sensor.spec as unknown as SensorSpec) : sensor.key;
     return this.options.db.recordWorldState({ key: sensor.key, value: result.value, status: result.status ?? "unknown",
       summary: result.summary ?? null, audience }, (record) => ({
       source: `sensor:${sensor.sensorId}`, kind: "world.changed", key: sensor.key, audience,
       // A watch's own sensor serves only that watch: never triaged by the Attention Gate.
       gate: sensor.origin === "watch" ? "skip" : "auto",
-      summary: `${sensor.key} ${prev ? `${prev.status} -> ` : ""}${record.status}${result.summary ? ` (${result.summary})` : ""}`,
-      payload: { ...result.payload, key: sensor.key, status: record.status, previousStatus: prev?.status ?? null },
+      summary: `${label} ${prev ? `${prev.status} -> ` : ""}${record.status}${result.summary ? ` (${result.summary})` : ""}`,
+      payload: { ...result.payload, key: sensor.key, ...(label !== sensor.key && { label }), status: record.status, previousStatus: prev?.status ?? null },
     }), this.cfg.signals.maxPayloadBytes);
   }
 }

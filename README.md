@@ -241,7 +241,9 @@ that database before starting `0.0.3` and migrating it.
 - Workspace bootstrap files and the fleet prompt are read on a session's first turn and snapshotted for that
   session, so a mid-session edit or fleet refetch never rewrites a live conversation's cached prompt prefix. New
   sessions read the current files; a config reload, compaction, archive, or ephemeral session end refreshes the
-  snapshot. `privateOnly` files are skipped in channels and group chats.
+  snapshot. `permissions.audienceIsolation` defaults to `"off"` (trusted internal node — authorized actors keep
+  `privateOnly` bootstrap files, objectives, notes, and signals across DMs and internal channels); set `"strict"`
+  on external or multi-tenant nodes to isolate `privateOnly` files, DMs, notes, signals, and session history across audiences.
 - `ooda.json` can reload by file watch, `SIGHUP`, or authenticated
   `POST /v1/reload`. Changes to plugin packages, plugin enablement, storage,
   scheduler settings, or listeners require a restart. Plugin options reload only

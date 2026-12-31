@@ -3,21 +3,21 @@ import {
   startTimer, type ChildProgressStep, type MailboxSteer, type RunnerTurnResult, type SteerOptions, type ToolExecutionResult,
   type WorkerAuditFlag,
 } from "@unblocklabs/ooda-sdk";
-import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, matchesPrincipalList, normalizePiModelRef, validatePiModel } from "../config.ts";
+import { findSubagentProfile, identityGrantsEnabled, isSharedAudience, normalizePiModelRef, validatePiModel } from "../config.ts";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
 import { errorMessage } from "../core/errors.ts";
 import { campaignHorizon, forkedOrchestratorIntro, forkedWorkerPrompt, orchestratorPrompt, workerPrompt, type ReportTools } from "../core/roles.ts";
 import type { HarnessEventBus } from "../core/events.ts";
 import { isDuration } from "../core/timer.ts";
+import { audienceFromConversation, originFromConversationRecord, resolveTurnView, type Audience, type TurnView } from "../core/visibility.ts";
 import { PiRunner } from "../runners/pi-runner.ts";
-import { verifiedHandle } from "../identities.ts";
 import type { ChildRunObjectiveInput, StateDb } from "../store/db.ts";
 import type { CheckpointInput, Commitment } from "../store/objectives.ts";
 import { CHILD_RESTART_ERROR, isLedgerOrchestrator } from "../store/ledger.ts";
 import type { ToolAuthority } from "../tool-policy.ts";
 import type { RunToolGrant } from "../tools/registry.ts";
 import type { AssignmentJoinMode, BackendKind, ChildRunRecord, ChildRunTelemetry, ObjectiveOutcomeDeclaration, ObjectiveRecord, OodaConfig, OrchestratorResolution, Principal, SessionRecord, StructuredReport, SubagentProfileConfig, ThinkingLevel, ToolCallContext, TurnEvent } from "../types.ts";
-import { canDiscloseObjectiveToConversation, filterNotesForAudience, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
+import { canControlObjective, filterNotesForView, STEWARD_SESSION_PREFIX } from "../objectives/access.ts";
 import { claimedCronJob } from "../objectives/cron-claims.ts";
 import {
   badgeKind, createFacts, deterministicBadges, harnessFacts, observeTool, trustedReceipt, type SessionFacts,
@@ -293,42 +293,30 @@ export class SubagentManager {
 
   private checkObjectiveControl(objective: ObjectiveRecord, ctx: ToolCallContext | undefined, session: SessionRecord | null,
     principal: Principal, grant: Pick<RunToolGrant, "allowed" | "guarded" | "isOwner">): void {
-    const audience = session && this.db.getConversation(session.conversationId);
-    // The more shared of the sender and its conversation decides what may be disclosed there.
-    const targetChatType = isSharedAudience(principal.chatType) ? principal.chatType : audience?.chatType ?? principal.chatType;
-    const targetConversationId = audience?.conversationId ?? session?.conversationId;
-    const linked = targetConversationId && this.db.listObjectiveConversations(objective.objectiveId)
-      .some(({ conversationId }) => conversationId === targetConversationId) ? new Set([targetConversationId]) : undefined;
-    if (!canDiscloseObjectiveToConversation(this.cfg, objective, targetChatType, targetConversationId, linked)) {
-      throw new Error(OBJECTIVE_CONTROL_DENIED);
-    }
     if (ctx && this.assertObjectiveControl) return this.assertObjectiveControl(ctx, objective);
-    const caller = this.engine.resolvePrincipalIdentity(principal);
-    const origin = this.engine.resolvePrincipalIdentity(objective.originPrincipal);
-    const handle = verifiedHandle(caller);
-    const samePrivateSender = (audience?.chatType === "direct" || (session?.lane === "cli" && principal.medium === "cli")) &&
-      (caller.personId !== undefined && caller.personId === origin.personId || handle !== undefined && handle === verifiedHandle(origin));
-    let ancestor = session;
-    while (ancestor && ancestor.conversationId !== objective.originConversationId) {
-      ancestor = ancestor.parentSessionId ? this.db.getSessionById(ancestor.parentSessionId) : null;
-    }
-    const ceiling = childCeiling(objective.authorityCeiling);
-    const target = ceiling.capToolNames !== undefined &&
-      controlAuthority(ceiling.capToolNames, ceiling.guardToolNames, objective.authorityCeiling.spawnerPrincipal?.isOwner === true);
-    if (matchesPrincipalList(this.cfg.permissions.deny, caller) || !ceiling.toolAuthority || !target ||
-      (!(grant.isOwner || ancestor || samePrivateSender) ||
-        !dominatesToolAuthority(grant, target, this.engine.liveToolNames()))) {
-      throw new Error(OBJECTIVE_CONTROL_DENIED);
-    }
+    const identities = this.engine.identitiesSnapshot();
+    const conversationId = ctx?.conversationId ?? session?.conversationId ?? null;
+    const childTelemetry = session ? this.db.getChildRunBySession(session.sessionId)?.telemetry : undefined;
+    const view = (ctx ? this.engine.getRunView(ctx.runId) : undefined) ?? resolveTurnView({
+      cfg: this.cfg, identities, db: this.db, principal, lane: ctx?.lane ?? session?.lane ?? "user",
+      conversationId, inheritedReaders: childTelemetry?.parentReaders, grantIsOwner: grant.isOwner,
+    });
+    const linked = !!conversationId && this.db.listObjectiveConversations(objective.objectiveId)
+      .some((row) => row.conversationId === conversationId);
+    const ok = canControlObjective({
+      cfg: this.cfg, db: this.db, identities, principal, lane: ctx?.lane ?? session?.lane ?? "user",
+      sessionId: ctx?.sessionId ?? session?.sessionId ?? null, conversationId,
+      view, authority: grant, liveTools: this.engine.liveToolNames(),
+    }, objective, { linked });
+    if (!ok) throw new Error(OBJECTIVE_CONTROL_DENIED);
   }
 
-  private objectiveBlock(objective: ObjectiveRecord, existing: boolean, targetChatType: string | null | undefined): string {
+  private objectiveBlock(objective: ObjectiveRecord, existing: boolean, view: TurnView): string {
     const { objectiveId, title, objective: goal, blockerSummary, unblockHint, authorityCeiling } = objective;
     const target = controlAuthority(authorityCeiling.toolCap, authorityCeiling.guardTools, authorityCeiling.spawnerPrincipal?.isOwner === true);
     const liveTools = this.engine.liveToolNames();
     const recent = existing ? this.db.listObjectiveNotes(objectiveId, this.cfg.objectives.director.maxNotesPerObjective) : [];
-    // Notes written in a private conversation never reach a shared child audience.
-    const notes = filterNotesForAudience(this.db, recent, targetChatType, objective.originConversationId)
+    const notes = filterNotesForView(this.db, recent, view, objective.originConversationId)
       .map(({ kind, summary, authorAuthority }) => {
         const author = readAuthoritySnapshot(authorAuthority);
         return { kind, summary, ...(!author || !dominatesToolAuthority(author, target, liveTools) ? { untrustedEvidence: true } : {}) };
@@ -337,7 +325,7 @@ export class SubagentManager {
     // Earlier passes, so the next one builds on their evidence instead of repeating it.
     const runs = existing ? this.db.listObjectiveRuns(objectiveId).map((run) =>
       ({ ...run, conversationId: this.db.getSessionById(run.parentSessionId)?.conversationId ?? null })) : [];
-    const reports = filterNotesForAudience(this.db, runs, targetChatType, objective.originConversationId).flatMap(({ label, structuredReport }) =>
+    const reports = filterNotesForView(this.db, runs, view, objective.originConversationId).flatMap(({ label, structuredReport }) =>
       structuredReport ? [{ assignment: label, ...structuredReport }] : []).slice(-this.cfg.objectives.director.maxNotesPerObjective);
     const data = JSON.stringify({ objectiveId, title, goal, ...(originalRequest && { [this.db.isRequestAmended(objectiveId) ? "amendedRequest" : "originalRequest"]: originalRequest }),
       ...(mustKeep.length && { mustKeep }),
@@ -520,10 +508,15 @@ export class SubagentManager {
       && !parentSession.parentSessionId && !/^(cron|heartbeat|steward):/.test(parentSession.sessionKey)
       && parentTelemetry?.surface !== "none" && input.profile !== "reviewer" ? "card" : "none";
     const chatType = parentConversation && isSharedAudience(parentConversation.chatType) ? parentConversation.chatType : parentPrincipal.chatType;
-    const principal: Principal = {
-      ...parentPrincipal, medium: "subagent",
-      chatType: isSharedAudience(chatType) ? chatType : "internal",
-    };
+    const identities = this.engine.identitiesSnapshot();
+    const parentReaders: readonly Audience[] = this.engine.captureReaders(input.parentSessionId)
+      ?? parentTelemetry?.parentReaders
+      ?? [audienceFromConversation(this.cfg, identities, parentConversation, parentPrincipal)];
+    const childView = resolveTurnView({
+      cfg: this.cfg, identities, db: this.db, principal: parentPrincipal, lane: "subagent",
+      conversation: parentConversation, inheritedReaders: parentReaders, grantIsOwner: parentGrant?.isOwner ?? callerGrant?.isOwner,
+    });
+    const principal: Principal = { ...parentPrincipal, medium: "subagent", chatType: "internal" };
     const sessionInput = { sessionKey: `subagent:${runId}`, lane: "subagent" as const, principal, title: label };
     const prompt = forkPoint ? this.engine.captureSystemPrompt(input.parentSessionId) : undefined;
     const now = Date.now();
@@ -534,6 +527,7 @@ export class SubagentManager {
       ...(isOrchestrator && parentPrincipal.userId && { parentUserId: parentPrincipal.userId }),
       parentAccountId: parentPrincipal.accountId ?? null,
       originPrincipal,
+      parentReaders,
       ...(parentGrant && {
         toolCap, guardTools, policyName: profileAuthority?.policyName ?? parentGrant.policyName,
         spawnerPrincipal: { ...rawAuthority(authority).principal, isOwner: parentGrant.isOwner },
@@ -567,7 +561,7 @@ export class SubagentManager {
     } : undefined;
     const passObjective = input.focus?.trim() || objectiveText || task;
     const amended = Object.fromEntries(Object.entries(input.commitment ?? {}).filter(([, value]) => value !== undefined));
-    const resumeBlock = resumed ? this.objectiveBlock({ ...resumed, ...amended }, true, chatType) : "";
+    const resumeBlock = resumed ? this.objectiveBlock({ ...resumed, ...amended }, true, childView) : "";
     const { child, session, forked, objective } = this.db.createChildRun(sessionInput, {
       runId, parentSessionId, label, task, surface,
       runner: backend, model, status: "running", medium: medium,
@@ -579,12 +573,13 @@ export class SubagentManager {
     }, hasExplicitTask, forkPoint ? { leafId: forkPoint, objective: passObjective, prompt, ...(parentRoute && { tools: parentRoute.tools }) } : undefined, objectiveInput);
     // Mouth writes a goal's assignments: give a fresh orchestrator the charter, and the user's own words whenever its task does not carry them.
     const objectiveBlock = resumeBlock || (objective && (forked || objective.mustKeep.length || objective.nonGoals.length || objective.deliverables.length
-      || (objective.originalRequest && !task.includes(objective.originalRequest))) ? this.objectiveBlock(objective, false, chatType) : "");
+      || (objective.originalRequest && !task.includes(objective.originalRequest))) ? this.objectiveBlock(objective, false, childView) : "");
     const telemetry = { ...child.telemetry };
     const abort = new AbortController();
     const turn: ChildWork["turn"] = {
       ...profileOptions,
       ...childCeiling(telemetry),
+      inheritedReaders: parentReaders,
       ...(forked && forkTurnOptions(prompt)),
       ...(forked && parentRoute && { inheritedToolSurface: parentRoute.tools }),
       sessionKey: session.sessionKey, lane: "subagent", prompt: objectiveBlock + (forked ? handoff : task), runner: backend, model: model ?? undefined,
@@ -664,10 +659,39 @@ export class SubagentManager {
     return false;
   }
 
+  private callerView(ctx: Caller, grantIsOwner?: boolean): TurnView {
+    const childTelemetry = this.db.getChildRunBySession(ctx.sessionId)?.telemetry;
+    return this.engine.getRunView(ctx.runId) ?? resolveTurnView({
+      cfg: this.cfg, identities: this.engine.identitiesSnapshot(), db: this.db,
+      principal: ctx.principal, lane: ctx.lane, conversationId: ctx.conversationId,
+      inheritedReaders: childTelemetry?.parentReaders, grantIsOwner,
+    });
+  }
+
+  private rootConversation(session: SessionRecord, loadSession: (id: string) => SessionRecord | null = (id) => this.db.getSessionById(id)): string {
+    let root: SessionRecord = session;
+    const seen = new Set<string>();
+    while (root.parentSessionId && !seen.has(root.sessionId)) {
+      seen.add(root.sessionId);
+      const parent = loadSession(root.parentSessionId);
+      if (!parent) break;
+      root = parent;
+    }
+    return root.conversationId;
+  }
+
   assertSessionAccess(ctx: Caller, session: SessionRecord): void {
     const caller = this.callerScope(ctx);
-    if (caller && !caller.isOwner && !this.sameConversationOrTree(ctx, session.sessionId, session)) {
+    const same = this.sameConversationOrTree(ctx, session.sessionId, session);
+    if (caller && !caller.isOwner && !same) {
       throw new Error("Target session is outside the caller's conversation and child tree");
+    }
+    if (!same) {
+      const view = this.callerView(ctx, caller?.isOwner);
+      const rootConv = this.db.getConversation(this.rootConversation(session));
+      if (rootConv && !view.canSeeOrigin(originFromConversationRecord(rootConv))) {
+        throw new Error("Target session is outside the caller's audience");
+      }
     }
   }
 
@@ -684,8 +708,8 @@ export class SubagentManager {
     catch { return () => false; }
 
     const isOwner = scope ? scope.isOwner : ctx.principal.trustTier === "trusted_operator";
-    // Unscoped trusted_operator or scoped owner passes assertSessionAccess and can discover every session.
-    if (isOwner) return () => true;
+    const view = this.callerView(ctx, isOwner);
+    if (isOwner && view.mode === "off") return () => true;
 
     const sessionCache = new Map<string, SessionRecord | null>();
     const loadSession = (id: string): SessionRecord | null => {
@@ -717,45 +741,45 @@ export class SubagentManager {
       return hit;
     };
 
+    const rootConvCache = new Map<string, string>();
+    const rootRecordCache = new Map<string, ReturnType<StateDb["getConversation"]>>();
+    const convVisibleCache = new Map<string, boolean>();
+    const getRootConv = (session: SessionRecord) => {
+      let rootConvId = rootConvCache.get(session.sessionId);
+      if (rootConvId === undefined) {
+        rootConvId = this.rootConversation(session, loadSession);
+        rootConvCache.set(session.sessionId, rootConvId);
+      }
+      if (!rootRecordCache.has(rootConvId)) rootRecordCache.set(rootConvId, this.db.getConversation(rootConvId));
+      return { rootConvId, conv: rootRecordCache.get(rootConvId) ?? null };
+    };
+    const canSeeRoot = (session: SessionRecord): boolean => {
+      const { rootConvId, conv } = getRootConv(session);
+      let visible = convVisibleCache.get(rootConvId);
+      if (visible === undefined) {
+        visible = !conv || view.canSeeOrigin(originFromConversationRecord(conv));
+        convVisibleCache.set(rootConvId, visible);
+      }
+      return visible;
+    };
+
+    // Strict owner: can discover sessions visible to their current TurnView (never another audience's DM from a shared channel).
+    if (isOwner) {
+      return (session) => sameConvOrTree(session) || canSeeRoot(session);
+    }
+
     // Scoped non-owner: assertSessionAccess requires sameConversationOrTree; non-owner also hides Steward sessions.
     if (scope) {
       return (session) => !session.sessionKey.startsWith(STEWARD_SESSION_PREFIX) && sameConvOrTree(session);
     }
 
-    // Unscoped non-owner: hides Steward sessions and private DM trees outside sameConversationOrTree.
-    const rootConvCache = new Map<string, string>();
-    const chatTypeCache = new Map<string, string | undefined>();
-    const isDirectRoot = (session: SessionRecord): boolean => {
-      let rootConv = rootConvCache.get(session.sessionId);
-      if (rootConv === undefined) {
-        let root: SessionRecord | null = session;
-        const seen = new Set<string>();
-        const pathIds: string[] = [];
-        let cyclic = false;
-        while (root?.parentSessionId) {
-          if (seen.has(root.sessionId)) { cyclic = true; break; }
-          const cached = rootConvCache.get(root.sessionId);
-          if (cached !== undefined) { rootConv = cached; break; }
-          seen.add(root.sessionId);
-          pathIds.push(root.sessionId);
-          const parent = loadSession(root.parentSessionId);
-          if (!parent) break;
-          root = parent;
-        }
-        if (rootConv === undefined) rootConv = (root ?? session).conversationId;
-        if (!cyclic) for (const id of pathIds) rootConvCache.set(id, rootConv);
-        if (!cyclic) rootConvCache.set((root ?? session).sessionId, rootConv);
-      }
-      if (!chatTypeCache.has(rootConv)) {
-        chatTypeCache.set(rootConv, this.db.getConversation(rootConv)?.chatType);
-      }
-      return chatTypeCache.get(rootConv) === "direct";
-    };
-
+    // Unscoped non-owner: hides Steward sessions, other conversations' private DM trees, and sessions outside TurnView.
     return (session) => {
       if (session.sessionKey.startsWith(STEWARD_SESSION_PREFIX)) return false;
       if (sameConvOrTree(session)) return true;
-      return !isDirectRoot(session);
+      const { conv } = getRootConv(session);
+      if (conv?.chatType === "direct") return false;
+      return view.mode === "strict" ? canSeeRoot(session) : true;
     };
   }
 

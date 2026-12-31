@@ -627,9 +627,8 @@ export class PiRunner implements OodaRunner {
       // A resumed private branch keeps its own persisted wake context, so the cached prompt prefix stays
       // byte-identical. Shared audiences never persist it: one member's retrieval is not another's history.
       // A context stamped for another principal or tool grant (or not stamped at all) is never replayed.
-      const sharedAudience = isSharedAudience(req.principal.chatType);
-      const principalKey = turnWakeContextKey(this.cfg, req);
-      const replayWakeContext = settings.persistWakeContext && !sharedAudience;
+      const principalKey = req.wakeContextKey ?? turnWakeContextKey(this.cfg, req);
+      const replayWakeContext = req.allowWakeReplay ?? (settings.persistWakeContext && !isSharedAudience(req.principal.chatType));
       const keepWakeContext = resume && replayWakeContext;
       let strippedWakeContext = false;
       const files = saved ? ([saved.header, ...saved.entries] as FileEntry[]).map((entry): FileEntry => {
