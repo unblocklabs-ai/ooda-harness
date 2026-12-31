@@ -24,7 +24,7 @@ export type ConfigPlan = {
 };
 
 type Options = {
-  mode: ConfigMode; workspace?: string; sessionRecall?: string; coreTools: ReadonlySet<string>;
+  mode: ConfigMode; browserProfiles?: Raw; workspace?: string; sessionRecall?: string; coreTools: ReadonlySet<string>;
   mapModel: (ref: string, notes: string[]) => string; mapTool: (name: string) => string;
 };
 
@@ -296,9 +296,9 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
   const plan: ConfigPlan = { raw: structuredClone(authored), changes: {}, kept: [], warnings: [], unplaced: {} };
   const { raw, warnings, changes } = plan;
   normalizeOwners(plan, options.workspace);
-  if (!openclaw || options.mode === "off") return plan;
+  if (options.mode === "off") return plan;
   const replace = options.mode === "replace";
-  planAccess(plan, openclaw, options);
+  if (openclaw) planAccess(plan, openclaw, options);
 
   const plugins = (Array.isArray(raw.plugins) ? raw.plugins : []).map(obj);
   const findPlugin = (id: string) => plugins.find((entry) => entry.id === id || String(entry.package).endsWith(`/${id}`));
@@ -314,6 +314,8 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
     merge(plan, target, config, `plugins.${id}.config`, replace);
     return target;
   };
+  if (options.browserProfiles) place("ooda-browser", { profiles: options.browserProfiles });
+  if (!openclaw) return plan;
   const channels = obj(openclaw.channels);
   const enabled = (id: string) => Object.keys(obj(channels[id])).length > 0 && obj(channels[id]).enabled !== false;
   if (enabled("slack")) {

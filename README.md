@@ -301,10 +301,12 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 
 ### Migrating from OpenClaw
 
-`ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `configMigration`, `envAudit`) and exits 4 when any check fails. It reports:
+`ooda migrate openclaw [--from <dir>]` is a read-only preflight. `--from` defaults to `~/.openclaw`, and that directory is never modified, even with `--apply`. The command prints a JSON report (`ok`, `checks`, `cronAudit`, `configMigration`, `envAudit`, `sessionMigration`, `browserProfiles`) and exits 4 when any check fails. It reports:
 
 - **Legacy calls.** Cron jobs, and scripts they reference, that still call the `openclaw` CLI, read `OPENCLAW_*` or point into `~/.openclaw`.
 - **Settings.** Planned changes, retained values and settings with no OODA equivalent.
+- **Sessions.** Window, importable session, visible message, cold archive, skipped and existing counts for the default agent. A missing agent database is optional. Use `--no-sessions` to skip this step.
+- **Browser profiles.** Source and target directories, cookie database presence and skip reasons. Use `--no-browser-profiles` to skip copying and profile configuration.
 - **Unmapped targets.** The `cron-targets` check names each session or delivery target that needs a fallback.
 - **Incompatible triggers.** Trigger scripts written in OpenClaw's dialect (`tools.*`, `json(...)`, no `return { fire }`). These block that job's import.
 - **Environment variables.** Authored `${VAR}`s that are unset, noting which ones exist in the OpenClaw `.env`. Only names are printed, never values. It also flags dead `runtime.fallbacks` routes.
@@ -315,6 +317,10 @@ Use `--policy <name>` to assign a named tool policy as the local operator. Expli
 - With `--owner-medium` and `--owner-channel`, it writes `ownerDelivery` into `ooda.json`.
 - It imports `state/openclaw.sqlite` cron jobs (falling back to `cron/jobs.json`), stamping the verified owner as each job's creator. Job IDs that already exist are skipped unless you pass `--update-existing`.
 - With `--update-existing`, it also backfills a creator on existing OODA jobs that have none.
+- It imports visible user and assistant messages from `agents/<agentId>/agent/openclaw-agent.sqlite` and cold archives as idle, searchable `openclaw:` sessions. Live routing and ephemeral retention ignore these imports. Reruns skip existing imports. `--update-existing` appends turns only to idle imports with matching history. The report identifies damaged, changed or archived sessions by ID and the migration continues with the rest.
+- It copies local Chrome user data, including cookie databases, without following symlinks or copying Chromium singleton locks. Close Chrome first for a consistent copy. The report warns if a profile contains `SingletonLock`. Profile settings are saved only after the copy succeeds or the destination already exists. Existing destinations are always skipped. The OpenClaw default maps to the OODA default, normally `~/.ooda/chrome-profile`. Other profiles use `~/.ooda/chrome-profiles/<name>`. Authored `ooda-browser` profile `userDataDir` values take precedence. Named profiles and available CDP ports follow `--config-mode`. Chrome may require signing in again if the OS account or keychain changes.
+
+Both preflight and apply can use OODA's `SLACK_BOT_TOKEN` to check channel privacy with Slack `conversations.info`. Use `--offline` to skip these lookups. Unverified C and G channels default to private groups with a warning. A verified rerun with `--update-existing` can correct their classification. The importer honors Slack’s `Retry-After`. Set `OODA_MIGRATE_SLACK_REQUEST_TIMEOUT_MS` (default 30000) and `OODA_MIGRATE_SLACK_TOTAL_TIMEOUT_MS` (default 300000) to tune the request and overall timeouts. Zero disables the corresponding timeout.
 
 `--owner-user` (and the `--owner-*` flags generally) only chooses among owners already configured in `identities.owner`, the `_owner` person or `permissions.admin`. If no owner verifies, `--apply` stops with `OWNER_UNVERIFIED` and changes nothing.
 

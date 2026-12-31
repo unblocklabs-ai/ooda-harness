@@ -65,6 +65,7 @@ export interface NotebookEntry {
 
 /** SQL predicate (on `sessions`): a root a human converses in, not a background (cron/heartbeat/Steward/system) root. */
 const HUMAN_ROOT_SQL = `lane NOT IN ('cron', 'heartbeat')
+  AND session_id NOT LIKE 'openclaw:%' AND session_key NOT LIKE 'openclaw:%'
   AND session_key NOT GLOB 'cron:*' AND session_key NOT GLOB 'heartbeat:*' AND session_key NOT GLOB 'steward:*'
   AND session_key NOT GLOB 'objective-steward:*' AND session_key NOT GLOB 'objective-delivery:*' AND session_key NOT GLOB 'system:*'`;
 
@@ -714,6 +715,7 @@ export class StateDb {
     // An announce cron may reuse the creator's route with a different chat type.
     const row = this.db.prepare(`SELECT c.* FROM conversations c WHERE medium = ? AND account_id IS ?
       AND native_channel_id = ? AND thread_id IS ?
+      AND c.conversation_id NOT LIKE 'openclaw:conv:%'
       ORDER BY EXISTS (SELECT 1 FROM sessions WHERE conversation_id = c.conversation_id
         AND parent_session_id IS NULL AND status != 'archived' AND ${HUMAN_ROOT_SQL}) DESC,
         c.updated_at DESC, c.rowid DESC LIMIT 1`)
@@ -2394,7 +2396,8 @@ export class StateDb {
         const sql = `
           SELECT s.session_id FROM sessions s
           WHERE (
-            (? >= 0 AND s.lane IN ('subagent', 'cron', 'heartbeat') AND s.session_key NOT LIKE '%:main' AND s.updated_at < ?)
+            (? >= 0 AND s.lane IN ('subagent', 'cron', 'heartbeat') AND s.session_key NOT LIKE '%:main' AND s.updated_at < ?
+              AND s.session_id NOT LIKE 'openclaw:%' AND s.conversation_id NOT LIKE 'openclaw:conv:%')
             OR (? >= 0 AND (s.lane IN ('user', 'cli', 'api') OR (s.lane = 'cron' AND s.session_key LIKE '%:main')) AND s.updated_at < ?)
           )
           AND (

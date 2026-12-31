@@ -567,3 +567,19 @@ test("a skipped heartbeat-main update leaves the built-in heartbeat alone", (t) 
   assert.equal(out.configMigration.changes["cron.heartbeat.enabled"], undefined);
   assert.equal(JSON.parse(fs.readFileSync(configPath, "utf8")).cron.heartbeat?.enabled, undefined);
 });
+
+test("cron preflight reads committed jobs while the live WAL has an active writer", t => {
+  const { openclaw, run } = home(t, { jobs: [] });
+  writeOpenClawDb(openclaw, []);
+  const db = new DatabaseSync(path.join(openclaw, "state", "openclaw.sqlite"));
+  try {
+    db.exec("PRAGMA journal_mode=WAL");
+    const insert = db.prepare("INSERT INTO cron_jobs VALUES (?, ?, 1, 'main', 'agentTurn', ?)");
+    insert.run("committed", "committed", JSON.stringify(agentJob("committed")));
+    db.exec("BEGIN IMMEDIATE");
+    insert.run("pending", "pending", JSON.stringify(agentJob("pending")));
+    const { out } = run("migrate", "openclaw", ...owner);
+    assert.equal(check(out, "openclaw-jobs")?.status, "pass");
+    assert.deepEqual(out.cronAudit.map((job: Job) => job.id), ["committed"]);
+  } finally { db.close(); }
+});
