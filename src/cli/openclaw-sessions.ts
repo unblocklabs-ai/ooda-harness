@@ -3,9 +3,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { errorMessage } from "../core/errors.ts";
-import { inspectReadOnly } from "../store/records.ts";
+import { getConversation, inspectReadOnly } from "../store/records.ts";
 import type { Check } from "./checks.ts";
-import { audience, resolveSlackChannels, type SlackResolver } from "./openclaw-audience.ts";
+import { audience, resolveSlackChannels, type SlackOptions, type SlackResolver } from "./openclaw-audience.ts";
 import type { Raw } from "./openclaw-config.ts";
 import { inspectOpenClawDb } from "./openclaw-db.ts";
 import { agentDirectory, transcriptWindows, type TranscriptWindow } from "./openclaw-transcripts.ts";
@@ -25,7 +25,7 @@ function fingerprint(session: TranscriptWindow) {
   return hash.digest("hex");
 }
 
-export async function planSessions(root: string, config: Raw | undefined, target: string, options: { offline?: boolean; resolveSlack?: SlackResolver }) {
+export async function planSessions(root: string, config: Raw | undefined, target: string, options: { offline?: boolean; resolveSlack?: SlackResolver | SlackOptions }) {
   const check: Check = { id: "openclaw-sessions", status: "pass", detail: "" };
   let file = "";
   try {
@@ -170,6 +170,12 @@ function sessionWriter(db: DatabaseSync, types: SlackTypes, update: boolean) {
     let offset = 0;
     if (existing) {
       if (existing.status !== "idle") return skipped(id, `Existing session is ${existing.status}; only idle imports can be updated`);
+      const stored = getConversation(db, conversationId);
+      if (!stored || stored.medium !== a.medium || stored.accountId !== a.accountId
+        || stored.nativeChannelId !== a.nativeChannelId || stored.threadId !== a.threadId
+        || ((stored.chatType === "direct" || a.chatType === "direct") && stored.nativePeerId !== a.nativePeerId)) {
+        return skipped(id, "Conversation route changed; refusing to append");
+      }
       // An append preserves generation 0 and every reader cursor. Never splice a changed branch or a live continuation.
       const previous = prior.all(sessionId);
       offset = previous.length;

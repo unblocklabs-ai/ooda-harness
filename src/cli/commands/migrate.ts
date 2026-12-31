@@ -433,7 +433,10 @@ export async function migrate([sub, ...args]: string[], { configPath }: CommandC
   let oodaJobs: CronJob[] = [];
   try { oodaJobs = readCronJobs(dbPath, { inspect: true }); }
   catch (err) { checks.push({ id: "ooda-cron", status: "fail", detail: `${dbPath}: ${errorMessage(err)}` }); }
-  const sessions = values["no-sessions"] ? undefined : await planSessions(openclawDir, openclawConfig, dbPath, { offline: values.offline });
+  const slack = config.plugins.find(p => p.id === "ooda-slack" || p.package.endsWith("/ooda-slack"));
+  const sessions = values["no-sessions"] ? undefined : await planSessions(openclawDir, openclawConfig, dbPath, {
+    offline: values.offline, resolveSlack: { token: str(slack?.config?.botToken) },
+  });
   if (sessions) checks.push(sessions.check);
   if (browser) checks.push(browser.check);
   const oodaById = new Map(oodaJobs.map((job) => [job.id, job]));

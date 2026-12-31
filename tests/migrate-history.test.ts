@@ -224,6 +224,7 @@ test("profile preflight, config modes, lock, safe copy, and no overwrite even wi
   assert.match(JSON.stringify(dry.checks), /openclaw: SingletonLock.*Chrome.*cookies/);
   assert.equal(dry.browserProfiles.filter((item: { cookies: boolean }) => item.cookies).length, 4);
   assert.equal(dry.browserProfiles.find((item: { name: string }) => item.name === "team").skip, "target exists");
+  assert.match(dry.checks.find((check: { id: string }) => check.id === "openclaw-browser-profiles").detail, /team: skipped.*target exists/i);
   const port = "plugins.ooda-browser.config.profiles.team.cdpPort";
   assert.ok(dry.configMigration.kept.includes(port));
   assert.equal(run("--config-mode", "replace").configMigration.changes[port], 19881);
@@ -268,9 +269,9 @@ test("custom default follows the OODA userDataDir and a symlinked target parent 
     fs.writeFileSync(path.join(dir, "Cookies"), "private-cookie");
   }
   const result = run("--config-mode", "off", "--apply");
-  assert.equal(result.code, 0);
-  assert.equal(fs.readFileSync(path.join(root, "custom", "Default", "Cookies"), "utf8"), "private-cookie");
-  assert.equal(fs.existsSync(path.join(source, "new")), false);
+  assert.equal(result.code, 0, JSON.stringify(result.applied?.failed ?? result.checks));
+  assert.equal(fs.readFileSync(path.join(root, "custom", "Default", "Cookies"), "utf8"), "private-cookie", "custom default copied");
+  assert.equal(fs.existsSync(path.join(source, "new")), false, "symlinked parent must not redirect a copy into OpenClaw");
 });
 
 test("a live source WAL is read without changing reader marks, and divergent updates skip only the affected window", t => {
@@ -340,6 +341,85 @@ function seedWindow(db: DatabaseSync, id: string, route = "cron:scheduled", json
   db.prepare("INSERT INTO session_transcript_active_events VALUES (?,1,0)").run(id);
   db.prepare("INSERT INTO transcript_events VALUES (?,1,1,?,NULL)").run(id, json);
 }
+
+test("hot and cold branches hide coordination until human steering, including in search", t => {
+  const { agent, dbPath, run } = fixture(t);
+  const { db } = agent();
+  const provenance = { kind: "inter_session", sourceTool: " sessions_send ", sourceRole: "subagent" };
+  const reply = (text: string) => event("assistant", text, { __openclaw: { runId: "child" } });
+  const branch = [
+    event("user", "privateprompt", { provenance, idempotencyKey: "child:user" }),
+    reply("privatereply"),
+    event("user", "steer", { __openclaw: { steerTargetRunId: "child" } }),
+    reply("publicreply"),
+    event("assistant", "suppressed", { display: false }),
+  ];
+  db.exec("INSERT INTO session_windows VALUES ('hot','agent:main:cli',NULL,1,2), ('cold','agent:main:cli',NULL,1,2)");
+  const records: object[] = branch.flatMap((event_json, active_position) => {
+    const seq = branch.length - active_position;
+    db.prepare("INSERT INTO transcript_events VALUES ('hot',?,1,?,NULL)").run(seq, event_json);
+    db.prepare("INSERT INTO session_transcript_active_events VALUES ('hot',?,?)").run(seq, active_position);
+    return [{ kind: "event", row: { seq, created_at: 1, event_json } }, { kind: "active", row: { active_position, event_seq: seq } }];
+  }).reverse();
+  records.push({ kind: "index", row: { indexed_seq: branch.length, needs_rebuild: 0, active_event_count: branch.length } });
+  db.prepare("INSERT INTO session_transcript_cold_archives VALUES ('cold','sqlite',NULL,?)")
+    .run(compress(records.map(record => JSON.stringify(record)).join("\n")));
+  db.close();
+  assert.equal(run("--apply").applied.sessions.imported, 2);
+  const reader = openOodaTranscriptReader({ dbPath });
+  try {
+    for (const id of ["hot", "cold"]) {
+      assert.deepEqual(reader.readBranch(`openclaw:${id}`)?.events.map(e => e.payload.text), ["steer", "publicreply"], id);
+    }
+  } finally { reader.close(); }
+  const target = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const hits = target.prepare("SELECT count(*) n FROM events_fts WHERE events_fts MATCH ?");
+    assert.equal(hits.get("privateprompt OR privatereply OR suppressed")?.n, 0);
+    assert.equal(hits.get("publicreply")?.n, 2);
+  } finally { target.close(); }
+});
+
+test("only ready projections migrate, and an empty cold index never revives detached events", t => {
+  const { agent, dbPath, run } = fixture(t);
+  const { db } = agent();
+  for (const id of ["ready", "missing", "dirty", "stale"]) seedWindow(db, id);
+  db.exec(`CREATE TABLE session_transcript_index_state(session_id TEXT, indexed_seq INT, needs_rebuild INT);
+    INSERT INTO session_transcript_index_state VALUES ('ready',1,0), ('dirty',1,1), ('stale',1,0);
+    INSERT INTO transcript_events SELECT session_id,2,2,event_json,NULL FROM transcript_events WHERE session_id='stale'`);
+  for (const [id, count] of [["empty", 0], ["incomplete", 1]] as const) {
+    db.prepare("INSERT INTO session_windows VALUES (?,'agent:main:cli',NULL,1,2)").run(id);
+    const records = [{ kind: "event", row: { seq: 1, created_at: 1, event_json: user } },
+      { kind: "index", row: { indexed_seq: 1, needs_rebuild: 0, active_event_count: count } }];
+    db.prepare("INSERT INTO session_transcript_cold_archives VALUES (?,'sqlite',NULL,?)")
+      .run(id, compress(records.map(record => JSON.stringify(record)).join("\n")));
+  }
+  db.close();
+  const result = run("--apply");
+  assert.deepEqual(result.applied.sessions.skipped?.map((s: { id: string }) => s.id), ["dirty", "incomplete", "missing", "stale"]);
+  assert.match(result.sessionMigration.warnings.join("\n"), /openclaw:stale.*projection/i);
+  const reader = openOodaTranscriptReader({ dbPath });
+  try { assert.deepEqual(reader.listSessions().map(s => s.sessionId), ["openclaw:ready"]); }
+  finally { reader.close(); }
+});
+
+test("update-existing refuses a new primary route even with an identical message prefix", t => {
+  const { agent, dbPath, run } = fixture(t);
+  const { db } = agent();
+  t.after(() => db.close());
+  seedWindow(db, "dm", "main");
+  db.exec(`INSERT INTO conversations VALUES ('dm','slack','default','direct','D1','U1',NULL,NULL,NULL);
+    UPDATE session_windows SET primary_conversation_id='dm'`);
+  assert.equal(run("--apply").applied.sessions.imported, 1);
+  db.exec(`UPDATE conversations SET native_direct_user_id='U2';
+    INSERT INTO session_transcript_active_events VALUES ('dm',2,1)`);
+  db.prepare("INSERT INTO transcript_events VALUES ('dm',2,2,?,NULL)").run(assistant);
+  const result = run("--apply", "--update-existing");
+  assert.match(result.applied.sessions.skipped?.[0].reason ?? "", /openclaw:dm.*route/i);
+  const reader = openOodaTranscriptReader({ dbPath });
+  try { assert.deepEqual(reader.readBranch("openclaw:dm")?.events.map(e => e.payload.text), ["hello"]); }
+  finally { reader.close(); }
+});
 
 test("default retention preserves imported cron history and archived imports do not block appends", t => {
   const { agent, dbPath, run } = fixture(t);
@@ -517,6 +597,7 @@ test("a failed profile copy leaves its config absent while a successful sibling 
   fs.symlinkSync("nonexistent", path.join(root, ".ooda", "chrome-profiles"));
   const result = run("--apply");
   assert.equal(result.code, 4);
+  assert.equal(result.applied.failed.length, 1, JSON.stringify(result.applied.failed));
   assert.equal(result.applied.failed[0].id, "browser:broken");
   assert.doesNotMatch(JSON.stringify(result.configMigration.changes), /broken/);
   assert.deepEqual(JSON.parse(fs.readFileSync(config, "utf8")).plugins[0].config.profiles,

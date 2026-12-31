@@ -35,7 +35,10 @@ export function inspectOpenClawDb<T>(root: string, file: string, stateDir: strin
       return inspect(db);
     } finally { db.close(); }
   };
-  for (let attempt = 0; attempt < 3; attempt++) {
+  const configured = Number(process.env.OODA_MIGRATE_SNAPSHOT_ATTEMPTS?.trim() || 3);
+  const attempts = Number.isSafeInteger(configured) && configured >= 0 ? configured : 3;
+  for (let attempt = 0; !attempts || attempt < attempts; attempt++) {
+    if (attempt) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
     const before = identity(file);
     const log = identity(wal);
     if (!log) {

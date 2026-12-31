@@ -452,9 +452,24 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
     const addr = server.address();
     assert.ok(addr && typeof addr !== "string");
     const base = `http://127.0.0.1:${addr.port}`;
-    const [port] = (await readFile(path.join(profileDir, "DevToolsActivePort"), "utf8")).split("\n");
+    const poll = async <T>(read: () => Promise<T | undefined>): Promise<T> => {
+      const signal = AbortSignal.timeout(3000);
+      while (true) {
+        const value = await read();
+        if (value !== undefined) return value;
+        await delay(20, undefined, { signal });
+      }
+    };
+    const devToolsPort = (profile: string) => poll(async () => {
+      const data = await readFile(path.join(profile, "DevToolsActivePort"), "utf8").catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      const port = data?.match(/^(\d+)\r?\n/)?.[1];
+      return port ? Number(port) : undefined;
+    });
+    const port = await devToolsPort(profileDir);
     cfg.plugins = [{ id: "ooda-browser", package: "@unblocklabs/ooda-browser", config: {
-      mode: "managed-main", profiles: { main: { cdpPort: Number(port), userDataDir: profileDir } },
+      mode: "managed-main", profiles: { main: { cdpPort: port, userDataDir: profileDir } },
       maxConsoleMessages: 0, maxDownloads: 0, maxBaselines: 0,
       maxDiagnosticTextChars: 0, maxDiagnosticPreviewChars: 0,
     } }];
@@ -470,14 +485,6 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       const match = /Count: clicks"'? \[ref=([^\]]+)\]/.exec(snapshot);
       assert.ok(match, snapshot);
       return match[1];
-    };
-    const poll = async <T>(read: () => Promise<T | undefined>): Promise<T> => {
-      const signal = AbortSignal.timeout(3000);
-      while (true) {
-        const value = await read();
-        if (value !== undefined) return value;
-        await delay(20, undefined, { signal });
-      }
     };
     const deadline = async <T>(operation: Promise<T>, message: string): Promise<T> => {
       const timer = new AbortController();
@@ -813,7 +820,7 @@ test("compiled browser plugin on isolated Chromium", { timeout: 45_000 }, async 
       const secondary = await chromium.launchPersistentContext(secondProfile, launchOpts);
       let service: OodaService | undefined;
       try {
-        const [secondPort] = (await readFile(path.join(secondProfile, "DevToolsActivePort"), "utf8")).split("\n");
+        const secondPort = await devToolsPort(secondProfile);
         const stateDir = path.join(dir, "lifecycle");
         await mkdir(stateDir);
         const children = new Set<(ev: ChildLifecycleEvent) => void | Promise<void>>();

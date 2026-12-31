@@ -8,7 +8,7 @@ import type { TranscriptWindow } from "./openclaw-transcripts.ts";
 type SlackType = Exclude<ChatType, "internal">;
 export type SlackResolver = (channelId: string) => Promise<SlackType | undefined>;
 
-type SlackOptions = { token?: string; fetch?: typeof fetch; totalTimeoutMs?: number; requestTimeoutMs?: number };
+export type SlackOptions = { token?: string; fetch?: typeof fetch; totalTimeoutMs?: number; requestTimeoutMs?: number };
 
 function timeout(value: string | undefined, fallback: number) {
   const ms = Number(value);

@@ -55,7 +55,7 @@ export function planBrowserProfiles(root: string, config: Raw | undefined, plugi
       const skip = exists ? "target exists" : target.mode === "attach" || profile.cdpUrl ? "externally managed browser"
         : isPathInside(realpath(root), realpath(destination)) ? "target inside OpenClaw" : undefined;
       profiles.push({ name, targetName, source, target: destination, cookies, exists, skip });
-      if (skip && !exists) warnings.push(`${name}: ${skip}`);
+      if (skip) warnings.push(`${name}: skipped (${skip})`);
       if (name === fromDefault || skip && !exists) continue;
       const port = obj(obj(browser.profiles)[name]).cdpPort;
       if (typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535 && (!ports.has(port) || ports.get(port) === targetName)) {
@@ -83,18 +83,18 @@ export function copyBrowserProfile(root: string, profile: Profile) {
     || !isPathInside(realpath(root), realpath(source))) throw new Error("Unsafe browser profile path");
   fs.mkdirSync(path.dirname(target), { recursive: true, mode: 0o700 });
   // Stage alongside the destination. A failed copy must not leave a partial profile that blocks the next run.
-  const staging = fs.mkdtempSync(`${target}.migrate-`);
-  let installed = false;
+  const tmpParent = fs.mkdtempSync(`${target}.migrate-`);
+  const staging = path.join(tmpParent, "profile");
   try {
     fs.cpSync(source, staging, { recursive: true, mode: fs.constants.COPYFILE_FICLONE, force: false, errorOnExist: true, filter: file => {
       if (path.basename(file).startsWith("Singleton")) return false;
       const entry = fs.lstatSync(file);
       return entry.isFile() || entry.isDirectory();
     } });
+    fs.chmodSync(staging, 0o700);
     if (stat(target)) return "target exists";
     fs.renameSync(staging, target);
-    installed = true;
   } finally {
-    if (!installed) fs.rmSync(staging, { recursive: true });
+    fs.rmSync(tmpParent, { recursive: true, force: true });
   }
 }

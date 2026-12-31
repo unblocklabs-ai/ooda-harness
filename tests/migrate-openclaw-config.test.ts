@@ -83,27 +83,27 @@ test("iMessage mention patterns carry over, else use the agent's name; an empty 
   assert.deepEqual(patterns(named, withPlugin("ooda-imsg", { mentionPatterns: ["freddy"] })), ["freddy"]);
 });
 
-test("memory settings survive intact, and DM recall is a default that config or a flag decides", () => {
+test("memory settings survive and recall defaults to all unless authored or explicitly overridden", () => {
   const memoryConfig = { extraction: { enabled: false }, retentionDays: 0, safetyWhisperer: { scenarios: [{ id: "s" }] }, corpora: [
     { id: "docs", kind: "files", paths: ["~/docs"] }, { id: "sessions", kind: "sessions" }, { id: "ea", kind: "sessions", chatTypes: ["direct", "group"] }] };
   const openclaw = (slackConfig: Raw) => ({ ...slack(slackConfig), plugins: { entries: { "unblock-memory": { enabled: true, config: memoryConfig } } } });
   const shared = openclaw({ allowFrom: ["U1", "U2"] });
-  const { sessionRecall, corpora, ...rest } = plugin(plan(shared), "unblock-memory") as Raw & { corpora: Raw[] };
+  const result = plan(shared);
+  const { sessionRecall, corpora, ...rest } = plugin(result, "unblock-memory") as Raw & { corpora: Raw[] };
   assert.deepEqual(rest, { extraction: { enabled: false }, retentionDays: 0, safetyWhisperer: { scenarios: [{ id: "s" }] } });
   assert.deepEqual(corpora, [memoryConfig.corpora[0], { ...memoryConfig.corpora[1], chatTypes: ["channel", "group"] }, memoryConfig.corpora[2]],
     "OpenClaw's implicit channel+group is spelled out; an explicit DM opt-in is untouched");
-  assert.deepEqual(sessionRecall, { scope: "audience" }, "several people: each recalls their own private sessions");
-  const recall = (openclawConfig: Raw, raw?: Raw, options?: Partial<Options>) => plugin(plan(openclawConfig, raw, options), "unblock-memory").sessionRecall;
-  assert.deepEqual(recall(openclaw({ allowFrom: ["U1"], dmPolicy: "allowlist", groupPolicy: "disabled" })), { scope: "all" }, "a 1:1 assistant recalls its DMs");
-  const solo = { dmPolicy: "allowlist", groupPolicy: "disabled" };
-  const mixed = { ...openclaw({}), channels: { slack: { ...solo, allowFrom: ["U1"] }, imessage: { ...solo, allowFrom: ["+15165275362"] } } };
-  assert.deepEqual(recall(mixed), { scope: "audience" });
-  assert.deepEqual(recall(mixed, undefined, { sessionRecall: "all" }), { scope: "all" });
-  const chosen = withPlugin("unblock-memory", { sessionRecall: { scope: "all" } });
-  assert.deepEqual(recall(mixed, chosen, { mode: "replace" }), { scope: "all" });
-  assert.deepEqual(recall(shared, chosen), { scope: "all" }, "an authored opt-in stays");
-  assert.match(plan(shared, chosen).warnings.join("\n"), /sessionRecall\.scope "all" kept.*--session-recall audience/);
-  assert.deepEqual(recall(shared, chosen, { sessionRecall: "thread" }), { scope: "thread" });
+  assert.deepEqual(sessionRecall, { scope: "all" });
+  assert.match(result.warnings.join("\n"), /sessionRecall\.scope "all".*--session-recall audience/);
+  const solo = plan(openclaw({ allowFrom: ["U1"], dmPolicy: "allowlist", groupPolicy: "disabled" }));
+  assert.doesNotMatch(solo.warnings.join("\n"), /--session-recall audience/);
+  const chosen = withPlugin("unblock-memory", { sessionRecall: { scope: "audience" } });
+  const recall = (options?: Partial<Options>) => plugin(plan(shared, chosen, options), "unblock-memory").sessionRecall;
+  assert.deepEqual(recall(), { scope: "audience" }, "fill keeps the authored restriction");
+  assert.deepEqual(recall({ mode: "replace" }), { scope: "all" });
+  for (const scope of ["all", "thread", "audience"]) {
+    assert.deepEqual(recall({ sessionRecall: scope }), { scope });
+  }
 });
 
 test("fill keeps authored values and lists them, replace takes OpenClaw's, and a missing plugin is reported", () => {
@@ -134,6 +134,6 @@ test("Slack ceilings warn on ambiguous IDs and deduplicate normalized IDs", () =
 
 test("unplaced memory retains suggested recall without claiming an edit", () => {
   const result = plan({ plugins: { entries: { "unblock-memory": { enabled: true } } } }, { plugins: [] });
-  assert.deepEqual(result.unplaced["unblock-memory"].sessionRecall, { scope: "audience" });
+  assert.deepEqual(result.unplaced["unblock-memory"].sessionRecall, { scope: "all" });
   assert.equal(Object.hasOwn(result.changes, "plugins.unblock-memory.config.sessionRecall"), false);
 });

@@ -201,8 +201,10 @@ test("sensor runner: DB throws in wake() or probe() log, re-arm, and never rejec
   await waitFor(() => probes >= 2, "polling resumed after a transient schedule error");
   // (b) getWorldState throws: recorded as a probe error; recordSensorProbe throws: logged, retried on a timer.
   const getWorldState = db.getWorldState.bind(db);
-  db.getWorldState = () => { db.getWorldState = getWorldState; throw new Error("bad row"); };
+  // Keep the fault active until the persisted error is observed, even if several ticks elapse.
+  db.getWorldState = () => { throw new Error("bad row"); };
   await waitFor(() => db.listSensors().find(({ sensorId }) => sensorId === "s")?.lastError === "bad row", "probe error recorded");
+  db.getWorldState = getWorldState;
   const record = db.recordSensorProbe.bind(db);
   db.recordSensorProbe = () => { db.recordSensorProbe = record; throw new Error("disk I/O error"); };
   await waitFor(() => warnings.includes("[sensors] probe failed"), "probe failure logged");
