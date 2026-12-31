@@ -498,9 +498,9 @@ test("systemd installs custom labels independently and restarts an active change
   const unit = "ai.example.ooda.service";
   const env = { USER: "bek" };
   const file = path.join(home, ".config", "systemd", "user", unit);
-  const active = loadedUnit(file, spec.configPath, 4321, "", custom.nodePath);
+  const active = loadedUnit(file, spec.configPath, 2_147_483_647, "", custom.nodePath);
   const svc = createServiceManager({ platform: "linux", spec: custom, env, exec: scriptedExec(t, env,
-    nodeVersion(custom.nodePath), ["systemctl", systemdShow(unit), loadedUnit(file, spec.configPath, 4321, "", "/old/node")],
+    nodeVersion(custom.nodePath), ["systemctl", systemdShow(unit), loadedUnit(file, spec.configPath, 2_147_483_647, "", "/old/node")],
     ["systemctl", ["--user", "is-enabled", unit]],
     ["systemctl", ["--user", "daemon-reload"]],
     ["systemctl", systemdShow(unit), active],
@@ -547,7 +547,7 @@ test("systemd refuses drop-ins that change the executable or argv, even with an 
     const verb = args[1];
     calls.push(verb);
     if (cmd === "systemctl" && verb === "show") return { code: 0, stderr: "", ...loadedUnit(svc.unitPath(),
-      spec.configPath, 4321, svc.unitPath() + ".d/override.conf") };
+      spec.configPath, 2_147_483_647, svc.unitPath() + ".d/override.conf") };
     if (args[0] === "-v") return { code: 0, stderr: "", stdout: "v22.23.1" };
     return { code: 0, stdout: "", stderr: "" };
   } });
@@ -578,7 +578,7 @@ test("systemd replacement verifies Node and reports whether it restored the prio
     const prior = renderSystemdUnit({ ...replacement, nodePath: "/old/node" });
     let nodeVersion = vendor ? "v22.19.0" : "v22.13.0";
     let enabled = false;
-    let pid = 4321;
+    let pid = 2_147_483_647;
     let reloads = 0;
     const svc = createServiceManager({ spec: replacement, platform: "linux", env: { USER: "bek" }, exec: async (cmd, args) => {
       const result = (stdout = "", code = 0) => ({ stdout, code, stderr: "" });
@@ -611,13 +611,13 @@ test("systemd replacement verifies Node and reports whether it restored the prio
     if (!vendor) {
       fs.writeFileSync(svc.unitPath(), prior);
       await assert.rejects(svc.install({ replace: true }), { code: "INVALID_NODE" });
-      assert.equal(pid, 4321);
+      assert.equal(pid, 2_147_483_647);
       assert.equal(enabled, false);
       assert.equal(disk(), prior);
     } else assert.equal(await svc.workingDirectory?.(), "/old/cwd");
     nodeVersion = "v22.19.0";
     await assert.rejects(svc.install({ replace: true, async verifyStarted(previousPid) {
-      assert.equal(previousPid, 4321);
+      assert.equal(previousPid, 2_147_483_647);
       assert.equal(pid, mode === "candidate survived" ? process.pid : 5555);
       assert.equal(enabled, true);
       assert.equal(disk(), svc.render());
