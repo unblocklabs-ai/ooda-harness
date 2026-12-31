@@ -24,7 +24,7 @@ export type ConfigPlan = {
 };
 
 type Options = {
-  mode: ConfigMode; workspace?: string; sessionRecall?: string; coreTools: ReadonlySet<string>;
+  mode: ConfigMode; browserProfiles?: Raw; workspace?: string; sessionRecall?: string; coreTools: ReadonlySet<string>;
   mapModel: (ref: string, notes: string[]) => string; mapTool: (name: string) => string;
 };
 
@@ -296,9 +296,9 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
   const plan: ConfigPlan = { raw: structuredClone(authored), changes: {}, kept: [], warnings: [], unplaced: {} };
   const { raw, warnings, changes } = plan;
   normalizeOwners(plan, options.workspace);
-  if (!openclaw || options.mode === "off") return plan;
+  if (options.mode === "off") return plan;
   const replace = options.mode === "replace";
-  planAccess(plan, openclaw, options);
+  if (openclaw) planAccess(plan, openclaw, options);
 
   const plugins = (Array.isArray(raw.plugins) ? raw.plugins : []).map(obj);
   const findPlugin = (id: string) => plugins.find((entry) => entry.id === id || String(entry.package).endsWith(`/${id}`));
@@ -314,6 +314,8 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
     merge(plan, target, config, `plugins.${id}.config`, replace);
     return target;
   };
+  if (options.browserProfiles) place("ooda-browser", { profiles: options.browserProfiles });
+  if (!openclaw) return plan;
   const channels = obj(openclaw.channels);
   const enabled = (id: string) => Object.keys(obj(channels[id])).length > 0 && obj(channels[id]).enabled !== false;
   if (enabled("slack")) {
@@ -330,18 +332,20 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
 
   const memory = obj(obj(obj(openclaw.plugins).entries)["unblock-memory"]);
   if (Object.keys(memory).length && memory.enabled !== false) {
-    const placed = place("unblock-memory", mapMemory(obj(memory.config)));
+    const mapped = mapMemory(obj(memory.config));
+    const placed = place("unblock-memory", mapped);
     const target = placed ?? plan.unplaced["unblock-memory"];
-    const scope = options.sessionRecall ?? (isSolo(channels) ? "all" : "audience");
+    const scope = options.sessionRecall ?? obj(mapped.sessionRecall).scope ?? "all";
     const current = target.sessionRecall;
-    if (obj(current).scope === undefined || options.sessionRecall) {
+    if (replace || obj(current).scope === undefined || options.sessionRecall) {
       const next = { ...obj(current), scope };
       if (!isDeepStrictEqual(current, next)) {
         target.sessionRecall = next;
         if (placed) changes["plugins.unblock-memory.config.sessionRecall"] = next;
       }
-    } else if (scope !== "all" && (obj(current).scope ?? "all") === "all") {
-      warnings.push('unblock-memory sessionRecall.scope "all" kept on a node several people can reach: one person\'s DMs can surface for another; pass --session-recall audience to narrow it');
+    }
+    if (obj(target.sessionRecall).scope === "all" && !isSolo(channels)) {
+      warnings.push('unblock-memory sessionRecall.scope "all" can surface one person\'s DMs for another on a shared node. Use --session-recall audience to isolate sensitive or executive conversations.');
     }
   }
   return plan;
