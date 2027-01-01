@@ -20,7 +20,10 @@ import { TOOL_WHISPERER_WAKE_ID } from "../tools/whisperer.ts";
 import { identityGrantsEnabled, isAdminPrincipal, isSharedAudience, laneThinkingLevel, matchesPrincipalList } from "../config.ts";
 import type { CodemodeConfig, ForkToolSurface, OodaConfig, ProfileBootstrapFile, RunnerTurnRequest } from "../types.ts";
 import { AgentCapabilities } from "./capabilities.ts";
-import { bootstrapForLane, SessionPromptSnapshots, readBootstrapPrompt, sharedChatContext, styleDirectives } from "./prompt.ts";
+import {
+  bootstrapForLane, fleetDirectives, isHeadlessTurn, readBootstrapPrompt, SessionPromptSnapshots, sharedChatContext, styleDirectives,
+  type PromptSnapshot,
+} from "./prompt.ts";
 import { mouthPrompt, workerFanOutDiscipline } from "./roles.ts";
 import { errorMessage } from "./errors.ts";
 import { logTelemetry } from "./logger.ts";
@@ -34,8 +37,6 @@ import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
 import { videoDestination } from "./video-destination.ts";
 import { isDuration, startTimer } from "./timer.ts";
-
-type AssembledPrompt = { readonly text: string; readonly additions: readonly string[]; readonly bootstrapPaths?: readonly string[] };
 
 export function isInternalWake(value: unknown): value is NonNullable<WakeContext["internalWake"]> {
   return value === "child_completion" || value === "orchestrator_reminder";
@@ -128,7 +129,7 @@ type TurnOverrides = {
   systemPromptAddition?: string;
   /** Per-attempt role prompt builder when failover can cross the tool-bridging boundary. */
   systemPromptAdditionForRunner?: (bridgesHarnessTools: boolean) => string | undefined;
-  inheritedSystemPrompt?: AssembledPrompt;
+  inheritedSystemPrompt?: PromptSnapshot;
   /** A forked worker re-declares its parent's tools and codemode menu; its own grant still decides what runs. */
   inheritedToolSurface?: ForkToolSurface;
   allowedToolNames?: string[];
@@ -216,7 +217,7 @@ type ActiveRun = {
   userPrompt: string;
   toolCalled: boolean;
   recordAction: (action: ActionObservation) => void;
-  systemPrompt?: AssembledPrompt;
+  systemPrompt?: PromptSnapshot;
   internalWake?: WakeContext["internalWake"];
   cleanUserText: string;
   /** The message this turn answers. */
@@ -498,7 +499,7 @@ export class OodaEngine {
     return this.promptSnapshots.has(sessionId);
   }
 
-  captureSystemPrompt(sessionId: string): AssembledPrompt | undefined {
+  captureSystemPrompt(sessionId: string): PromptSnapshot | undefined {
     return this.active.get(sessionId)?.systemPrompt;
   }
 
@@ -973,12 +974,13 @@ export class OodaEngine {
       const wakeContributors = [...this.contributors.values()]
         .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"));
       const contributorsPromise = Promise.all(wakeContributors.map((item) => wake(item, wakeContext, this.cfg)));
-      // Preserve the parent's exact bytes for prefix caching, even when the child's model differs.
-      const basePromptPromise: Promise<Pick<AssembledPrompt, "text" | "bootstrapPaths">> = inherited
+      // Inherited forks reuse their parent's frozen prefix and pinned fleet bundle without rebuilding bootstrap/fleet.
+      const basePromptPromise: Promise<PromptSnapshot> = inherited
         ? Promise.resolve(inherited)
         : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
           this.tools.hasResultTransforms(), this.agentCapabilities.render(cfg, allowed,
-            (pluginId) => this.tools.catalog().filter((tool) => tool.pluginId === pluginId).map(({ name }) => name)));
+            (pluginId) => this.tools.catalog().filter((tool) => tool.pluginId === pluginId).map(({ name }) => name)))
+          .then(({ text, bootstrapPaths, fleet }) => ({ prefix: text, bootstrapPaths, ...(fleet && { fleet }) }));
       const taskBootstrapPromise = inherited && ingressSeq === 1
         ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
           [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
@@ -1006,28 +1008,40 @@ export class OodaEngine {
         && !allowedToolNames.includes(orchestratorTools.spawn);
       // A cron job targeting an existing user session keeps that session's style: alternating it would bust the cached prefix.
       const ownStyle = lane === "cron" && session.lane !== "cron";
-      const styles = (attemptModel: string | undefined) => {
-        if (!inherited) {
-          return ownStyle ? styleDirectives(cfg, attemptModel, session.lane, conversation.medium)
-            : styleDirectives(cfg, attemptModel, lane, principal.medium);
-        }
-        // A fork keeps its parent's prefix byte-identical: reuse the style family (headless or chat) the parent used.
-        const headless = styleDirectives(cfg, attemptModel, "subagent");
-        return headless[0] && inherited.additions.includes(headless[0]) ? headless : styleDirectives(cfg, attemptModel);
-      };
-      const assemble = (attemptModel: string | undefined, bridgesTools: boolean): AssembledPrompt => {
+      const styleLane = ownStyle ? session.lane : lane;
+      const styleMedium = ownStyle ? conversation.medium : principal.medium;
+      const headlessStyle = inherited ? inherited.headlessStyle === true : isHeadlessTurn(styleLane, styleMedium);
+      const styles = (attemptModel: string | undefined) => inherited
+        ? styleDirectives(cfg, attemptModel, headlessStyle ? "subagent" : "user", headlessStyle ? "cli" : undefined)
+        : styleDirectives(cfg, attemptModel, styleLane, styleMedium);
+      const contributorAdditions = contributions
+        .flatMap((item) => item?.systemPromptAdditions ?? [])
+        .filter((text): text is string => !!text && !inherited?.staticAdditions?.includes(text));
+      const allStaticAdditions = [...(inherited?.staticAdditions ?? []), ...contributorAdditions];
+      const assemble = (attemptModel: string | undefined, runnerId: string, bridgesTools: boolean): { text: string; snapshot: PromptSnapshot } => {
         const roleAddition = input.systemPromptAdditionForRunner
           ? input.systemPromptAdditionForRunner(bridgesTools)
           : input.systemPromptAddition;
-        const additions = [
-          ...contributions.flatMap((item) => item?.systemPromptAdditions ?? []),
+        const prefix = [
+          base.prefix,
+          delegate && bridgesTools ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && cfg.objectives.enabled }) : undefined,
+          fanOut && bridgesTools ? workerFanOutDiscipline : undefined,
+          ...contributorAdditions,
           roleAddition,
+        ].filter(Boolean).join("\n\n");
+        const overlays = [
+          ...fleetDirectives(base.fleet, attemptModel, runnerId),
           ...styles(attemptModel),
-        ].filter((text): text is string => !!text && !inherited?.additions.includes(text));
+        ].filter((text) => !inherited?.staticAdditions?.includes(text));
         return {
-          text: [base.text, delegate && bridgesTools ? mouthPrompt({ objectives: allowed.has("objectives"), director: allowed.has("objectives") && cfg.objectives.enabled }) : undefined, fanOut && bridgesTools ? workerFanOutDiscipline : undefined, ...additions]
-            .filter(Boolean).join("\n\n"),
-          bootstrapPaths: base.bootstrapPaths, additions: [...(inherited?.additions ?? []), ...additions],
+          text: [prefix, ...overlays].filter(Boolean).join("\n\n"),
+          snapshot: {
+            prefix,
+            bootstrapPaths: base.bootstrapPaths,
+            ...(base.fleet && { fleet: base.fleet }),
+            ...(headlessStyle && { headlessStyle: true }),
+            ...(allStaticAdditions.length && { staticAdditions: allStaticAdditions }),
+          },
         };
       };
       const taskPrompt = [prompt, taskBootstrap ? taskBootstrap.text : undefined].filter(Boolean).join("\n\n");
@@ -1079,8 +1093,8 @@ export class OodaEngine {
           active.toolCalled = false;
           outputStarted = visibleOutput = afterTool = false;
           terminalText = "";
-          const systemPrompt = assemble(attemptModel, runner.capabilities.bridgesHarnessTools !== false);
-          active.systemPrompt = systemPrompt;
+          const systemPrompt = assemble(attemptModel, runner.id, runner.capabilities.bridgesHarnessTools !== false);
+          active.systemPrompt = systemPrompt.snapshot;
           const attemptPublish = (event: TurnEvent) => { if (attemptSignal === thisAttempt) publish(event); };
           const branch = attemptsStarted === 1 ? session : this.transcripts.getSession(sessionId);
           if (!branch || branch.rewriteGeneration !== snapshot.rewriteGeneration) throw new Error(branchChanged);

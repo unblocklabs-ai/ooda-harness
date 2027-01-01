@@ -449,7 +449,7 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
     prompt: "child task",
     lane: "subagent",
     principal: { ...principal, chatType: "direct" },
-    inheritedSystemPrompt: { text: "PARENT EXACT BYTES", additions: ["ADD-A"], bootstrapPaths: ["SOUL.md"] },
+    inheritedSystemPrompt: { prefix: "PARENT EXACT BYTES", staticAdditions: ["ADD-A"], bootstrapPaths: ["SOUL.md"] },
     bootstrapFiles: [{ path: "TASK.md" }],
   });
   assert.equal(fleetHits, hitsBefore, "inheritedSystemPrompt must not call buildSystemPrompt");

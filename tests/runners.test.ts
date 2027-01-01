@@ -18,7 +18,7 @@ import otelPlugin from "@unblocklabs/ooda-otel";
 import claudePlugin from "@unblocklabs/ooda-runner-claude";
 import codexPlugin from "@unblocklabs/ooda-runner-codex";
 import { defaultConfig, loadConfig } from "../src/config.ts";
-import { buildSystemPrompt, executionStyle, observeFirst, sharedChatContext, shieldDiscipline, styleDirectives } from "../src/core/prompt.ts";
+import { buildSystemPrompt, executionStyle, fleetDirectives, observeFirst, sharedChatContext, shieldDiscipline, styleDirectives } from "../src/core/prompt.ts";
 import { OodaDaemon, type OodaDaemonOptions } from "../src/daemon.ts";
 import { codemodePrompt, createPiModelRuntime, isProviderProgress, StreamDegeneracyError, StreamResponseLimitError, wakeContextPrincipalKey, WhitespaceRunTracker, type PiRunner } from "../src/runners/pi-runner.ts";
 import { collapseErrorDetails, collapseErrorText, collapseToolErrorContent, collapseToolErrors, piToolResultEvent, withNestedImages } from "../src/runners/pi-history.ts";
@@ -2670,10 +2670,12 @@ test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and
         assert.equal(model, "fixture-blue");
         const joined = (items: PiFixtureRequest["input"]) => items.map(({ content }) => content).join("\n\n");
         const prompt = (items: PiFixtureRequest["input"]) => joined(items).split(/\n\n<(?:model|cwd)>/)[0];
-        const prefix = prompt(parentSystem);
-        assert.match(prefix, /Shared policy[\s\S]*Shared model calibration\n\nMain model calibration/);
-        assert.equal(prompt(system).slice(0, prefix.length), prefix);
-        assert.match(prompt(system).slice(prefix.length), /^\n\nBlue policy\n\nBlue model calibration\n\n/);
+        const parentText = prompt(parentSystem);
+        assert.match(parentText, /Shared policy[\s\S]*Shared model calibration\n\nMain model calibration/);
+        const frozenPrefix = parentText.split("\n\nShared model calibration")[0];
+        assert.equal(prompt(system).slice(0, frozenPrefix.length), frozenPrefix);
+        assert.match(prompt(system).slice(frozenPrefix.length), /^\n\nBlue policy\n\nShared model calibration\n\nBlue model calibration\n\n/);
+        assert.doesNotMatch(prompt(system), /Main model calibration/, "cross-model forks must not inherit stale parent model styles");
         assert.match(joined(parentSystem), /<model>[\s\S]*fixture-model[\s\S]*<\/model>/);
         assert.match(joined(system), /<model>[\s\S]*fixture-blue[\s\S]*<\/model>/);
         assert.match(user, /Only cover the blue slice/);
@@ -5819,4 +5821,253 @@ test("shared_chat wake context reflects persisted addressing on shared user turn
     assert.ok(!turn.blocks.some((b) => b.includes("<shared_chat>")), `unexpected <shared_chat> on ${turn.sessionKey}/${turn.lane}`);
   }
   assert.equal(sharedChatContext({ mentioned: false, selfMention: "<@UBOT>", allowSilentReply: true }).includes("<@UBOT>"), true);
+});
+
+test("fleetPromptUrl supports JSON bundles, ETag/304 revalidation, malformed-JSON retention, and exact plain-text bytes", { timeout: 10_000 }, async (t) => {
+  const seenIfNoneMatch: Array<string | undefined> = [];
+  let mode: "v1" | "304" | "bad-json-with-etag" | "v2-no-etag" | "bad-json" | "error-envelope" | "plain" | "brace-plain" = "v1";
+  const server = createServer((req, res) => {
+    seenIfNoneMatch.push(typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"] : undefined);
+    if (mode === "v1") {
+      res.writeHead(200, { "content-type": "application/json; charset=utf-8", etag: '"rev-1"' });
+      res.end(JSON.stringify({
+        base: "Fleet base v1",
+        models: [
+          { match: "^gpt-6", text: "GPT-6 fleet rule" },
+          { match: "[unclosed", text: "Ignored bad regex" },
+        ],
+        runners: { pi: "Pi fleet rule" },
+      }));
+      return;
+    }
+    if (mode === "304") {
+      res.writeHead(304, { etag: '"rev-1"' });
+      res.end();
+      return;
+    }
+    if (mode === "bad-json-with-etag") {
+      res.writeHead(200, { "content-type": "application/json", etag: '"bad-rev"' });
+      res.end("{not valid json");
+      return;
+    }
+    if (mode === "v2-no-etag") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ base: "Fleet base v2", models: [{ match: "^gpt-6", text: "GPT-6 v2" }] }));
+      return;
+    }
+    if (mode === "bad-json") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{not valid json");
+      return;
+    }
+    if (mode === "error-envelope") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "upstream unavailable" }));
+      return;
+    }
+    if (mode === "brace-plain") {
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("{note} plain text starting with a brace");
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("  Exact plain text\nwith spaces  ");
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+  const { port } = server.address() as AddressInfo;
+
+  const dir = await mkdtemp(join(tmpdir(), "ooda-fleet-bundle-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const cfg = defaultConfig();
+  cfg.agent.workspace = dir;
+  cfg.agent.systemPrompt = "Base";
+  cfg.agent.bootstrapFiles = [];
+  cfg.agent.fleetPromptUrl = `http://127.0.0.1:${port}/bundle`;
+  cfg.prompt.fleetCacheTtlMs = 0;
+  cfg.prompt.fleetErrorBackoffMs = 0;
+
+  // 1. Initial JSON bundle fetch + prototype-safe runner lookup.
+  const first = await buildSystemPrompt(cfg, principal);
+  assert.equal(first.fleet.base, "Fleet base v1");
+  assert.deepEqual(fleetDirectives(first.fleet, "openai/gpt-6.3-astra", "pi"), ["GPT-6 fleet rule", "Pi fleet rule"]);
+  assert.deepEqual(fleetDirectives(first.fleet, "openai/gpt-6.3-astra", "constructor"), ["GPT-6 fleet rule"]);
+
+  // 2. Revalidation sends If-None-Match and 304 keeps the cached bundle.
+  mode = "304";
+  const revalidated = await buildSystemPrompt(cfg, principal);
+  assert.equal(seenIfNoneMatch.at(-1), '"rev-1"');
+  assert.equal(revalidated.fleet.base, "Fleet base v1");
+
+  // 3. A 200 with a new ETag but malformed JSON retains BOTH the previous bundle and previous ETag.
+  mode = "bad-json-with-etag";
+  const afterBadWithEtag = await buildSystemPrompt(cfg, principal);
+  assert.equal(afterBadWithEtag.fleet.base, "Fleet base v1");
+  mode = "v2-no-etag";
+  const v2 = await buildSystemPrompt(cfg, principal);
+  assert.equal(seenIfNoneMatch.at(-1), '"rev-1"', "malformed 200 must not overwrite cached ETag");
+  assert.equal(v2.fleet.base, "Fleet base v2");
+
+  // 4. A 200 without ETag clears the cached ETag so the following request sends no stale If-None-Match.
+  mode = "bad-json";
+  const afterBadJson = await buildSystemPrompt(cfg, principal);
+  assert.equal(seenIfNoneMatch.at(-1), undefined, "stale ETag must be cleared when a 200 omits ETag");
+  assert.equal(afterBadJson.fleet.base, "Fleet base v2", "malformed JSON must retain last valid bundle");
+
+  // 5. An HTTP 200 JSON error envelope without bundle fields also fails closed and retains v2.
+  mode = "error-envelope";
+  const afterEnvelope = await buildSystemPrompt(cfg, principal);
+  assert.equal(afterEnvelope.fleet.base, "Fleet base v2");
+  assert.doesNotMatch(afterEnvelope.text, /upstream unavailable/);
+
+  // 6. Plain text responses preserve exact bytes without trimming, including brace-prefixed text/plain.
+  mode = "plain";
+  assert.equal((await buildSystemPrompt(cfg, principal)).fleet.base, "  Exact plain text\nwith spaces  ");
+  mode = "brace-plain";
+  assert.equal((await buildSystemPrompt(cfg, principal)).fleet.base, "{note} plain text starting with a brace");
+});
+
+test("fleet bundle pins base across parent model A -> forked child model B -> fallback runner C without leaking stale overlays", { timeout: 15_000 }, async (t) => {
+  let revision = 1;
+  const fleetServer = createServer((_, res) => {
+    res.writeHead(200, { "content-type": "application/json", etag: `"r${revision}"` });
+    res.end(JSON.stringify({
+      revision: `rev-${revision}`,
+      base: `Fleet base rev-${revision}`,
+      models: [
+        { match: "^fixture-model$", text: "Fleet overlay A" },
+        { match: "^fixture-blue$", text: "Fleet overlay B" },
+        { match: "^fallback-model-c$", text: "Fleet overlay C" },
+      ],
+      runners: {
+        pi: "Fleet runner PI",
+        "claude-cli": "Fleet runner C",
+      },
+    }));
+  }).listen(0, "127.0.0.1");
+  await once(fleetServer, "listening");
+  t.after(() => { fleetServer.closeAllConnections(); return new Promise<void>((resolve) => fleetServer.close(() => resolve())); });
+  const { port: fleetPort } = fleetServer.address() as AddressInfo;
+
+  const { cfg, db, engine, start, subagents } = await fixture(t, "pi");
+  cfg.objectives.enabled = false;
+  cfg.agent.fleetPromptUrl = `http://127.0.0.1:${fleetPort}/fleet`;
+  cfg.prompt.fleetCacheTtlMs = 0;
+  cfg.prompt.modelStyles = [
+    { match: "^fixture-model$", text: "Local style A" },
+    { match: "^fixture-blue$", text: "Local style B" },
+    { match: "^fallback-model-c$", text: "Local style C" },
+  ];
+  cfg.subagents.profiles.blue = {
+    model: "fixture-blue",
+    systemPrompt: "Blue fork profile",
+    fallbacks: [{ runner: "claude-cli", model: "fallback-model-c" }],
+  };
+
+  let parentSystem = "";
+  let childPiSystem = "";
+  let childFallbackSystem = "";
+
+  const baseUrl = await piFixtureEndpoint(t, ({ input, model }) => {
+    const systemText = input.filter(({ role }) => role === "system" || role === "developer").map(({ content }) => content).join("\n\n");
+    const last = input.at(-1);
+    if (model === "fixture-blue") {
+      childPiSystem = systemText;
+      return {
+        text: "",
+        stream: async (res) => {
+          res.write(`event: response.failed\ndata: ${JSON.stringify({
+            type: "response.failed",
+            response: { status: "failed", error: { code: "model_not_found", message: "model_not_found: fixture-blue unavailable" } },
+          })}\n\n`);
+          res.end();
+        },
+      };
+    }
+    if (last?.output?.includes('"childSessionId"')) return "parent handed off";
+    if (JSON.stringify(input).includes("Follow-up on parent")) { parentSystem = systemText; return "parent follow-up ok"; }
+    if (JSON.stringify(input).includes("Internal child completion:")) return "NO_REPLY";
+    parentSystem = systemText;
+    // Bump remote fleet revision BEFORE the fork executes: the fork must keep pinned rev-1.
+    revision = 2;
+    return { name: "spawn_orchestrator", args: { focus: "Run on B then fail over to C", profile: "blue", fork: true } };
+  });
+
+  configurePiFixture(cfg, baseUrl);
+  cfg.runtime.providers[cfg.runtime.provider].models.push({ id: "fixture-blue" });
+  engine.registerRunner({
+    id: "claude-cli",
+    defaultModel: "fallback-model-c",
+    capabilities: { supportsFreshFrame: true, supportsNativeResume: false, supportsLiveSteer: false, enforcesHarnessToolList: true, supportsImages: false },
+    async runTurn(req) {
+      childFallbackSystem = req.systemPrompt;
+      return { runId: req.runId, sessionId: req.sessionId, runner: "claude-cli", model: req.model ?? "fallback-model-c", text: "Finished on C", durationMs: 1 };
+    },
+    async steer() { return false; },
+    async abort() { return false; },
+    async dispose() {},
+  });
+  await start();
+
+  const reply = await engine.runTurn({ principal, sessionKey: "fleet-fork-failover", prompt: "Start parent on A" });
+  assert.equal(reply.text, "parent handed off");
+  await subagents.settleSession(reply.sessionId);
+  const runs = subagents.list(reply.sessionId);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].status, "completed");
+  assert.equal(runs[0].resultText, "Finished on C");
+
+  // Parent (model A on pi): pinned rev-1 + A + pi only.
+  assert.match(parentSystem, /Fleet base rev-1/);
+  assert.match(parentSystem, /Fleet overlay A/);
+  assert.match(parentSystem, /Fleet runner PI/);
+  assert.match(parentSystem, /Local style A/);
+  assert.doesNotMatch(parentSystem, /Fleet overlay [BC]|Fleet runner C|Local style [BC]/);
+
+  // Forked child attempt 1 (model B on pi): pinned rev-1 + B + pi only (no A, no C, no rev-2).
+  assert.match(childPiSystem, /Fleet base rev-1/);
+  assert.match(childPiSystem, /Fleet overlay B/);
+  assert.match(childPiSystem, /Fleet runner PI/);
+  assert.match(childPiSystem, /Local style B/);
+  assert.doesNotMatch(childPiSystem, /Fleet base rev-2|Fleet overlay [AC]|Fleet runner C|Local style [AC]/);
+
+  // Forked child failover attempt 2 (model C on claude-cli): pinned rev-1 + C + claude-cli only (no A, no B, no pi, no rev-2).
+  assert.match(childFallbackSystem, /Fleet base rev-1/);
+  assert.match(childFallbackSystem, /Fleet overlay C/);
+  assert.match(childFallbackSystem, /Fleet runner C/);
+  assert.match(childFallbackSystem, /Local style C/);
+  assert.doesNotMatch(childFallbackSystem, /Fleet base rev-2|Fleet overlay [AB]|Fleet runner PI|Local style [AB]/);
+
+  // Persisted fork snapshot stores only overlays (no duplicated fleet base).
+  const childSessionId = runs[0].childSessionId;
+  const storedForkPrompt = db.getPiForkPrompt(childSessionId);
+  assert.ok(storedForkPrompt?.fleet);
+  assert.equal("base" in storedForkPrompt.fleet, false, "fork snapshot must not duplicate fleet.base");
+
+  // Non-fork session keeps its pinned rev-1 bundle on turn 2 even after remote switched to rev-2.
+  await engine.runTurn({ principal, sessionKey: "fleet-fork-failover", prompt: "Follow-up on parent" });
+  assert.match(parentSystem, /Fleet base rev-1/);
+  assert.doesNotMatch(parentSystem, /Fleet base rev-2/);
+
+  // Legacy fork row written before PromptSnapshot hydrates cleanly and does not duplicate already-baked styles on resume.
+  const sql = new DatabaseSync(db.dbPath);
+  t.after(() => sql.close());
+  sql.prepare(`UPDATE pi_session_meta SET header_json = json_set(header_json, '$.oodaForkPrompt', json(?)) WHERE session_id = ?`)
+    .run(JSON.stringify({ text: "LEGACY PREFIX\n\nLocal style C", additions: ["Local style C"], bootstrapPaths: ["SOUL.md"] }), childSessionId);
+  const legacy = db.getPiForkPrompt(childSessionId);
+  assert.deepEqual(legacy, {
+    prefix: "LEGACY PREFIX\n\nLocal style C",
+    bootstrapPaths: ["SOUL.md"],
+    staticAdditions: ["Local style C"],
+  });
+  await engine.runTurn({
+    sessionKey: "legacy-fork-resume",
+    lane: "subagent",
+    principal,
+    prompt: "Resume legacy fork",
+    runner: "claude-cli",
+    model: "fallback-model-c",
+    inheritedSystemPrompt: legacy,
+  });
+  assert.equal(childFallbackSystem.match(/Local style C/g)?.length, 1, "legacy fork resume must not duplicate baked styles");
 });
