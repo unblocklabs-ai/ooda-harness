@@ -290,9 +290,8 @@ test("a restarted daemon recognizes the objective block its Pi transcript still 
     return next;
   };
   const same = await restart(true);
-  const { sessionId } = await run(same.engine, "three");
+  await run(same.engine, "three");
   assert.equal(blocks(), 1, "a restart does not send it again");
-  assert.equal(same.db.persistedWakeContext(sessionId).length, 1);
   await same.stop();
 
   // Without `lookup` the grant differs: the runner drops the old block, so this very turn needs it again.

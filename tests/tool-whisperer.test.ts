@@ -886,7 +886,6 @@ test("persisted wake context survives a restart, and a dropped one makes every c
   await next.start();
   await run(next, "After the restart");
   assert.equal(blocks(), 1, "the transcript still declares the tool");
-  assert.equal(next.db.persistedWakeContext(sessionId).length, 1);
 
   // A changed grant strips the replayed blocks.
   await run(next, "With fewer tools", owner, ["stripe_invoices"]);

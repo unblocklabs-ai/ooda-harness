@@ -12,12 +12,12 @@ import { SensorRunner } from "./sensors.ts";
 import { createSituationContributor } from "./situation.ts";
 import { WATCH_CONSUMER, WatchRuntime } from "./watches.ts";
 
-export { canAudienceRead, conversationAudience, isGateCandidate, viewerForCaller, viewerForObjective } from "./access.ts";
+export { audienceForObjective, conversationAudience, isGateCandidate, turnViewForObjective } from "./access.ts";
 export { HARNESS_SOURCE, SignalBus } from "./bus.ts";
 export { GATE_CONSUMER } from "./gate.ts";
 export { probeBuiltin, sensorKey, validateSensorSpec } from "./sensors.ts";
 export { SITUATION_TOMBSTONE, SITUATION_WAKE_ID } from "./situation.ts";
-export { evaluateWhenState, REDACTED_WATCH_NOTE, validateMatch, validateWhenState, WATCH_CONSUMER, watchView } from "./watches.ts";
+export { evaluateWhenState, validateMatch, validateWhenState, WATCH_CONSUMER, watchView } from "./watches.ts";
 
 /** A gate-opened objective runs as the owner-configured heartbeat principal under the live heartbeat policy. */
 const GATE_PRINCIPAL: Principal = { medium: "heartbeat", chatType: "internal", isBot: true };
@@ -59,7 +59,7 @@ export class ObserveRuntime {
       escalate: options.escalate, openObjective: (signal, title, goal) => this.openObjective(signal, title, goal), logger });
     this.watches = new WatchRuntime({
       db, cfg, identities, wakeObjectives: options.wakeObjectives, logger,
-      attachSensor: (raw, allowCode) => this.sensors.attach(raw, allowCode),
+      attachSensor: (raw, allowCode, audience) => this.sensors.attach(raw, allowCode, audience),
       onWatchesChanged: () => this.sensors.wake(),
       onDrained: () => { void this.gate.pump(); },
     }, (listener) => bus.on("signal.committed", listener));

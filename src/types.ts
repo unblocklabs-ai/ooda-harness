@@ -1,6 +1,7 @@
 import type { ChildProgressStep, ChildRunInfo, ContextStrategy, FallbackTarget, ObjectiveBlockerKind, ObjectiveJudgeOutcome, Principal, RunnerTurnRequest as SdkRunnerTurnRequest, SignalAudience, ThinkingLevel, TurnLane, WorkerAuditFlag, WorkerHarnessFacts } from "@unblocklabs/ooda-sdk";
 import type { ControlBundleAccessRule, ControlBundleSurfaceCeiling, ControlBundleToolPolicy } from "@unblocklabs/ooda-sdk/control-bundle";
 import type { ToolAuthority } from "./tool-policy.ts";
+import type { Audience } from "./core/visibility.ts";
 import type { ControlAuthoritySnapshot } from "./subagents/tool-authority.ts";
 export type { FallbackTarget, RunnerFailureKind, RunnerFailureStage, RunnerFailureScope, TypedRunnerFailure } from "@unblocklabs/ooda-sdk";
 export type { OodaTool as HarnessTool, Principal, SessionRecord, ThinkingLevel, ToolAvailabilityContext, ToolCallContext, ToolExecutionResult, ToolContentItem, InboundImage, TurnEvent, RunnerTurnResult as TurnResult } from "@unblocklabs/ooda-sdk";
@@ -99,6 +100,10 @@ export type RunnerTurnRequest = SdkRunnerTurnRequest & {
   declaredToolNames?: string[];
   /** `objectives` is declared with its read-only schema: a child run, or a worker forked from one. */
   readOnlyObjectives?: true;
+  /** Engine-computed wake replay stamp (actor + grant + readers + visibility mode). */
+  wakeContextKey?: string;
+  /** Whether the runner should persist and replay wake context blocks for this turn. */
+  allowWakeReplay?: boolean;
 };
 
 /** The tool surface of a parent's last model request, re-declared by a forked worker for KV-cache parity. */
@@ -189,6 +194,8 @@ export interface ChildRunTelemetry {
   parentToolCap?: string[];
   parentGuardTools?: string[];
   parentToolConstraints?: ToolAuthority[];
+  /** Canonical reader audiences inherited from the spawning parent turn. */
+  parentReaders?: readonly Audience[];
   /** Deterministic facts counted by the harness while the run executed (the TrustedReceipt). */
   harnessFacts?: WorkerHarnessFacts;
   /** Completion auditor flags at or above its confidence floor. */
@@ -488,9 +495,16 @@ export interface AgyCliConfig {
   extraArgs?: string[];
 }
 
+export type AudienceIsolationMode = "off" | "strict";
+
 export interface PermissionsConfig {
   mode: "autonomous";
   autoApproveRunnerPrompts: boolean;
+  /**
+   * Audience disclosure policy: `"off"` (default) treats authorized internal channels and DMs as one trusted node;
+   * `"strict"` isolates private bootstrap, DMs, notes, signals, and history across audiences (recommended for external client nodes).
+   */
+  audienceIsolation?: AudienceIsolationMode;
   deny: string[];
   cron: {
     allowFrom: string[];

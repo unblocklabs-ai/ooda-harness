@@ -660,6 +660,7 @@ test("a degraded MCP namespace surfaces on authenticated /status only and its in
 
 test("builtin:heartbeat keeps its clock across restarts, coalesces missed slots into one run, and reports missing_instructions", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
+    cfg.permissions.audienceIsolation = "strict";
     cfg.cron.heartbeat = { ...cfg.cron.heartbeat, enabled: true, everySec: 3600, file: "HEARTBEAT.md", targetChannel: null, targetMedium: null };
   } });
   const { harness, raw, root } = f;
@@ -703,6 +704,7 @@ test("builtin:heartbeat keeps its clock across restarts, coalesces missed slots 
 
 test("heartbeat and cron wakes inject <open_objectives> gated by creator, policy, and delivery audience", async (t) => {
   const f = await fixture(t, { configure: (cfg) => {
+    cfg.permissions.audienceIsolation = "strict";
     cfg.cron.heartbeat = { ...cfg.cron.heartbeat, enabled: true, everySec: 3600, file: "HEARTBEAT.md", targetChannel: null, targetMedium: null };
   } });
   const { harness, raw, root } = f;
@@ -814,7 +816,7 @@ test("B2: an exact deny on a degraded MCP namespace boots cleanly and blocks the
 });
 
 test("background wakes are ACL-isolated: a creator-less job sees no owner objectives; a re-targeted job keeps its session but not the DM's objectives", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { configure: (cfg) => { cfg.permissions.audienceIsolation = "strict"; } });
   const { harness } = f;
   harness.handlers.push((req) => req.lane === "cron" ? `CRON_REPLY ${req.sessionKey}` : undefined);
   await f.createObjective(owner, "OWNER_SECRET_GOAL renew passport");

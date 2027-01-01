@@ -4,7 +4,7 @@ import type {
   CanonicalEvent, ContextStrategy, DispatchAcceptedTurnInput, FallbackTarget, IngestCommitReceipt, IngestMessageInput, MessageAddressing, ObservationSignal,
   MailboxSteer, ObservationSink, OodaHostContext, OodaRunner, Principal, RunnerRecordedToolCall, RunnerTurnResult, SteerOptions,
   ThinkingLevel, ToolCallContext, TurnEvent, TurnLane, TypedRunnerFailure, WakeContext, WakeContribution,
-  WakeContributor,
+  WakeContributor, WakeReplay,
 } from "@unblocklabs/ooda-sdk";
 import type { CanonicalEventInput, StateDb, TurnCommitRequest } from "../store/db.ts";
 import type { EnqueuePendingDeliveryInput, TurnRecoveryRecord } from "../store/resilience.ts";
@@ -37,6 +37,8 @@ import { KeyedQueue, trackPending } from "./queue.ts";
 import { isSilentReply } from "./sentinels.ts";
 import { videoDestination } from "./video-destination.ts";
 import { isDuration, startTimer } from "./timer.ts";
+import { isPrivateAudience, resolveTurnView, type Audience, type TurnView } from "./visibility.ts";
+import { turnWakeContextKey } from "./wake-key.ts";
 
 export function isInternalWake(value: unknown): value is NonNullable<WakeContext["internalWake"]> {
   return value === "child_completion" || value === "orchestrator_reminder";
@@ -140,6 +142,10 @@ type TurnOverrides = {
   toolAuthority?: ToolAuthority;
   toolConstraints?: ToolAuthority[];
   originPrincipal?: Principal;
+  /** Inherited reader audiences from a spawning parent (for subagents/workers). */
+  inheritedReaders?: readonly Audience[];
+  /** Additional reader audiences beyond the execution conversation (e.g. cron announcement destination). */
+  extraReaders?: readonly Audience[];
   codemodeOverride?: RunnerTurnRequest["codemodeOverride"];
   codemodeScope?: string;
   cacheAffinitySessionId?: string;
@@ -227,6 +233,8 @@ type ActiveRun = {
   /** Effective codemode configuration for this run (including profile and direct-tool overrides). */
   codemode: CodemodeConfig;
   declaredToolNames?: readonly string[];
+  /** Centrally resolved actor/reader visibility policy for this turn. */
+  view: TurnView;
   /** What the current attempt sent the model: a forked worker copies it to keep the cached prefix identical. */
   forkSurface?: ForkSurface;
 };
@@ -402,6 +410,10 @@ export class OodaEngine {
     return this.policy.resolvePrincipalIdentity(principal);
   }
 
+  identitiesSnapshot() {
+    return this.policy.identities;
+  }
+
   expandToolSelectors(selectors: string[]): Set<string> {
     return this.policy.expandToolSelectors(selectors);
   }
@@ -505,6 +517,14 @@ export class OodaEngine {
 
   captureForkSurface(sessionId: string): ForkSurface | undefined {
     return this.active.get(sessionId)?.forkSurface;
+  }
+
+  captureReaders(sessionId: string): readonly Audience[] | undefined {
+    return this.active.get(sessionId)?.view.readers;
+  }
+
+  getRunView(runId: string): TurnView | undefined {
+    return this.activeByRunId.get(runId)?.view;
   }
 
   /** The run, only while it is still the live turn of this session. */
@@ -924,8 +944,16 @@ export class OodaEngine {
       // An internal wake or a synthetic root turn has no real objective: never gate it against its own dispatch prompt.
       const noObjective = !gateObjective && (internalWake || !session.parentSessionId);
       const turnObjective = gateObjective || (!noObjective ? prompt.trim() : "");
+      const turnView = resolveTurnView({
+        cfg, identities: this.policy.identities, db: this.db, principal, lane, conversation,
+        inheritedReaders: input.inheritedReaders ?? telemetry?.parentReaders,
+        extraReaders: input.extraReaders,
+        grantIsOwner: grant?.isOwner,
+      });
+      const privateAudience = turnView.readers.every(isPrivateAudience);
       const context: ToolCallContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, principal, workspace: cfg.agent.workspace, signal,
+        isPrivateAudience: privateAudience,
         ...(input.originPrincipal && { originPrincipal: { ...input.originPrincipal } }),
         ...(turnObjective && { objective: turnObjective }),
       };
@@ -933,7 +961,7 @@ export class OodaEngine {
       active = { runner: remaining[0].runner, contextStrategy, startedAt: started, lastActivityAt: started, abort, context,
         allowedToolNames, toolCalled: false, recordAction, internalWake, cleanUserText, ingressEventId: ingress.eventId, rawPrincipal: raw, authority, constraints, jobId,
         laneAllowsTool: runnerMustHide, grant, legacyToolCap, userPrompt: cleanUserText, authorityOnly, codemode,
-        declaredToolNames: input.inheritedToolSurface?.toolNames };
+        declaredToolNames: input.inheritedToolSurface?.toolNames, view: turnView };
       if (grant) active.unScopePolicy = this.tools.scopeRunPolicy(runId, grant, principal, cleanUserText);
       this.active.set(sessionId, active);
       this.activeByRunId.set(runId, active);
@@ -950,11 +978,19 @@ export class OodaEngine {
       // Setup runs concurrently. If one part fails, the others must not outlive the turn.
       const setupAbort = new AbortController();
       const setupSignal = AbortSignal.any([signal, setupAbort.signal]);
-      wakeContextPersisted = contextStrategy === "append" && cfg.runtime.persistWakeContext && !isSharedAudience(principal.chatType)
-        && remaining.every(({ runner }) => runner.capabilities.supportsNativeResume);
+      const allowWakeReplay = contextStrategy === "append" && cfg.runtime.persistWakeContext
+        && !isSharedAudience(conversation.chatType)
+        && (cfg.permissions.audienceIsolation !== "strict" || privateAudience);
+      const wakeContextKey = turnWakeContextKey(cfg, { principal, allowedToolNames, readers: turnView.readers });
+      wakeContextPersisted = allowWakeReplay && remaining.every(({ runner }) => runner.capabilities.supportsNativeResume);
+      const primaryHandle = allowWakeReplay && remaining[0].runner.id === "pi"
+        ? this.resumableHandle(sessionId, "pi", snapshot.rewriteGeneration, ingressSeq) : null;
       // Without a handle to resume, earlier turns' blocks are not replayed: this turn needs them in full.
       if (wakeContextPersisted && recentWindow.length
         && !this.resumableHandle(sessionId, remaining[0].runner.id, snapshot.rewriteGeneration, ingressSeq)) this.resetWakeContributors(sessionId);
+      const wakeReplay: WakeReplay = primaryHandle
+        ? { kind: "resume", key: wakeContextKey, blocks: this.db.persistedWakeContext(sessionId, wakeContextKey) }
+        : { kind: "fresh" };
       const wakeContext: WakeContext = {
         agentId, sessionId, sessionKey, conversationId, runId, lane, contextStrategy,
         prompt, principal, recentEvents: recentWindow, deadlineMs: 0, signal: setupSignal,
@@ -962,6 +998,8 @@ export class OodaEngine {
         allowedToolNames, originPrincipal: input.originPrincipal,
         ...(jobId !== undefined && { jobId }),
         wakeContextPersisted,
+        wakeReplay,
+        isPrivateAudience: privateAudience,
       };
       const inherited = input.inheritedSystemPrompt;
       const readOnlyObjectives = input.inheritedToolSurface ? input.inheritedToolSurface.readOnlyObjectives === true : lane === "subagent";
@@ -969,21 +1007,20 @@ export class OodaEngine {
       // every turn of a session (users and wakes alike) keeps one cached prefix.
       const mouth = input.inheritedToolSurface ? input.inheritedToolSurface.mouth === true
         : lane === "user" && conversation.medium !== "cli" && completionSink && allowed.has(orchestratorTools.spawn);
-      // The sender authorizes the turn; the conversation limits what it can see.
-      const bootstrapPrincipal = isSharedAudience(conversation.chatType) ? { ...principal, chatType: conversation.chatType } : principal;
       const wakeContributors = [...this.contributors.values()]
         .filter((item) => (!item.lanes || item.lanes.includes(lane)) && (!internalWake || item.kind !== "retrieval"));
       const contributorsPromise = Promise.all(wakeContributors.map((item) => wake(item, wakeContext, this.cfg)));
       // Inherited forks reuse their parent's frozen prefix and pinned fleet bundle without rebuilding bootstrap/fleet.
       const basePromptPromise: Promise<PromptSnapshot> = inherited
         ? Promise.resolve(inherited)
-        : this.promptSnapshots.build(sessionId, cfg, bootstrapPrincipal, lane, setupSignal, input.bootstrapFiles,
+        : this.promptSnapshots.build(sessionId, cfg, principal, lane, setupSignal, input.bootstrapFiles,
           this.tools.hasResultTransforms(), this.agentCapabilities.render(cfg, allowed,
-            (pluginId) => this.tools.catalog().filter((tool) => tool.pluginId === pluginId).map(({ name }) => name)))
+            (pluginId) => this.tools.catalog().filter((tool) => tool.pluginId === pluginId).map(({ name }) => name)),
+          turnView.allowsPrivateBootstrap)
           .then(({ text, bootstrapPaths, fleet }) => ({ prefix: text, bootstrapPaths, ...(fleet && { fleet }) }));
       const taskBootstrapPromise = inherited && ingressSeq === 1
-        ? readBootstrapPrompt(cfg.agent.workspace, bootstrapPrincipal,
-          [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths)
+        ? readBootstrapPrompt(cfg.agent.workspace, principal,
+          [...bootstrapForLane(cfg, lane), ...(input.bootstrapFiles ?? [])], inherited.bootstrapPaths, turnView.allowsPrivateBootstrap)
         : Promise.resolve(undefined);
       const setup = [contributorsPromise, basePromptPromise, taskBootstrapPromise] as const;
       let contributions: Awaited<typeof contributorsPromise>;
@@ -1093,6 +1130,11 @@ export class OodaEngine {
           active.toolCalled = false;
           outputStarted = visibleOutput = afterTool = false;
           terminalText = "";
+          // Any non-Pi attempt (whether failover or starting directly on a backup while Pi is cooling) cannot assume
+          // Pi's persisted deltas exist there: re-evaluate wake contributors once as fresh for complete context.
+          const attemptContributions = runner.id !== "pi" && wakeReplay.kind === "resume"
+            ? await Promise.all(wakeContributors.map((item) => wake(item, { ...wakeContext, signal: thisAttempt, wakeContextPersisted: false, wakeReplay: { kind: "fresh" } }, this.cfg)))
+            : contributions;
           const systemPrompt = assemble(attemptModel, runner.id, runner.capabilities.bridgesHarnessTools !== false);
           active.systemPrompt = systemPrompt.snapshot;
           const attemptPublish = (event: TurnEvent) => { if (attemptSignal === thisAttempt) publish(event); };
@@ -1118,10 +1160,12 @@ export class OodaEngine {
             provider: attemptProvider, model: attemptModel, thinkingLevel: input.thinkingLevel ?? laneThinkingLevel(cfg.runtime, lane),
             autoApproveRunnerPrompts: cfg.permissions.autoApproveRunnerPrompts, idleTimeoutSec: cfg.runtime.claudeCli.idleTimeoutSec,
             systemPrompt: systemPrompt.text,
+            wakeContextKey,
+            allowWakeReplay,
             // Wake context is built once, before routing: `tools.<name>()` codemode hints only apply to a Pi attempt.
             wakeContextBlocks: [
               ...(notedReplay ? [replayNote] : []),
-              ...contributions.flatMap((item, index) =>
+              ...attemptContributions.flatMap((item, index) =>
                 runner.id !== "pi" && wakeContributors[index]?.id === TOOL_WHISPERER_WAKE_ID ? [] : item?.contextBlocks ?? []),
               ...(lane === "user" && !internalWake && !input.suppressHumanIngress && isSharedAudience(conversation.chatType)
                 ? [sharedChatContext(ingress.payload.addressing as MessageAddressing | undefined)] : []),

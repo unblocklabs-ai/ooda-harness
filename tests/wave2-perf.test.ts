@@ -367,6 +367,7 @@ test("OodaEngine overlaps buildSystemPrompt with wakeContributors while preservi
   const port = (server.address() as AddressInfo).port;
 
   const { dir, engine } = engineFixture(t, (cfg) => {
+    cfg.permissions.audienceIsolation = "strict";
     cfg.agent.fleetPromptUrl = `http://127.0.0.1:${port}/fleet.txt`;
     cfg.agent.bootstrapFiles = [
       { path: "SOUL.md", lanes: ["user", "subagent"] },

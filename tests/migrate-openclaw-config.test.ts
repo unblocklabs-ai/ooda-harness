@@ -91,18 +91,18 @@ test("memory settings survive and recall defaults to all unless authored or expl
   const result = plan(shared);
   const { sessionRecall, corpora, ...rest } = plugin(result, "unblock-memory") as Raw & { corpora: Raw[] };
   assert.deepEqual(rest, { extraction: { enabled: false }, retentionDays: 0, safetyWhisperer: { scenarios: [{ id: "s" }] } });
-  assert.deepEqual(corpora, [memoryConfig.corpora[0], { ...memoryConfig.corpora[1], chatTypes: ["channel", "group"] }, memoryConfig.corpora[2]],
-    "OpenClaw's implicit channel+group is spelled out; an explicit DM opt-in is untouched");
+  assert.deepEqual(corpora, memoryConfig.corpora,
+    "sessions corpora are preserved without injecting hardcoded DM exclusions");
   assert.deepEqual(sessionRecall, { scope: "all" });
   assert.match(result.warnings.join("\n"), /sessionRecall\.scope "all".*--session-recall audience/);
   const solo = plan(openclaw({ allowFrom: ["U1"], dmPolicy: "allowlist", groupPolicy: "disabled" }));
   assert.doesNotMatch(solo.warnings.join("\n"), /--session-recall audience/);
-  const chosen = withPlugin("unblock-memory", { sessionRecall: { scope: "audience" } });
+  const chosen = withPlugin("unblock-memory", { sessionRecall: { scope: "audience", scopeByChatType: { channel: "audience" } } });
   const recall = (options?: Partial<Options>) => plugin(plan(shared, chosen, options), "unblock-memory").sessionRecall;
-  assert.deepEqual(recall(), { scope: "audience" }, "fill keeps the authored restriction");
-  assert.deepEqual(recall({ mode: "replace" }), { scope: "all" });
+  assert.deepEqual(recall(), { scope: "audience", scopeByChatType: { channel: "audience" } }, "fill keeps the authored restriction");
+  assert.deepEqual(recall({ mode: "replace" }), { scope: "all" }, "replace clears stale scopeByChatType");
   for (const scope of ["all", "thread", "audience"]) {
-    assert.deepEqual(recall({ sessionRecall: scope }), { scope });
+    assert.deepEqual(recall({ sessionRecall: scope }), { scope }, `explicit --session-recall ${scope} clears stale scopeByChatType`);
   }
 });
 

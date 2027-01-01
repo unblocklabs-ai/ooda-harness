@@ -6,6 +6,7 @@ import { isRecord, raceAbort, type MessageAddressing, type TurnLane } from "@unb
 import { defaultBootstrapLanes, isSharedAudience } from "../config.ts";
 import type { OodaConfig, Principal, ProfileBootstrapFile } from "../types.ts";
 import { errorMessage } from "./errors.ts";
+import { audienceMode } from "./visibility.ts";
 import { executionStyle, observeFirst, shieldDiscipline } from "./roles.ts";
 import { startTimer } from "./timer.ts";
 
@@ -235,11 +236,13 @@ async function fleetPrompt(cfg: OodaConfig, signal?: AbortSignal): Promise<Fleet
 export async function buildSystemPrompt(
   cfg: OodaConfig, principal: Principal, override?: string, lane: TurnLane = "user", signal?: AbortSignal,
   extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, capabilities?: string,
+  allowPrivate?: boolean,
 ): Promise<{ text: string; bootstrapPaths: string[]; fleet: FleetPromptBundle }> {
   const { workspace, systemPrompt } = cfg.agent;
+  const includePrivate = allowPrivate ?? (audienceMode(cfg) !== "strict" || !isSharedAudience(principal.chatType));
   signal?.throwIfAborted();
   const [bootstrap, fleet] = await raceAbort(Promise.all([
-    readBootstrapPrompt(workspace, principal, [...bootstrapForLane(cfg, lane), ...(extraBootstrapFiles ?? [])]),
+    readBootstrapPrompt(workspace, principal, [...bootstrapForLane(cfg, lane), ...(extraBootstrapFiles ?? [])], [], includePrivate),
     fleetPrompt(cfg, signal),
   ]), signal, () => signal?.reason);
   // Main / CLI turns get observe-first too (subagents carry it in their own run discipline).
@@ -293,13 +296,15 @@ export class SessionPromptSnapshots {
   }
 
   async build(sessionId: string, cfg: OodaConfig, principal: Principal, lane: TurnLane = "user", signal?: AbortSignal,
-    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, capabilities?: string): Promise<SessionPromptResult> {
+    extraBootstrapFiles?: readonly ProfileBootstrapFile[], outputShield = false, capabilities?: string,
+    allowPrivate?: boolean): Promise<SessionPromptResult> {
     const { systemPrompt, workspace, fleetPromptUrl } = cfg.agent;
+    const includePrivate = allowPrivate ?? (audienceMode(cfg) !== "strict" || !isSharedAudience(principal.chatType));
     const key = createHash("sha256").update(JSON.stringify([systemPrompt, workspace, fleetPromptUrl ?? null,
-      isSharedAudience(principal.chatType), lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield, capabilities ?? null])).digest("hex");
+      includePrivate, lane, bootstrapForLane(cfg, lane), extraBootstrapFiles ?? [], outputShield, capabilities ?? null])).digest("hex");
     const hit = this.sessions.get(sessionId)?.get(key);
     if (hit) return { text: hit.text, bootstrapPaths: [...hit.bootstrapPaths], ...(hit.fleet && { fleet: hit.fleet }) };
-    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield, capabilities);
+    const built = await buildSystemPrompt(cfg, principal, undefined, lane, signal, extraBootstrapFiles, outputShield, capabilities, includePrivate);
     const overlays = fleetOverlays(built.fleet);
     if (fleetPromptSettled(cfg)) {
       let snapshots = this.sessions.get(sessionId);
@@ -333,13 +338,13 @@ export function bootstrapForLane(cfg: OodaConfig, lane: TurnLane) {
 }
 
 export async function readBootstrapPrompt(workspace: string, principal: Principal, bootstrapFiles: readonly ProfileBootstrapFile[],
-  inheritedPaths: readonly string[] = []) {
-  const shared = isSharedAudience(principal.chatType);
+  inheritedPaths: readonly string[] = [], allowPrivate?: boolean) {
+  const skipPrivate = allowPrivate === undefined ? isSharedAudience(principal.chatType) : !allowPrivate;
   const seen = new Set(inheritedPaths);
   const files: string[] = [];
   for (const entry of bootstrapFiles) {
     const file = typeof entry === "string" ? { path: entry } : entry;
-    if (shared && file.privateOnly) continue;
+    if (skipPrivate && file.privateOnly) continue;
     if (seen.has(file.path)) continue;
     seen.add(file.path);
     files.push(file.path);

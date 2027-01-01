@@ -599,6 +599,7 @@ test("an undecided goal is asked about ever more rarely with stallBackoffSec set
 test("a goal's wake answers in its own conversation, and maintenance strands no claim", { timeout: 20_000 }, async (t) => {
   const channels: (string | undefined)[] = [];
   const f = await fixture(t, {
+    configure: (cfg) => { cfg.permissions.audienceIsolation = "strict"; },
     deliver: ({ channelId }) => { channels.push(channelId); },
     mouth: (step) => command(step) ?? (step.outputs.length ? "Decided." : goals("wait", { objectiveId: goalId(step), reason: "the user's go-ahead" })),
     orchestrator: ({ outputs }) => outputs.length ? "done" : report("partial", "some progress"),
@@ -822,7 +823,7 @@ test("a running orchestrator is a live dashboard: every milestone, harness count
 test("a pass started in a DM shows a shared channel's wake only that it runs", { timeout: 20_000 }, async (t) => {
   const held = gate();
   const f = await fixture(t, {
-    configure: (cfg) => { cfg.subagents.maxMilestonesPerRun = 1; },
+    configure: (cfg) => { cfg.subagents.maxMilestonesPerRun = 1; cfg.permissions.audienceIsolation = "strict"; },
     mouth: (step) => command(step) ?? "NO_REPLY",
     orchestrator: async ({ outputs }) => {
       if (outputs.length > 1) { await held.opened; return "done"; }

@@ -1,19 +1,17 @@
-import { canonicalJson, isRecord, matchSignal, type SignalMatch, type SignalRecord, type WorldStateRecord } from "@unblocklabs/ooda-sdk";
+import { canonicalJson, isRecord, matchSignal, type SignalAudience, type SignalMatch, type SignalRecord, type WorldStateRecord } from "@unblocklabs/ooda-sdk";
 import { errorMessage } from "../core/errors.ts";
 import type { IdentitySnapshot } from "../identities.ts";
 import { live, type Live } from "../objectives/access.ts";
 import { iso } from "../objectives/wake.ts";
 import { SignalInputError, type StateDb, type WatchRecord } from "../store/db.ts";
 import type { ObjectiveRecord, OodaConfig } from "../types.ts";
-import { canAudienceRead, viewerForObjective } from "./access.ts";
+import { audienceForObjective, turnViewForObjective } from "./access.ts";
 
 // Tier 1: zero-token Typed Watches. Each committed signal is matched (index on kind/key, then the SDK's pure
 // matchSignal) against active watches; a match atomically fires the one-shot watch, writes a harness note, makes the
-// objective due now, and wakes the Steward. A cross-audience match wakes with a strictly redacted note.
+// objective due now, and wakes the Steward. Signals outside the objective's TurnView audience never trigger it.
 
 export const WATCH_CONSUMER = "harness:watches";
-/** The only text a cross-audience match writes: no payload, text, actor, channel, or key. */
-export const REDACTED_WATCH_NOTE = "A watched condition was met.";
 /** Signals read per page while draining (a page size, not a cap: every page is drained). */
 export const SIGNAL_PAGE = 500;
 
@@ -73,16 +71,14 @@ export function evaluateWhenState(when: WhenState, state: WorldStateRecord | nul
   return matchSignal({ where: { [when.path ? `v.${when.path}` : "v"]: when.equals } }, { source: "", kind: "", payload: { v: state.value } });
 }
 
-const contentPredicates = (spec: SignalMatch) => (spec.keywords?.length ?? 0) > 0 || (isRecord(spec.where) && Object.keys(spec.where).length > 0);
-
 export interface WatchRuntimeOptions {
   db: StateDb;
   cfg: Live<OodaConfig>;
   identities: Live<IdentitySnapshot>;
   /** Steward: these objectives are due now. */
   wakeObjectives: (objectiveIds: string[]) => void;
-  /** Attach (or reuse) a demand-driven sensor; returns its id and world-state key. */
-  attachSensor?: (raw: unknown, allowCode: boolean) => { sensorId: string; key: string };
+  /** Attach (or reuse) a demand-driven sensor scoped to the objective's audience; returns its id, physical key, and friendly label. */
+  attachSensor?: (raw: unknown, allowCode: boolean, audience: SignalAudience) => { sensorId: string; key: string; displayKey: string };
   /** Active watches changed: demand-driven sensors re-evaluate. */
   onWatchesChanged?: () => void;
   /** After each drained batch: Tier 2 consumes only what Tier 1 already passed. */
@@ -181,20 +177,15 @@ export class WatchRuntime {
       if (!matchSignal(watch.spec, signal)) continue;
       const objective = db.getObjective(watch.objectiveId);
       if (!objective) continue;
-      const viewer = viewerForObjective(this.cfg, live(this.options.identities), objective);
+      const view = turnViewForObjective(this.cfg, live(this.options.identities), objective);
+      if (!view.canSee(signal.audience)) continue;
       if (watch.whenState) {
         const ws = watch.whenState as unknown as WhenState;
         const state = db.getWorldState(String(ws.key));
-        if (!state || !evaluateWhenState(ws, state)) continue;
-        if (ws.equals !== undefined && !canAudienceRead(viewer, state.audience)) continue;
+        if (!state || !view.canSee(state.audience) || !evaluateWhenState(ws, state)) continue;
       }
-      const same = canAudienceRead(viewer, signal.audience);
-      // No keyword/payload oracle over signals the objective's audience cannot read.
-      if (!same && contentPredicates(watch.spec)) continue;
-      const detail = same ? { watchId: watch.watchId, signalSeq: signal.seq, kind: signal.kind, key: signal.key, source: signal.source }
-        : { watchId: watch.watchId, redacted: true };
-      const note = same ? `Watch ${watch.watchId} matched ${signal.kind}${signal.key ? ` (${signal.key})` : ""}: ${signal.summary ?? signal.source}`
-        : REDACTED_WATCH_NOTE;
+      const detail = { watchId: watch.watchId, signalSeq: signal.seq, kind: signal.kind, key: signal.key, source: signal.source };
+      const note = `Watch ${watch.watchId} matched ${signal.kind}${signal.key ? ` (${signal.key})` : ""}: ${signal.summary ?? signal.source}`;
       if (this.fire(watch, objective.objectiveId, signal.seq, note, detail, now)) {
         woken.add(objective.objectiveId);
         fired = true;
@@ -221,9 +212,16 @@ export class WatchRuntime {
     if (!cfg.signals.enabled || !cfg.watches.enabled) throw new SignalInputError("Watches are disabled");
     if (input.sensor !== undefined && !this.options.attachSensor) throw new SignalInputError("Sensors are disabled");
     let whenState = input.whenState === undefined ? undefined : validateWhenState(input.whenState);
-    const match = input.match === undefined ? undefined : validateMatch(input.match);
-    const sensor = input.sensor === undefined ? undefined : this.options.attachSensor!(input.sensor, input.allowCodeSensors);
-    if (sensor && !whenState) whenState = { key: sensor.key, status: "ok" };
+    let match = input.match === undefined ? undefined : validateMatch(input.match);
+    const objectiveAudience = audienceForObjective(cfg, live(this.options.identities), input.objective);
+    const sensor = input.sensor === undefined ? undefined : this.options.attachSensor!(input.sensor, input.allowCodeSensors, objectiveAudience);
+    if (sensor) {
+      if (!whenState) whenState = { key: sensor.key, status: "ok" };
+      else if (whenState.key === sensor.displayKey) whenState = { ...whenState, key: sensor.key };
+      if (match && match.kind === "world.changed" && (match.key === undefined || match.key === sensor.displayKey)) {
+        match = { ...match, key: sensor.key };
+      }
+    }
     if (!match && !whenState) throw new SignalInputError("watch requires match, whenState, or sensor");
     // Drop stale world_state when waking a dormant on_watch sensor so re-arming doesn't false-fire on old state.
     if (whenState) {
@@ -245,16 +243,14 @@ export class WatchRuntime {
     db.touchSensors([match?.key, whenState?.key].filter((key): key is string => typeof key === "string"), [], now);
     let firedImmediately = false;
     const state = whenState ? db.getWorldState(whenState.key) : null;
-    // Arm-time check: never miss a condition that already holds (block value-oracle equals across audiences).
-    if (whenState && state && evaluateWhenState(whenState, state)) {
-      const same = canAudienceRead(viewerForObjective(cfg, live(this.options.identities), input.objective), state.audience);
-      if (whenState.equals === undefined || same) {
-        firedImmediately = this.fire(watch, input.objective.objectiveId, null,
-          same ? `Watch ${watch.watchId} already satisfied when armed: ${state.key} is ${state.status}` : REDACTED_WATCH_NOTE,
-          same ? { watchId: watch.watchId, worldStateKey: state.key, status: state.status, armTime: true } : { watchId: watch.watchId, redacted: true },
-          now);
-        if (firedImmediately) this.options.wakeObjectives([input.objective.objectiveId]);
-      }
+    // Arm-time check: never miss a condition that already holds within this objective's TurnView.
+    if (whenState && state && turnViewForObjective(cfg, live(this.options.identities), input.objective).canSee(state.audience)
+      && evaluateWhenState(whenState, state)) {
+      firedImmediately = this.fire(watch, input.objective.objectiveId, null,
+        `Watch ${watch.watchId} already satisfied when armed: ${state.key} is ${state.status}`,
+        { watchId: watch.watchId, worldStateKey: state.key, status: state.status, armTime: true },
+        now);
+      if (firedImmediately) this.options.wakeObjectives([input.objective.objectiveId]);
     }
     this.options.onWatchesChanged?.();
     return { watch: db.getWatch(watch.watchId) ?? watch, firedImmediately };

@@ -558,6 +558,8 @@ export interface ToolCallContext {
   readonly objective?: string;
   /** For a `codemode` result transform: the tool calls the script actually made, whatever helper made them. */
   readonly nestedToolCalls?: readonly { name: string; action?: string; command?: string }[];
+  /** True when every resolved reader of this turn is private (DM or internal node), never a shared room or unknown destination. */
+  readonly isPrivateAudience?: boolean;
   signal?: AbortSignal;
 }
 
@@ -930,6 +932,18 @@ export interface OodaRunner {
 /** Open in SDK 1.x; tolerate unknown values. `"signal"` (SDK 1.8) is a Typed Watch / Attention Gate wake. */
 export type InternalWakeKind = "child_completion" | "orchestrator_reminder" | "signal";
 
+/**
+ * What previously persisted wake context blocks the current turn's runner is guaranteed to replay.
+ * Built once by the engine from committed transcript storage; built-in contributors emit deltas only when `kind === "resume"`.
+ */
+export type WakeReplay =
+  | { readonly kind: "fresh" }
+  | {
+      readonly kind: "resume";
+      readonly key: string;
+      readonly blocks: readonly string[];
+    };
+
 export interface WakeContext {
   agentId: string;
   sessionId: string;
@@ -954,6 +968,10 @@ export interface WakeContext {
    * may send only what changed. False: every turn starts without them. Absent on older hosts.
    */
   wakeContextPersisted?: boolean;
+  /** Engine-verified replayed wake context blocks for this exact actor, grant, and visibility policy. */
+  wakeReplay?: WakeReplay;
+  /** True when every resolved reader of this turn is private (DM or internal node), never a shared room or unknown destination. */
+  readonly isPrivateAudience?: boolean;
   recentEvents: CanonicalEvent[];
   deadlineMs: number;
   signal?: AbortSignal;

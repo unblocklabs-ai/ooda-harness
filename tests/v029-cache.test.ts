@@ -22,6 +22,7 @@ test("SessionPromptSnapshots freeze each session's bootstrap prefix until forgot
   const workspace = await mkdtemp(join(tmpdir(), "ooda-v029-snapshot-"));
   t.after(() => rm(workspace, { recursive: true, force: true }));
   const cfg = defaultConfig();
+  cfg.permissions.audienceIsolation = "strict";
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base" });
   await writeFile(join(workspace, "SOUL.md"), "Persona v1");
   const snapshots = new SessionPromptSnapshots();

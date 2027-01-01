@@ -13,6 +13,7 @@ import { isEffectBarrierTripped, outageHoldUntil, retryableOutage } from "../cor
 import { trackPending } from "../core/queue.ts";
 import { isSilentReply } from "../core/sentinels.ts";
 import { isDuration, startTimer } from "../core/timer.ts";
+import { audienceForDestination, isIncompatibleStrictSession, type Audience } from "../core/visibility.ts";
 import { internalIdentityMedia, rawPrincipal, verifiedHandle } from "../identities.ts";
 import { bindCronWakeClaim } from "../objectives/cron-claims.ts";
 import type { StateDb } from "../store/db.ts";
@@ -752,8 +753,26 @@ export class CronScheduler {
               medium: job.payloadKind === "heartbeat" ? "heartbeat" : "cron",
               userId: job.createdBy ?? undefined, chatType: "internal",
             };
-            // A background task announcing to a room must not load private bootstrap files.
-            const publicDelivery = job.deliveryMode === "announce" && job.deliveryChannel;
+            // Resolve the actual announcement destination as an extra reader (never mutate creator's Principal).
+            let deliveryReader: Audience | undefined;
+            if (job.deliveryMode === "announce" && job.deliveryMedium && job.deliveryChannel) {
+              const target = cronDeliveryTarget(job);
+              const strict = this.cfg.permissions.audienceIsolation === "strict";
+              const resolved = target && strict
+                ? (await this.previewDestination?.(job.deliveryMedium, target, this.shutdown.signal).catch((err) => {
+                  console.warn(`[cron] previewDestination failed for ${job.id} (${job.deliveryMedium}:${target.channelId}): ${errorMessage(err)}`);
+                  return undefined;
+                })) ?? target
+                : target;
+              const creatorAccount = job.creatorPrincipal?.principal.medium === job.deliveryMedium
+                ? job.creatorPrincipal.principal.accountId ?? null : null;
+              deliveryReader = audienceForDestination(this.cfg, this.engine.identitiesSnapshot(), this.db, {
+                medium: job.deliveryMedium,
+                accountId: resolved?.accountId ?? creatorAccount,
+                channelId: resolved?.channelId ?? job.deliveryChannel,
+                threadId: resolved?.threadId ?? job.deliveryThreadTs ?? null,
+              });
+            }
             // A scheduler-owned slot (not an operator's run-now) is held through a retryable provider outage.
             const holdable = !caller && (slot !== undefined || job.id === HEARTBEAT_CRON_ID);
             const heldSince = Date.now();
@@ -769,8 +788,15 @@ export class CronScheduler {
                 guarded: new Set([...current.grant.guarded, ...policy?.grant.guarded ?? []]),
               } };
               objectivePolicy = dispatchPolicy;
+              const targetSession = !isolatedKey && job.sessionTarget !== "main" ? this.db.getSessionById(job.sessionTarget) : null;
+              if (deliveryReader && targetSession) {
+                const execConv = this.db.getConversation(targetSession.conversationId);
+                if (isIncompatibleStrictSession(this.cfg, this.engine.identitiesSnapshot(), execConv, deliveryReader)) {
+                  throw new Error("Strict audience isolation: cannot execute a cron job in a private session and announce to a different audience");
+                }
+              }
               const sessionKey = isolatedKey ?? (job.sessionTarget === "main" ? cronSessionKey(job)
-                : this.db.getSessionById(job.sessionTarget)?.sessionKey ?? cronSessionKey(job));
+                : targetSession?.sessionKey ?? cronSessionKey(job));
               let unbind: (() => void) | undefined;
               try {
                 turn = await this.engine.runTurn({
@@ -783,7 +809,8 @@ export class CronScheduler {
                   thinkingLevel: job.thinking ?? undefined,
                   lane, jobId: job.id,
                   timeoutSec: job.timeoutSec ?? undefined, signal: this.shutdown.signal, retryHandle,
-                  principal: publicDelivery ? { ...source, chatType: "channel" } : source, originPrincipal: caller?.originPrincipal ?? source,
+                  principal: source, originPrincipal: caller?.originPrincipal ?? source,
+                  ...(deliveryReader && { extraReaders: [deliveryReader] }),
                   ...(dispatchPolicy && {
                     capToolNames: [...dispatchPolicy.grant.allowed], guardToolNames: [...dispatchPolicy.grant.guarded],
                     toolAuthority: dispatchPolicy.authority, toolConstraints: dispatchPolicy.constraints,

@@ -9,8 +9,9 @@ import { defaultConfig, loadConfig } from "../src/config.ts";
 import { ObjectiveConflictError, StateDb, type ChildRunObjectiveInput } from "../src/store/db.ts";
 import { parseCronJobPatch } from "../src/cron/schema.ts";
 import type { IdentitySnapshot } from "../src/identities.ts";
+import { resolveTurnView } from "../src/core/visibility.ts";
 import {
-  canControlObjective, canReadObjective, filterNotesForAudience, filterTrustedNotes, objectiveCallerFromContext,
+  canControlObjective, canReadObjective, filterNotesForView, filterTrustedNotes, objectiveCallerFromContext,
   type ObjectiveCaller, type ObjectiveRuntimeDeps,
 } from "../src/objectives/access.ts";
 import { liveNotebookObjective, openGoalsPin } from "../src/objectives/director.ts";
@@ -202,10 +203,19 @@ const identityStub = { enrichPrincipal: (principal: Principal) => principal } as
 const grantOf = (allowed: string[], isOwner = false): RunToolGrant => ({ allowed: new Set(allowed), guarded: new Set(), isOwner });
 const policyStub = (grant: RunToolGrant) => ({ resolveAuthority: () => grant }) as unknown as ToolPolicyResolver;
 
-function makeCaller(db: StateDb, overrides: Partial<ObjectiveCaller> = {}): ObjectiveCaller {
+function makeCaller(db: StateDb, overrides: Partial<ObjectiveCaller> & { chatType?: Principal["chatType"] } = {}): ObjectiveCaller {
+  const { chatType = "channel", ...rest } = overrides;
+  const cfg = rest.cfg ?? defaultConfig();
+  const identities = rest.identities ?? identityStub;
+  const principal = rest.principal ?? { medium: "slack", chatType, userId: "U9" };
+  const lane = rest.lane ?? "user";
+  const authority = rest.authority ?? grantOf([]);
+  const view = rest.view ?? resolveTurnView({
+    cfg, identities, db, principal: { ...principal, chatType }, lane, conversationId: rest.conversationId,
+    operator: rest.operator, grantIsOwner: authority.isOwner,
+  });
   return {
-    cfg: defaultConfig(), db, identities: identityStub, principal: { medium: "slack", chatType: "channel", userId: "U9" },
-    lane: "user", sessionId: null, conversationId: null, chatType: "channel", authority: grantOf([]), ...overrides,
+    cfg, db, identities, principal, lane, sessionId: null, conversationId: null, view, authority, ...rest,
   };
 }
 
@@ -291,7 +301,7 @@ test("access: a legacy cap narrows the caller", (t) => {
   assert.deepEqual([...objectiveCallerFromContext(deps, ctx).grant.allowed], ["read_file"]);
 });
 
-test("access: private notes stay out of shared audiences and operator notes are trusted", (t) => {
+test("access: strict mode keeps private notes out of shared audiences; trusted mode preserves them; operator notes are trusted", (t) => {
   const { db, conversationId: dmConversation } = fixture(t);
   const channel = db.commitIngress({ eventKey: "c1", sessionKey: "chan", prompt: "hi",
     principal: { medium: "slack", accountId: "T1", channelId: "C1", chatType: "channel", userId: "U1" } }).conversationId;
@@ -302,9 +312,17 @@ test("access: private notes stay out of shared audiences and operator notes are 
   });
   const notes = [note(1, null), note(2, channel), note(3, otherDm), note(4, dmConversation)];
   const ids = (list: { noteId: number }[]) => list.map(({ noteId }) => noteId);
-  assert.deepEqual(ids(filterNotesForAudience(db, notes, "channel", dmConversation)), [1, 2, 4], "origin DM notes stay with the objective");
-  assert.deepEqual(ids(filterNotesForAudience(db, notes, "channel", channel)), [1, 2]);
-  assert.deepEqual(ids(filterNotesForAudience(db, notes, "direct", channel)), [1, 2, 3, 4]);
+  const strictCfg = { ...defaultConfig(), permissions: { ...defaultConfig().permissions, audienceIsolation: "strict" as const } };
+  const channelStrictView = resolveTurnView({ cfg: strictCfg, identities: identityStub, db,
+    principal: { medium: "slack", accountId: "T1", channelId: "C1", chatType: "channel", userId: "U1" }, lane: "user", conversationId: channel });
+  const dmStrictView = resolveTurnView({ cfg: strictCfg, identities: identityStub, db,
+    principal: { medium: "slack", accountId: "T1", channelId: "D1", chatType: "direct", userId: "U1", senderVerified: true }, lane: "user", conversationId: dmConversation });
+  const channelTrustedView = resolveTurnView({ cfg: defaultConfig(), identities: identityStub, db,
+    principal: { medium: "slack", accountId: "T1", channelId: "C1", chatType: "channel", userId: "U1" }, lane: "user", conversationId: channel });
+  assert.deepEqual(ids(filterNotesForView(db, notes, channelStrictView, dmConversation)), [1, 2, 4], "origin DM notes stay with the objective");
+  assert.deepEqual(ids(filterNotesForView(db, notes, channelStrictView, channel)), [1, 2]);
+  assert.deepEqual(ids(filterNotesForView(db, notes, dmStrictView, channel)), [1, 2, 4]);
+  assert.deepEqual(ids(filterNotesForView(db, notes, channelTrustedView, channel)), [1, 2, 3, 4], "trusted mode keeps notes visible");
 
   const ceiling = grantOf(["read_file"]);
   const { trusted, untrusted } = filterTrustedNotes([
@@ -339,17 +357,17 @@ test("wake: shared and situated turns always see the block; private append dedup
   for (let turn = 0; turn < 2; turn++) assert.match(String(await blocks(channelCtx)), /Team goal/, `shared turn ${turn + 1}`);
   for (let turn = 0; turn < 2; turn++) assert.match(String(await blocks({ contextStrategy: "situated" })), /DM goal/);
 
-  const first = await blocks({});
+  const first = await blocks({ wakeReplay: { kind: "fresh" } });
   assert.match(String(first), /DM goal/);
-  // The turn aborted before commit: no confirm, so the next turn re-emits.
-  assert.deepEqual(await blocks({}), first);
-  wake.confirm(sessionId);
-  assert.equal(await blocks({}), null, "unchanged after a committed turn");
-  wake.forget(sessionId);
-  assert.deepEqual(await blocks({}), first);
+  // Uncommitted / fresh turn always re-emits.
+  assert.deepEqual(await blocks({ wakeReplay: { kind: "fresh" } }), first);
+  // Resumed turn whose replayed blocks already include `first` emits nothing.
+  assert.equal(await blocks({ wakeReplay: { kind: "resume", key: "k", blocks: first! } }), null, "unchanged after a committed turn");
+  // Resumed turn with no prior blocks re-emits.
+  assert.deepEqual(await blocks({ wakeReplay: { kind: "resume", key: "k", blocks: [] } }), first);
 });
 
-test("wake: a cold private session tombstones only where a block may have been persisted", async (t) => {
+test("wake: a resumed session tombstones only when a prior persisted block had open objectives", async (t) => {
   const { db, origin, conversationId, sessionId } = fixture(t);
   const cfg = defaultConfig();
   cfg.objectives.enabled = true;
@@ -357,14 +375,16 @@ test("wake: a cold private session tombstones only where a block may have been p
   const ctx: WakeContext = {
     agentId: "a", sessionId, sessionKey: "thread", conversationId, runId: "run", lane: "user", contextStrategy: "append", prompt: "hi",
     principal: { medium: "slack", accountId: "T1", channelId: "D1", chatType: "direct", userId: "U1" }, recentEvents: [], deadlineMs: 1000,
+    wakeReplay: { kind: "fresh" },
   };
   assert.equal(await wake.contribute(ctx), null, "a brand-new conversation gets no tombstone");
   const created: ObjectiveRecord = db.createObjective({ ...origin, title: "Done", objective: "Done", now: Date.now() });
+  const prior = (await wake.contribute(ctx))?.contextBlocks ?? [];
+  assert.equal(prior.length, 1);
   db.updateObjective({ objectiveId: created.objectiveId, status: "achieved", author: "user", now: Date.now() });
   const cold = createObjectivesWakeContributor({ cfg, db, identities: identityStub, policyResolver: policyStub(grantOf(["read_file"], true)) });
-  assert.deepEqual((await cold.contribute(ctx))?.contextBlocks, [OBJECTIVES_WAKE_TOMBSTONE]);
-  cold.confirm(sessionId);
-  assert.equal(await cold.contribute(ctx), null, "tombstone emitted once");
+  assert.deepEqual((await cold.contribute({ ...ctx, wakeReplay: { kind: "resume", key: "k", blocks: prior } }))?.contextBlocks, [OBJECTIVES_WAKE_TOMBSTONE]);
+  assert.equal(await cold.contribute({ ...ctx, wakeReplay: { kind: "resume", key: "k", blocks: [...prior, OBJECTIVES_WAKE_TOMBSTONE] } }), null, "tombstone emitted once");
 });
 
 /** A private DM session whose turns persist their wake blocks like a Pi session's, with one blocked goal in another thread. */
@@ -385,20 +405,23 @@ function warmWake(t: TestContext) {
   let turns = 0;
   const ingressEventId = db.getSessionById(sessionId)!.activeLeafEventId!;
   const entries: { id: string; [key: string]: unknown }[] = [];
-  /** One turn; its block is persisted and confirmed unless the turn aborts. */
+  const keyFor = (allowedToolNames = ["read_file"]) => turnWakeContextKey(cfg, { principal, allowedToolNames });
+  /** One turn; its block is persisted unless the turn aborts. */
   const turn = async ({ warm = true, commit = true, allowedToolNames = ["read_file"] } = {}) => {
     const runId = `turn-${++turns}`;
+    const key = keyFor(allowedToolNames);
+    const canReplay = !!db.getBackendHandle(sessionId, "pi") && !db.hasOtherBackendHandle(sessionId, "pi");
+    const wakeReplay = canReplay ? { kind: "resume" as const, key, blocks: db.persistedWakeContext(sessionId, key) } : { kind: "fresh" as const };
     const ctx: WakeContext = { agentId: "a", sessionId, sessionKey: "thread", conversationId, runId, lane: "user", contextStrategy: "append", prompt: "hi",
-      principal, allowedToolNames, recentEvents: warm ? [{} as WakeContext["recentEvents"][number]] : [], deadlineMs: 1000 };
+      principal, allowedToolNames, recentEvents: warm ? [{} as WakeContext["recentEvents"][number]] : [], deadlineMs: 1000, wakeReplay };
     const block = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? null;
     if (!commit) return block;
     const append = (entry: Record<string, unknown>) =>
       entries.push({ ...entry, id: `e${entries.length}`, parentId: entries.at(-1)?.id ?? null, timestamp: new Date().toISOString() });
     append({ type: "message", message: { role: "user", content: "hi", timestamp: 1 } });
     if (block) append({ type: "custom_message", customType: "ooda-context", content: `Memory: none\n\n${block}`, display: false,
-      details: { principalKey: turnWakeContextKey(cfg, { principal, allowedToolNames }) } });
+      details: { principalKey: key } });
     persist(runId, allowedToolNames);
-    wake.confirm(sessionId, runId);
     return block;
   };
   const persist = (runId: string, allowedToolNames?: string[]) => {
@@ -409,14 +432,13 @@ function warmWake(t: TestContext) {
     { runId, sessionId, text: "ok", model: "fixture", runner: "pi", durationMs: 0, nativeHandleId: sessionId },
     { header: { type: "session", version: 3, id: sessionId, timestamp: "", cwd: "/tmp" }, entries: [...entries], activeLeafId: entries.at(-1)!.id });
   };
-  /** Pi compacts: turns before `firstKeptEntryId` leave the context, and the runner reports it. */
+  /** Pi compacts: turns before `firstKeptEntryId` leave the context. */
   const compactTo = (firstKeptEntryId: string) => {
     entries.push({ type: "compaction", id: `e${entries.length}`, parentId: entries.at(-1)!.id, timestamp: new Date().toISOString(),
       summary: "s", firstKeptEntryId, tokensBefore: 1 });
     persist(`turn-${++turns}`);
-    wake.reset(sessionId);
   };
-  return { ...f, cfg, goal, other, update, turn, entries, compactTo, reset: () => wake.reset(sessionId), restart: () => { wake = contributor(); } };
+  return { ...f, cfg, goal, other, update, turn, entries, compactTo, keyFor, reset: () => {}, restart: () => { wake = contributor(); } };
 }
 const payloadOf = (block: string | null) => JSON.parse(block!.split("\n")[2]!) as Record<string, { title: string }[]>;
 
@@ -515,24 +537,24 @@ test("wake: a grant change mid-session sends the complete view, then dedupes aga
 
 test("wake: a block a compaction kept is still live after a restart, and one it dropped is not", async t => {
   for (const restarted of [true, false]) {
-    const { db, sessionId, other, update, turn, entries, compactTo, restart } = warmWake(t);
+    const { db, sessionId, other, update, turn, entries, compactTo, restart, keyFor } = warmWake(t);
     await turn();
     const block = entries.at(-1)!.id;
     await turn();
     compactTo(block);
     assert.equal(await turn(), null, "kept, so not sent again");
-    assert.equal(db.persistedWakeContext(sessionId).length, 1);
+    assert.equal(db.persistedWakeContext(sessionId, keyFor()).length, 1);
     if (restarted) restart();
     update(other, { status: "achieved" });
     assert.equal(await turn(), OBJECTIVES_WAKE_TOMBSTONE);
     assert.equal(await turn(), null);
   }
-  const { db, sessionId, turn, entries, compactTo, restart } = warmWake(t);
+  const { db, sessionId, turn, entries, compactTo, restart, keyFor } = warmWake(t);
   await turn();
   await turn();
   compactTo(entries.at(-1)!.id);
   restart();
-  assert.deepEqual(db.persistedWakeContext(sessionId), []);
+  assert.deepEqual(db.persistedWakeContext(sessionId, keyFor()), []);
   assert.deepEqual(Object.keys(payloadOf(await turn())), ["otherThreads"], "dropped by the compaction, so sent again");
 });
 
@@ -578,15 +600,13 @@ test("wake: internal sessions dedupe like private ones, and objective text is un
     agentId: "a", sessionId: cli.sessionId, sessionKey: "cli:main", conversationId: cli.conversationId, runId: "run", lane: "cli",
     contextStrategy: "append", prompt: "hi", principal, recentEvents: [], deadlineMs: 1000,
   };
-  const first = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? "";
+  const first = (await wake.contribute({ ...ctx, wakeReplay: { kind: "fresh" } }))?.contextBlocks?.[0] ?? "";
   assert.match(first, /CLI goal/);
   assert.match(first, /END_OF_GOAL/, "0 = unlimited objective text");
-  wake.confirm(cli.sessionId);
-  assert.equal(await wake.contribute(ctx), null, "an unchanged internal session is not re-sent every turn");
+  assert.equal(await wake.contribute({ ...ctx, wakeReplay: { kind: "resume", key: "k", blocks: [first] } }), null, "an unchanged internal session is not re-sent every turn");
 
   cfg.objectives.wake.maxObjectiveChars = 40;
-  wake.forget(cli.sessionId);
-  const clipped = (await wake.contribute(ctx))?.contextBlocks?.[0] ?? "";
+  const clipped = (await wake.contribute({ ...ctx, wakeReplay: { kind: "fresh" } }))?.contextBlocks?.[0] ?? "";
   assert.doesNotMatch(clipped, /END_OF_GOAL/);
   assert.match(clipped, /Rebuild the report pipeline carefully c…/);
 });

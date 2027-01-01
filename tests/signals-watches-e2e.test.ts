@@ -12,8 +12,9 @@ import {
 import { defaultConfig } from "../src/config.ts";
 import { OodaDaemon } from "../src/daemon.ts";
 import { verifiedHandle } from "../src/identities.ts";
-import { REDACTED_WATCH_NOTE, SITUATION_TOMBSTONE } from "../src/signals/index.ts";
+import { SITUATION_TOMBSTONE } from "../src/signals/index.ts";
 import type { OodaConfig } from "../src/types.ts";
+import { responsesServer } from "./helpers/responses-server.ts";
 
 // Observe / delta(Env) end-to-end: a real OodaDaemon (engine, Steward, StateDb, API, sensors, watches, gate) with an
 // in-process fixture plugin. Local TCP/HTTP only; waits poll between event-loop turns.
@@ -178,8 +179,10 @@ test("a real TCP service coming up wakes a blocked objective via an on_watch sen
   const armed = await f.tool(owner, "objectives", { action: "watch", objectiveId, sensor });
   assert.ok(!armed.isError, JSON.stringify(armed));
   assert.equal(armed.details.firedImmediately, false);
+  const sensorWorldKey = (armed.details.watch as { whenState?: { key?: string } })?.whenState?.key as string;
+  assert.match(sensorWorldKey, /^watch:/);
   const { db } = f.daemon;
-  await until(() => db.getWorldState(`tcp:127.0.0.1:${port}`)?.status === "degraded", 5_000, "first degraded probe");
+  await until(() => db.getWorldState(sensorWorldKey)?.status === "degraded", 5_000, "first degraded probe");
   assert.equal(db.listSensors({ activeOnly: true }).length, 1);
 
   const server: Server = createServer((socket) => socket.end());
@@ -218,8 +221,9 @@ test("POST /v1/signals requires auth, validates input and payload size, dedupes;
   assert.equal("observe" in (await f.http("GET", "/health", undefined, null)).body, false, "public /health");
 });
 
-test("cross-audience watch match writes only the redacted note and wakes; the gate sees only same-principal candidates", async (t) => {
+test("cross-audience watch matches are skipped (no redacted wakes); the gate sees only same-audience candidates", async (t) => {
   const f = await fixture(t);
+  f.daemon.cfg.permissions.audienceIsolation = "strict";
   const ownerConv = (await f.userTurn(owner, "hi")).conversationId;
   const guestConv = (await f.userTurn(guestDm, "hi")).conversationId;
   const guestGoal = f.objective(guestDm, guestConv);
@@ -230,12 +234,6 @@ test("cross-audience watch match writes only the redacted note and wakes; the ga
   watches.arm({ objective: keywordGoal, match: { kind: "ticket.updated", keywords: ["payroll"] }, createdBy: "test", allowCodeSensors: false });
   signals.emitSync({ source: "webhook", kind: "ticket.updated", key: "T-9", actor: "U-owner", summary: "Owner secret: payroll run",
     audience: { scope: "conversation", conversationId: ownerConv }, pointer: { channelId: "D-owner" }, payload: { body: "payroll" } });
-  await until(() => f.notes(guestGoal.objectiveId).some(({ kind }) => kind === "watch_fired"), 2_000, "redacted fire");
-  const note = f.notes(guestGoal.objectiveId).find(({ kind }) => kind === "watch_fired")!;
-  assert.equal(note.summary, REDACTED_WATCH_NOTE);
-  assert.doesNotMatch(JSON.stringify(note), /payroll|U-owner|D-owner|T-9/);
-  assert.ok(f.daemon.db.getObjective(guestGoal.objectiveId)!.nextCheckAt! <= Date.now(), "woken (due now)");
-  assert.ok(!f.notes(keywordGoal.objectiveId).some(({ kind }) => kind === "watch_fired"), "no keyword oracle across audiences");
 
   const sameGoal = f.objective(guestDm, guestConv);
   watches.arm({ objective: sameGoal, match: { kind: "ticket.updated" }, createdBy: "test", allowCodeSensors: false });
@@ -243,6 +241,9 @@ test("cross-audience watch match writes only the redacted note and wakes; the ga
     audience: { scope: "conversation", conversationId: guestConv } });
   await until(() => f.notes(sameGoal.objectiveId).some(({ kind }) => kind === "watch_fired"), 2_000, "same-audience fire");
   assert.match(f.notes(sameGoal.objectiveId).find(({ kind }) => kind === "watch_fired")!.summary, /Guest ticket closed/);
+  // Cross-audience signal (T-9 from ownerConv) never fired guestGoal or keywordGoal; only same-audience T-10 matched.
+  assert.ok(!f.notes(guestGoal.objectiveId).some((n) => JSON.stringify(n).includes("T-9") || JSON.stringify(n).includes("payroll")));
+  assert.ok(!f.notes(keywordGoal.objectiveId).some(({ kind }) => kind === "watch_fired"), "no keyword oracle across audiences");
 
   const candidates = async (audience: Parameters<typeof signals.emitSync>[0]["audience"]) => {
     const before = f.harness.gateCalls.length;
@@ -290,27 +291,36 @@ test("delta(Env): hash-diff + x2 backoff persist across a restart and reset on c
 });
 
 test("<situation>: ACL-filtered, hash-deduped per session, single tombstone when it empties", async (t) => {
-  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; });
+  const { baseUrl, requests } = await responsesServer<{ input: Array<{ role?: string; content?: unknown }> }>(t, () => "ack");
+  const f = await fixture(t, cfg => {
+    cfg.objectives.enabled = false;
+    Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off" });
+    cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+  });
   const { db } = f.daemon;
   db.recordWorldState({ key: "owner-vpn", value: 0, status: "degraded", summary: "VPN down" }, null, 0);
   db.recordWorldState({ key: "public-status", value: 0, status: "degraded", summary: "Status page red", audience: { scope: "public" } }, null, 0);
-  const situation = () => f.harness.turns.at(-1)!.wakeContextBlocks.filter((block) => block.startsWith("<situation"));
+  const allBlocks = () => (requests.at(-1)?.input ?? [])
+    .flatMap((item) => typeof item.content === "string" ? [item.content]
+      : Array.isArray(item.content) ? item.content.flatMap((part) => typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : []) : [])
+    .flatMap((text) => text.match(/<situation[\s\S]*?(?:\/>|<\/situation>)/g) ?? []);
   await f.userTurn(owner, "one");
-  assert.equal(situation().length, 1);
-  assert.match(situation()[0]!, /owner-vpn/);
-  assert.match(situation()[0]!, /public-status/);
+  assert.equal(allBlocks().length, 1);
+  assert.match(allBlocks()[0]!, /owner-vpn/);
+  assert.match(allBlocks()[0]!, /public-status/);
   await f.userTurn(owner, "two");
-  assert.deepEqual(situation(), [], "unchanged block is not re-sent to a replayed session");
+  assert.equal(allBlocks().length, 1, "unchanged block is not re-sent to a replayed Pi session");
   await f.userTurn(guestShared, "guest");
-  assert.equal(situation().length, 1);
-  assert.doesNotMatch(situation()[0]!, /owner-vpn/, "owner-scoped world state never reaches a shared guest audience");
-  assert.match(situation()[0]!, /public-status/);
+  assert.equal(allBlocks().length, 1);
+  assert.doesNotMatch(allBlocks()[0]!, /owner-vpn/, "owner-scoped world state never reaches a shared guest audience");
+  assert.match(allBlocks()[0]!, /public-status/);
   db.recordWorldState({ key: "owner-vpn", value: 1, status: "ok" }, null, 0);
   db.recordWorldState({ key: "public-status", value: 1, status: "ok", audience: { scope: "public" } }, null, 0);
   await f.userTurn(owner, "three");
-  assert.deepEqual(situation(), [SITUATION_TOMBSTONE]);
+  assert.equal(allBlocks().at(-1), SITUATION_TOMBSTONE);
+  const countAfterTombstone = allBlocks().length;
   await f.userTurn(owner, "four");
-  assert.deepEqual(situation(), [], "tombstone is sent once");
+  assert.equal(allBlocks().length, countAfterTombstone, "tombstone is sent once");
 });
 
 test("Attention Gate: fails open to note, clamps open when allowOpen=false, honours minConfidence, and timeoutMs 0 = unlimited", async (t) => {
@@ -372,12 +382,17 @@ test("watches: re-arming a dormant on_watch sensor clears stale world_state, blo
   const createdGuest = await f.tool(guestShared, "objectives", { action: "create", title: "Guest goal", objective: "Guest goal.", status: "blocked" });
   const guestGoal = db.getObjective(createdGuest.details.objective.objectiveId as string)!;
   // 1. Stale world_state for a dormant on_watch sensor is cleared on re-arm instead of false-firing immediately.
-  db.recordWorldState({ key: "tcp:127.0.0.1:1", value: { ok: true }, status: "ok" }, null, 0);
+  const firstArm = observe.watches.arm({
+    objective: ownerGoal, sensor: { type: "tcp", host: "127.0.0.1", port: 1, intervalSec: 60 }, createdBy: "test", allowCodeSensors: true,
+  });
+  const physicalKey = firstArm.watch.whenState!.key as string;
+  observe.watches.unwatch(ownerGoal.objectiveId, firstArm.watch.watchId);
+  db.recordWorldState({ key: physicalKey, value: { ok: true }, status: "ok" }, null, 0);
   const rearmed = observe.watches.arm({
     objective: ownerGoal, sensor: { type: "tcp", host: "127.0.0.1", port: 1, intervalSec: 60 }, createdBy: "test", allowCodeSensors: true,
   });
   assert.equal(rearmed.firedImmediately, false);
-  assert.equal(db.getWorldState("tcp:127.0.0.1:1"), null);
+  assert.equal(db.getWorldState(physicalKey), null);
   // 2. Cross-audience whenState.equals never fires (prevents value oracle against owner world_state).
   db.recordWorldState({ key: "secret-key", value: { token: "xyz" }, status: "ok", audience: { scope: "owner" } }, null, 0);
   const oracle = observe.watches.arm({
@@ -394,57 +409,86 @@ test("watches: re-arming a dormant on_watch sensor clears stale world_state, blo
 });
 
 test("<situation>: each surprise is sent once, small slips stay out, and a restart or reset never miscounts", async (t) => {
-  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; });
+  const { baseUrl, requests } = await responsesServer<{ input: Array<{ role?: string; content?: unknown }> }>(t, () => "ack");
+  const f = await fixture(t, cfg => {
+    cfg.objectives.enabled = false;
+    Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off" });
+    cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+  });
   const emit = (key: string, payload: Record<string, unknown>) =>
     f.daemon.db.emitSignal({ source: "fx", kind: "expectation.resolved", key, summary: key, gate: "skip", payload }, 0).record.seq;
-  const situation = () => f.harness.turns.at(-1)!.wakeContextBlocks.filter((block) => block.startsWith("<situation")).join("");
+  const allBlocks = () => (requests.at(-1)?.input ?? [])
+    .flatMap((item) => typeof item.content === "string" ? [item.content]
+      : Array.isArray(item.content) ? item.content.flatMap((part) => typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : []) : [])
+    .flatMap((text) => text.match(/<situation[\s\S]*?(?:\/>|<\/situation>)/g) ?? []);
   emit("minor-slip", { status: "wrong", surprise: 0.2 });
   emit("big-miss", { status: "wrong", surprise: 0.9 });
   emit("unscored", { status: "broken" });
   await f.userTurn(owner, "one");
-  assert.match(situation(), /big-miss/);
-  assert.match(situation(), /unscored/);
-  assert.doesNotMatch(situation(), /minor-slip/, "below minSurprise");
+  const b1 = allBlocks();
+  assert.equal(b1.length, 1);
+  assert.match(b1[0]!, /big-miss/);
+  assert.match(b1[0]!, /unscored/);
+  assert.doesNotMatch(b1[0]!, /minor-slip/, "below minSurprise");
   emit("new-miss", { status: "wrong", surprise: 0.8 });
   await f.userTurn(owner, "two");
-  assert.match(situation(), /new-miss/);
-  assert.doesNotMatch(situation(), /big-miss|unscored/);
+  const b2 = allBlocks();
+  assert.equal(b2.length, 2);
+  assert.match(b2[1]!, /new-miss/);
+  assert.doesNotMatch(b2[1]!, /big-miss|unscored/);
   // A change in standing state repeats no surprise either.
   f.daemon.db.recordWorldState({ key: "vpn", value: 0, status: "degraded", summary: "VPN down" }, null, 0);
   await f.userTurn(owner, "three");
-  assert.match(situation(), /vpn/);
-  assert.doesNotMatch(situation(), /-miss|unscored/);
+  const b3 = allBlocks();
+  assert.equal(b3.length, 3);
+  assert.match(b3[2]!, /vpn/);
+  assert.doesNotMatch(b3[2]!, /-miss|unscored/);
   await f.userTurn(owner, "four");
-  assert.equal(situation(), "");
-  f.daemon.engine.resetWakeContributors(f.daemon.db.getSessionByKey("fx:D-owner")!.sessionId);
+  assert.equal(allBlocks().length, 3);
+  f.daemon.db.clearBackendHandle(f.daemon.db.getSessionByKey("fx:D-owner")!.sessionId, "pi");
   await f.userTurn(owner, "five");
-  for (const key of ["vpn", "big-miss", "new-miss"]) assert.ok(situation().includes(key), `${key} is sent again once the context was dropped`);
+  const b5 = allBlocks();
+  assert.equal(b5.length, 1);
+  for (const key of ["vpn", "big-miss", "new-miss"]) assert.ok(b5[0]!.includes(key), `${key} is sent again once the context was dropped`);
   assert.equal(f.daemon.db.listSurpriseSignals(0, 0.1).length, 4);
   assert.equal(f.daemon.db.listSurpriseSignals(0, 0.95).length, 1);
 });
 
 test("<situation>: an item left out by maxItems is sent once there is room, and what an earlier block showed is still cleared", async (t) => {
-  const f = await fixture(t, cfg => { cfg.objectives.enabled = false; cfg.situation.maxItems = 1; });
+  const { baseUrl, requests } = await responsesServer<{ input: Array<{ role?: string; content?: unknown }> }>(t, () => "ack");
+  const f = await fixture(t, cfg => {
+    cfg.objectives.enabled = false;
+    cfg.situation.maxItems = 1;
+    Object.assign(cfg.runtime, { backend: "pi", provider: "fixture", model: "fixture-model", thinkingLevel: "off" });
+    cfg.runtime.providers.fixture = { baseUrl, api: "openai-responses", models: [{ id: "fixture-model" }] };
+  });
   const { db } = f.daemon;
-  const situation = async (prompt: string) => {
+  let seenBlocks = 0;
+  const newSituation = async (prompt: string) => {
     await f.userTurn(owner, prompt);
-    return f.harness.turns.at(-1)!.wakeContextBlocks.filter((block) => block.startsWith("<situation")).join("");
+    const all = (requests.at(-1)?.input ?? [])
+      .flatMap((item) => typeof item.content === "string" ? [item.content]
+        : Array.isArray(item.content) ? item.content.flatMap((part) => typeof (part as { text?: unknown }).text === "string" ? [(part as { text: string }).text] : []) : [])
+      .flatMap((text) => text.match(/<situation[\s\S]*?(?:\/>|<\/situation>)/g) ?? []);
+    const added = all.slice(seenBlocks);
+    seenBlocks = all.length;
+    return added.join("");
   };
   const miss = (key: string) => db.emitSignal({ source: "fx", kind: "expectation.resolved", key, summary: key, gate: "skip", payload: { status: "wrong", surprise: 0.9 } }, 0);
   const { conversationId } = await f.userTurn(owner, "zero");
   const { objectiveId } = f.objective(owner, conversationId);
   db.createWatch({ objectiveId, spec: { kind: "deploy.finished", key: "api" }, createdBy: "test" }, { maxPerObjective: 0, defaultTtlSec: 0 });
   miss("first-miss");
-  const crowded = await situation("one");
+  const crowded = await newSituation("one");
   assert.match(crowded, /first-miss.*"omitted":1/s);
   assert.doesNotMatch(crowded, /deploy\.finished/);
-  assert.match(await situation("two"), /deploy\.finished/, "the omitted watch was never counted as shown");
-  assert.equal(await situation("three"), "");
+  assert.match(await newSituation("two"), /deploy\.finished/, "the omitted watch was never counted as shown");
+  assert.equal(await newSituation("three"), "");
   miss("second-miss");
-  assert.match(await situation("four"), /second-miss/);
-  assert.equal(await situation("five"), "", "the watch is still in the transcript");
+  assert.match(await newSituation("four"), /second-miss/);
+  assert.equal(await newSituation("five"), "", "the watch is still in the transcript");
   f.daemon.observe.watches.unwatch(objectiveId);
-  assert.equal(await situation("six"), SITUATION_TOMBSTONE);
+  assert.equal(await newSituation("six"), SITUATION_TOMBSTONE);
 });
 
 test("cron settlement records skips quietly unless the job opts in, and still signals successes and failures", async t => {

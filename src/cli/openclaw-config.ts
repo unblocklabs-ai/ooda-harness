@@ -284,13 +284,6 @@ function isSolo(channels: Raw): boolean {
     && (list(channel.allowFrom) ?? []).length === 1 && !isOpen(channel.allowFrom));
 }
 
-function mapMemory(memory: Raw): Raw {
-  const { corpora, ...config } = structuredClone(memory);
-  return { ...config, ...Array.isArray(corpora) && { corpora: corpora.map(obj).map((corpus) =>
-    // Without chatTypes OpenClaw indexes channels and groups, but OODA would add DMs. Edit chatTypes to opt in.
-    corpus.kind === "sessions" && corpus.chatTypes === undefined ? { ...corpus, chatTypes: ["channel", "group"] } : corpus) } };
-}
-
 /** Plans the ooda.json edits that carry OpenClaw's settings over. Pure: nothing is written, and `authored` is not modified. */
 export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, options: Options): ConfigPlan {
   const plan: ConfigPlan = { raw: structuredClone(authored), changes: {}, kept: [], warnings: [], unplaced: {} };
@@ -332,13 +325,14 @@ export function planOpenClawConfig(authored: Raw, openclaw: Raw | undefined, opt
 
   const memory = obj(obj(obj(openclaw.plugins).entries)["unblock-memory"]);
   if (Object.keys(memory).length && memory.enabled !== false) {
-    const mapped = mapMemory(obj(memory.config));
+    const mapped = structuredClone(obj(memory.config));
     const placed = place("unblock-memory", mapped);
     const target = placed ?? plan.unplaced["unblock-memory"];
     const scope = options.sessionRecall ?? obj(mapped.sessionRecall).scope ?? "all";
     const current = target.sessionRecall;
     if (replace || obj(current).scope === undefined || options.sessionRecall) {
-      const next = { ...obj(current), scope };
+      const next: Raw = { ...obj(current), scope };
+      if (options.sessionRecall || replace) delete next.scopeByChatType;
       if (!isDeepStrictEqual(current, next)) {
         target.sessionRecall = next;
         if (placed) changes["plugins.unblock-memory.config.sessionRecall"] = next;

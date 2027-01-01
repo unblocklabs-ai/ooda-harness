@@ -1,5 +1,6 @@
 import { isSilentReply, type MediumDeliveryTarget, type RunnerTurnResult } from "@unblocklabs/ooda-sdk";
 import type { DispatchTurnInput, OodaEngine } from "../core/engine.ts";
+import { audienceForDestination } from "../core/visibility.ts";
 import { childAlertWake, childCompletionWake, completionDirective, threadState } from "../core/roles.ts";
 import type { StateDb } from "../store/db.ts";
 import type { ChildRunRecord, ChildRunTelemetry, OodaConfig, Principal } from "../types.ts";
@@ -249,9 +250,13 @@ export class ParentWakes {
     let dispatchPrompt: string | undefined;
     let completions: ChildRunRecord[] = [];
     const stale = () => !director && (this.abort.signal.aborted || db.getSessionByKey(parent.sessionKey)?.sessionId !== parent.sessionId);
+    const deliveryReader = target ? audienceForDestination(this.options.cfg, engine.identitiesSnapshot(), db, {
+      medium, accountId: target.accountId ?? principal.accountId ?? null, channelId: target.channelId, threadId: target.threadId ?? null,
+    }) : undefined;
     const result = await engine.runTurn({
       ...options,
       ...inherited,
+      ...(deliveryReader && { extraReaders: [deliveryReader] }),
       sessionKey: parent.sessionKey, lane: parent.lane,
       expectedSessionId: parent.sessionId, signal: this.abort.signal,
       principal: { ...principal, messageId: undefined, isBot: true }, displayText, cleanUserText: "",

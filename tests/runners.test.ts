@@ -188,11 +188,18 @@ test("workspace bootstrap is ordered, scoped, replaceable, and read fresh on eac
   Object.assign(cfg.agent, { workspace, systemPrompt: "Base instructions" });
   cfg.agent.bootstrapFiles.push({ path: "missing.md" }, { path: "escape.md" });
   const publicPrompt = `Base instructions\n\n${observeFirst}\n\n` + "## SOUL.md\n\nAct with care.\n\n## AGENTS.md\n\nFollow the SOP.";
+  const privatePrompt = publicPrompt + "\n\n## USER.md\n\nPrivate preferences.";
+  // Default (audienceIsolation: "off") loads USER.md across internal channels and DMs alike.
+  for (const chatType of ["channel", "group", "direct", "internal"] as const) {
+    assert.equal((await buildSystemPrompt(cfg, { medium: "slack", chatType })).text, privatePrompt);
+  }
+  // Strict mode strips privateOnly files in shared channels/groups while keeping them in DMs/internal.
+  cfg.permissions.audienceIsolation = "strict";
   for (const chatType of ["channel", "group"] as const) {
     assert.equal((await buildSystemPrompt(cfg, { medium: "slack", chatType })).text, publicPrompt);
   }
   for (const chatType of ["direct", "internal"] as const) {
-    assert.equal((await buildSystemPrompt(cfg, { medium: "cli", chatType })).text, publicPrompt + "\n\n## USER.md\n\nPrivate preferences.");
+    assert.equal((await buildSystemPrompt(cfg, { medium: "cli", chatType })).text, privatePrompt);
   }
   await writeFile(join(workspace, "SOUL.md"), "Updated persona.");
   cfg.agent.bootstrapFiles = [{ path: "CUSTOM.md" }, { path: "SOUL.md" }];
@@ -1723,6 +1730,7 @@ test("Pi restores row deltas across a Codex/Claude round trip and starts a fresh
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
+  cfg.permissions.audienceIsolation = "strict";
   cfg.agent.fleetPromptUrl = `${base}/fleet`;
   cfg.agent.systemPrompt = "default instructions";
   await writeFile(join(dir, "SOUL.md"), "Original Pi persona");
@@ -2373,6 +2381,7 @@ test("CLI main turns act directly (no orchestrator controls) unless subagents.cl
 
 test("internal wakes verify completion and need an explicit objective to fork", { timeout: 10_000 }, async (t) => {
   const { cfg, db, engine, start, subagents, tools, transcripts } = await fixture(t, "pi", "lookup", { localOnly: true, onCliWake: () => {} });
+  cfg.permissions.audienceIsolation = "strict";
   cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   cfg.runtime.codemode.mode = "off";
   cfg.subagents.cliOrchestration = true;
@@ -2434,7 +2443,7 @@ test("internal wakes verify completion and need an explicit objective to fork", 
       ...caller, principal: shared, agentId: cfg.agent.id, workspace: cfg.agent.workspace, runId: "shared-caller",
     });
     assert.equal(denied.isError, true);
-    assert.match(JSON.stringify(denied.content), /private fork/i);
+    assert.match(JSON.stringify(denied.content), /outside the caller's audience/i);
   }
   assert.equal(transcripts.readActiveBranch(child.childSessionId)?.maxSeq, before);
 });
@@ -2621,6 +2630,7 @@ test("an orchestrator is fresh by default: it gets the user's own request and no
 
 test("concurrent Pi orchestrator forks resume a clean mid-turn parent branch and then diverge", { timeout: 10_000 }, async (t) => {
   const { cfg, db, dir, engine, start, subagents } = await fixture(t, "pi");
+  cfg.permissions.audienceIsolation = "strict";
   cfg.objectives.enabled = false; // The legacy surface: spawn_orchestrator is declared.
   // A fork is append-mode even on nodes that otherwise use situated children.
   cfg.runtime.contextStrategyByLane = { subagent: "situated" };
